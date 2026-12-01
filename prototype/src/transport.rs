@@ -1,0 +1,707 @@
+//! Client side of the WebSocket, gRPC and XHTTP (stream-one) transports.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail, ensure};
+use bytes::Bytes;
+use h2::client::SendRequest;
+use http::Request;
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+use tokio::sync::{Mutex, OnceCell, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HOST, USER_AGENT};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+use crate::{bdp, grpc, ws, xhttp_config, xhttp_link};
+
+/// Matches the only ClientHello the outbound offers.
+pub const BROWSER: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0";
+/// Download windows of Go's HTTP/2 transport, which Xray's XHTTP client runs on.
+const XHTTP_STREAM_WINDOW: u32 = 4 << 20;
+const XHTTP_CONNECTION_WINDOW: u32 = 16 << 20;
+const GRPC_WINDOW: u32 = 1 << 20;
+const BRIDGE: usize = 32 * 1024;
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WsSettings {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    headers: std::collections::HashMap<String, String>,
+    #[serde(default, rename = "heartbeatPeriod")]
+    _heartbeat_period: u32,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrpcSettings {
+    #[serde(default)]
+    service_name: String,
+    #[serde(default)]
+    authority: String,
+    #[serde(default)]
+    multi_mode: bool,
+    // Xray spells these in snake case.
+    #[serde(default, rename = "idle_timeout")]
+    idle_timeout: u64,
+    #[serde(default, rename = "health_check_timeout")]
+    health_check_timeout: u64,
+    #[serde(default, rename = "user_agent")]
+    user_agent: String,
+    // Windows follow the measured path; a quiet connection is checked either way.
+    #[serde(default, rename = "permit_without_stream")]
+    _permit_without_stream: bool,
+    #[serde(default, rename = "initial_windows_size")]
+    _initial_windows_size: u32,
+}
+
+#[derive(Clone)]
+pub enum Transport {
+    Raw,
+    WebSocket {
+        path: String,
+        host: String,
+    },
+    HttpUpgrade {
+        settings: crate::httpupgrade::Settings,
+        host: String,
+    },
+    Grpc {
+        path: String,
+        multi: bool,
+        authority: String,
+        user_agent: String,
+        keepalive: Option<bdp::Keepalive>,
+        shared: Arc<Mutex<Option<(SendRequest<Bytes>, Arc<bdp::Received>)>>>,
+    },
+    Xhttp {
+        config: Arc<xhttp_config::Config>,
+        authority: String,
+        pool: Pool,
+        /// HTTP/1.1 connections between uploads.
+        idle: xhttp_link::Idle,
+    },
+}
+
+/// Idle connections kept where `xmux` does not bound their number.
+const MAX_IDLE: usize = 4;
+/// Time a ping has to be answered, as in Go's HTTP/2 transport.
+const PING_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// XHTTP connections and the tunnels each carries, shared as Xray's `xmux` says.
+#[derive(Clone)]
+pub struct Pool(Arc<Shared>);
+
+struct Shared {
+    xmux: xhttp_config::Xmux,
+    // Drawn once, as Xray draws them for each destination. 0 is no limit.
+    concurrency: usize,
+    connections: usize,
+    entries: std::sync::Mutex<Vec<Arc<Pooled>>>,
+    /// Dials the server again without the router, for a tunnel already running.
+    redial: std::sync::Mutex<Option<xhttp_link::Dial>>,
+}
+
+struct Pooled {
+    /// Empty while dialling; whoever else picked this connection waits on it.
+    link: OnceCell<xhttp_link::Link>,
+    tunnels: AtomicUsize,
+    uses_left: AtomicI64,
+    requests_left: AtomicI64,
+    until: Option<Instant>,
+}
+
+/// Counts a tunnel on its connection for as long as it lives.
+pub struct Lease {
+    pool: Pool,
+    entry: Arc<Pooled>,
+}
+
+impl Lease {
+    /// This connection has taken all the requests it may.
+    pub fn spent(&self) -> bool {
+        self.entry.requests_left.load(Relaxed) <= 0
+            || self.entry.until.is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// An HTTP/2 connection for a running tunnel's further requests, as Xray
+    /// picks one when this one is spent. `None` where it cannot be dialled.
+    pub async fn renew(&self) -> Option<Result<(xhttp_link::Link, Lease)>> {
+        let dial = self.pool.0.redial.lock().unwrap().clone()?;
+        let keep_alive = self.pool.0.xmux.keep_alive();
+        let next = self.pool.get(|| {
+            let dial = dial.clone();
+            async move {
+                let io = dial().await?;
+                let sender = connect_h2(io, xhttp_builder(), keep_alive).await?;
+                Ok(xhttp_link::Link::H2(sender))
+            }
+        });
+        Some(next.await)
+    }
+
+    /// One more request has gone out on this connection.
+    pub fn requested(&self) {
+        self.entry.requests_left.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.entry.tunnels.fetch_sub(1, Relaxed) != 1 || self.pool.0.connections != 0 {
+            return;
+        }
+        let mut entries = self.pool.0.entries.lock().unwrap();
+        let idle = entries
+            .iter()
+            .filter(|entry| entry.tunnels.load(Relaxed) == 0)
+            .count();
+        if idle > MAX_IDLE {
+            // Dropping its last sender closes the connection.
+            entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+        }
+    }
+}
+
+fn pick(count: usize) -> usize {
+    let top = u32::try_from(count - 1).unwrap_or(u32::MAX);
+    xhttp_config::Range { from: 0, to: top }.random()
+}
+
+impl Pool {
+    pub fn new(xmux: xhttp_config::Xmux) -> Self {
+        Self(Arc::new(Shared {
+            concurrency: xmux.max_concurrency.random(),
+            connections: xmux.max_connections.random(),
+            xmux,
+            entries: Default::default(),
+            redial: Default::default(),
+        }))
+    }
+
+    /// The connection for a new tunnel, chosen as Xray's `XmuxManager` does.
+    fn claim(&self) -> Lease {
+        let shared = &*self.0;
+        let mut entries = shared.entries.lock().unwrap();
+        let now = Instant::now();
+        entries.retain(|entry| {
+            entry.uses_left.load(Relaxed) != 0
+                && entry.requests_left.load(Relaxed) > 0
+                && entry.until.is_none_or(|until| now < until)
+        });
+        let open: Vec<&Arc<Pooled>> = if entries.len() < shared.connections {
+            Vec::new()
+        } else {
+            entries
+                .iter()
+                .filter(|entry| {
+                    shared.concurrency == 0
+                        || entry.tunnels.load(Relaxed) < shared.concurrency
+                })
+                .collect()
+        };
+        let entry = if open.is_empty() {
+            let drawn = |range: xhttp_config::Range| range.random() as i64;
+            let reuses = drawn(shared.xmux.c_max_reuse_times);
+            let requests = drawn(shared.xmux.h_max_request_times);
+            let seconds = shared.xmux.h_max_reusable_secs.random() as u64;
+            let entry = Arc::new(Pooled {
+                link: OnceCell::new(),
+                tunnels: AtomicUsize::new(0),
+                uses_left: AtomicI64::new(if reuses > 0 { reuses - 1 } else { -1 }),
+                requests_left: AtomicI64::new(if requests > 0 { requests } else { i64::MAX }),
+                until: (seconds > 0).then(|| now + Duration::from_secs(seconds)),
+            });
+            entries.push(entry.clone());
+            entry
+        } else {
+            let entry = open[pick(open.len())].clone();
+            if entry.uses_left.load(Relaxed) > 0 {
+                entry.uses_left.fetch_sub(1, Relaxed);
+            }
+            entry
+        };
+        entry.tunnels.fetch_add(1, Relaxed);
+        Lease {
+            pool: self.clone(),
+            entry,
+        }
+    }
+
+    fn forget(&self, gone: &Arc<Pooled>) {
+        self.0
+            .entries
+            .lock()
+            .unwrap()
+            .retain(|entry| !Arc::ptr_eq(entry, gone));
+    }
+
+    pub fn redial_with(&self, dial: xhttp_link::Dial) {
+        *self.0.redial.lock().unwrap() = Some(dial);
+    }
+
+    /// A connection that can take a request, dialled by `dial` where needed.
+    pub async fn get<F>(&self, dial: impl Fn() -> F) -> Result<(xhttp_link::Link, Lease)>
+    where
+        F: Future<Output = Result<xhttp_link::Link>>,
+    {
+        // A connection the server has closed is only found out by asking it.
+        for _ in 0..3 {
+            let lease = self.claim();
+            let link = match lease.entry.link.get_or_try_init(&dial).await {
+                Ok(link) => link.clone(),
+                Err(error) => {
+                    self.forget(&lease.entry);
+                    return Err(error);
+                }
+            };
+            match link.ready().await {
+                Some(link) => return Ok((link, lease)),
+                None => self.forget(&lease.entry),
+            }
+        }
+        bail!("the server keeps closing XHTTP connections")
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.entries.lock().unwrap().len()
+    }
+}
+
+impl Transport {
+    /// `default_host` names the server in requests that do not set a host.
+    pub fn compile(
+        network: &str,
+        default_host: &str,
+        ws: Option<WsSettings>,
+        grpc: Option<GrpcSettings>,
+        xhttp: Option<serde_json::Value>,
+        upgrade: Option<crate::httpupgrade::Settings>,
+    ) -> Result<Self> {
+        let or_default = |host: String| {
+            if host.is_empty() {
+                default_host.to_owned()
+            } else {
+                host
+            }
+        };
+        ensure!(
+            ws.is_none() || network == "ws",
+            "wsSettings on a non-WebSocket outbound"
+        );
+        ensure!(
+            grpc.is_none() || network == "grpc",
+            "grpcSettings on a non-gRPC outbound"
+        );
+        ensure!(
+            xhttp.is_none() || matches!(network, "xhttp" | "splithttp"),
+            "xhttpSettings on a non-XHTTP outbound"
+        );
+        ensure!(
+            upgrade.is_none() || network == "httpupgrade",
+            "httpupgradeSettings on another transport"
+        );
+        Ok(match network {
+            "httpupgrade" => {
+                let settings = upgrade.unwrap_or_default();
+                settings.validate()?;
+                Self::HttpUpgrade {
+                    settings,
+                    host: default_host.to_owned(),
+                }
+            }
+            "raw" | "tcp" => Self::Raw,
+            "ws" | "websocket" => {
+                let settings = ws.unwrap_or_default();
+                let mut host = settings.host;
+                for (name, value) in settings.headers {
+                    ensure!(
+                        name.eq_ignore_ascii_case("host"),
+                        "unsupported WebSocket request header: {name}"
+                    );
+                    if host.is_empty() {
+                        host = value;
+                    }
+                }
+                // "?ed=" asks for early data, which is not sent.
+                let path = settings.path.split('?').next().unwrap_or_default();
+                Self::WebSocket {
+                    path: format!("/{}", path.trim_start_matches('/')),
+                    host: or_default(host),
+                }
+            }
+            "grpc" => {
+                let settings = grpc.unwrap_or_default();
+                let (single, multi) = grpc::paths(&settings.service_name);
+                Self::Grpc {
+                    path: if settings.multi_mode { multi } else { single },
+                    multi: settings.multi_mode,
+                    authority: or_default(settings.authority),
+                    user_agent: if settings.user_agent.is_empty() {
+                        "grpc-go/1.76.0".into()
+                    } else {
+                        settings.user_agent
+                    },
+                    // grpc-go: off without idle_timeout, 20 s for the answer by default.
+                    keepalive: (settings.idle_timeout != 0).then(|| bdp::Keepalive {
+                        idle: Duration::from_secs(settings.idle_timeout),
+                        timeout: Duration::from_secs(match settings.health_check_timeout {
+                            0 => 20,
+                            seconds => seconds,
+                        }),
+                    }),
+                    shared: Arc::default(),
+                }
+            }
+            "xhttp" | "splithttp" => {
+                let config = xhttp_config::Config::parse(
+                    xhttp.unwrap_or_else(|| serde_json::json!({})),
+                )?;
+                Self::Xhttp {
+                    authority: or_default(config.host.clone()),
+                    pool: Pool::new(config.xmux),
+                    config: Arc::new(config),
+                    idle: Default::default(),
+                }
+            }
+            _ => bail!("unsupported VLESS outbound transport {network}"),
+        })
+    }
+
+    /// ALPN of a TLS connection carrying this transport when none is written.
+    pub fn alpn(&self) -> &'static [&'static [u8]] {
+        match self {
+            Self::Raw | Self::Xhttp { .. } => &[b"h2", b"http/1.1"],
+            Self::WebSocket { .. } | Self::HttpUpgrade { .. } => &[b"http/1.1"],
+            Self::Grpc { .. } => &[b"h2"],
+        }
+    }
+}
+
+pub async fn websocket<S>(io: S, path: &str, host: &str, secure: bool) -> Result<ws::Ws<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let scheme = if secure { "wss" } else { "ws" };
+    // The URI only has to parse; the Host header below carries the real name.
+    let mut request = format!("{scheme}://localhost{path}").into_client_request()?;
+    request.headers_mut().insert(HOST, host.parse()?);
+    request.headers_mut().insert(USER_AGENT, BROWSER.parse()?);
+    let config = WebSocketConfig::default()
+        .read_buffer_size(8 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(64 * 1024)
+        .max_message_size(Some(2 * 1024 * 1024))
+        .max_frame_size(Some(2 * 1024 * 1024));
+    let (stream, _) =
+        tokio_tungstenite::client_async_with_config(request, io, Some(config)).await?;
+    Ok(ws::Ws::new(stream))
+}
+
+/// Runs the HTTP/2 handshake and drives the connection, pinging it every
+/// `keep_alive` so that a dead one does not go on collecting tunnels.
+pub async fn connect_h2<S>(
+    io: S,
+    builder: h2::client::Builder,
+    keep_alive: Option<Duration>,
+) -> Result<SendRequest<Bytes>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
+    let ping_pong = connection.ping_pong();
+    tokio::spawn(async move {
+        let unanswered = async {
+            let (Some(mut ping_pong), Some(period)) = (ping_pong, keep_alive) else {
+                return std::future::pending().await;
+            };
+            loop {
+                tokio::time::sleep(period).await;
+                let ping = ping_pong.ping(h2::Ping::opaque());
+                if !matches!(tokio::time::timeout(PING_TIMEOUT, ping).await, Ok(Ok(_))) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            result = connection => {
+                if let Err(error) = result {
+                    eprintln!("outbound HTTP/2 connection closed: {error}");
+                }
+            }
+            // Dropping the connection fails its streams; the next tunnel dials again.
+            () = unanswered => eprintln!("outbound HTTP/2 connection stopped answering"),
+        }
+    });
+    Ok(sender)
+}
+
+/// As `connect_h2`, with the download windows following the bandwidth-delay product.
+pub async fn connect_grpc<S>(
+    io: S,
+    keepalive: Option<bdp::Keepalive>,
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = h2::client::Builder::new();
+    builder
+        .initial_window_size(GRPC_WINDOW)
+        .initial_connection_window_size(4 * GRPC_WINDOW)
+        .enable_push(false);
+    let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
+    let received = Arc::new(bdp::Received::default());
+    let (grown, mut window) = watch::channel(GRPC_WINDOW);
+    let ping_pong = connection.ping_pong();
+    let measured = received.clone();
+    tokio::spawn(async move {
+        let estimate = async {
+            match ping_pong {
+                Some(ping_pong) => {
+                    bdp::run(ping_pong, measured, GRPC_WINDOW, grown, keepalive).await
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(estimate);
+        let (mut growing, mut estimating) = (true, true);
+        // As in `grpc::serve`: a window waiting for the previous SETTINGS ACK.
+        let mut unsent = None;
+        loop {
+            if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
+                unsent = None;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => {}
+                result = &mut connection => {
+                    if let Err(error) = result {
+                        eprintln!("outbound gRPC connection closed: {error}");
+                    }
+                    break;
+                }
+                // Only a dead connection ends it; dropping the connection fails its
+                // streams and makes the next tunnel dial again.
+                () = &mut estimate, if estimating => {
+                    if keepalive.is_some() {
+                        break;
+                    }
+                    estimating = false;
+                }
+                changed = window.changed(), if growing => {
+                    if changed.is_err() {
+                        growing = false;
+                        continue;
+                    }
+                    let size = *window.borrow_and_update();
+                    connection.set_target_window_size(size + 3 * GRPC_WINDOW);
+                    unsent = Some(size);
+                }
+            }
+        }
+    });
+    Ok((sender, received))
+}
+
+/// Opens a gRPC `Tun` call and bridges it to a byte stream.
+pub async fn grpc_tunnel(
+    sender: SendRequest<Bytes>,
+    arrived: Arc<bdp::Received>,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    user_agent: &str,
+    multi: bool,
+) -> Result<DuplexStream> {
+    let request = Request::post(format!("{scheme}://{authority}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("user-agent", user_agent)
+        .body(())?;
+    let mut sender = sender.ready().await?;
+    let (response, send) = sender.send_request(request, false)?;
+    let (local, remote) = tokio::io::duplex(BRIDGE);
+    tokio::spawn(async move {
+        if let Err(error) = grpc::client_relay(response, send, remote, multi, &arrived).await {
+            eprintln!("outbound gRPC stream closed: {error:#}");
+        }
+    });
+    Ok(local)
+}
+
+pub fn xhttp_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .initial_window_size(XHTTP_STREAM_WINDOW)
+        .initial_connection_window_size(XHTTP_CONNECTION_WINDOW)
+        .enable_push(false);
+    builder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_hosts_take_xray_forms() {
+        let ws = Transport::compile(
+            "ws",
+            "server.test",
+            Some(serde_json::from_value(serde_json::json!({"path": "w?ed=2048"})).unwrap()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(ws, Transport::WebSocket { path, host }
+            if path == "/w" && host == "server.test"));
+        let xhttp = Transport::compile(
+            "xhttp",
+            "server.test",
+            None,
+            None,
+            Some(
+                serde_json::from_value(serde_json::json!({"path": "/x", "host": "cdn.test"}))
+                    .unwrap(),
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(xhttp, Transport::Xhttp { config, authority, .. }
+            if config.path == "/x/" && authority == "cdn.test"));
+    }
+
+    async fn h2_link(peers: &std::sync::Mutex<Vec<tokio::io::DuplexStream>>) -> Result<xhttp_link::Link> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (client, server) = tokio::io::duplex(1 << 16);
+        peers.lock().unwrap().push(server);
+        let (sender, connection) = h2::client::Builder::new()
+            .handshake::<_, Bytes>(client)
+            .await?;
+        tokio::spawn(connection);
+        Ok(xhttp_link::Link::H2(sender))
+    }
+
+    fn pool(xmux: serde_json::Value) -> Pool {
+        let config = xhttp_config::Config::parse(serde_json::json!({"xmux": xmux})).unwrap();
+        Pool::new(config.xmux)
+    }
+
+    /// How many connections `tunnels` simultaneous tunnels dial.
+    async fn burst(pool: &Pool, tunnels: usize) -> (usize, Vec<Lease>) {
+        let peers = std::sync::Mutex::new(Vec::new());
+        let opened = futures_util::future::join_all(
+            (0..tunnels).map(|_| pool.get(|| h2_link(&peers))),
+        )
+        .await;
+        let leases = opened.into_iter().map(|opened| opened.unwrap().1).collect();
+        let dialled = peers.lock().unwrap().len();
+        (dialled, leases)
+    }
+
+    // Without `xmux` Xray carries everything over three connections.
+    #[tokio::test]
+    async fn a_burst_of_tunnels_shares_xrays_three_connections() {
+        assert_eq!(burst(&pool(serde_json::json!({})), 20).await.0, 3);
+    }
+
+    #[tokio::test]
+    async fn xmux_limits_are_followed() {
+        let four = pool(serde_json::json!({"maxConnections": 4}));
+        assert_eq!(burst(&four, 20).await.0, 4);
+        let pairs = pool(serde_json::json!({"maxConcurrency": 2}));
+        assert_eq!(burst(&pairs, 6).await.0, 3);
+        // A connection that has served its requests takes no more tunnels.
+        let spent = pool(serde_json::json!({"maxConnections": 1, "hMaxRequestTimes": 2}));
+        let peers = std::sync::Mutex::new(Vec::new());
+        for _ in 0..6 {
+            spent.get(|| h2_link(&peers)).await.unwrap().1.requested();
+        }
+        assert_eq!(peers.lock().unwrap().len(), 3);
+        let once = pool(serde_json::json!({"maxConnections": 1, "cMaxReuseTimes": 3}));
+        assert_eq!(burst(&once, 6).await.0, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_is_forgotten() {
+        let pool = pool(serde_json::json!({"maxConnections": 1}));
+        let failed = pool.get(|| async { anyhow::bail!("refused") }).await;
+        assert!(failed.is_err());
+        assert_eq!(pool.len(), 0);
+        assert_eq!(burst(&pool, 3).await.0, 1);
+    }
+
+    // A long packet-up upload moves on once its connection has served its requests.
+    #[tokio::test]
+    async fn a_spent_connection_is_replaced_for_further_requests() {
+        let pool = pool(serde_json::json!({"maxConnections": 1, "hMaxRequestTimes": 2}));
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, lease) = pool.get(|| h2_link(&peers)).await.unwrap();
+        lease.requested();
+        assert!(!lease.spent());
+        lease.requested();
+        assert!(lease.spent());
+        assert!(lease.renew().await.is_none(), "nothing to dial with yet");
+        let dialled = peers.clone();
+        pool.redial_with(Arc::new(move || {
+            let peers = dialled.clone();
+            Box::pin(async move {
+                let (client, server) = tokio::io::duplex(1 << 16);
+                peers.lock().unwrap().push(server);
+                Ok(Box::new(client) as Box<dyn crate::backend::Tunnel>)
+            })
+        }));
+        let (_, next) = lease.renew().await.unwrap().unwrap();
+        assert!(!next.spent());
+        assert_eq!(peers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn xmux_takes_one_of_the_two_limits() {
+        let both = serde_json::json!({"xmux": {"maxConnections": 2, "maxConcurrency": 2}});
+        assert!(xhttp_config::Config::parse(both).is_err());
+    }
+
+    // Beyond a few, connections with nothing on them are closed.
+    #[tokio::test]
+    async fn only_a_few_idle_connections_are_kept() {
+        let pool = pool(serde_json::json!({"maxConcurrency": 1}));
+        let (dialled, leases) = burst(&pool, 3 * MAX_IDLE).await;
+        assert_eq!((dialled, pool.len()), (3 * MAX_IDLE, 3 * MAX_IDLE));
+        drop(leases);
+        assert_eq!(pool.len(), MAX_IDLE);
+    }
+
+    #[test]
+    fn subscription_extras_load() {
+        let grpc: GrpcSettings = serde_json::from_value(serde_json::json!({
+            "serviceName": "s", "multiMode": false, "idle_timeout": 60,
+            "health_check_timeout": 20, "permit_without_stream": true,
+            "initial_windows_size": 0, "user_agent": "x"}))
+        .unwrap();
+        let transport = Transport::compile("grpc", "h", None, Some(grpc), None, None).unwrap();
+        assert!(
+            matches!(transport, Transport::Grpc { keepalive: Some(keepalive), .. }
+            if keepalive.idle == Duration::from_secs(60))
+        );
+        let xhttp = serde_json::json!({
+            "path": "/x", "mode": "auto", "noGRPCHeader": false, "xPaddingBytes": "100-1000",
+            "scMaxEachPostBytes": 1000000, "extra": {"xmux": {"maxConcurrency": 1}}});
+        assert!(Transport::compile("xhttp", "h", None, None, Some(xhttp), None).is_ok());
+    }
+
+    #[test]
+    fn settings_for_another_transport_are_refused() {
+        let grpc = serde_json::from_value(serde_json::json!({"serviceName": "s"})).unwrap();
+        assert!(Transport::compile("tcp", "h", None, Some(grpc), None, None).is_err());
+        assert!(Transport::compile("kcp", "h", None, None, None, None).is_err());
+    }
+}

@@ -1,0 +1,804 @@
+//! Hysteria 2 inbound, following Xray's `proxy/hysteria` and
+//! `transport/internet/hysteria`: one HTTP/3 request authenticates a QUIC
+//! connection, whose streams then carry TCP and whose datagrams carry UDP.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use crate::backend::{Backend, Flow};
+use crate::masquerade::Masquerade;
+use crate::quic::{self, Certificate, Certificates, Congestion, Params};
+use crate::routing::{Host, Target};
+use crate::sniff::{Detected, Sniffing};
+use crate::udpmask::UdpMask;
+use crate::state::{Traffic, User, user_key};
+use crate::udp::{self, ContextInfo, Packet};
+use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, canonical_address};
+
+pub const ACCOUNT_TYPE: &str = "xray.proxy.hysteria.account.Account";
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Account {
+    #[prost(string, tag = "1")]
+    pub auth: String,
+}
+
+pub(crate) const STATUS_AUTH_OK: u16 = 233;
+pub(crate) const FRAME_TCP_REQUEST: u64 = 0x401;
+pub(crate) const MAX_ADDRESS: usize = 2048;
+pub(crate) const MAX_PADDING: u64 = 4096;
+const MAX_UDP_SESSIONS: usize = 1024;
+const UDP_HEADER: usize = 8;
+
+/// Accounts by their `auth`; a UUID is found without its route bytes.
+pub type Users = RwLock<HashMap<String, Client>>;
+
+#[derive(Clone)]
+pub struct Client {
+    pub auth: String,
+    pub user: User,
+}
+
+impl Client {
+    pub fn new(auth: String, email: String) -> Result<Self> {
+        ensure!(!auth.is_empty(), "empty Hysteria auth");
+        Ok(Self {
+            auth,
+            user: User::new(email, "")?,
+        })
+    }
+
+    pub fn key(auth: &str) -> String {
+        match Uuid::parse_str(auth) {
+            Ok(id) => user_key(id).to_string(),
+            Err(_) => auth.to_owned(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    tag: String,
+    port: u16,
+    listen: Option<IpAddr>,
+    settings: Settings,
+    stream_settings: Stream,
+    sniffing: Option<Sniffing>,
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    version: u8,
+    #[serde(default)]
+    clients: Option<Vec<ProfileClient>>,
+    #[serde(default)]
+    users: Vec<ProfileClient>,
+}
+
+#[derive(Clone, Deserialize)]
+struct ProfileClient {
+    auth: String,
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Stream {
+    network: String,
+    #[serde(default)]
+    security: String,
+    tls_settings: Tls,
+    #[serde(default)]
+    hysteria_settings: HysteriaSettings,
+    #[serde(default)]
+    finalmask: Option<crate::finalmask::FinalMask>,
+    #[serde(default, rename = "sockopt")]
+    _sockopt: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Tls {
+    certificates: Vec<Certificate>,
+    #[serde(default)]
+    reject_unknown_sni: bool,
+    #[serde(default, rename = "serverName")]
+    _server_name: String,
+    // QUIC is TLS 1.3 and Hysteria is "h3", whatever is written.
+    #[serde(default, rename = "alpn")]
+    _alpn: Vec<String>,
+    #[serde(default, rename = "minVersion")]
+    _min_version: String,
+    #[serde(default, rename = "maxVersion")]
+    _max_version: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct HysteriaSettings {
+    version: u8,
+    auth: String,
+    udp_idle_timeout: u64,
+    masquerade: crate::masquerade::Settings,
+}
+
+pub struct Inbound {
+    pub tag: String,
+    pub address: SocketAddr,
+    pub users: Arc<Users>,
+    /// One password for everybody, used while there are no accounts.
+    auth: String,
+    sniffing: Sniffing,
+    certificates: Arc<Certificates>,
+    udp_idle: Duration,
+    masquerade: Arc<Masquerade>,
+    congestion: Congestion,
+    up: u64,
+    down: u64,
+    quic: Params,
+    udp_mask: UdpMask,
+}
+
+impl Inbound {
+    pub fn parse(value: serde_json::Value) -> Result<Self> {
+        let profile: Profile =
+            serde_json::from_value(value).context("unsupported Hysteria inbound")?;
+        let stream = profile.stream_settings;
+        let settings = stream.hysteria_settings;
+        ensure!(
+            profile.settings.version == 2 && matches!(settings.version, 0 | 2),
+            "only Hysteria version 2 is supported"
+        );
+        ensure!(
+            stream.network == "hysteria" && stream.security == "tls",
+            "Hysteria needs the hysteria transport with TLS"
+        );
+        ensure!(profile.port != 0, "inbound without a port");
+        ensure!(
+            matches!(settings.udp_idle_timeout, 0 | 2..=600),
+            "udpIdleTimeout must be between 2 and 600"
+        );
+        let mask = stream.finalmask.unwrap_or_default();
+        let udp_mask = UdpMask::compile(&mask.udp, false)?;
+        let quic = mask.quic_params.unwrap_or_default();
+        let (up, down) = (quic.up()?, quic.down()?);
+        let congestion = quic.congestion(Congestion::Brutal)?;
+        let mut users = HashMap::new();
+        for account in profile.settings.clients.unwrap_or(profile.settings.users) {
+            let client = Client::new(account.auth, account.email)?;
+            ensure!(
+                users.insert(Client::key(&client.auth), client).is_none(),
+                "duplicate Hysteria auth"
+            );
+        }
+        let mut certificates = stream.tls_settings.certificates;
+        ensure!(certificates.len() == 1, "expected one inbound TLS certificate");
+        let certificates = Certificates::new(
+            certificates.pop().unwrap(),
+            stream.tls_settings.reject_unknown_sni,
+        )?;
+        Ok(Self {
+            tag: profile.tag,
+            address: SocketAddr::new(
+                profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                profile.port,
+            ),
+            users: Arc::new(RwLock::new(users)),
+            auth: settings.auth,
+            sniffing: profile.sniffing.unwrap_or_default(),
+            certificates: Arc::new(certificates),
+            udp_idle: Duration::from_secs(match settings.udp_idle_timeout {
+                0 => 60,
+                seconds => seconds,
+            }),
+            masquerade: Arc::new(Masquerade::compile(settings.masquerade)?),
+            congestion,
+            up,
+            down,
+            quic,
+            udp_mask,
+        })
+    }
+
+    fn authenticate(&self, auth: &str) -> Option<(Client, u16)> {
+        let users = self.users.read().unwrap();
+        // Xray reads a UUID's route bytes as it does for VLESS.
+        let route = Uuid::parse_str(auth)
+            .map(|id| u16::from_be_bytes([id.as_bytes()[6], id.as_bytes()[7]]))
+            .unwrap_or(0);
+        if users.is_empty() {
+            return (!self.auth.is_empty() && auth == self.auth).then(|| {
+                let client = Client::new(auth.to_owned(), String::new()).ok()?;
+                Some((client, route))
+            })?;
+        }
+        users
+            .get(&Client::key(auth))
+            .map(|client| (client.clone(), route))
+    }
+
+    /// The transport settings of one connection; `rate` is Brutal's, 0 for BBR.
+    fn server_config(&self, rate: Arc<AtomicU64>) -> Result<quinn::ServerConfig> {
+        let defaults = quic::Defaults {
+            stream_window: 8 << 20,
+            connection_window: 20 << 20,
+            idle: 30,
+            keep_alive: 0,
+            streams: 1024,
+        };
+        let transport = self.quic.transport(&defaults, self.congestion, rate)?;
+        quic::server_config(self.certificates.clone(), b"h3", transport)
+    }
+
+    pub fn start(
+        self,
+        services: &mut JoinSet<Result<()>>,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+    ) -> Result<()> {
+        let endpoint = quic::listen(
+            self.address,
+            self.server_config(Arc::default())?,
+            &self.udp_mask,
+        )?;
+        let inbound = Arc::new(self);
+        services.spawn(async move {
+            println!("Hysteria listener ready on {}", endpoint.local_addr()?);
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+            while let Some(incoming) = endpoint.accept().await {
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                let (inbound, backend, traffic) =
+                    (inbound.clone(), backend.clone(), traffic.clone());
+                let listener = canonical_address(endpoint.local_addr()?);
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    if let Err(error) =
+                        connection(incoming, listener, inbound, backend, traffic).await
+                    {
+                        eprintln!("Hysteria connection closed: {error:#}");
+                    }
+                });
+            }
+            bail!("Hysteria endpoint closed")
+        });
+        Ok(())
+    }
+}
+
+pub(crate) fn padding(min: usize, max: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut seed = [0; 2];
+    let _ = aws_lc_rs::rand::fill(&mut seed);
+    let mut bytes = vec![0; min + usize::from(u16::from_ne_bytes(seed)) % (max - min)];
+    let _ = aws_lc_rs::rand::fill(&mut bytes);
+    bytes
+        .iter()
+        .map(|&byte| char::from(ALPHABET[usize::from(byte) % ALPHABET.len()]))
+        .collect()
+}
+
+/// An authenticated connection.
+struct Session {
+    client: Client,
+    route: u16,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+}
+
+impl Session {
+    fn flow(&self) -> Flow<'_> {
+        Flow {
+            inbound: &self.inbound.tag,
+            email: &self.client.user.email,
+            id: Uuid::parse_str(&self.client.auth).unwrap_or(Uuid::nil()),
+            route: self.route,
+            peer: self.peer,
+            listener: self.listener,
+        }
+    }
+}
+
+type H3 = h3::server::Connection<h3_quinn::Connection, Bytes>;
+
+type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+/// Shows a visitor the masquerade.
+async fn visit(
+    request: http::Request<()>,
+    stream: H3Stream,
+    masquerade: Arc<Masquerade>,
+    peer: IpAddr,
+) -> Result<()> {
+    let (mut send, receive) = stream.split();
+    let (queue, body) = mpsc::channel(1);
+    let upload = tokio::spawn(crate::masquerade::collect(receive, queue));
+    let response = masquerade.serve(request, body, peer).await?;
+    let (head, mut body) = response.into_parts();
+    send.send_response(http::Response::from_parts(head, ())).await?;
+    while let Some(data) = body.next().await? {
+        send.send_data(data).await?;
+    }
+    send.finish().await?;
+    upload.abort();
+    Ok(())
+}
+
+/// Answers HTTP/3 as a web server would until a request authenticates.
+async fn authenticate(
+    http: &mut H3,
+    inbound: &Inbound,
+    rate: &AtomicU64,
+    peer: IpAddr,
+) -> Result<Option<(Client, u16)>> {
+    let mut visits = JoinSet::new();
+    loop {
+        // A visitor browsing keeps the connection; QUIC's idle timeout ends the rest.
+        let accepted = if visits.is_empty() {
+            timeout(CONNECT_TIMEOUT, http.accept()).await?
+        } else {
+            tokio::select! {
+                request = http.accept() => request,
+                _ = visits.join_next() => continue,
+            }
+        };
+        let Some(resolver) = accepted? else {
+            return Ok(None);
+        };
+        let (request, mut stream) = timeout(CONNECT_TIMEOUT, resolver.resolve_request()).await??;
+        let auth = (request.method() == http::Method::POST
+            && request.uri().host() == Some("hysteria")
+            && request.uri().path() == "/auth")
+            .then(|| request.headers().get("hysteria-auth")?.to_str().ok())
+            .flatten();
+        let Some((client, route)) = auth.and_then(|auth| inbound.authenticate(auth)) else {
+            let masquerade = inbound.masquerade.clone();
+            visits.spawn(async move {
+                if let Err(error) = visit(request, stream, masquerade, peer).await {
+                    eprintln!("Hysteria masquerade request failed: {error:#}");
+                }
+            });
+            continue;
+        };
+        // What the client can receive caps what Brutal may send.
+        let receive: u64 = request
+            .headers()
+            .get("hysteria-cc-rx")
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+            .unwrap_or(0);
+        rate.store(
+            match inbound.congestion {
+                Congestion::Brutal if inbound.up != 0 && receive != 0 => inbound.up.min(receive),
+                Congestion::ForceBrutal => inbound.up,
+                _ => 0,
+            },
+            Relaxed,
+        );
+        let response = http::Response::builder()
+            .status(STATUS_AUTH_OK)
+            .header("hysteria-udp", "true")
+            .header("hysteria-cc-rx", inbound.down)
+            .header("hysteria-padding", padding(256, 2048));
+        stream.send_response(response.body(())?).await?;
+        stream.finish().await?;
+        return Ok(Some((client, route)));
+    }
+}
+
+async fn connection(
+    incoming: quinn::Incoming,
+    listener: SocketAddr,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let rate = Arc::new(AtomicU64::new(0));
+    let config = Arc::new(inbound.server_config(rate.clone())?);
+    let connection = timeout(CONNECT_TIMEOUT, incoming.accept_with(config)?).await??;
+    let peer = canonical_address(connection.remote_address());
+    // Held for the connection's life: dropping it would close the connection.
+    let mut http: H3 = h3::server::builder()
+        .send_grease(false)
+        .build(h3_quinn::Connection::new(connection.clone()))
+        .await?;
+    let Some((client, route)) = authenticate(&mut http, &inbound, &rate, peer.ip()).await?
+    else {
+        return Ok(());
+    };
+    let session = Arc::new(Session {
+        client,
+        route,
+        peer,
+        listener,
+        inbound,
+        backend,
+        traffic,
+    });
+    let mut streams = JoinSet::new();
+    let tcp = async {
+        loop {
+            tokio::select! {
+                stream = connection.accept_bi() => {
+                    let (send, receive) = stream?;
+                    let session = session.clone();
+                    streams.spawn(async move {
+                        if let Err(error) = tcp_stream(send, receive, &session).await {
+                            eprintln!("Hysteria stream closed: {error:#}");
+                        }
+                    });
+                }
+                Some(_) = streams.join_next() => {}
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let result = tokio::select! {
+        result = tcp => result,
+        result = udp_sessions(&connection, &session) => result,
+        _ = session.client.user.revoked() => Ok(()),
+    };
+    // HTTP/3's "no error".
+    connection.close(0x100u32.into(), b"");
+    drop(http);
+    match result {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<quinn::ConnectionError>(),
+                Some(quinn::ConnectionError::ApplicationClosed(_))
+                    | Some(quinn::ConnectionError::TimedOut)
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// A QUIC variable-length integer.
+async fn read_varint(input: &mut (impl AsyncRead + Unpin)) -> Result<u64> {
+    let first = input.read_u8().await?;
+    let mut value = u64::from(first & 0x3f);
+    for _ in 1..1 << (first >> 6) {
+        value = value << 8 | u64::from(input.read_u8().await?);
+    }
+    Ok(value)
+}
+
+pub(crate) fn put_varint(buffer: &mut impl BufMut, value: u64) {
+    match value {
+        0..64 => buffer.put_u8(value as u8),
+        64..16_384 => buffer.put_u16(value as u16 | 0x4000),
+        16_384..1_073_741_824 => buffer.put_u32(value as u32 | 0x8000_0000),
+        _ => buffer.put_u64(value | 0xc000_0000_0000_0000),
+    }
+}
+
+/// "host:port", with IPv6 addresses in brackets.
+fn parse_target(address: &str) -> Result<Target> {
+    if let Ok(address) = address.parse::<SocketAddr>() {
+        ensure!(address.port() != 0, "destination without a port");
+        return Ok(Target::socket(address));
+    }
+    let (host, port) = address.rsplit_once(':').context("destination without a port")?;
+    let port: u16 = port.parse().context("invalid destination port")?;
+    ensure!(port != 0, "destination without a port");
+    Ok(Target {
+        host: Host::Name(crate::routing::validate_domain(host)?.to_owned()),
+        port,
+    })
+}
+
+async fn tcp_stream(
+    mut send: quinn::SendStream,
+    mut receive: quinn::RecvStream,
+    session: &Session,
+) -> Result<()> {
+    let target = timeout(CONNECT_TIMEOUT, async {
+        ensure!(
+            read_varint(&mut receive).await? == FRAME_TCP_REQUEST,
+            "not a Hysteria TCP request"
+        );
+        let length = read_varint(&mut receive).await? as usize;
+        ensure!((1..=MAX_ADDRESS).contains(&length), "invalid address length");
+        let mut address = vec![0; length];
+        receive.read_exact(&mut address).await?;
+        let padding = read_varint(&mut receive).await?;
+        ensure!(padding <= MAX_PADDING, "invalid padding length");
+        let mut skipped = vec![0; padding as usize];
+        receive.read_exact(&mut skipped).await?;
+        parse_target(std::str::from_utf8(&address)?)
+    })
+    .await??;
+    // Answered before connecting, as Xray does.
+    let filler = padding(128, 1024);
+    let mut response = BytesMut::new();
+    response.put_u8(0);
+    put_varint(&mut response, 0);
+    put_varint(&mut response, filler.len() as u64);
+    response.put_slice(filler.as_bytes());
+    send.write_all(&response).await?;
+
+    let mut tunnel = tokio::io::join(receive, send);
+    let sniffing = &session.inbound.sniffing;
+    let mut origin = if sniffing.enabled {
+        crate::open_sniffed_tcp(
+            &mut tunnel,
+            &session.backend,
+            &target,
+            sniffing,
+            session.flow(),
+            session.traffic.clone(),
+        )
+        .await?
+    } else {
+        crate::open_metered_tcp(
+            &session.backend,
+            &target,
+            sniffing,
+            session.flow(),
+            session.traffic.clone(),
+            &Detected::default(),
+        )
+        .await?
+    };
+    tokio::io::copy_bidirectional_with_sizes(&mut tunnel, &mut origin, 64 * 1024, 64 * 1024).await?;
+    tunnel.writer_mut().shutdown().await?;
+    Ok(())
+}
+
+/// One datagram of a UDP session, possibly a fragment of a packet.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Datagram {
+    pub session: u32,
+    pub packet: u16,
+    pub fragment: u8,
+    pub count: u8,
+    pub address: String,
+    pub data: Bytes,
+}
+
+impl Datagram {
+    pub fn parse(mut input: Bytes) -> Option<Self> {
+        if input.len() < UDP_HEADER + 1 {
+            return None;
+        }
+        let (session, packet) = (input.get_u32(), input.get_u16());
+        let (fragment, count) = (input.get_u8(), input.get_u8());
+        let first = input.get_u8();
+        let mut length = u64::from(first & 0x3f);
+        for _ in 1..1 << (first >> 6) {
+            length = length << 8 | u64::from(input.has_remaining().then(|| input.get_u8())?);
+        }
+        let length = usize::try_from(length).ok()?;
+        // At least one byte of data follows the address.
+        if length == 0 || length > MAX_ADDRESS || input.len() <= length {
+            return None;
+        }
+        let address = String::from_utf8(input.split_to(length).to_vec()).ok()?;
+        Some(Self {
+            session,
+            packet,
+            fragment,
+            count,
+            address,
+            data: input,
+        })
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::new();
+        out.put_u32(self.session);
+        out.put_u16(self.packet);
+        out.put_u8(self.fragment);
+        out.put_u8(self.count);
+        put_varint(&mut out, self.address.len() as u64);
+        out.put_slice(self.address.as_bytes());
+        out.put_slice(&self.data);
+        out.freeze()
+    }
+
+    /// Splits a packet into datagrams of at most `limit` bytes.
+    pub fn fragments(self, limit: usize, id: u16) -> Vec<Self> {
+        let header = UDP_HEADER + 2 + self.address.len();
+        if header + self.data.len() <= limit {
+            return vec![self];
+        }
+        let Some(size) = limit.checked_sub(header).filter(|&size| size > 0) else {
+            return Vec::new();
+        };
+        let count = self.data.len().div_ceil(size);
+        if count > usize::from(u8::MAX) {
+            return Vec::new();
+        }
+        (0..count)
+            .map(|index| Self {
+                session: self.session,
+                packet: id,
+                fragment: index as u8,
+                count: count as u8,
+                address: self.address.clone(),
+                data: self
+                    .data
+                    .slice(index * size..self.data.len().min((index + 1) * size)),
+            })
+            .collect()
+    }
+}
+
+/// Collects the fragments of one packet at a time, as Xray does.
+#[derive(Default)]
+pub(crate) struct Defragmenter {
+    packet: u16,
+    parts: Vec<Option<Bytes>>,
+}
+
+impl Defragmenter {
+    pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
+        if datagram.count <= 1 {
+            return Some(datagram.data.clone());
+        }
+        if datagram.fragment >= datagram.count {
+            return None;
+        }
+        if datagram.packet != self.packet || self.parts.len() != usize::from(datagram.count) {
+            self.packet = datagram.packet;
+            self.parts = vec![None; usize::from(datagram.count)];
+        }
+        self.parts[usize::from(datagram.fragment)] = Some(datagram.data.clone());
+        let whole: Option<Vec<&Bytes>> = self.parts.iter().map(Option::as_ref).collect();
+        let data = whole?.into_iter().flatten().copied().collect::<Vec<_>>();
+        self.parts.clear();
+        Some(data.into())
+    }
+}
+
+async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) -> Result<()> {
+    let mut sessions = HashMap::<u32, (mpsc::Sender<Packet>, Defragmenter)>::new();
+    let mut relays = JoinSet::new();
+    loop {
+        let data = tokio::select! {
+            data = connection.read_datagram() => data?,
+            Some(_) = relays.join_next() => {
+                sessions.retain(|_, (sender, _)| !sender.is_closed());
+                continue;
+            }
+        };
+        let Some(datagram) = Datagram::parse(data) else {
+            continue;
+        };
+        if sessions
+            .get(&datagram.session)
+            .is_some_and(|(sender, _)| sender.is_closed())
+        {
+            sessions.remove(&datagram.session);
+        }
+        if !sessions.contains_key(&datagram.session) {
+            if sessions.len() >= MAX_UDP_SESSIONS {
+                continue;
+            }
+            let (sender, input) = mpsc::channel(64);
+            let (connection, session, id) = (connection.clone(), session.clone(), datagram.session);
+            relays.spawn(async move {
+                if let Err(error) = udp_session(connection, session, id, input).await {
+                    eprintln!("Hysteria UDP session closed: {error:#}");
+                }
+            });
+            sessions.insert(datagram.session, (sender, Defragmenter::default()));
+        }
+        let (sender, defragmenter) = sessions.get_mut(&datagram.session).expect("session exists");
+        let Some(data) = defragmenter.push(&datagram) else {
+            continue;
+        };
+        let Ok(target) = parse_target(&datagram.address) else {
+            continue;
+        };
+        let _ = sender.try_send(Packet {
+            target,
+            data: data.to_vec(),
+        });
+    }
+}
+
+async fn udp_session(
+    connection: quinn::Connection,
+    session: Arc<Session>,
+    id: u32,
+    mut input: mpsc::Receiver<Packet>,
+) -> Result<()> {
+    let (packets, packet_rx) = mpsc::channel(32);
+    let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
+    let ctx = ContextInfo {
+        backend: &session.backend,
+        traffic: session.traffic.clone(),
+        sniffing: &session.inbound.sniffing,
+        flow: session.flow(),
+    };
+    let send = async {
+        while let Ok(Some(packet)) = timeout(session.inbound.udp_idle, input.recv()).await {
+            if packets.send(packet).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let receive = async {
+        let mut next: u16 = 0;
+        while let Some(reply) = replies.recv().await {
+            let Some(limit) = connection.max_datagram_size() else {
+                continue;
+            };
+            next = next.wrapping_add(1).max(1);
+            let datagram = Datagram {
+                session: id,
+                packet: 0,
+                fragment: 0,
+                count: 1,
+                address: reply.target.authority(),
+                data: reply.data.into(),
+            };
+            for part in datagram.fragments(limit, next) {
+                connection.send_datagram_wait(part.encode()).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = send => result,
+        result = receive => result,
+        result = udp::relay_packets(packet_rx, reply_tx, &ctx) => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datagrams_split_and_join() {
+        let datagram = Datagram {
+            session: 7,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address: "192.0.2.1:53".into(),
+            data: (0..3000).map(|i| i as u8).collect::<Vec<_>>().into(),
+        };
+        let parts = datagram.fragments(1200, 9);
+        assert!(parts.len() == 3 && parts.iter().all(|p| p.encode().len() <= 1200));
+        let mut defragmenter = Defragmenter::default();
+        let mut whole = None;
+        for part in &parts {
+            let parsed = Datagram::parse(part.encode()).unwrap();
+            assert_eq!(&parsed, part);
+            whole = defragmenter.push(&parsed);
+        }
+        assert_eq!(whole.unwrap(), (0..3000).map(|i| i as u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn targets_take_names_and_addresses() {
+        assert_eq!(parse_target("[::1]:80").unwrap().port, 80);
+        assert!(matches!(parse_target("a.test:443").unwrap().host, Host::Name(_)));
+        assert!(parse_target("a.test").is_err());
+    }
+}

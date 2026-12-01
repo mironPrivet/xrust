@@ -1,0 +1,1821 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::backend::Backend;
+use crate::fallback::{Fallback, FallbackConfig};
+use crate::go_router::{GoRouter, connect_abstract};
+use anyhow::{Context, Result, bail, ensure};
+use rustls::ServerConfig;
+use rustls::crypto::{Credentials, Identity, SelectedCredential, SingleCredential};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::server::{
+    ClientHello, ClientHelloVerifier, NoServerSessionStorage, RealityClientHello,
+    RealityClientHelloProbe, ServerCredentialResolver, Tls13Tickets,
+};
+use rustls_aws_lc_rs::reality::{
+    RealityServerVerifierConfig, default_x25519_tls13_reality_provider,
+};
+use rustls_aws_lc_rs::{DEFAULT_PROVIDER, DEFAULT_TLS12_PROVIDER, DEFAULT_TLS13_PROVIDER};
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Child;
+use uuid::Uuid;
+
+use crate::routing::{Host, Outbound, Router, RoutingConfig, Target};
+use crate::sniff::Sniffing;
+use crate::state::{State, Traffic, User, Users, VISION, user_key};
+
+const USER_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+const USER_RECONCILE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Inbound {
+    pub tag: String,
+    /// 0.0.0.0:0 for a unix socket.
+    pub address: SocketAddr,
+    pub unix: Option<UnixListen>,
+    pub fallbacks: Vec<Fallback>,
+    pub fragment: Option<crate::finalmask::Fragment>,
+    pub transport: Transport,
+    pub users: Arc<Users>,
+    pub socket_options: SocketOptions,
+    pub sniffing: Sniffing,
+}
+
+pub enum Transport {
+    Reality {
+        tls: Arc<ServerConfig>,
+        verifier: Arc<VerifyServerName>,
+        fallback: Option<RealityTarget>,
+        fallback_proxy_version: u8,
+        fallback_limits: crate::fallback_limit::Limits,
+        xhttp: Option<Arc<crate::xhttp::Settings>>,
+        grpc: Option<Arc<crate::grpc::Settings>>,
+        post_handshake: Arc<crate::mimic::PostHandshake>,
+    },
+    Grpc(crate::grpc::Settings),
+    /// VLESS with nothing around it, for links that are private already.
+    Raw,
+    /// Cleartext XHTTP behind a reverse proxy.
+    Xhttp(Arc<crate::xhttp::Settings>),
+    Tls {
+        tls: Arc<ServerConfig>,
+        xhttp: Option<Arc<crate::xhttp::Settings>>,
+        grpc: Option<Arc<crate::grpc::Settings>>,
+    },
+    WebSocket(crate::ws::Settings),
+    /// XHTTP over HTTP/3: a QUIC listener in place of a TCP one.
+    Http3 {
+        server: quinn::ServerConfig,
+        mask: crate::udpmask::UdpMask,
+        xhttp: Arc<crate::xhttp::Settings>,
+    },
+    WebSocketTls {
+        tls: Arc<ServerConfig>,
+        settings: crate::ws::Settings,
+    },
+    HttpUpgrade(crate::httpupgrade::Settings),
+    HttpUpgradeTls {
+        tls: Arc<ServerConfig>,
+        settings: crate::httpupgrade::Settings,
+    },
+}
+
+/// A "/path,0666" listen address.
+pub struct UnixListen {
+    pub path: PathBuf,
+    pub mode: Option<u32>,
+}
+
+fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option<UnixListen>)> {
+    let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let listen = listen.unwrap_or_default();
+    if listen.starts_with('/') {
+        let (path, mode) = match listen.split_once(',') {
+            Some((path, mode)) => {
+                let mode = u32::from_str_radix(mode, 8).context("invalid unix socket mode")?;
+                (path, Some(mode))
+            }
+            None => (listen, None),
+        };
+        let unix = UnixListen {
+            path: path.into(),
+            mode,
+        };
+        return Ok((SocketAddr::new(any, 0), Some(unix)));
+    }
+    let ip = if listen.is_empty() {
+        any
+    } else {
+        listen.parse().context("unsupported listen address")?
+    };
+    ensure!(port != 0, "inbound without a port");
+    Ok((SocketAddr::new(ip, port), None))
+}
+
+pub struct Config {
+    pub inbounds: Vec<Inbound>,
+    pub shadowsocks: Vec<crate::shadowsocks::Inbound>,
+    pub hysteria: Vec<crate::hysteria::Inbound>,
+    /// Client side: local proxies for applications on this host.
+    pub local: Vec<crate::client::Inbound>,
+    pub api_socket: Option<String>,
+    pub backend: Arc<Backend>,
+    pub companion: Option<Child>,
+    pub state: Arc<State>,
+}
+
+#[derive(Deserialize)]
+struct LegacyConfig {
+    listen: SocketAddr,
+    targets: Vec<SocketAddr>,
+    uuid: String,
+    server_name: String,
+    client_version: [u8; 3],
+    short_id: String,
+    private_key: String,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    inbounds: Vec<serde_json::Value>,
+    outbounds: serde_json::Value,
+    #[serde(default)]
+    routing: serde_json::Value,
+    #[serde(default)]
+    dns: Option<serde_json::Value>,
+    #[serde(default)]
+    observatory: Option<crate::balancer::ObservatoryConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VlessInbound {
+    tag: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    listen: Option<String>,
+    settings: VlessSettings,
+    stream_settings: StreamSettings,
+    #[serde(default)]
+    sniffing: Option<Sniffing>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VlessSettings {
+    decryption: String,
+    #[serde(default)]
+    flow: String,
+    clients: Vec<VlessClient>,
+    #[serde(default)]
+    fallbacks: Vec<FallbackConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VlessClient {
+    id: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    flow: String,
+    #[serde(default)]
+    level: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StreamSettings {
+    network: String,
+    #[serde(default)]
+    security: String,
+    reality_settings: Option<RealitySettings>,
+    tls_settings: Option<InboundTlsSettings>,
+    ws_settings: Option<crate::ws::Settings>,
+    httpupgrade_settings: Option<crate::httpupgrade::Settings>,
+    #[serde(alias = "splithttpSettings")]
+    xhttp_settings: Option<crate::xhttp::Settings>,
+    grpc_settings: Option<crate::grpc::Settings>,
+    #[serde(default)]
+    sockopt: SocketOptions,
+    finalmask: Option<crate::finalmask::FinalMask>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InboundTlsSettings {
+    certificates: Vec<InboundTlsCertificate>,
+    // Xray accepts serverName on inbound TLS. With a single certificate it
+    // does not affect certificate selection; retain strict parsing elsewhere.
+    #[serde(default)]
+    server_name: String,
+    #[serde(default)]
+    min_version: String,
+    #[serde(default)]
+    max_version: String,
+    #[serde(default)]
+    alpn: Vec<String>,
+    #[serde(default)]
+    reject_unknown_sni: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InboundTlsCertificate {
+    certificate: Option<Vec<String>>,
+    certificate_file: Option<PathBuf>,
+    key: Option<Vec<String>>,
+    key_file: Option<PathBuf>,
+    /// Xray's reload period for the files; no OCSP response is stapled.
+    #[serde(default)]
+    ocsp_stapling: u64,
+    #[serde(default)]
+    one_time_loading: bool,
+}
+
+impl InboundTlsSettings {
+    /// The listener of XHTTP/3, with quic-go's defaults as Xray leaves them.
+    fn compile_h3(mut self, params: &crate::quic::Params) -> Result<quinn::ServerConfig> {
+        use crate::quic::{self, Congestion};
+        ensure!(
+            self.certificates.len() == 1,
+            "expected one inbound TLS certificate"
+        );
+        let certificate = self.certificates.pop().unwrap();
+        let certificates = quic::Certificates::new(
+            quic::Certificate {
+                certificate: certificate.certificate,
+                certificate_file: certificate.certificate_file,
+                key: certificate.key,
+                key_file: certificate.key_file,
+                ocsp_stapling: certificate.ocsp_stapling,
+                one_time_loading: certificate.one_time_loading,
+            },
+            self.reject_unknown_sni,
+        )?;
+        let congestion = params.congestion(Congestion::Bbr)?;
+        ensure!(
+            congestion != Congestion::Brutal,
+            "XHTTP/3 takes force-brutal, not brutal"
+        );
+        let defaults = quic::Defaults {
+            stream_window: 6 << 20,
+            connection_window: 15 << 20,
+            idle: 30,
+            keep_alive: 0,
+            streams: 100,
+        };
+        let rate = Arc::new(std::sync::atomic::AtomicU64::new(params.up()?));
+        let transport = params.transport(&defaults, congestion, rate)?;
+        quic::server_config(Arc::new(certificates), b"h3", transport)
+    }
+
+    fn compile(mut self) -> Result<Arc<ServerConfig>> {
+        let _ = &self.server_name;
+        let provider = match (self.min_version.as_str(), self.max_version.as_str()) {
+            ("" | "1.2", "" | "1.3") => DEFAULT_PROVIDER,
+            ("" | "1.2", "1.2") => DEFAULT_TLS12_PROVIDER,
+            ("1.3", "" | "1.3") => DEFAULT_TLS13_PROVIDER,
+            _ => bail!("unsupported inbound TLS version range"),
+        };
+        ensure!(
+            self.certificates.len() == 1,
+            "expected one inbound TLS certificate"
+        );
+        let certificate = self.certificates.pop().unwrap();
+        let reload = match (&certificate.certificate_file, &certificate.key_file) {
+            (Some(_), Some(_)) if !certificate.one_time_loading => Some(Duration::from_secs(
+                match certificate.ocsp_stapling {
+                    0 => 3600,
+                    seconds => seconds,
+                },
+            )),
+            _ => None,
+        };
+        let source = CertificateSource {
+            certificate,
+            provider: provider.clone(),
+        };
+        let resolver = Certificates {
+            current: RwLock::new((Instant::now(), Arc::new(source.load()?))),
+            source,
+            reload,
+            reject_unknown_sni: self.reject_unknown_sni,
+        };
+        let mut tls = ServerConfig::builder(Arc::new(provider))
+            .with_no_client_auth()
+            .with_server_credential_resolver(Arc::new(resolver))
+            .context("invalid inbound TLS credentials")?;
+        tls.alpn_protocols = if self.alpn.is_empty() {
+            vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()]
+        } else {
+            self.alpn
+                .into_iter()
+                .map(|protocol| protocol.into_bytes().into())
+                .collect()
+        };
+        tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
+        tls.session_storage = Arc::new(NoServerSessionStorage {});
+        Ok(Arc::new(tls))
+    }
+}
+#[derive(Debug)]
+struct CertificateSource {
+    certificate: InboundTlsCertificate,
+    provider: rustls::crypto::CryptoProvider,
+}
+
+#[derive(Debug)]
+struct Loaded {
+    leaf: CertificateDer<'static>,
+    credential: SingleCredential,
+}
+
+impl CertificateSource {
+    fn load(&self) -> Result<Loaded> {
+        let certificate_pem = tls_pem(
+            self.certificate.certificate.as_deref(),
+            self.certificate.certificate_file.as_deref(),
+        )?;
+        let key_pem = tls_pem(
+            self.certificate.key.as_deref(),
+            self.certificate.key_file.as_deref(),
+        )?;
+        let chain = CertificateDer::pem_slice_iter(&certificate_pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("invalid inbound TLS certificate PEM")?;
+        let leaf = chain
+            .first()
+            .context("missing inbound TLS certificate")?
+            .clone();
+        let identity =
+            Identity::from_cert_chain(chain).context("missing inbound TLS certificate")?;
+        let key = PrivateKeyDer::from_pem_slice(&key_pem).context("invalid inbound TLS key PEM")?;
+        let credentials = Credentials::from_der(Arc::new(identity), key, &self.provider)
+            .context("invalid inbound TLS credentials")?;
+        Ok(Loaded {
+            leaf,
+            credential: SingleCredential::from(credentials),
+        })
+    }
+}
+
+/// One certificate, reread from its files as a renewal replaces them.
+#[derive(Debug)]
+struct Certificates {
+    source: CertificateSource,
+    reload: Option<Duration>,
+    current: RwLock<(Instant, Arc<Loaded>)>,
+    reject_unknown_sni: bool,
+}
+
+impl Certificates {
+    fn current(&self) -> Arc<Loaded> {
+        let (since, loaded) = self.current.read().unwrap().clone();
+        if self.reload.is_none_or(|period| since.elapsed() < period) {
+            return loaded;
+        }
+        let mut current = self.current.write().unwrap();
+        if current.0 == since {
+            current.0 = Instant::now();
+            match self.source.load() {
+                Ok(loaded) => current.1 = Arc::new(loaded),
+                Err(error) => eprintln!("certificate reload failed: {error:#}"),
+            }
+        }
+        current.1.clone()
+    }
+}
+
+impl ServerCredentialResolver for Certificates {
+    fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
+        let loaded = self.current();
+        if self.reject_unknown_sni {
+            let name = hello
+                .server_name()
+                .ok_or_else(|| rustls::Error::General("no server name".into()))?;
+            rustls::client::verify_server_name(
+                &rustls::server::ParsedCertificate::try_from(&loaded.leaf)?,
+                &rustls::pki_types::ServerName::DnsName(name.to_owned()),
+            )?;
+        }
+        loaded.credential.resolve(hello)
+    }
+}
+
+fn tls_pem(inline: Option<&[String]>, path: Option<&std::path::Path>) -> Result<Vec<u8>> {
+    match (inline, path) {
+        (Some(lines), None) => Ok(lines.join("\n").into_bytes()),
+        (None, Some(path)) => std::fs::read(path).context("read inbound TLS PEM file"),
+        _ => bail!("expected exactly one source for inbound TLS PEM"),
+    }
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SocketOptions {
+    // Accepted for Xray config compatibility; Nagle is always off, as in Go.
+    #[serde(default, rename = "tcpNoDelay")]
+    pub _tcp_no_delay: bool,
+    #[serde(default)]
+    pub tcp_keep_alive_idle: u64,
+    #[serde(default)]
+    pub tcp_keep_alive_interval: u64,
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    #[serde(default)]
+    pub trusted_proxy_protocol_sources: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    pub trusted_x_forwarded_for: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RealitySettings {
+    #[serde(default)]
+    show: bool,
+    #[serde(default)]
+    xver: u8,
+    #[serde(alias = "dest", deserialize_with = "reality_target")]
+    target: RealityTarget,
+    private_key: String,
+    server_names: Vec<String>,
+    short_ids: Vec<String>,
+    #[serde(default)]
+    min_client_ver: String,
+    #[serde(default)]
+    max_client_ver: String,
+    #[serde(default)]
+    max_time_diff: u64,
+    #[serde(default)]
+    limit_fallback_upload: crate::fallback_limit::Limit,
+    #[serde(default)]
+    mldsa65_seed: String,
+    #[serde(default)]
+    limit_fallback_download: crate::fallback_limit::Limit,
+    // What a client of this inbound would be given; unused by the server.
+    #[serde(default, rename = "spiderX")]
+    _spider_x: String,
+    #[serde(default, rename = "fingerprint")]
+    _fingerprint: String,
+    #[serde(default, rename = "publicKey")]
+    _public_key: String,
+}
+
+pub enum RealityTarget {
+    Address(SocketAddr),
+    Domain(Target),
+    Unix(PathBuf),
+}
+
+impl RealityTarget {
+    /// A literal address that is certainly this listener. A domain is only
+    /// resolved per connection, which drops the listener's own address.
+    fn points_to(&self, listener: SocketAddr) -> bool {
+        match self {
+            Self::Address(address) => {
+                *address == listener
+                    || (listener.ip().is_unspecified()
+                        && address.port() == listener.port()
+                        && (address.ip().is_loopback() || address.ip().is_unspecified()))
+            }
+            Self::Domain(_) | Self::Unix(_) => false,
+        }
+    }
+}
+
+fn reality_target<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RealityTarget, D::Error> {
+    let value = String::deserialize(input)?;
+    RealityTarget::parse(&value).map_err(serde::de::Error::custom)
+}
+
+impl RealityTarget {
+    pub fn parse(value: &str) -> Result<RealityTarget> {
+    if value.starts_with('/') && !value.as_bytes().contains(&0) {
+        return Ok(RealityTarget::Unix(PathBuf::from(value)));
+    }
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        if address.port() != 0 {
+            return Ok(RealityTarget::Address(address));
+        }
+    } else if let Some((name, port)) = value.rsplit_once(':') {
+        if let (Ok(name), Ok(port)) = (rustls::pki_types::DnsName::try_from(name), port.parse()) {
+            if port != 0 {
+                return Ok(RealityTarget::Domain(Target {
+                    host: Host::Name(name.as_ref().to_owned()),
+                    port,
+                }));
+            }
+        }
+    }
+    bail!("invalid target address")
+    }
+}
+
+#[cfg(test)]
+mod inbound_tls_settings_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_xray_server_name_with_single_certificate() {
+        let settings: InboundTlsSettings = serde_json::from_value(serde_json::json!({
+            "certificates": [{
+                "certificateFile": "/tmp/test.crt",
+                "keyFile": "/tmp/test.key"
+            }],
+            "serverName": "example.test",
+            "alpn": ["http/1.1"]
+        }))
+        .unwrap();
+        assert_eq!(settings.server_name, "example.test");
+        assert_eq!(settings.certificates.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod reality_target_tests {
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct Holder(#[serde(deserialize_with = "reality_target")] RealityTarget);
+
+    #[test]
+    fn accepts_unix_socket_target() {
+        let Holder(target) = serde_json::from_str::<Holder>(r#""/dev/shm/nginx.sock""#).unwrap();
+        assert!(
+            matches!(target, RealityTarget::Unix(path) if path == PathBuf::from("/dev/shm/nginx.sock"))
+        );
+    }
+
+    #[test]
+    fn rejects_relative_socket_target() {
+        assert!(serde_json::from_str::<Holder>(r#""nginx.sock""#).is_err());
+    }
+}
+
+#[derive(Debug)]
+struct NoFallbackCredential;
+
+impl ServerCredentialResolver for NoFallbackCredential {
+    fn resolve(&self, _: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
+        Err(rustls::Error::NoSuitableCertificate)
+    }
+}
+
+#[derive(Debug)]
+pub struct VerifyServerName {
+    names: Vec<String>,
+    reality: Arc<dyn ClientHelloVerifier>,
+}
+
+impl VerifyServerName {
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    fn matches(&self, name: Option<&str>) -> bool {
+        name.is_some_and(|name| {
+            self.names
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(name))
+        })
+    }
+
+    pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {
+        Ok(self.matches(probe.server_name()) && self.reality.verify_client_hello_probe(probe)?)
+    }
+}
+
+impl ClientHelloVerifier for VerifyServerName {
+    fn finish_reality_certificate(
+        &self,
+        auth_key: &[u8; 32],
+        certificate: &[u8],
+        client_hello: &[u8],
+        server_hello: &[u8],
+    ) -> Result<Option<Vec<u8>>, rustls::Error> {
+        self.reality
+            .finish_reality_certificate(auth_key, certificate, client_hello, server_hello)
+    }
+
+    fn verify_client_hello(&self, hello: &RealityClientHello<'_>) -> Result<(), rustls::Error> {
+        if !self.matches(hello.server_name().map(|name| name.as_ref())) {
+            return Err(rustls::Error::General("unexpected REALITY SNI".into()));
+        }
+        self.reality.verify_client_hello(hello)
+    }
+
+    fn reality_auth_key(
+        &self,
+        hello: &RealityClientHello<'_>,
+    ) -> Result<Option<[u8; 32]>, rustls::Error> {
+        self.reality.reality_auth_key(hello)
+    }
+
+    fn hash_config(&self, hash: &mut dyn std::hash::Hasher) {
+        for name in &self.names {
+            hash.write(name.as_bytes());
+            hash.write_u8(0);
+        }
+        self.reality.hash_config(hash);
+    }
+}
+
+pub async fn load(argument: &str) -> Result<Config> {
+    let bytes = if argument.starts_with('@') {
+        tokio::time::timeout(Duration::from_secs(10), fetch(argument)).await??
+    } else {
+        std::fs::read(PathBuf::from(argument)).context("read config file")?
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes).context("decode config JSON")?;
+    refuse_retired(&value)?;
+    if value.get("inbounds").is_some() {
+        from_profile(value).await
+    } else {
+        from_legacy(serde_json::from_value(value).context("decode test config")?)
+    }
+}
+
+async fn fetch(reference: &str) -> Result<Vec<u8>> {
+    let (name, path) = reference[1..]
+        .split_once(':')
+        .context("invalid config socket reference")?;
+    ensure!(
+        !name.is_empty()
+            && path.starts_with("/internal/get-config?")
+            && !path.contains(['\r', '\n', ' ']),
+        "invalid internal config path"
+    );
+    let mut stream = connect_abstract(name).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    const MAX_CONFIG: u64 = 64 * 1024 * 1024;
+    let mut response = Vec::new();
+    stream
+        .take(MAX_CONFIG + 1)
+        .read_to_end(&mut response)
+        .await?;
+    ensure!(
+        response.len() as u64 <= MAX_CONFIG,
+        "config response too large"
+    );
+    let head = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .context("invalid config HTTP response")?;
+    let headers = std::str::from_utf8(&response[..head])?;
+    ensure!(
+        headers
+            .lines()
+            .next()
+            .is_some_and(|line| line.split_ascii_whitespace().nth(1) == Some("200")),
+        "Remnanode rejected config request"
+    );
+    ensure!(
+        !headers.to_ascii_lowercase().contains("transfer-encoding:"),
+        "unsupported config HTTP transfer encoding"
+    );
+
+    if let Some(length) = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("content-length")
+                .then_some(value.trim())
+        })
+    {
+        ensure!(
+            response.len() - head - 4 == length.parse::<usize>()?,
+            "incomplete config response"
+        );
+    }
+    Ok(response.split_off(head + 4))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UserReconcileResult {
+    pub added: usize,
+    pub removed: usize,
+    pub replaced: usize,
+}
+
+fn reconcile_users_from_profile(
+    value: serde_json::Value,
+    state: &State,
+) -> Result<UserReconcileResult> {
+    let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
+    let mut desired = HashMap::<String, HashMap<Uuid, User>>::new();
+    let mut hysteria = Vec::new();
+
+    for value in profile.inbounds {
+        if value["protocol"].as_str() == Some("hysteria") {
+            hysteria.push(crate::hysteria::Inbound::parse(value)?);
+            continue;
+        }
+        if value["protocol"].as_str() != Some("vless") {
+            continue;
+        }
+        let inbound: VlessInbound =
+            serde_json::from_value(value).context("decode VLESS users for reconciliation")?;
+        let mut users = HashMap::new();
+        for client in inbound.settings.clients {
+            ensure!(client.level == 0, "unsupported client level");
+            let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
+            let flow = if client.flow.is_empty() {
+                &inbound.settings.flow
+            } else {
+                &client.flow
+            };
+            ensure!(
+                users
+                    .insert(user_key(id), User::new(client.email, flow)?.with_id(id))
+                    .is_none(),
+                "duplicate client UUID"
+            );
+        }
+        ensure!(
+            desired.insert(inbound.tag, users).is_none(),
+            "duplicate inbound tag"
+        );
+    }
+
+    ensure!(
+        desired.len() == state.inbounds.len()
+            && state.inbounds.keys().all(|tag| desired.contains_key(tag)),
+        "reconciliation profile does not match active VLESS inbounds"
+    );
+
+    ensure!(
+        hysteria.len() == state.hysteria.len()
+            && hysteria.iter().all(|inbound| state.hysteria.contains_key(&inbound.tag)),
+        "reconciliation profile does not match active Hysteria inbounds"
+    );
+
+    let mut result = UserReconcileResult::default();
+    for inbound in hysteria {
+        let expected = inbound.users.read().unwrap().clone();
+        let mut active = state.hysteria[&inbound.tag].write().unwrap();
+        active.retain(|key, client| {
+            let keep = expected
+                .get(key)
+                .is_some_and(|new| new.auth == client.auth && new.user.email == client.user.email);
+            if !keep {
+                client.user.cancel();
+                state.stats.remove_online(&client.user.email);
+                result.removed += 1;
+            }
+            keep
+        });
+        for (key, client) in expected {
+            active.entry(key).or_insert_with(|| {
+                result.added += 1;
+                client
+            });
+        }
+    }
+    for (tag, expected) in desired {
+        let active = state.inbounds.get(&tag).context("active inbound missing")?;
+        let mut active = active.write().unwrap();
+
+        let removed = active
+            .keys()
+            .filter(|id| !expected.contains_key(id))
+            .copied()
+            .collect::<Vec<_>>();
+        for id in removed {
+            if let Some(user) = active.remove(&id) {
+                user.cancel();
+                state.stats.remove_online(&user.email);
+                result.removed += 1;
+            }
+        }
+
+        for (id, expected_user) in expected {
+            match active.get(&id) {
+                Some(current)
+                    if current.email == expected_user.email
+                        && current.vision == expected_user.vision => {}
+                Some(_) => {
+                    if let Some(old) = active.insert(id, expected_user) {
+                        old.cancel();
+                        state.stats.remove_online(&old.email);
+                    }
+                    result.replaced += 1;
+                }
+                None => {
+                    active.insert(id, expected_user);
+                    result.added += 1;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub async fn keep_users_synced(reference: String, state: Arc<State>) -> Result<()> {
+    let mut interval = tokio::time::interval(USER_RECONCILE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let update = tokio::time::timeout(USER_RECONCILE_TIMEOUT, fetch(&reference)).await;
+        let result = match update {
+            Ok(Ok(bytes)) => {
+                match serde_json::from_slice(&bytes).context("decode reconciliation config JSON") {
+                    Ok(value) => {
+                        let _guard = state.mutations.lock().await;
+                        reconcile_users_from_profile(value, &state)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(Err(error)) => Err(error.context("fetch reconciliation config")),
+            Err(_) => Err(anyhow::anyhow!("reconciliation config request timed out")),
+        };
+        match result {
+            Ok(changes) if changes != UserReconcileResult::default() => eprintln!(
+                "user reconciliation: added={}, removed={}, replaced={}",
+                changes.added, changes.removed, changes.replaced
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("user reconciliation skipped: {error:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod retired_tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_with_a_retired_protocol_is_refused_with_advice() {
+        for (side, protocol, name) in [
+            ("inbounds", "trojan", "Trojan"),
+            ("inbounds", "vmess", "VMess"),
+            ("outbounds", "trojan", "Trojan"),
+            ("outbounds", "VMess", "VMess"),
+        ] {
+            let profile = serde_json::json!({side: [{"tag": "t", "protocol": protocol}]});
+            let error = refuse_retired(&profile).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("safer alternative"), "{error}");
+        }
+        refuse_retired(&serde_json::json!({"inbounds": [{"protocol": "vless"}]})).unwrap();
+    }
+
+    // A file with one side only takes another way through the loader.
+    #[tokio::test]
+    async fn the_loader_refuses_it_in_any_shape_of_file() {
+        for (index, side) in ["inbounds", "outbounds"].into_iter().enumerate() {
+            let path = std::env::temp_dir()
+                .join(format!("retired-{}-{index}.json", std::process::id()));
+            let profile = serde_json::json!({side: [{"tag": "t", "protocol": "vmess"}]});
+            std::fs::write(&path, profile.to_string()).unwrap();
+            let error = load(path.to_str().unwrap()).await.err().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(format!("{error:#}").contains("VMess is not supported"), "{error:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod user_reconcile_tests {
+    use super::*;
+
+    fn state(users: HashMap<Uuid, User>) -> State {
+        State {
+            inbounds: HashMap::from([("edge".to_owned(), Arc::new(RwLock::new(users)))]),
+            ss2022: Default::default(),
+            shadowsocks: HashMap::new(),
+            hysteria: HashMap::new(),
+            mutations: tokio::sync::Mutex::new(()),
+            stats: Arc::new(Traffic::default()),
+            started: Instant::now(),
+        }
+    }
+
+    fn profile(clients: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "inbounds": [{
+                "protocol": "vless",
+                "tag": "edge",
+                "port": 443,
+                "settings": {
+                    "decryption": "none",
+                    "clients": clients
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "none"
+                }
+            }],
+            "outbounds": []
+        })
+    }
+
+    #[tokio::test]
+    async fn reconciles_added_removed_and_changed_users_without_restart() {
+        let removed_id = Uuid::new_v4();
+        let replaced_id = Uuid::new_v4();
+        let added_id = Uuid::new_v4();
+        let removed = User::new("removed".into(), "").unwrap();
+        let replaced = User::new("old-email".into(), "").unwrap();
+        let removed_signal = removed.clone();
+        let replaced_signal = replaced.clone();
+        let state = state(HashMap::from([
+            (user_key(removed_id), removed),
+            (user_key(replaced_id), replaced),
+        ]));
+
+        let result = reconcile_users_from_profile(
+            profile(serde_json::json!([
+                {
+                    "id": replaced_id.to_string(),
+                    "email": "new-email",
+                    "flow": "xtls-rprx-vision"
+                },
+                {"id": added_id.to_string(), "email": "added"}
+            ])),
+            &state,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result,
+            UserReconcileResult {
+                added: 1,
+                removed: 1,
+                replaced: 1,
+            }
+        );
+        let active = state.inbounds["edge"].read().unwrap();
+        assert!(!active.contains_key(&user_key(removed_id)));
+        assert_eq!(active[&user_key(replaced_id)].email, "new-email");
+        assert!(active[&user_key(replaced_id)].vision);
+        assert_eq!(active[&user_key(added_id)].email, "added");
+        drop(active);
+        tokio::time::timeout(Duration::from_millis(10), removed_signal.revoked())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(10), replaced_signal.revoked())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_incomplete_snapshot_without_mutating_active_users() {
+        let id = Uuid::new_v4();
+        let state = state(HashMap::from([(
+            id,
+            User::new("preserved".into(), "").unwrap(),
+        )]));
+
+        let result = reconcile_users_from_profile(
+            serde_json::json!({"inbounds": [], "outbounds": []}),
+            &state,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            state.inbounds["edge"].read().unwrap()[&id].email,
+            "preserved"
+        );
+    }
+}
+
+fn from_legacy(config: LegacyConfig) -> Result<Config> {
+    ensure!(
+        config.listen.ip().is_loopback()
+            && !config.targets.is_empty()
+            && config
+                .targets
+                .iter()
+                .all(|target| target.ip().is_loopback()),
+        "test addresses must be loopback"
+    );
+    let router = Router::new(
+        RoutingConfig::default(),
+        vec![Outbound {
+            tag: "DIRECT".into(),
+            protocol: "freedom".into(),
+            settings: serde_json::Value::Null,
+            stream: serde_json::Value::Null,
+            send_through: None,
+            mux: None,
+        }],
+        Some(config.targets),
+        None,
+    )?;
+    // The original isolated test fixture runs both flows with the same UUID.
+    let id = Uuid::parse_str(&config.uuid)?;
+    let users = Arc::new(RwLock::new(HashMap::from([(
+        id,
+        User::new("".into(), "")?,
+    )])));
+    let (tls, verifier) = reality_tls(
+        &config.private_key,
+        &[config.short_id],
+        vec![config.server_name],
+        config.client_version,
+        [255; 3],
+        Duration::from_secs(30),
+        None,
+    )?;
+    Ok(assemble(
+        vec![Inbound {
+            tag: "test".into(),
+            address: config.listen,
+            unix: None,
+            fallbacks: Vec::new(),
+            fragment: None,
+            transport: Transport::Reality {
+                tls,
+                verifier,
+                fallback: None,
+                fallback_proxy_version: 0,
+                fallback_limits: Default::default(),
+                xhttp: None,
+                grpc: None,
+                post_handshake: Default::default(),
+            },
+            users,
+            socket_options: SocketOptions::default(),
+            sniffing: Sniffing::default(),
+        }],
+        Vec::new(),
+        None,
+        Backend::Native(router),
+        None,
+    ))
+}
+
+/// Refuses a profile that asks for a retired protocol anywhere, before any part
+/// of it is handed on (the routing companion would speak them).
+fn refuse_retired(profile: &serde_json::Value) -> Result<()> {
+    for side in ["inbounds", "outbounds"] {
+        for entry in profile[side].as_array().into_iter().flatten() {
+            let protocol = entry["protocol"].as_str().unwrap_or_default();
+            if let Some(name) = crate::retired::named(protocol) {
+                let tag = entry["tag"].as_str().unwrap_or("untagged");
+                bail!("{side} \"{tag}\": {}", crate::retired::message(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn from_profile(value: serde_json::Value) -> Result<Config> {
+    let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
+    let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
+    let mut inbounds = Vec::new();
+    let mut shadowsocks = Vec::new();
+    let mut hysteria = Vec::new();
+    let mut local = Vec::new();
+    let mut api = None;
+    for value in profile.inbounds {
+        match value["protocol"].as_str() {
+            Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {
+                ensure!(api.is_none(), "duplicate Remnanode API inbound");
+                api = Some(
+                    value["listen"]
+                        .as_str()
+                        .context("API socket missing")?
+                        .to_owned(),
+                );
+            }
+            Some("vless") => {
+                let config: VlessInbound =
+                    serde_json::from_value(value).context("unsupported VLESS inbound")?;
+                ensure!(
+                    config.settings.decryption == "none",
+                    "unsupported VLESS decryption"
+                );
+                let default_flow = config.settings.flow;
+                ensure!(
+                    matches!(default_flow.as_str(), "" | VISION),
+                    "unsupported inbound flow"
+                );
+                let (address, unix) = listen_address(config.listen.as_deref(), config.port)?;
+                let mut stream = config.stream_settings;
+                let transport = stream.transport(address)?;
+                let mut users = HashMap::new();
+                for client in config.settings.clients {
+                    ensure!(client.level == 0, "unsupported client level");
+                    let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
+                    let flow = if client.flow.is_empty() {
+                        &default_flow
+                    } else {
+                        &client.flow
+                    };
+                    ensure!(
+                        !matches!(
+                            transport,
+                            Transport::WebSocket(_)
+                                | Transport::WebSocketTls { .. }
+                                | Transport::HttpUpgrade(_)
+                                | Transport::HttpUpgradeTls { .. }
+                                | Transport::Grpc(_)
+                                | Transport::Raw
+                                | Transport::Xhttp(_)
+                                | Transport::Http3 { .. }
+                                | Transport::Tls { xhttp: Some(_), .. }
+                                | Transport::Tls { grpc: Some(_), .. }
+                                | Transport::Reality { xhttp: Some(_), .. }
+                                | Transport::Reality { grpc: Some(_), .. }
+                        ) || flow.is_empty(),
+                        "Vision requires a TLS or REALITY TCP inbound"
+                    );
+                    ensure!(
+                        users
+                            .insert(user_key(id), User::new(client.email, flow)?.with_id(id))
+                            .is_none(),
+                        "duplicate client UUID"
+                    );
+                }
+                ensure!(
+                    unix.is_none()
+                        || matches!(
+                            transport,
+                            Transport::Xhttp(_)
+                                | Transport::Grpc(_)
+                                | Transport::WebSocket(_)
+                                | Transport::HttpUpgrade(_)
+                        ),
+                    "a unix socket inbound carries a cleartext transport"
+                );
+                ensure!(
+                    !inbounds.iter().any(|old: &Inbound| old.tag == config.tag
+                        || unix.is_none() && old.unix.is_none() && old.address == address
+                            // One port may serve TCP and QUIC at once.
+                            && matches!(old.transport, Transport::Http3 { .. })
+                                == matches!(transport, Transport::Http3 { .. })),
+                    "duplicate or invalid inbound"
+                );
+                let fallbacks = config
+                    .settings
+                    .fallbacks
+                    .into_iter()
+                    .map(Fallback::compile)
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(
+                    fallbacks.is_empty()
+                        || matches!(
+                            transport,
+                            Transport::Tls { xhttp: None, grpc: None, .. }
+                                | Transport::Reality { xhttp: None, grpc: None, .. }
+                        )
+                        // Xray ignores the list on other transports.
+                        || matches!(transport, Transport::Tls { .. }),
+                    "fallbacks require a TLS or REALITY TCP inbound"
+                );
+                let fragment = stream
+                    .finalmask
+                    .take()
+                    .map(crate::finalmask::FinalMask::compile)
+                    .transpose()?
+                    .flatten();
+                ensure!(
+                    fragment.is_none()
+                        || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
+                    "finalmask fragmentation requires a TLS or REALITY inbound"
+                );
+                inbounds.push(Inbound {
+                    tag: config.tag,
+                    address,
+                    unix,
+                    fallbacks,
+                    fragment,
+                    transport,
+                    users: Arc::new(RwLock::new(users)),
+                    socket_options: stream.sockopt,
+                    sniffing: config.sniffing.unwrap_or_default(),
+                });
+            }
+            Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
+            Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some(other) => match crate::retired::named(other) {
+                Some(name) => bail!("{}", crate::retired::message(name)),
+                None => bail!("unsupported inbound protocol {other}"),
+            },
+            None => bail!("inbound without a protocol"),
+        }
+    }
+    ensure!(
+        !inbounds.is_empty()
+            || !shadowsocks.is_empty()
+            || !hysteria.is_empty()
+            || !local.is_empty(),
+        "no proxy inbounds"
+    );
+    let mut tags = std::collections::HashSet::new();
+    for tag in inbounds
+        .iter()
+        .map(|inbound| &inbound.tag)
+        .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
+        .chain(local.iter().map(|inbound| &inbound.tag))
+        .chain(hysteria.iter().map(|inbound| &inbound.tag))
+    {
+        ensure!(tags.insert(tag), "duplicate inbound tag");
+    }
+    if let Some(path) = companion_path {
+        ensure!(
+            shadowsocks.is_empty(),
+            "Shadowsocks requires native routing"
+        );
+        ensure!(local.is_empty(), "local proxies require native routing");
+        ensure!(hysteria.is_empty(), "Hysteria requires native routing");
+        let (backend, child) = GoRouter::start(&path, value).await?;
+        Ok(assemble(
+            inbounds,
+            shadowsocks,
+            api,
+            Backend::Go(backend),
+            Some(child),
+        ))
+    } else {
+        let routing = if profile.routing.is_null() {
+            RoutingConfig::default()
+        } else {
+            serde_json::from_value(profile.routing).context("unsupported native routing rule")?
+        };
+        let outbounds = serde_json::from_value(profile.outbounds)?;
+        let dns = profile
+            .dns
+            .map(serde_json::from_value)
+            .transpose()
+            .context("unsupported native DNS settings")?;
+        let mut router = Router::new(routing, outbounds, None, dns)?;
+        if let Some(observatory) = profile.observatory {
+            router.observe(observatory);
+        }
+        router.local = local.iter().map(|inbound| inbound.tag.clone()).collect();
+        let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
+        config.local = local;
+        // The API manages their accounts like any inbound's.
+        let state = Arc::get_mut(&mut config.state).expect("state is not shared yet");
+        state.hysteria = hysteria
+            .iter()
+            .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
+            .collect();
+        config.hysteria = hysteria;
+        Ok(config)
+    }
+}
+
+type Carrier = (
+    Option<Arc<crate::xhttp::Settings>>,
+    Option<Arc<crate::grpc::Settings>>,
+);
+
+impl StreamSettings {
+    fn xhttp(&mut self) -> Result<Arc<crate::xhttp::Settings>> {
+        Ok(Arc::new(self.xhttp_settings.take().unwrap_or_default()))
+    }
+
+    /// What runs inside TLS or REALITY.
+    fn carrier(&mut self, network: &str) -> Result<Carrier> {
+        let xhttp = if matches!(network, "xhttp" | "splithttp") {
+            Some(self.xhttp()?)
+        } else {
+            ensure!(
+                self.xhttp_settings.is_none(),
+                "unexpected XHTTP settings on this inbound"
+            );
+            None
+        };
+        let grpc = if network == "grpc" {
+            let settings = self.grpc_settings.take().unwrap_or_default();
+            settings.validate()?;
+            Some(Arc::new(settings))
+        } else {
+            ensure!(
+                self.grpc_settings.is_none(),
+                "unexpected gRPC settings on this inbound"
+            );
+            None
+        };
+        Ok((xhttp, grpc))
+    }
+
+    fn transport(&mut self, address: SocketAddr) -> Result<Transport> {
+        let (network, security) = (self.network.clone(), self.security.clone());
+        if network == "httpupgrade" {
+            ensure!(
+                self.reality_settings.is_none()
+                    && self.ws_settings.is_none()
+                    && self.grpc_settings.is_none()
+                    && self.xhttp_settings.is_none(),
+                "unexpected settings on an HTTPUpgrade inbound"
+            );
+            let settings = self.httpupgrade_settings.take().unwrap_or_default();
+            settings.validate()?;
+            self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
+            return match security.as_str() {
+                "" | "none" => {
+                    ensure!(self.tls_settings.is_none(), "tlsSettings without TLS");
+                    ensure!(
+                        !self.sockopt.accept_proxy_protocol
+                            || address.port() == 0
+                            || address.ip().is_loopback(),
+                        "PROXY protocol requires a loopback HTTPUpgrade listener"
+                    );
+                    Ok(Transport::HttpUpgrade(settings))
+                }
+                "tls" => {
+                    ensure!(
+                        !self.sockopt.accept_proxy_protocol,
+                        "PROXY protocol is unsupported on TLS HTTPUpgrade inbound"
+                    );
+                    let tls = self
+                        .tls_settings
+                        .take()
+                        .context("missing tlsSettings")?
+                        .compile()?;
+                    Ok(Transport::HttpUpgradeTls { tls, settings })
+                }
+                _ => bail!("unsupported HTTPUpgrade security"),
+            };
+        }
+        ensure!(
+            self.httpupgrade_settings.is_none(),
+            "httpupgradeSettings on another transport"
+        );
+        match (network.as_str(), security.as_str()) {
+            ("ws", "" | "none") => {
+                ensure!(
+                    self.reality_settings.is_none()
+                        && self.tls_settings.is_none()
+                        && self.grpc_settings.is_none()
+                        && self.xhttp_settings.is_none(),
+                    "unexpected security settings on a WebSocket inbound"
+                );
+                let settings = self.ws_settings.take().context("missing wsSettings")?;
+                ensure!(
+                    settings.path.starts_with('/'),
+                    "WebSocket path must start with '/'"
+                );
+                self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
+                ensure!(
+                    !self.sockopt.accept_proxy_protocol || address.ip().is_loopback(),
+                    "PROXY protocol requires a loopback WebSocket listener"
+                );
+                Ok(Transport::WebSocket(settings))
+            }
+            ("ws", "tls") => {
+                ensure!(
+                    self.reality_settings.is_none()
+                        && self.grpc_settings.is_none()
+                        && self.xhttp_settings.is_none()
+                        && !self.sockopt.accept_proxy_protocol,
+                    "unexpected transport settings or PROXY protocol on TLS WebSocket inbound"
+                );
+                let settings = self.ws_settings.take().context("missing wsSettings")?;
+                ensure!(
+                    settings.path.starts_with('/'),
+                    "WebSocket path must start with '/'"
+                );
+                ensure!(
+                    !settings.accept_proxy_protocol,
+                    "PROXY protocol is unsupported on TLS WebSocket inbound"
+                );
+                let tls = self
+                    .tls_settings
+                    .take()
+                    .context("missing tlsSettings")?
+                    .compile()?;
+                Ok(Transport::WebSocketTls { tls, settings })
+            }
+            ("grpc", "" | "none") => {
+                ensure!(
+                    (address.port() == 0 || address.ip().is_loopback())
+                        && self.reality_settings.is_none()
+                        && self.tls_settings.is_none()
+                        && self.ws_settings.is_none()
+                        && self.xhttp_settings.is_none()
+                        // A unix socket's peer is the proxy on this host, which may name the client.
+                        && (address.port() == 0 || !self.sockopt.accept_proxy_protocol),
+                    "cleartext gRPC requires a loopback listener behind a TLS reverse proxy"
+                );
+                let settings = self.grpc_settings.take().unwrap_or_default();
+                settings.validate()?;
+                Ok(Transport::Grpc(settings))
+            }
+            ("raw" | "tcp", "" | "none") => {
+                ensure!(
+                    self.reality_settings.is_none()
+                        && self.tls_settings.is_none()
+                        && self.ws_settings.is_none()
+                        && self.xhttp_settings.is_none()
+                        && self.grpc_settings.is_none(),
+                    "unexpected settings on a cleartext inbound"
+                );
+                Ok(Transport::Raw)
+            }
+            ("xhttp" | "splithttp", "" | "none") => {
+                ensure!(
+                    self.reality_settings.is_none()
+                        && self.tls_settings.is_none()
+                        && self.ws_settings.is_none()
+                        && self.grpc_settings.is_none(),
+                    "unexpected settings on a cleartext XHTTP inbound"
+                );
+                Ok(Transport::Xhttp(self.xhttp()?))
+            }
+            (network @ ("raw" | "tcp" | "xhttp" | "splithttp" | "grpc"), "reality") => {
+                ensure!(
+                    self.ws_settings.is_none() && self.tls_settings.is_none(),
+                    "unexpected transport settings on REALITY inbound"
+                );
+                ensure!(
+                    !self.sockopt.accept_proxy_protocol
+                        || address.ip().is_loopback()
+                        || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
+                    "public REALITY PROXY protocol requires trustedProxyProtocolSources"
+                );
+                let (xhttp, grpc) = self.carrier(network)?;
+                let reality = self
+                    .reality_settings
+                    .take()
+                    .context("missing realitySettings")?;
+                ensure!(
+                    !reality.show && reality.xver <= 2,
+                    "unsupported REALITY show or proxy protocol version"
+                );
+                ensure!(
+                    !reality.target.points_to(address),
+                    "REALITY fallback points to its own listener"
+                );
+                let (tls, verifier) = reality_tls(
+                    &reality.private_key,
+                    &reality.short_ids,
+                    reality.server_names,
+                    version(&reality.min_client_ver, [0; 3])?,
+                    version(&reality.max_client_ver, [255; 3])?,
+                    Duration::from_millis(reality.max_time_diff),
+                    mldsa65_seed(&reality.mldsa65_seed, &reality.private_key)?,
+                )?;
+                Ok(Transport::Reality {
+                    tls,
+                    verifier,
+                    fallback: Some(reality.target),
+                    fallback_proxy_version: reality.xver,
+                    fallback_limits: crate::fallback_limit::Limits {
+                        upload: reality.limit_fallback_upload,
+                        download: reality.limit_fallback_download,
+                    },
+                    xhttp,
+                    grpc,
+                    post_handshake: Default::default(),
+                })
+            }
+            (network @ ("raw" | "tcp" | "xhttp" | "splithttp" | "grpc"), "tls") => {
+                ensure!(
+                    self.reality_settings.is_none()
+                        && self.ws_settings.is_none()
+                        && !self.sockopt.accept_proxy_protocol,
+                    "unexpected transport settings or PROXY protocol on TLS inbound"
+                );
+                let (xhttp, grpc) = self.carrier(network)?;
+                let tls = self.tls_settings.take().context("missing tlsSettings")?;
+                if let Some(xhttp) = &xhttp
+                    && tls.alpn == ["h3"]
+                {
+                    // QUIC takes the whole finalmask here; there is no TCP to shape.
+                    let finalmask = self.finalmask.take().unwrap_or_default();
+                    let params = finalmask.quic_params.unwrap_or_default();
+                    return Ok(Transport::Http3 {
+                        mask: crate::udpmask::UdpMask::compile(&finalmask.udp, false)?,
+                        server: tls.compile_h3(&params)?,
+                        xhttp: xhttp.clone(),
+                    });
+                }
+                Ok(Transport::Tls {
+                    tls: tls.compile()?,
+                    xhttp,
+                    grpc,
+                })
+            }
+            _ => bail!("unsupported VLESS inbound transport"),
+        }
+    }
+}
+
+fn version(value: &str, default: [u8; 3]) -> Result<[u8; 3]> {
+    if value.is_empty() {
+        return Ok(default);
+    }
+    if value == "0" {
+        return Ok([0; 3]);
+    }
+    let bytes = value
+        .split('.')
+        .map(str::parse::<u8>)
+        .collect::<Result<Vec<_>, _>>()?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid REALITY client version"))
+}
+
+/// Xray's checks: 32 bytes of unpadded URL-safe base64, distinct from the
+/// private key.
+fn mldsa65_seed(seed: &str, private_key: &str) -> Result<Option<[u8; 32]>> {
+    if seed.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        seed != private_key,
+        "mldsa65Seed and privateKey can not be the same value"
+    );
+    base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, seed)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(Some)
+        .context("invalid mldsa65Seed")
+}
+
+pub(crate) fn reality_tls(
+    private_key: &str,
+    short_ids: &[String],
+    names: Vec<String>,
+    minimum: [u8; 3],
+    maximum: [u8; 3],
+    skew: Duration,
+    mldsa65: Option<[u8; 32]>,
+) -> Result<(Arc<ServerConfig>, Arc<VerifyServerName>)> {
+    ensure!(minimum <= maximum, "invalid REALITY version range");
+    ensure!(
+        !short_ids.is_empty() && !names.is_empty(),
+        "REALITY short IDs and server names required"
+    );
+    let parse_id = |id: &str| -> Result<Vec<u8>> {
+        ensure!(
+            id.len() <= 16 && id.len() % 2 == 0 && id.is_ascii(),
+            "invalid REALITY short ID"
+        );
+        (0..id.len())
+            .step_by(2)
+            .map(|index| Ok(u8::from_str_radix(&id[index..index + 2], 16)?))
+            .collect()
+    };
+    let ids = short_ids
+        .iter()
+        .map(|id| parse_id(id))
+        .collect::<Result<Vec<_>>>()?;
+    let mut tls = ServerConfig::builder(Arc::new(default_x25519_tls13_reality_provider()))
+        .with_no_client_auth()
+        .with_server_credential_resolver(Arc::new(NoFallbackCredential))?;
+    let mut reality =
+        RealityServerVerifierConfig::from_xray_fields(minimum, &short_ids[0], private_key)?
+            .with_short_ids(ids)
+            .with_client_version_range(minimum, maximum)
+            .with_max_time_skew(skew);
+    if let Some(seed) = mldsa65 {
+        reality = reality.with_mldsa65_seed(seed);
+    }
+    reality.install_into(&mut tls)?;
+    // Go REALITY issues no tickets of its own; see `mimic` for what follows Finished.
+    tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
+    let verifier = Arc::new(VerifyServerName {
+        names,
+        reality: reality.build_verifier()?,
+    });
+    tls.dangerous()
+        .set_reality_client_hello_verifier(Some(verifier.clone()));
+    Ok((Arc::new(tls), verifier))
+}
+
+fn assemble(
+    inbounds: Vec<Inbound>,
+    shadowsocks: Vec<crate::shadowsocks::Inbound>,
+    api_socket: Option<String>,
+    backend: Backend,
+    companion: Option<Child>,
+) -> Config {
+    let state = State {
+        ss2022: shadowsocks
+            .iter()
+            .filter_map(|inbound| {
+                Some((inbound.tag.clone(), inbound.modern.as_ref()?.method))
+            })
+            .collect(),
+        inbounds: inbounds
+            .iter()
+            .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
+            .collect(),
+        shadowsocks: shadowsocks
+            .iter()
+            .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
+            .collect(),
+        hysteria: HashMap::new(),
+        mutations: tokio::sync::Mutex::new(()),
+        stats: Arc::new(Traffic::default()),
+        started: Instant::now(),
+    };
+    Config {
+        inbounds,
+        shadowsocks,
+        hysteria: Vec::new(),
+        local: Vec::new(),
+        api_socket,
+        backend: Arc::new(backend),
+        companion,
+        state: Arc::new(state),
+    }
+}
+
+#[cfg(test)]
+mod reality_alpn_tests {
+    use super::*;
+
+    /// Xray's REALITY server has no NextProtos, so its EncryptedExtensions
+    /// stays empty and fits a target that sends none of its own.
+    #[tokio::test]
+    async fn reality_inbounds_negotiate_no_alpn() {
+        for (network, settings) in [
+            ("xhttp", serde_json::json!({"path": "/x"})),
+            ("grpc", serde_json::json!({"serviceName": "x"})),
+        ] {
+            let mut stream = serde_json::json!({
+                "network": network, "security": "reality",
+                "realitySettings": {
+                    "privateKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+                    "shortIds": ["01"], "serverNames": ["example.test"],
+                    "target": "127.0.0.1:1",
+                },
+            });
+            stream[format!("{network}Settings")] = settings;
+            let profile = serde_json::json!({
+                "inbounds": [{
+                    "tag": "in", "listen": "127.0.0.1", "port": 18443, "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": stream,
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            });
+            let path = std::env::temp_dir().join(format!("xrust-alpn-{}.json", Uuid::new_v4()));
+            std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+            let config = load(path.to_str().unwrap()).await;
+            std::fs::remove_file(path).unwrap();
+            let config = config.unwrap();
+            let Transport::Reality { tls, .. } = &config.inbounds[0].transport else {
+                panic!("expected a REALITY inbound");
+            };
+            assert!(tls.alpn_protocols.is_empty(), "{network}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reality_fallback_limit_tests {
+    use super::*;
+
+    #[test]
+    fn reads_xray_limit_fallback_settings() {
+        let settings: RealitySettings = serde_json::from_value(serde_json::json!({
+            "target": "127.0.0.1:1", "privateKey": "k", "serverNames": [], "shortIds": [],
+            "limitFallbackUpload": {"afterBytes": 1, "bytesPerSec": 2, "burstBytesPerSec": 3},
+        }))
+        .unwrap();
+        let upload = settings.limit_fallback_upload;
+        assert_eq!(
+            (
+                upload.after_bytes,
+                upload.bytes_per_sec,
+                upload.burst_bytes_per_sec
+            ),
+            (1, 2, 3)
+        );
+        assert_eq!(settings.limit_fallback_download.bytes_per_sec, 0);
+    }
+}
+
+#[cfg(test)]
+mod reality_mldsa65_tests {
+    use super::*;
+
+    #[test]
+    fn checks_the_seed_as_xray_does() {
+        let seed = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
+        assert_eq!(mldsa65_seed("", seed).unwrap(), None);
+        assert_eq!(
+            mldsa65_seed(seed, "other").unwrap().unwrap()[..3],
+            [1, 2, 3]
+        );
+        assert!(mldsa65_seed(seed, seed).is_err());
+        assert!(mldsa65_seed("AQID", "other").is_err());
+        assert!(mldsa65_seed("not base64!", "other").is_err());
+    }
+}
+
+#[cfg(test)]
+mod client_profile_tests {
+    use serde_json::{Value, json};
+
+    /// What a subscription client writes: every extra here is one Xray accepts.
+    fn profile() -> Value {
+        json!({
+            "log": {"loglevel": "warning"}, "remarks": "x", "stats": {},
+            "policy": {"levels": {"8": {"connIdle": 300}}},
+            "inbounds": [{"tag": "socks", "port": 1080, "listen": "127.0.0.1",
+                "protocol": "socks", "settings": {"udp": true},
+                "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "routeOnly": true}}],
+            "outbounds": [
+                {"tag": "proxy", "protocol": "vless", "mux": {"enabled": false, "concurrency": -1},
+                 "settings": {"vnext": [{"address": "192.0.2.1", "port": 443, "users": [{
+                     "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none",
+                     "flow": "xtls-rprx-vision", "security": "auto", "level": 8, "email": "t@t"}]}]},
+                 "streamSettings": {"network": "raw", "security": "reality",
+                     "tcpSettings": {"header": {"type": "none"}},
+                     "sockopt": {"mark": 0, "dialerProxy": ""},
+                     "realitySettings": {"serverName": "example.com", "shortId": "0102",
+                         "publicKey": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+                         "fingerprint": "chrome", "allowInsecure": false, "alpn": ["h2"],
+                         "mldsa65Verify": "", "spiderX": ""}}},
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole",
+                 "settings": {"response": {"type": "http"}}}
+            ],
+            "routing": {"domainStrategy": "AsIs", "domainMatcher": "hybrid", "rules": [
+                {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"}]}
+        })
+    }
+
+    fn flat(mut profile: Value) -> Value {
+        profile["outbounds"][0]["settings"] = json!({"address": "192.0.2.1", "port": 443,
+            "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none",
+            "flow": "xtls-rprx-vision"});
+        profile
+    }
+
+    #[tokio::test]
+    async fn subscription_configs_load() {
+        for value in [profile(), flat(profile())] {
+            let config = super::from_profile(value).await.unwrap();
+            assert_eq!(config.local.len(), 1);
+        }
+    }
+
+    // As in Xray: an application on this host may reach the local network through
+    // `freedom`; a user of a server inbound may not.
+    #[tokio::test]
+    async fn private_destinations_are_open_to_local_inbounds_only() {
+        let value = json!({
+            "inbounds": [{"tag": "socks", "port": 1080, "protocol": "socks"}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let config = super::from_profile(value).await.unwrap();
+        let crate::backend::Backend::Native(router) = config.backend.as_ref() else {
+            panic!("native routing expected");
+        };
+        let target = crate::routing::Target::socket("192.168.1.1:80".parse().unwrap());
+        for (inbound, allowed) in [("socks", true), ("vless-in", false)] {
+            let flow = crate::backend::Flow {
+                inbound,
+                email: "",
+                id: uuid::Uuid::nil(),
+                route: 0,
+                peer: "127.0.0.1:1".parse().unwrap(),
+                listener: "127.0.0.1:2".parse().unwrap(),
+            };
+            let route = router
+                .route(
+                    &target,
+                    "tcp",
+                    flow,
+                    &Default::default(),
+                    &Default::default(),
+                )
+                .await;
+            assert_eq!(route.is_ok(), allowed, "{inbound}");
+        }
+    }
+
+    #[tokio::test]
+    async fn features_that_would_be_silently_dropped_are_refused() {
+        let reality = "/outbounds/0/streamSettings/realitySettings";
+        for (path, value) in [
+            (
+                "/outbounds/0/streamSettings/sockopt/dialerProxy".to_owned(),
+                json!("other"),
+            ),
+            (
+                "/outbounds/0/streamSettings/tcpSettings/header/type".to_owned(),
+                json!("http"),
+            ),
+            (format!("{reality}/mldsa65Verify"), json!("AAAA")),
+            (format!("{reality}/fingerprint"), json!("netscape")),
+        ] {
+            let mut broken = profile();
+            *broken.pointer_mut(&path).unwrap() = value;
+            assert!(super::from_profile(broken).await.is_err(), "{path}");
+        }
+    }
+}

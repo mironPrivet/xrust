@@ -1,0 +1,715 @@
+use crate::finalmask::Fragment;
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
+
+use rustls::pki_types::ServerName;
+use rustls::{
+    ClientConfig, ClientSide, Connection, ServerConfig, ServerSide, SideData, Tcp, TlsInputBuffer,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+const HEADER_SIZE: usize = 5;
+const MAX_RECORD_SIZE: usize = HEADER_SIZE + 16_384 + 2_048;
+/// Bytes of a handshake message rustls may hold back for the next record.
+const MAX_HELD: usize = 0xffff;
+/// Plaintext per record of a bulk write: Xray's buffer size. Its clients take
+/// these markedly faster than 16 KiB records.
+const WRITE_RECORD: usize = 8 * 1024;
+
+/// Socket reads start this small and grow while they keep filling it.
+const MIN_READ: usize = 4 * 1024;
+const MAX_READ: usize = 32 * 1024;
+
+/// The one receive buffer: the socket is read ahead into it and records are
+/// decrypted in place, one at a time. rustls' `VecInput` reallocates around
+/// every record. It is released whenever nothing is buffered and the peer is
+/// quiet.
+///
+/// `start <= record <= end <= filled`: consumed bytes, what rustls holds back,
+/// the record being processed, and what was read ahead.
+struct Input {
+    bytes: Vec<u8>,
+    start: usize,
+    record: usize,
+    end: usize,
+    filled: usize,
+    /// How much to ask the socket for.
+    target: usize,
+    closed: bool,
+}
+
+impl Input {
+    /// `preface` was read from the socket before this stream existed.
+    fn new(preface: Vec<u8>) -> Self {
+        Self {
+            filled: preface.len(),
+            bytes: preface,
+            start: 0,
+            record: 0,
+            end: 0,
+            target: MIN_READ,
+            closed: false,
+        }
+    }
+
+    /// Bytes read from the socket that belong to no processed record.
+    fn pending(&self) -> usize {
+        self.filled - self.record
+    }
+
+    fn release(&mut self) {
+        if self.filled == self.start {
+            self.bytes = Vec::new();
+            (self.start, self.record, self.end, self.filled) = (0, 0, 0, 0);
+        }
+    }
+
+    /// Moves what was read ahead into `dst`, bypassing TLS.
+    fn take(&mut self, dst: &mut ReadBuf<'_>) {
+        let size = dst.remaining().min(self.pending());
+        dst.put_slice(&self.bytes[self.record..self.record + size]);
+        self.record += size;
+        // Nothing is held back across a switch to the raw stream.
+        self.start = self.record;
+        if self.pending() == 0 {
+            self.release();
+        }
+    }
+
+    /// Reads more, with room for at least `needed` bytes from `record` on.
+    fn poll_fill(
+        &mut self,
+        socket: &mut (impl AsyncRead + Unpin),
+        cx: &mut Context<'_>,
+        needed: usize,
+    ) -> Poll<io::Result<usize>> {
+        if self.record + needed.max(1) > self.bytes.len() || self.filled == self.bytes.len() {
+            self.bytes.copy_within(self.start..self.filled, 0);
+            self.record -= self.start;
+            self.filled -= self.start;
+            self.start = 0;
+            let size = (self.record + needed).max(self.target);
+            if size > self.bytes.len() {
+                self.bytes.resize(size, 0);
+            }
+        }
+        let mut free = ReadBuf::new(&mut self.bytes[self.filled..]);
+        let room = free.remaining();
+        match Pin::new(socket).poll_read(cx, &mut free) {
+            Poll::Pending => {
+                self.release();
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                result?;
+                let got = free.filled().len();
+                self.filled += got;
+                if got == room {
+                    self.target = (self.target * 2).min(MAX_READ);
+                } else if got < self.target / 4 {
+                    self.target = (self.target / 2).max(MIN_READ);
+                }
+                Poll::Ready(Ok(got))
+            }
+        }
+    }
+}
+
+impl TlsInputBuffer for Input {
+    fn slice_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[self.start..self.end]
+    }
+
+    fn discard(&mut self, count: usize) {
+        self.start += count;
+    }
+
+    fn received_close_notify(&mut self) {
+        self.closed = true;
+    }
+
+    fn has_seen_eof(&self) -> bool {
+        false
+    }
+}
+
+pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
+    socket: Io,
+    conn: Box<Connection<Side, Tcp>>,
+    input: Input,
+    plaintext: Vec<u8>,
+    outgoing: Vec<u8>,
+    write_offset: usize,
+    /// Reused to join vectored writes without allocating per frame.
+    joined: Vec<u8>,
+    direct_read: Arc<AtomicBool>,
+    direct_write: Arc<AtomicBool>,
+    splice_boundary: Option<Arc<AtomicBool>>,
+    closing: bool,
+}
+
+/// Lets the Vision writer leave the outer TLS layer.
+pub struct DirectWrite {
+    /// Set only after everything written so far has been flushed.
+    pub switch: Arc<AtomicBool>,
+    /// The client socket, for splice.
+    pub socket: Option<TcpStream>,
+}
+
+pub struct SpliceReader {
+    socket: TcpStream,
+    at_boundary: Arc<AtomicBool>,
+}
+
+impl SpliceReader {
+    /// Whether the stream has handed out everything it took from the socket.
+    pub fn at_boundary(&self) -> bool {
+        self.at_boundary.load(Ordering::Relaxed)
+    }
+
+    pub fn into_socket(self) -> Option<TcpStream> {
+        self.at_boundary
+            .load(Ordering::Relaxed)
+            .then_some(self.socket)
+    }
+}
+
+impl TlsStream<ServerSide> {
+    /// REALITY handshake that answers with its target's ServerHello and record sizes.
+    pub async fn accept_mimic(
+        socket: TcpStream,
+        config: Arc<ServerConfig>,
+        preface: Vec<u8>,
+        flight: crate::mimic::Flight,
+        fragment: Option<&Fragment>,
+    ) -> io::Result<Self> {
+        let mut conn = Connection::<ServerSide, Tcp>::new(config).map_err(io::Error::other)?;
+        conn.set_reality_server_hello_template(&flight.server_hello)
+            .and_then(|()| conn.set_reality_record_shape(flight.shape))
+            .map_err(io::Error::other)?;
+        Self::handshake(socket, preface, conn, Vec::new(), fragment).await
+    }
+
+    /// Queues the empty records a target would send after its handshake.
+    pub async fn send_padding(&mut self, record_lengths: &[usize]) -> io::Result<()> {
+        for &length in record_lengths {
+            self.conn
+                .send_reality_padding(length, &mut self.outgoing)
+                .map_err(io::Error::other)?;
+        }
+        self.flush().await
+    }
+
+    #[cfg(test)]
+    pub async fn accept(
+        socket: TcpStream,
+        config: Arc<ServerConfig>,
+        preface: Vec<u8>,
+    ) -> io::Result<Self> {
+        Self::accept_masked(socket, config, preface, None).await
+    }
+
+    /// `accept`, with the ServerHello fragmented as a finalmask asks.
+    pub async fn accept_masked(
+        socket: TcpStream,
+        config: Arc<ServerConfig>,
+        preface: Vec<u8>,
+        fragment: Option<&Fragment>,
+    ) -> io::Result<Self> {
+        Self::handshake(
+            socket,
+            preface,
+            Connection::new(config).map_err(io::Error::other)?,
+            Vec::new(),
+            fragment,
+        )
+        .await
+    }
+
+    /// The first bytes from the client, still unread afterwards.
+    pub async fn peek(&mut self) -> io::Result<&[u8]> {
+        while self.plaintext.is_empty() {
+            std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await?;
+            if !std::future::poll_fn(|cx| self.poll_record(cx)).await? {
+                break;
+            }
+        }
+        Ok(&self.plaintext)
+    }
+
+    pub fn server_name(&self) -> &str {
+        self.conn.side().server_name().map_or("", |name| name.as_ref())
+    }
+
+    pub fn alpn(&self) -> &str {
+        self.conn
+            .alpn_protocol()
+            .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
+            .unwrap_or("")
+    }
+
+    pub fn prepare_splice(&mut self) -> Option<SpliceReader> {
+        let socket = crate::splice::clone_socket(&self.socket).ok()?;
+        let at_boundary = Arc::new(AtomicBool::new(self.read_boundary()));
+        self.splice_boundary = Some(Arc::clone(&at_boundary));
+        Some(SpliceReader {
+            socket,
+            at_boundary,
+        })
+    }
+}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ClientSide, Io> {
+    /// The underlying connection, once nothing is left to flush, preceded by
+    /// what was already read ahead from it.
+    pub fn into_socket(self) -> (Vec<u8>, Io) {
+        let ahead = self.input.bytes[self.input.record..self.input.filled].to_vec();
+        (ahead, self.socket)
+    }
+
+    pub async fn connect(
+        socket: Io,
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+    ) -> io::Result<Self> {
+        Self::connect_masked(socket, config, name, None).await
+    }
+
+    /// `connect`, with the ClientHello fragmented as a finalmask asks.
+    pub async fn connect_masked(
+        socket: Io,
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+        fragment: Option<&Fragment>,
+    ) -> io::Result<Self> {
+        let mut hello = Vec::new();
+        let conn = config
+            .connect(name)
+            .build(&mut hello)
+            .map_err(io::Error::other)?;
+        Self::handshake(socket, Vec::new(), conn, hello, fragment).await
+    }
+}
+
+impl<Side: SideData> TlsStream<Side, TcpStream> {
+    /// `None` unless the outer connection is TLS 1.3, as Vision requires.
+    pub fn direct_write(&self) -> Option<DirectWrite> {
+        (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
+            DirectWrite {
+                switch: Arc::clone(&self.direct_write),
+                socket: crate::splice::clone_socket(&self.socket).ok(),
+            }
+        })
+    }
+}
+
+impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side, Io> {
+    async fn handshake(
+        socket: Io,
+        preface: Vec<u8>,
+        conn: Connection<Side, Tcp>,
+        outgoing: Vec<u8>,
+        mut fragment: Option<&Fragment>,
+    ) -> io::Result<Self> {
+        let mut stream = Self {
+            socket,
+            conn: Box::new(conn),
+            input: Input::new(preface),
+            plaintext: Vec::new(),
+            outgoing,
+            write_offset: 0,
+            joined: Vec::new(),
+            direct_read: Arc::new(AtomicBool::new(false)),
+            direct_write: Arc::new(AtomicBool::new(false)),
+            splice_boundary: None,
+            closing: false,
+        };
+        stream.flush_hello(&mut fragment).await?;
+        while stream.conn.is_handshaking() {
+            if !std::future::poll_fn(|cx| stream.poll_record(cx)).await? {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            stream.flush_hello(&mut fragment).await?;
+        }
+        Ok(stream)
+    }
+
+    /// Flushes, sending the first bytes of the connection through `fragment`.
+    async fn flush_hello(&mut self, fragment: &mut Option<&Fragment>) -> io::Result<()> {
+        if !self.outgoing.is_empty() {
+            if let Some(fragment) = fragment.take() {
+                let first = std::mem::take(&mut self.outgoing);
+                fragment.write(&mut self.socket, &first).await?;
+            }
+        }
+        self.flush().await
+    }
+
+    pub fn direct_read_control(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.direct_read)
+    }
+
+    fn note_boundary(&self) {
+        if let Some(at_boundary) = &self.splice_boundary {
+            at_boundary.store(self.read_boundary(), Ordering::Relaxed);
+        }
+    }
+
+    fn read_boundary(&self) -> bool {
+        self.plaintext.is_empty() && self.input.pending() == 0
+    }
+
+    // Process at most one outer TLS record. What follows it in the buffer may
+    // already be raw Vision data.
+    fn poll_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.input.closed {
+            return Poll::Ready(Ok(false));
+        }
+        let input = &mut self.input;
+        let size = loop {
+            let have = input.pending();
+            let needed = if have < HEADER_SIZE {
+                HEADER_SIZE
+            } else {
+                let header = &input.bytes[input.record..];
+                let size = HEADER_SIZE + usize::from(u16::from_be_bytes([header[3], header[4]]));
+                if size > MAX_RECORD_SIZE {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "oversized TLS record",
+                    )));
+                }
+                if have >= size {
+                    break size;
+                }
+                size
+            };
+            if ready!(input.poll_fill(&mut self.socket, cx, needed))? == 0 {
+                if input.pending() != 0 {
+                    return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
+                }
+                return Poll::Ready(Ok(false));
+            }
+        };
+        input.end = input.record + size;
+        self.conn
+            .read_tls(input, &mut self.outgoing)
+            .handle_all(&mut self.plaintext)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        input.record = input.end;
+        if input.record - input.start > MAX_HELD {
+            return Poll::Ready(Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "oversized TLS handshake",
+            )));
+        }
+        Poll::Ready(Ok(true))
+    }
+
+    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.direct_write.load(Ordering::Relaxed) {
+            // The wire now carries the inner stream; an outer record would corrupt it.
+            self.outgoing.clear();
+            self.write_offset = 0;
+        }
+        while self.write_offset < self.outgoing.len() {
+            let size = ready!(
+                Pin::new(&mut self.socket).poll_write(cx, &self.outgoing[self.write_offset..])
+            )?;
+            if size == 0 {
+                return Poll::Ready(Err(ErrorKind::WriteZero.into()));
+            }
+            self.write_offset += size;
+        }
+        self.outgoing.clear();
+        self.write_offset = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<Side, Io> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        while self.plaintext.is_empty() {
+            if self.direct_read.load(Ordering::Relaxed) {
+                if self.input.pending() == 0 {
+                    return Pin::new(&mut self.socket).poll_read(cx, dst);
+                }
+                self.input.take(dst);
+                self.note_boundary();
+                return Poll::Ready(Ok(()));
+            }
+            ready!(self.poll_flush_pending(cx))?;
+            if !ready!(self.poll_record(cx))? {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        let size = dst.remaining().min(self.plaintext.len());
+        dst.put_slice(&self.plaintext[..size]);
+        self.plaintext.drain(..size);
+        self.note_boundary();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
+    for TlsStream<Side, Io>
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let stream = &mut *self;
+        ready!(stream.poll_flush_pending(cx))?;
+        if stream.direct_write.load(Ordering::Relaxed) {
+            return Pin::new(&mut stream.socket).poll_write(cx, src);
+        }
+        let size = src.len().min(16_384);
+        for record in src[..size].chunks(WRITE_RECORD) {
+            stream
+                .conn
+                .write(record.into(), &mut stream.outgoing)
+                .map_err(io::Error::other)?;
+        }
+        if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(size))
+    }
+
+    // HTTP/2 hands over a frame header and its payload separately. Seal them all
+    // before the first socket write, so a header never leaves as its own packet.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let stream = &mut *self;
+        ready!(stream.poll_flush_pending(cx))?;
+        if stream.direct_write.load(Ordering::Relaxed) {
+            return Pin::new(&mut stream.socket).poll_write_vectored(cx, slices);
+        }
+        let total: usize = slices.iter().map(|slice| slice.len()).sum();
+        let size = total.min(2 * 16_384 + 256);
+        stream.joined.clear();
+        for slice in slices {
+            let take = slice.len().min(size - stream.joined.len());
+            stream.joined.extend_from_slice(&slice[..take]);
+        }
+        for record in stream.joined.chunks(16_384) {
+            stream
+                .conn
+                .write(record.into(), &mut stream.outgoing)
+                .map_err(io::Error::other)?;
+        }
+        if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(size))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush_pending(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = &mut *self;
+        if !stream.closing && !stream.direct_write.load(Ordering::Relaxed) {
+            stream
+                .conn
+                .send_close_notify(&mut stream.outgoing)
+                .map_err(io::Error::other)?;
+            stream.closing = true;
+        }
+        ready!(stream.poll_flush_pending(cx))?;
+        Pin::new(&mut stream.socket).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+    use rustls::crypto::Identity;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// Counts the socket reads that returned data.
+    struct Counted(TcpStream, Arc<AtomicUsize>);
+
+    impl AsyncRead for Counted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            dst: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = dst.filled().len();
+            ready!(Pin::new(&mut self.0).poll_read(cx, dst))?;
+            if dst.filled().len() > before {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Counted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            src: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, src)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    async fn pair() -> (
+        TlsStream<ServerSide, Counted>,
+        TlsStream<ClientSide>,
+        Arc<AtomicUsize>,
+    ) {
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let mut server = ServerConfig::builder(provider.clone())
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap();
+        // As on REALITY inbounds.
+        server.send_tls13_tickets = rustls::server::Tls13Tickets { default: 0, max: 0 };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client = ClientConfig::builder(provider)
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let (server, client) = tokio::join!(
+            async {
+                let socket = Counted(listener.accept().await.unwrap().0, counter);
+                let conn = Connection::new(Arc::new(server)).unwrap();
+                TlsStream::<ServerSide, Counted>::handshake(socket, Vec::new(), conn, Vec::new(), None)
+                    .await
+                    .unwrap()
+            },
+            async {
+                let socket = TcpStream::connect(address).await.unwrap();
+                let name = ServerName::try_from("example.test").unwrap();
+                TlsStream::connect(socket, Arc::new(client), name)
+                    .await
+                    .unwrap()
+            }
+        );
+        (server, client, reads)
+    }
+
+    /// Long enough for loopback to deliver everything already written.
+    async fn delivered() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
+    async fn queued_records_are_taken_in_one_socket_read() {
+        let (mut server, mut client, reads) = pair().await;
+        for index in 0..8u8 {
+            client.write_all(&[index; 200]).await.unwrap();
+            client.flush().await.unwrap();
+        }
+        delivered().await;
+        let before = reads.load(Ordering::Relaxed);
+        let mut got = [0; 1600];
+        server.read_exact(&mut got).await.unwrap();
+        assert!(
+            got.chunks(200)
+                .enumerate()
+                .all(|(i, c)| c == [i as u8; 200])
+        );
+        assert!(reads.load(Ordering::Relaxed) - before <= 2);
+    }
+
+    #[tokio::test]
+    async fn raw_bytes_behind_a_record_survive_the_direct_switch() {
+        // Both travel before the server reads, so the raw bytes are read ahead.
+        let (mut server, mut client, _) = pair().await;
+        client.write_all(b"last record").await.unwrap();
+        client.flush().await.unwrap();
+        client.socket.write_all(b"raw inner stream").await.unwrap();
+        delivered().await;
+        let mut framed = [0; 11];
+        server.read_exact(&mut framed).await.unwrap();
+        assert_eq!(&framed, b"last record");
+        server.direct_read_control().store(true, Ordering::Relaxed);
+        client.socket.write_all(b", and more").await.unwrap();
+        let mut raw = [0; 26];
+        server.read_exact(&mut raw).await.unwrap();
+        assert_eq!(&raw, b"raw inner stream, and more");
+        assert!(server.read_boundary());
+    }
+
+    #[tokio::test]
+    async fn bulk_writes_leave_as_records_of_xrays_size() {
+        let (mut server, mut client, _) = pair().await;
+        assert_eq!(server.write(&[3; 16_384]).await.unwrap(), 16_384);
+        server.flush().await.unwrap();
+        // Header, 8 KiB, inner content type and tag, twice.
+        let mut wire = vec![0; 2 * (5 + 8_192 + 1 + 16)];
+        client.socket.read_exact(&mut wire).await.unwrap();
+        for record in wire.chunks(wire.len() / 2) {
+            assert_eq!(record[0], 23);
+            assert_eq!(u16::from_be_bytes([record[3], record[4]]), 8_192 + 17);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_holds_no_receive_buffer() {
+        let (mut server, mut client, _) = pair().await;
+        client.write_all(&[7; 4000]).await.unwrap();
+        client.flush().await.unwrap();
+        server.read_exact(&mut [0; 4000]).await.unwrap();
+        let mut byte = [0];
+        std::future::poll_fn(|cx| {
+            let mut buffer = ReadBuf::new(&mut byte);
+            assert!(
+                Pin::new(&mut server)
+                    .poll_read(cx, &mut buffer)
+                    .is_pending()
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(server.input.bytes.capacity(), 0);
+    }
+}

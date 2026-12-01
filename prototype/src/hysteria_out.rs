@@ -1,0 +1,388 @@
+//! Hysteria 2 outbound, following Xray's `proxy/hysteria` client: one QUIC
+//! connection to the server carries every TCP stream and UDP session.
+
+use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use bytes::{BufMut, Bytes, BytesMut};
+use quinn::crypto::rustls::QuicClientConfig;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::hysteria::{
+    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, STATUS_AUTH_OK, padding,
+    put_varint,
+};
+use crate::quic::{self, Congestion, Params};
+use crate::routing::{Router, Target};
+use crate::udpmask::UdpMask;
+
+const MAX_MESSAGE: u64 = 2048;
+
+pub struct Settings {
+    pub server: Target,
+    /// The name asked for in TLS.
+    pub name: String,
+    pub auth: String,
+    pub crypto: Arc<QuicClientConfig>,
+    pub params: Params,
+    pub mask: UdpMask,
+    pub mark: u32,
+    pub strategy: crate::address::Strategy,
+}
+
+#[derive(Clone)]
+pub struct Outbound(Arc<Shared>);
+
+struct Shared {
+    settings: Settings,
+    connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
+}
+
+type Reply = (String, Vec<u8>);
+
+/// What a UDP session has been sent so far, and where its packets go.
+struct Inbox {
+    packets: mpsc::Sender<Reply>,
+    fragments: Defragmenter,
+}
+
+struct Connection {
+    quic: quinn::Connection,
+    /// Dropping it closes the connection.
+    _http: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    /// Whether the server relays UDP.
+    udp: bool,
+    sessions: Mutex<HashMap<u32, Inbox>>,
+    next_session: AtomicU32,
+}
+
+impl Outbound {
+    pub fn new(settings: Settings) -> Result<Self> {
+        ensure!(!settings.auth.is_empty(), "Hysteria outbound without auth");
+        // Reported now rather than at the first connection.
+        transport(&settings.params, Arc::default())?;
+        Ok(Self(Arc::new(Shared {
+            settings,
+            connection: tokio::sync::Mutex::default(),
+        })))
+    }
+
+    /// The connection in use, or a new one.
+    async fn connection(&self, router: &Router) -> Result<Arc<Connection>> {
+        // Held while dialling, so that a burst of tunnels dials once.
+        let mut current = self.0.connection.lock().await;
+        if let Some(connection) = &*current
+            && connection.quic.close_reason().is_none()
+        {
+            return Ok(connection.clone());
+        }
+        let connection = timeout(crate::CONNECT_TIMEOUT, dial(&self.0.settings, router))
+            .await
+            .context("Hysteria server did not answer")??;
+        *current = Some(connection.clone());
+        Ok(connection)
+    }
+
+    pub async fn tcp(&self, router: &Router, target: &Target) -> Result<Stream> {
+        let connection = self.connection(router).await?;
+        let (mut send, receive) = connection.quic.open_bi().await?;
+        let address = target.authority();
+        let filler = padding(64, 512);
+        let mut request = BytesMut::new();
+        put_varint(&mut request, FRAME_TCP_REQUEST);
+        put_varint(&mut request, address.len() as u64);
+        request.put_slice(address.as_bytes());
+        put_varint(&mut request, filler.len() as u64);
+        request.put_slice(filler.as_bytes());
+        send.write_all(&request).await?;
+        Ok(Stream {
+            send,
+            receive,
+            response: Some(Vec::new()),
+            early: Bytes::new(),
+            _connection: connection,
+        })
+    }
+
+    /// A UDP session and the packets that come back on it.
+    pub async fn udp(&self, router: &Router) -> Result<(Session, mpsc::Receiver<Reply>)> {
+        let connection = self.connection(router).await?;
+        ensure!(connection.udp, "the Hysteria server does not relay UDP");
+        let id = connection.next_session.fetch_add(1, Relaxed);
+        let (packets, replies) = mpsc::channel(64);
+        connection.sessions.lock().unwrap().insert(
+            id,
+            Inbox {
+                packets,
+                fragments: Defragmenter::default(),
+            },
+        );
+        let session = Session {
+            connection,
+            id,
+            next_packet: 0,
+        };
+        Ok((session, replies))
+    }
+}
+
+fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportConfig> {
+    let defaults = quic::Defaults {
+        stream_window: 8 << 20,
+        connection_window: 20 << 20,
+        idle: 30,
+        keep_alive: 0,
+        streams: 100,
+    };
+    params.transport(&defaults, params.congestion(Congestion::Brutal)?, rate)
+}
+
+/// What Brutal sends at: bounded by what the server says it can receive.
+fn brutal_rate(congestion: Congestion, up: u64, server_receives: u64) -> u64 {
+    match congestion {
+        Congestion::Brutal if up != 0 && server_receives != 0 => up.min(server_receives),
+        Congestion::ForceBrutal => up,
+        _ => 0,
+    }
+}
+
+async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
+    let addresses = router
+        .resolve_as(&settings.server, settings.strategy)
+        .await?;
+    let address = *addresses.first().context("no address for the server")?;
+    let rate = Arc::new(AtomicU64::new(0));
+    let mut config = quinn::ClientConfig::new(settings.crypto.clone());
+    config.transport_config(Arc::new(transport(&settings.params, rate.clone())?));
+    let quic = quic::connect(address, &settings.name, config, &settings.mask, settings.mark).await?;
+
+    let (mut driver, mut http) = h3::client::builder()
+        .send_grease(false)
+        .build(h3_quinn::Connection::new(quic.clone()))
+        .await?;
+    tokio::spawn(async move {
+        let error = driver.wait_idle().await;
+        if !error.is_h3_no_error() {
+            eprintln!("Hysteria connection to the server closed: {error}");
+        }
+    });
+    let down = settings.params.down()?;
+    let request = http::Request::post("https://hysteria/auth")
+        .header("hysteria-auth", &settings.auth)
+        .header("hysteria-cc-rx", down)
+        .header("hysteria-padding", padding(256, 2048))
+        .body(())?;
+    let mut stream = http.send_request(request).await?;
+    stream.finish().await?;
+    let response = stream.recv_response().await?;
+    ensure!(
+        response.status().as_u16() == STATUS_AUTH_OK,
+        "Hysteria authentication failed: {}",
+        response.status()
+    );
+    let header = |name: &str| response.headers().get(name)?.to_str().ok();
+    let receives = header("hysteria-cc-rx").and_then(|value| value.parse().ok());
+    rate.store(
+        brutal_rate(
+            settings.params.congestion(Congestion::Brutal)?,
+            settings.params.up()?,
+            receives.unwrap_or(0),
+        ),
+        Relaxed,
+    );
+    let connection = Arc::new(Connection {
+        quic,
+        udp: header("hysteria-udp").is_some_and(|value| value == "true"),
+        _http: http,
+        sessions: Mutex::default(),
+        next_session: AtomicU32::new(1),
+    });
+    tokio::spawn(receive_datagrams(
+        connection.quic.clone(),
+        Arc::downgrade(&connection),
+    ));
+    Ok(connection)
+}
+
+/// Hands the datagrams of one connection to their sessions.
+async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Connection>) {
+    while let Ok(data) = quic.read_datagram().await {
+        let Some(datagram) = Datagram::parse(data) else {
+            continue;
+        };
+        let Some(connection) = owner.upgrade() else {
+            break;
+        };
+        let mut sessions = connection.sessions.lock().unwrap();
+        let Some(inbox) = sessions.get_mut(&datagram.session) else {
+            continue;
+        };
+        if let Some(data) = inbox.fragments.push(&datagram) {
+            // A full queue drops, as a socket buffer would.
+            let _ = inbox.packets.try_send((datagram.address, data.to_vec()));
+        }
+    }
+    // The senders go with the connection, which ends the sessions.
+    if let Some(connection) = owner.upgrade() {
+        connection.sessions.lock().unwrap().clear();
+    }
+}
+
+pub struct Session {
+    connection: Arc<Connection>,
+    id: u32,
+    next_packet: u16,
+}
+
+impl Session {
+    pub async fn send(&mut self, target: &Target, data: &[u8]) -> Result<()> {
+        let Some(limit) = self.connection.quic.max_datagram_size() else {
+            bail!("the Hysteria server takes no datagrams");
+        };
+        let address = target.authority();
+        ensure!(address.len() <= MAX_ADDRESS, "destination name too long");
+        self.next_packet = self.next_packet.wrapping_add(1).max(1);
+        let datagram = Datagram {
+            session: self.id,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address,
+            data: Bytes::copy_from_slice(data),
+        };
+        for part in datagram.fragments(limit, self.next_packet) {
+            self.connection.quic.send_datagram_wait(part.encode()).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.connection.sessions.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// One TCP stream; the server's answer is taken off the front of the download.
+pub struct Stream {
+    send: quinn::SendStream,
+    receive: quinn::RecvStream,
+    /// The response while it is still arriving.
+    response: Option<Vec<u8>>,
+    /// Origin bytes that came with the response.
+    early: Bytes,
+    _connection: Arc<Connection>,
+}
+
+/// The length of the response header at the front of `data`, once all there.
+fn response_length(data: &[u8]) -> Result<Option<usize>> {
+    let varint = |at: usize| -> Option<(u64, usize)> {
+        let first = *data.get(at)?;
+        let length = 1 << (first >> 6);
+        let bytes = data.get(at..at + length)?;
+        let value = bytes[1..]
+            .iter()
+            .fold(u64::from(first & 0x3f), |value, &byte| value << 8 | u64::from(byte));
+        Some((value, at + length))
+    };
+    let Some(&status) = data.first() else {
+        return Ok(None);
+    };
+    let Some((message, at)) = varint(1) else {
+        return Ok(None);
+    };
+    ensure!(message <= MAX_MESSAGE, "invalid Hysteria message length");
+    let end = at + message as usize;
+    let Some(text) = data.get(at..end) else {
+        return Ok(None);
+    };
+    ensure!(
+        status == 0,
+        "Hysteria server refused: {}",
+        String::from_utf8_lossy(text)
+    );
+    let Some((filler, at)) = varint(end) else {
+        return Ok(None);
+    };
+    ensure!(filler <= MAX_PADDING, "invalid Hysteria padding length");
+    let end = at + filler as usize;
+    Ok((data.len() >= end).then_some(end))
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        while let Some(header) = &mut this.response {
+            let mut chunk = [0; 2048];
+            let mut read = ReadBuf::new(&mut chunk);
+            ready!(AsyncRead::poll_read(Pin::new(&mut this.receive), cx, &mut read))?;
+            if read.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            header.extend_from_slice(read.filled());
+            if let Some(length) = response_length(header).map_err(io::Error::other)? {
+                this.early = Bytes::copy_from_slice(&header[length..]);
+                this.response = None;
+            }
+        }
+        if !this.early.is_empty() {
+            let length = this.early.len().min(buffer.remaining());
+            buffer.put_slice(&this.early.split_to(length));
+            return Poll::Ready(Ok(()));
+        }
+        AsyncRead::poll_read(Pin::new(&mut this.receive), cx, buffer)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_response_header() {
+        let data = [0, 2, b'o', b'k', 3, 1, 2, 3, 9, 9];
+        for cut in 0..8 {
+            assert_eq!(response_length(&data[..cut]).unwrap(), None, "{cut}");
+        }
+        assert_eq!(response_length(&data).unwrap(), Some(8));
+        assert!(response_length(&[1, 2, b'n', b'o', 0]).is_err());
+    }
+
+    #[test]
+    fn brutal_needs_both_bandwidths() {
+        assert_eq!(brutal_rate(Congestion::Brutal, 100, 40), 40);
+        assert_eq!(brutal_rate(Congestion::Brutal, 100, 0), 0);
+        assert_eq!(brutal_rate(Congestion::Brutal, 0, 40), 0);
+        assert_eq!(brutal_rate(Congestion::ForceBrutal, 100, 40), 100);
+        assert_eq!(brutal_rate(Congestion::Bbr, 100, 40), 0);
+    }
+}

@@ -1,0 +1,248 @@
+//! REALITY accept against an in-process cover site. The site is rustls, which
+//! sends its whole flight as one large record.
+
+use std::borrow::Cow;
+
+use aws_lc_rs::agreement::{PrivateKey, X25519};
+use aws_lc_rs::encoding::AsBigEndian;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rustls::crypto::kx::SupportedKxGroup;
+use rustls::crypto::{CryptoProvider, Identity};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls_aws_lc_rs::kx_group;
+use rustls_aws_lc_rs::reality::{RealityServerVerifier, RealitySessionIdConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+
+const NAME: &str = "example.test";
+
+fn provider(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
+    let mut provider = rustls_aws_lc_rs::DEFAULT_TLS13_PROVIDER.clone();
+    provider.kx_groups = Cow::Owned(groups.to_vec());
+    Arc::new(provider)
+}
+
+enum Client {
+    /// Built here, offering these groups.
+    Groups(Vec<&'static dyn SupportedKxGroup>),
+    /// The core's own VLESS outbound, connecting twice with one configuration.
+    Outbound,
+}
+
+async fn handshake(client_kind: Client, site_groups: &[&'static dyn SupportedKxGroup]) {
+    // Enough names that the site's one record has room for REALITY's flight.
+    let mut names = vec![NAME.to_owned()];
+    names.extend((0..40).map(|index| format!("padding-{index:02}.{NAME}")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let certificate = certified.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let site_config = Arc::new(
+        rustls::ServerConfig::builder(provider(site_groups))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap(),
+    );
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = RealityTarget::Address(site.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = site.accept().await {
+            let config = site_config.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = TlsStream::accept(socket, config, Vec::new()).await {
+                    let _ = tls.read(&mut [0; 64]).await;
+                }
+            });
+        }
+    });
+
+    let private = PrivateKey::generate(&X25519).unwrap();
+    let private_text = URL_SAFE_NO_PAD.encode(
+        AsBigEndian::<aws_lc_rs::encoding::Curve25519SeedBin>::as_be_bytes(&private)
+            .unwrap()
+            .as_ref(),
+    );
+    let public_text = URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap());
+    let (tls, verifier) = config::reality_tls(
+        &private_text,
+        &["01".to_owned()],
+        vec![NAME.to_owned()],
+        [0; 3],
+        [255; 3],
+        Duration::from_secs(60),
+        None,
+    )
+    .unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let outbound = matches!(client_kind, Client::Outbound);
+    let client = match client_kind {
+        Client::Groups(groups) => {
+            let client_provider = provider(&groups);
+            let fallback = rustls::client::WebPkiServerVerifier::new_without_revocation(
+                Arc::new(roots),
+                client_provider.signature_verification_algorithms,
+            );
+            let mut client = rustls::ClientConfig::builder(client_provider)
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(RealityServerVerifier::new(Arc::new(
+                    fallback,
+                ))))
+                .with_no_client_auth()
+                .unwrap();
+            RealitySessionIdConfig::from_xray_fields([26, 11, 9], "01", &public_text)
+                .unwrap()
+                .install_into(&mut client)
+                .unwrap();
+            Arc::new(client)
+        }
+        Client::Outbound => outbound_client(&public_text),
+    };
+    let connections = if outbound { 2 } else { 1 };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = async {
+        for connection in 0..connections {
+            let (socket, peer) = listener.accept().await.unwrap();
+            if outbound {
+                let shares = offered_shares(&peek_hello(&socket).await);
+                assert!(
+                    shares.contains(&0x11ec),
+                    "connection {connection} offers {shares:x?}"
+                );
+            }
+            let site = RealitySite {
+                fragment: None,
+                target: &target,
+                proxy_version: 0,
+                limits: Default::default(),
+                peer,
+                listener: address,
+            };
+            let mut stream = accept_reality(socket, &site, &tls, &verifier, &Default::default())
+                .await
+                .unwrap()
+                .expect("the client was handed to the cover site");
+            let mut ping = [0; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            stream.write_all(&ping).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    };
+    let client = async {
+        for _ in 0..connections {
+            let socket = TcpStream::connect(address).await.unwrap();
+            let name = ServerName::try_from(NAME).unwrap();
+            let mut stream = TlsStream::connect(socket, client.clone(), name)
+                .await
+                .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut pong = [0; 4];
+            stream.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"ping");
+        }
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn accepts_a_client_with_only_the_hybrid_share() {
+    handshake(
+        Client::Groups(vec![kx_group::X25519MLKEM768]),
+        &[kx_group::X25519MLKEM768, kx_group::X25519],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn imitates_a_site_that_only_speaks_x25519() {
+    handshake(
+        Client::Groups(vec![kx_group::X25519MLKEM768, kx_group::X25519]),
+        &[kx_group::X25519],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn accepts_an_old_client_without_ml_kem() {
+    handshake(
+        Client::Groups(vec![kx_group::X25519]),
+        &[kx_group::X25519MLKEM768, kx_group::X25519],
+    )
+    .await;
+}
+
+// Remembering the group a server picked drops the post-quantum share from the next
+// ClientHello, and a Go REALITY server then treats the client as a stranger. It shows
+// with a cover site that lacks X25519MLKEM768, as many do.
+#[tokio::test]
+async fn the_outbound_offers_ml_kem_on_every_connection() {
+    handshake(Client::Outbound, &[kx_group::X25519]).await;
+}
+
+fn outbound_client(public_key: &str) -> Arc<rustls::ClientConfig> {
+    let outbound = serde_json::from_value(serde_json::json!({
+        "tag": "p", "protocol": "vless",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [{
+            "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"}]}]},
+        "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+            "serverName": NAME, "fingerprint": "firefox", "shortId": "01",
+            "publicKey": public_key}}
+    }))
+    .unwrap();
+    let Ok(crate::egress::Egress::Vless(proxy)) = crate::egress::Egress::compile(outbound) else {
+        panic!("VLESS outbound expected");
+    };
+    proxy.tls_client().unwrap()
+}
+
+async fn peek_hello(socket: &TcpStream) -> Vec<u8> {
+    let mut hello = vec![0; 8192];
+    loop {
+        let size = socket.peek(&mut hello).await.unwrap();
+        if size >= 5 && size >= 5 + usize::from(u16::from_be_bytes([hello[3], hello[4]])) {
+            hello.truncate(size);
+            return hello;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The groups of the key shares a ClientHello record offers.
+fn offered_shares(record: &[u8]) -> Vec<u16> {
+    let u16_at = |at: usize| u16::from_be_bytes([record[at], record[at + 1]]);
+    let size_at = |at: usize| usize::from(u16_at(at));
+    let mut at = 5 + 4 + 2 + 32;
+    at += 1 + usize::from(record[at]); // session id
+    at += 2 + size_at(at); // cipher suites
+    at += 1 + usize::from(record[at]); // compression
+    let end = at + 2 + size_at(at);
+    at += 2;
+    while at < end {
+        let size = size_at(at + 2);
+        if u16_at(at) == 51 {
+            let mut share = at + 4 + 2;
+            let mut groups = Vec::new();
+            while share < at + 4 + size {
+                groups.push(u16_at(share));
+                share += 4 + size_at(share + 2);
+            }
+            return groups;
+        }
+        at += 4 + size;
+    }
+    Vec::new()
+}

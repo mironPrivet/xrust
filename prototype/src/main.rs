@@ -1,0 +1,1756 @@
+mod address;
+mod api;
+mod backend;
+mod bbr;
+mod balancer;
+mod bdp;
+mod client;
+#[cfg(test)]
+mod client_profile_tests;
+mod config;
+mod dns;
+mod egress;
+mod fallback;
+mod fallback_limit;
+mod finalmask;
+mod geodata;
+mod go_router;
+mod grpc;
+mod half_close;
+#[cfg(test)]
+mod h3_backpressure_tests;
+mod hysteria;
+mod httpupgrade;
+mod hysteria_out;
+mod masquerade;
+mod mimic;
+mod mux;
+#[cfg(test)]
+mod panel_compat_tests;
+mod proxy_protocol;
+mod quic;
+#[cfg(test)]
+mod reality_handshake_tests;
+mod retired;
+mod routing;
+mod shadowsocks;
+mod sniff;
+mod splice;
+mod ss2022;
+mod state;
+mod tls_stream;
+mod transport;
+mod udp;
+mod udpmask;
+mod vision;
+mod vless;
+mod webhook;
+mod ws;
+mod xhttp;
+mod xhttp_client;
+mod xhttp_config;
+mod xhttp_link;
+
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use backend::{Backend, Flow, Tunnel};
+use config::{Inbound, RealityTarget, Transport, VerifyServerName};
+use rustls::server::RealityClientHelloProbe;
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use state::{Meter, Metered, Traffic};
+use subtle::ConstantTimeEq;
+use tls_stream::{DirectWrite, SpliceReader, TlsStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout, timeout_at};
+use uuid::Uuid;
+use vless::{VISION_FLOW, read_target};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Xray's default `handshake` policy: how long a client may take with its request.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_INBOUND_CONNECTIONS: usize = 32_768;
+const LISTEN_BACKLOG: i32 = 65_535;
+
+fn remnanode_api_socket(configured: Option<String>, environment: Option<String>) -> Option<String> {
+    configured.or_else(|| {
+        environment.and_then(|name| {
+            let name = name.trim();
+            if name.is_empty() {
+                None
+            } else if name.starts_with('@') {
+                Some(name.to_owned())
+            } else {
+                Some(format!("@{name}"))
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod remnanode_api_socket_tests {
+    use super::remnanode_api_socket;
+
+    #[test]
+    fn keeps_socket_from_injected_api_inbound() {
+        assert_eq!(
+            remnanode_api_socket(Some("@profile-api".into()), Some("env-api".into())),
+            Some("@profile-api".into())
+        );
+    }
+
+    #[test]
+    fn falls_back_to_remnanode_environment_socket() {
+        assert_eq!(
+            remnanode_api_socket(None, Some("xtls-api-runtime".into())),
+            Some("@xtls-api-runtime".into())
+        );
+        assert_eq!(
+            remnanode_api_socket(None, Some("@xtls-api-runtime".into())),
+            Some("@xtls-api-runtime".into())
+        );
+    }
+
+    #[test]
+    fn ignores_empty_environment_socket() {
+        assert_eq!(remnanode_api_socket(None, Some("  ".into())), None);
+    }
+}
+
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Freed pages go back within a tenth of a second, so idle memory stays low.
+#[cfg(target_env = "musl")]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: &[u8] =
+    b"background_thread:true,narenas:2,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:8192\0";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    let first = args.first().context("supply a config file")?;
+    if first == "version" || first == "--version" {
+        println!("XRUST Core {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let test_only = if args.first().is_some_and(|arg| arg == "-test") {
+        args.remove(0);
+        true
+    } else {
+        false
+    };
+    let path = if args
+        .first()
+        .is_some_and(|arg| arg == "-config" || arg == "-c")
+    {
+        args.remove(0);
+        ensure!(!args.is_empty(), "missing config path");
+        args.remove(0)
+    } else {
+        ensure!(!args.is_empty(), "supply a config file");
+        args.remove(0)
+    };
+    ensure!(
+        args.is_empty() || args.as_slice() == ["-format", "json"],
+        "unsupported CLI arguments"
+    );
+    let mut config = config::load(&path).await?;
+    if test_only {
+        println!("Configuration OK");
+        return Ok(());
+    }
+    config.state.stats.start_clock();
+    let mut services = JoinSet::new();
+    if path.starts_with('@') {
+        services.spawn(config::keep_users_synced(
+            path.clone(),
+            config.state.clone(),
+        ));
+    }
+    for inbound in config.inbounds {
+        let backend = config.backend.clone();
+        let stats = config.state.stats.clone();
+        if let Some(unix) = &inbound.unix {
+            let listener = bind_unix(unix)?;
+            services.spawn(serve_unix(listener, Arc::new(inbound), backend, stats));
+            continue;
+        }
+        if let config::Transport::Http3 { server, mask, .. } = &inbound.transport {
+            let endpoint = quic::listen(inbound.address, server.clone(), mask)?;
+            services.spawn(serve_http3(endpoint, Arc::new(inbound), backend, stats));
+            continue;
+        }
+        let listener = bind(&inbound)?;
+        let inbound = Arc::new(inbound);
+        start_probes(&inbound);
+        services.spawn(serve(listener, inbound, backend, stats));
+    }
+    for inbound in config.local {
+        let listener = TcpListener::bind(inbound.address).await?;
+        services.spawn(client::serve(
+            listener,
+            Arc::new(inbound),
+            config.backend.clone(),
+            config.state.stats.clone(),
+        ));
+    }
+    for inbound in config.hysteria {
+        inbound.start(
+            &mut services,
+            config.backend.clone(),
+            config.state.stats.clone(),
+        )?;
+    }
+    for inbound in config.shadowsocks {
+        inbound.start(
+            &mut services,
+            config.backend.clone(),
+            config.state.stats.clone(),
+        )?;
+    }
+    if matches!(config.backend.as_ref(), Backend::Native(router) if router.observatory().is_some()) {
+        services.spawn(balancer::observe(config.backend.clone()));
+    }
+    let api_socket = remnanode_api_socket(
+        config.api_socket.take(),
+        std::env::var("XTLS_API_SOCKET_PATH").ok(),
+    );
+    if let Some(name) = api_socket {
+        services.spawn(api::serve(name, config.state, config.backend.clone()));
+    }
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let monitor = async {
+        match config.companion.as_mut() {
+            Some(child) => child.wait().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = terminate.recv() => {},
+        _ = interrupt.recv() => {},
+        result = monitor => bail!("routing companion exited ({})", result?),
+        result = services.join_next() => {
+            result.context("no services running")???;
+            bail!("service unexpectedly exited");
+        }
+    }
+    if let Some(mut child) = config.companion.take() {
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+fn bind(inbound: &Inbound) -> Result<TcpListener> {
+    use std::os::fd::AsRawFd;
+    let mut address = inbound.address;
+    if address.is_ipv4() && address.ip().is_unspecified() {
+        address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()));
+    }
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6() && address.ip().is_unspecified() {
+        socket.set_only_v6(false)?;
+    }
+    socket.set_reuse_address(true)?;
+    if inbound.socket_options.tcp_fast_open {
+        let queue: libc::c_int = 256;
+        // The value is a valid pointer for the duration of this setsockopt call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN,
+                (&queue as *const libc::c_int).cast(),
+                std::mem::size_of_val(&queue) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    Ok(TcpListener::from_std(socket.into())?)
+}
+
+fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    // A socket left behind by an earlier run refuses connections.
+    if std::fs::symlink_metadata(&unix.path).is_ok_and(|file| file.file_type().is_socket())
+        && std::os::unix::net::UnixStream::connect(&unix.path).is_err()
+    {
+        std::fs::remove_file(&unix.path)?;
+    }
+    let listener = UnixListener::bind(&unix.path)
+        .with_context(|| format!("listen on {}", unix.path.display()))?;
+    if let Some(mode) = unix.mode {
+        std::fs::set_permissions(&unix.path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(listener)
+}
+
+async fn serve_unix(
+    listener: UnixListener,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    println!("VLESS listener ready on {:?}", listener.local_addr()?);
+    loop {
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Err(error) = unix_session(socket, &inbound, &backend, traffic).await {
+                eprintln!("Session rejected or closed: {error:#}");
+            }
+        });
+    }
+}
+
+/// The reverse proxy on this host is the peer, and it is trusted.
+async fn unix_session(
+    mut socket: UnixStream,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let mut peer = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let mut listener = peer;
+    if inbound.socket_options.accept_proxy_protocol {
+        (peer, listener) = timeout(
+            CONNECT_TIMEOUT,
+            proxy_protocol::addresses(&mut socket, peer, listener),
+        )
+        .await??;
+    }
+    cleartext_session(socket, true, peer, listener, inbound, backend, traffic).await
+}
+
+/// XHTTP over HTTP/3.
+async fn serve_http3(
+    endpoint: quinn::Endpoint,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    println!("local proxy ready on {}", endpoint.local_addr()?);
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let listener = canonical_address(endpoint.local_addr()?);
+    while let Some(incoming) = endpoint.accept().await {
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        tokio::spawn(async move {
+            let _slot = slot;
+            let served = async {
+                let Transport::Http3 { xhttp, .. } = &inbound.transport else {
+                    bail!("not an HTTP/3 inbound");
+                };
+                let connection = timeout(CONNECT_TIMEOUT, incoming).await??;
+                let peer = canonical_address(connection.remote_address());
+                let (owner, backend, traffic) =
+                    (inbound.clone(), backend.clone(), traffic.clone());
+                let session = move |stream, _| {
+                    let (inbound, backend, traffic) =
+                        (owner.clone(), backend.clone(), traffic.clone());
+                    async move {
+                        vless_session(stream, peer, listener, &inbound, &backend, traffic, None)
+                            .await
+                    }
+                };
+                xhttp::serve_h3(connection, xhttp, &[], session).await
+            };
+            if let Err(error) = served.await {
+                eprintln!("HTTP/3 connection closed: {error:#}");
+            }
+        });
+    }
+    bail!("HTTP/3 endpoint closed")
+}
+
+/// gRPC, XHTTP and WebSocket without TLS of their own.
+async fn cleartext_session(
+    socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    trusted_proxy: bool,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    match &inbound.transport {
+        Transport::Grpc(settings) => {
+            grpc_session(socket, settings, trusted_proxy, peer, listener, inbound, backend, traffic)
+                .await
+        }
+        Transport::Xhttp(settings) => {
+            xhttp_session(socket, settings, trusted_proxy, peer, listener, inbound, backend, traffic)
+                .await
+        }
+        Transport::WebSocket(settings) => {
+            let (stream, forwarded_ip) = timeout(
+                CONNECT_TIMEOUT,
+                ws::accept(
+                    socket,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                ),
+            )
+            .await??;
+            let peer = forwarded_ip.map_or(peer, |ip| SocketAddr::new(ip, 0));
+            vless_session(
+                stream,
+                canonical_address(peer),
+                canonical_address(listener),
+                inbound,
+                backend,
+                traffic,
+                None,
+            )
+            .await
+        }
+        Transport::HttpUpgrade(settings) => {
+            upgrade_session(socket, settings, peer, listener, inbound, backend, traffic).await
+        }
+        _ => bail!("not a cleartext transport"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upgrade_session(
+    socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    settings: &httpupgrade::Settings,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let trusted = &inbound.socket_options.trusted_x_forwarded_for;
+    let (stream, forwarded) = timeout(
+        CONNECT_TIMEOUT,
+        httpupgrade::accept(socket, settings, trusted),
+    )
+    .await??;
+    let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
+    vless_session(
+        stream,
+        canonical_address(peer),
+        canonical_address(listener),
+        inbound,
+        backend,
+        traffic,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn grpc_session(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    settings: &grpc::Settings,
+    trusted_proxy: bool,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    grpc::serve(stream, settings, trusted_proxy, |stream, forwarded| {
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
+        async move {
+            vless_session(stream, peer, listener, &inbound, &backend, traffic, None).await
+        }
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn xhttp_session(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    settings: &Arc<xhttp::Settings>,
+    trusted_proxy: bool,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    // Only a reverse proxy may name the client.
+    let trusted: &[String] = if trusted_proxy {
+        &inbound.socket_options.trusted_x_forwarded_for
+    } else {
+        &[]
+    };
+    let (inbound, backend) = (inbound.clone(), backend.clone());
+    xhttp::serve(stream, settings, trusted, move |stream, forwarded| {
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
+        async move {
+            let peer = canonical_address(peer);
+            vless_session(stream, peer, listener, &inbound, &backend, traffic, None).await
+        }
+    })
+    .await
+}
+
+/// What follows a TLS or REALITY handshake without a carrier transport.
+async fn raw_session(
+    mut stream: TlsStream,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    if !inbound.fallbacks.is_empty() {
+        let head = timeout(CONNECT_TIMEOUT, stream.peek()).await??.to_vec();
+        // Closed without a word: Xray does not fall back either.
+        if head.is_empty() {
+            return Ok(());
+        }
+        // A version byte and a known account, as Xray tells its clients apart.
+        let ours = head.len() >= 18
+            && head[0] == 0
+            && Uuid::from_slice(&head[1..17]).is_ok_and(|id| {
+                inbound
+                    .users
+                    .read()
+                    .unwrap()
+                    .contains_key(&state::user_key(id))
+            });
+        if retired::opens_as_trojan(&head) {
+            // Logged only: the client is answered like any stranger.
+            eprintln!("client {peer}: {}", retired::message("Trojan"));
+        }
+        if !ours {
+            let fallback =
+                fallback::select(&inbound.fallbacks, stream.server_name(), stream.alpn(), &head)
+                    .context("no fallback matches this connection")?;
+            let site = RealitySite {
+                target: &fallback.target,
+                fragment: None,
+                proxy_version: fallback.xver,
+                limits: Default::default(),
+                peer,
+                listener,
+            };
+            let mut target = site.open(&[]).await?;
+            tokio::io::copy_bidirectional(&mut stream, target.io()).await?;
+            return Ok(());
+        }
+    }
+    let direct = stream.direct_read_control();
+    vless_session(stream, peer, listener, inbound, backend, traffic, Some(direct)).await
+}
+
+async fn serve(
+    listener: TcpListener,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    println!("VLESS listener ready on {}", listener.local_addr()?);
+    loop {
+        let (socket, peer) = accept_tcp(&listener).await?;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let inbound = inbound.clone();
+        let backend = backend.clone();
+        let traffic = traffic.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Err(error) =
+                session(socket, canonical_address(peer), &inbound, &backend, traffic).await
+            {
+                eprintln!("Session rejected or closed: {error:#}");
+            }
+        });
+    }
+}
+async fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        match listener.accept().await {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
+            Ok((socket, peer)) => {
+                // Go enables TCP_NODELAY on every accepted connection.
+                socket.set_nodelay(true)?;
+                return Ok((socket, peer));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+fn canonical_address(address: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(ipv6) = address {
+        if let Some(ipv4) = ipv6.ip().to_ipv4_mapped() {
+            return (ipv4, address.port()).into();
+        }
+    }
+    address
+}
+
+async fn session(
+    mut socket: TcpStream,
+    peer: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let idle = inbound.socket_options.tcp_keep_alive_idle;
+    let interval = inbound.socket_options.tcp_keep_alive_interval;
+    if idle != 0 || interval != 0 {
+        let delay = if idle == 0 { interval } else { idle };
+        let mut keepalive = TcpKeepalive::new().with_time(Duration::from_secs(delay));
+        if interval != 0 {
+            keepalive = keepalive.with_interval(Duration::from_secs(interval));
+        }
+        SockRef::from(&socket).set_tcp_keepalive(&keepalive)?;
+    }
+    let local_listener = canonical_address(socket.local_addr()?);
+    let (peer, listener) = if inbound.socket_options.accept_proxy_protocol {
+        let trusted = &inbound.socket_options.trusted_proxy_protocol_sources;
+        ensure!(
+            (inbound.address.ip().is_loopback() && peer.ip().is_loopback())
+                || trusted.iter().any(|network| network.contains(&peer.ip())),
+            "PROXY protocol sender is not trusted"
+        );
+        let (source, destination) = timeout(
+            CONNECT_TIMEOUT,
+            proxy_protocol::addresses(&mut socket, peer, local_listener),
+        )
+        .await??;
+        (canonical_address(source), canonical_address(destination))
+    } else {
+        (peer, local_listener)
+    };
+    match &inbound.transport {
+        Transport::Reality {
+            tls,
+            verifier,
+            fallback,
+            fallback_proxy_version,
+            fallback_limits,
+            xhttp,
+            grpc,
+            post_handshake,
+        } => {
+            let stream = match fallback {
+                Some(destination) => {
+                    let site = RealitySite {
+                        target: destination,
+                        fragment: inbound.fragment.as_ref(),
+                        proxy_version: *fallback_proxy_version,
+                        limits: *fallback_limits,
+                        peer,
+                        listener,
+                    };
+                    let accepted =
+                        accept_reality(socket, &site, tls, verifier, post_handshake).await?;
+                    match accepted {
+                        Some(stream) => stream,
+                        None => return Ok(()),
+                    }
+                }
+                None => {
+                    timeout(
+                        CONNECT_TIMEOUT,
+                        TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+                    )
+                    .await??
+                }
+            };
+            if let Some(settings) = xhttp {
+                return xhttp_session(
+                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                )
+                    .await;
+            }
+            if let Some(settings) = grpc {
+                return grpc_session(
+                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                )
+                .await;
+            }
+            raw_session(stream, peer, listener, inbound, backend, traffic).await
+        }
+        Transport::Raw => {
+            vless_session(socket, peer, listener, inbound, backend, traffic, None).await
+        }
+        Transport::Grpc(_)
+        | Transport::Xhttp(_)
+        | Transport::WebSocket(_)
+        | Transport::HttpUpgrade(_) => {
+            let trusted = peer.ip().is_loopback();
+            cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
+        }
+        Transport::WebSocketTls { tls, settings } => {
+            let stream = timeout(
+                CONNECT_TIMEOUT,
+                TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+            )
+            .await??;
+            let (stream, forwarded_ip) = timeout(
+                CONNECT_TIMEOUT,
+                ws::accept(
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                ),
+            )
+            .await??;
+            let peer = forwarded_ip.map_or(peer, |ip| SocketAddr::new(ip, 0));
+            vless_session(
+                stream,
+                canonical_address(peer),
+                canonical_address(listener),
+                inbound,
+                backend,
+                traffic,
+                None,
+            )
+            .await
+        }
+        Transport::HttpUpgradeTls { tls, settings } => {
+            let stream = timeout(
+                CONNECT_TIMEOUT,
+                TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+            )
+            .await??;
+            upgrade_session(stream, settings, peer, listener, inbound, backend, traffic).await
+        }
+        Transport::Http3 { .. } => bail!("an HTTP/3 inbound takes no TCP connections"),
+        Transport::Tls { tls, xhttp, grpc } => {
+            let stream = timeout(
+                CONNECT_TIMEOUT,
+                TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+            )
+            .await??;
+            if let Some(settings) = xhttp {
+                return xhttp_session(
+                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                )
+                    .await;
+            }
+            if let Some(settings) = grpc {
+                return grpc_session(
+                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                )
+                .await;
+            }
+            raw_session(stream, peer, listener, inbound, backend, traffic).await
+        }
+    }
+}
+
+/// Go enables TCP_NODELAY on every connection it dials.
+pub(crate) fn nodelay(socket: TcpStream) -> std::io::Result<TcpStream> {
+    socket.set_nodelay(true)?;
+    Ok(socket)
+}
+
+/// Where and how a connection reaches its inbound's REALITY target.
+struct RealitySite<'a> {
+    target: &'a RealityTarget,
+    /// The inbound's finalmask shapes whatever answers the client first.
+    fragment: Option<&'a finalmask::Fragment>,
+    proxy_version: u8,
+    limits: fallback_limit::Limits,
+    peer: SocketAddr,
+    listener: SocketAddr,
+}
+
+impl RealitySite<'_> {
+    /// Connects and forwards what the client has sent so far.
+    async fn open(&self, preface: &[u8]) -> Result<RealityConnection> {
+        let mut site = timeout(
+            CONNECT_TIMEOUT,
+            connect_reality_target(self.target, self.listener),
+        )
+        .await??;
+        let mut hello = if self.proxy_version != 0 {
+            proxy_protocol::encode(self.proxy_version, self.peer, self.listener)?
+        } else {
+            Vec::new()
+        };
+        hello.extend_from_slice(preface);
+        timeout(CONNECT_TIMEOUT, site.io().write_all(&hello)).await??;
+        Ok(site)
+    }
+}
+
+/// Authenticates a REALITY client and answers like the target would. `None`
+/// means the connection was not one of ours and has been served by the target.
+async fn accept_reality(
+    mut socket: TcpStream,
+    site: &RealitySite<'_>,
+    tls: &Arc<rustls::ServerConfig>,
+    verifier: &Arc<config::VerifyServerName>,
+    post_handshake: &Arc<mimic::PostHandshake>,
+) -> Result<Option<TlsStream>> {
+    let mut preface = Vec::new();
+    // Anything that is not an authentic ClientHello, however malformed or slow,
+    // is the target's to answer: closing here would tell it apart from the target.
+    let hello = timeout(
+        CONNECT_TIMEOUT,
+        client_hello(&mut socket, &mut preface, verifier),
+    )
+    .await
+    .unwrap_or(Ok(None))?;
+    let mut target = site.open(&preface).await?;
+    let Some(hello) = hello else {
+        pass_through(socket, target, site.limits, site.fragment).await?;
+        return Ok(None);
+    };
+    let mut raw = Vec::new();
+    let flight = timeout(CONNECT_TIMEOUT, mimic::read_flight(target.io(), &mut raw))
+        .await
+        .unwrap_or(Ok(None))?;
+    let Some(flight) = flight else {
+        timeout(CONNECT_TIMEOUT, socket.write_all(&raw)).await??;
+        pass_through(socket, target, site.limits, site.fragment).await?;
+        return Ok(None);
+    };
+    let name = hello.server_name().context("REALITY client without SNI")?;
+    let handshake = timeout(
+        CONNECT_TIMEOUT,
+        TlsStream::accept_mimic(socket, tls.clone(), preface, flight, site.fragment),
+    );
+    // A target that gives up on its handshake takes the client's down with it.
+    let gave_up = async {
+        let mut ignored = [0; 1024];
+        while matches!(target.io().read(&mut ignored).await, Ok(size) if size != 0) {}
+    };
+    let mut stream = tokio::select! {
+        result = handshake => result??,
+        () = gave_up => bail!("REALITY target closed during the handshake"),
+    };
+    drop(target);
+    let class = mimic::alpn_class(hello.first_alpn());
+    let lengths = post_handshake
+        .lengths(name, class, probe_post_handshake(site, name, class))
+        .await;
+    timeout(CONNECT_TIMEOUT, stream.send_padding(&lengths)).await??;
+    Ok(Some(stream))
+}
+
+async fn pass_through(
+    mut socket: TcpStream,
+    mut site: RealityConnection,
+    limits: fallback_limit::Limits,
+    fragment: Option<&finalmask::Fragment>,
+) -> Result<()> {
+    if let (Some(fragment), false) = (fragment, limits.enabled()) {
+        let (mut client_read, mut client_write) = socket.split();
+        let (mut site_read, mut site_write) = tokio::io::split(site.io());
+        let up = async {
+            tokio::io::copy(&mut client_read, &mut site_write).await?;
+            site_write.shutdown().await
+        };
+        let down = async {
+            let mut first = vec![0; 16 * 1024];
+            let length = site_read.read(&mut first).await?;
+            fragment.write(&mut client_write, &first[..length]).await?;
+            tokio::io::copy(&mut site_read, &mut client_write).await?;
+            client_write.shutdown().await
+        };
+        tokio::try_join!(up, down)?;
+        return Ok(());
+    }
+    if limits.enabled() {
+        let (mut client_read, mut client_write) = socket.split();
+        let (mut site_read, mut site_write) = match site {
+            RealityConnection::Tcp(site) => {
+                let (read, write) = site.into_split();
+                (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
+            }
+            RealityConnection::Unix(site) => {
+                let (read, write) = site.into_split();
+                (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
+            }
+        };
+        tokio::try_join!(
+            fallback_limit::copy(&mut client_read, &mut site_write, limits.upload),
+            fallback_limit::copy(&mut site_read, &mut client_write, limits.download),
+        )?;
+        return Ok(());
+    }
+    match site {
+        RealityConnection::Tcp(mut site) => {
+            if splice::enabled() {
+                splice::copy_tcp(&mut socket, &mut site).await?;
+            } else {
+                tokio::io::copy_bidirectional(&mut socket, &mut site).await?;
+            }
+        }
+        RealityConnection::Unix(mut site) => {
+            tokio::io::copy_bidirectional(&mut socket, &mut site).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Completes one handshake with the target to see what it sends afterwards.
+async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> Vec<usize> {
+    static ROOTS: std::sync::LazyLock<Option<Arc<rustls::RootCertStore>>> =
+        std::sync::LazyLock::new(|| dns::system_roots().ok().map(Arc::new));
+    let probe = async {
+        let mut config =
+            rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                .with_root_certificates(ROOTS.clone().context("no system roots")?)
+                .with_no_client_auth()?;
+        config.alpn_protocols = match class {
+            0 => Vec::new(),
+            1 => vec![b"http/1.1".as_slice().into()],
+            _ => vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()],
+        };
+        if class == 2 {
+            // The profile the cascade outbound already uses against real servers.
+            config.client_hello_profile = rustls::client::ClientHelloProfile::Firefox148;
+        }
+        let name = rustls::pki_types::ServerName::try_from(name.to_owned())?;
+        let lengths = match site.open(&[]).await? {
+            RealityConnection::Tcp(socket) => {
+                let tls = TlsStream::connect(socket, Arc::new(config), name).await?;
+                let (ahead, socket) = tls.into_socket();
+                mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
+            }
+            RealityConnection::Unix(socket) => {
+                let tls = TlsStream::connect(socket, Arc::new(config), name).await?;
+                let (ahead, socket) = tls.into_socket();
+                mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
+            }
+        };
+        Ok::<_, anyhow::Error>(lengths)
+    };
+    // As upstream, a failed probe means no post-handshake records for this key.
+    match timeout(mimic::PROBE_TIMEOUT, probe).await {
+        Ok(Ok(lengths)) => lengths,
+        Ok(Err(error)) => {
+            eprintln!("REALITY target probe failed for {name}: {error:#}");
+            Vec::new()
+        }
+        Err(_) => {
+            eprintln!("REALITY target probe timed out for {name}");
+            Vec::new()
+        }
+    }
+}
+
+/// Learns every target's post-handshake records before the first client asks.
+fn start_probes(inbound: &Arc<Inbound>) {
+    let Transport::Reality {
+        verifier,
+        fallback: Some(_),
+        ..
+    } = &inbound.transport
+    else {
+        return;
+    };
+    for name in verifier.names().to_vec() {
+        for class in 0..3 {
+            let (inbound, name) = (inbound.clone(), name.clone());
+            tokio::spawn(async move {
+                let Transport::Reality {
+                    fallback: Some(target),
+                    fallback_proxy_version,
+                    post_handshake,
+                    ..
+                } = &inbound.transport
+                else {
+                    return;
+                };
+                let unknown = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+                let site = RealitySite {
+                    target,
+                    fragment: None,
+                    proxy_version: *fallback_proxy_version,
+                    limits: Default::default(),
+                    peer: unknown,
+                    listener: unknown,
+                };
+                post_handshake
+                    .lengths(&name, class, probe_post_handshake(&site, &name, class))
+                    .await;
+            });
+        }
+    }
+}
+
+type SiteRead = Box<dyn AsyncRead + Unpin + Send>;
+type SiteWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
+enum RealityConnection {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+trait SiteIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> SiteIo for T {}
+
+impl RealityConnection {
+    fn io(&mut self) -> &mut dyn SiteIo {
+        match self {
+            Self::Tcp(stream) => stream,
+            Self::Unix(stream) => stream,
+        }
+    }
+}
+
+async fn connect_reality_target(
+    target: &RealityTarget,
+    listener: SocketAddr,
+) -> Result<RealityConnection> {
+    match target {
+        RealityTarget::Address(address) => Ok(RealityConnection::Tcp(nodelay(
+            TcpStream::connect(address).await?,
+        )?)),
+        RealityTarget::Domain(target) => {
+            let mut addresses = target.addresses().await?;
+            addresses.retain(|address| canonical_address(*address) != listener);
+            ensure!(
+                !addresses.is_empty(),
+                "REALITY fallback has no usable address"
+            );
+            Ok(RealityConnection::Tcp(nodelay(
+                TcpStream::connect(addresses.as_slice()).await?,
+            )?))
+        }
+        RealityTarget::Unix(path) => Ok(RealityConnection::Unix(UnixStream::connect(path).await?)),
+    }
+}
+
+#[cfg(test)]
+mod reality_unix_target_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_tcp_disables_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), accept_tcp(&listener));
+        client.unwrap();
+        assert!(accepted.unwrap().0.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn connects_to_unix_fallback() {
+        let path = std::env::temp_dir().join(format!("xxrust-{}.sock", Uuid::new_v4()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let target = RealityTarget::Unix(path.clone());
+        let result = connect_reality_target(&target, "127.0.0.1:18443".parse().unwrap()).await;
+        assert!(matches!(result, Ok(RealityConnection::Unix(_))));
+        listener.accept().await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Xray's read deadline does nothing on XHTTP and gRPC streams, so a request
+/// over them may arrive at any time while the client stays connected.
+fn request_timeout(transport: &Transport) -> Option<Duration> {
+    match transport {
+        Transport::Xhttp(_) | Transport::Grpc(_) | Transport::Http3 { .. } => None,
+        Transport::Tls { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => None,
+        Transport::Reality { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => None,
+        _ => Some(HANDSHAKE_TIMEOUT),
+    }
+}
+
+async fn vless_session(
+    mut stream: impl Tunnel,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+) -> Result<()> {
+    // One deadline for the whole request, the target included.
+    let deadline = request_timeout(&inbound.transport).map(|limit| Instant::now() + limit);
+    let (id, vision, command) = before(deadline, request_header(&mut stream)).await??;
+    let user = inbound
+        .users
+        .read()
+        .unwrap()
+        .get(&state::user_key(id))
+        .cloned()
+        .context("invalid VLESS UUID")?;
+    if !matches!(inbound.transport, Transport::Reality { fallback: None, .. }) {
+        ensure!(
+            (!vision || user.vision) && (command != 1 || user.vision == vision),
+            "VLESS client flow mismatch"
+        );
+    }
+    ensure!(
+        !vision || direct.is_some(),
+        "Vision requires a TLS or REALITY TCP inbound"
+    );
+    ensure!(!vision || command != 2, "Vision UDP requires XUDP");
+    let target = match command {
+        1 | 2 => Some(before(deadline, read_target(&mut stream)).await??),
+        3 => None,
+        _ => bail!("unsupported VLESS command"),
+    };
+    let flow = Flow {
+        inbound: &inbound.tag,
+        email: &user.email,
+        id,
+        route: u16::from_be_bytes([id.as_bytes()[6], id.as_bytes()[7]]),
+        peer,
+        listener,
+    };
+    let proxy = async {
+        if command == 1 {
+            let target = target.context("missing TCP target")?;
+            let raw_reader =
+                if vision && splice::enabled() && matches!(backend.as_ref(), Backend::Native(_)) {
+                    (&mut stream as &mut dyn std::any::Any)
+                        .downcast_mut::<TlsStream>()
+                        .and_then(TlsStream::prepare_splice)
+                } else {
+                    None
+                };
+            let direct_write = vision
+                .then(|| {
+                    (&stream as &dyn std::any::Any)
+                        .downcast_ref::<TlsStream>()
+                        .and_then(TlsStream::direct_write)
+                })
+                .flatten();
+            if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
+                reply(&mut stream).await?;
+                return relay_sniffed_tcp(
+                    stream,
+                    backend,
+                    &target,
+                    &inbound.sniffing,
+                    flow,
+                    traffic,
+                    direct.filter(|_| vision),
+                    raw_reader,
+                    direct_write,
+                )
+                .await;
+            }
+            let mut origin = open_metered_tcp(
+                backend,
+                &target,
+                &inbound.sniffing,
+                flow,
+                traffic,
+                &sniff::Detected::default(),
+            )
+            .await?;
+            reply(&mut stream).await?;
+            if vision {
+                relay_vision_tcp(
+                    stream,
+                    &mut origin,
+                    id,
+                    direct.as_deref(),
+                    raw_reader,
+                    direct_write,
+                )
+                .await
+            } else {
+                relay_plain_tcp(stream, origin).await
+            }
+        } else if command == 2 {
+            reply(&mut stream).await?;
+            let ctx = udp::ContextInfo {
+                backend,
+                traffic,
+                flow,
+                sniffing: &inbound.sniffing,
+            };
+            let (read, write) = tokio::io::split(stream);
+            udp::relay(read, write, target, ctx, None).await
+        } else {
+            reply(&mut stream).await?;
+            let context = mux::Context {
+                inbound: inbound.clone(),
+                backend: backend.clone(),
+                traffic,
+                user: user.clone(),
+                id,
+                peer,
+                listener,
+            };
+            let (mut read, write) = tokio::io::split(stream);
+            if vision {
+                let (mut unpacked, mut input) = tokio::io::duplex(128 * 1024);
+                tokio::select! {
+                    result = strip_vision(&mut read, &mut unpacked, id, None) => result,
+                    result = mux::relay(&mut input, write, context, Some(id)) => result,
+                }
+            } else {
+                mux::relay(read, write, context, None).await
+            }
+        }
+    };
+    tokio::select! {
+        result = proxy => result,
+        _ = user.revoked() => Ok(()),
+    }
+}
+
+async fn open_metered_tcp(
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    detected: &sniff::Detected,
+) -> Result<Metered<Box<dyn Tunnel>>> {
+    let (origin, tag) = backend.open_tcp(flow, target, sniffing, detected).await?;
+    Ok(Metered(
+        origin,
+        Meter::new(
+            traffic,
+            flow.inbound,
+            tag.as_deref(),
+            flow.email,
+            flow.peer.ip(),
+        ),
+    ))
+}
+
+async fn open_sniffed_tcp(
+    read: &mut (impl AsyncRead + Unpin),
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+) -> Result<Metered<Box<dyn Tunnel>>> {
+    let (prefix, protocol) = sniffing.tcp(read).await?;
+    let mut origin = open_metered_tcp(backend, target, sniffing, flow, traffic, &protocol).await?;
+    origin.write_all(&prefix).await?;
+    Ok(origin)
+}
+
+/// Reads until the ClientHello can be judged; every byte read stays in `bytes`.
+/// Returns it only for an authentic REALITY client.
+async fn client_hello(
+    socket: &mut TcpStream,
+    bytes: &mut Vec<u8>,
+    verifier: &VerifyServerName,
+) -> Result<Option<RealityClientHelloProbe>> {
+    let mut buffer = [0; 4096];
+    while bytes.len() < 128 * 1024 {
+        let size = socket.read(&mut buffer).await?;
+        if size == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..size]);
+        if bytes[0] != 22 {
+            break;
+        }
+        match RealityClientHelloProbe::from_tls_records(bytes) {
+            Ok(Some(hello)) => {
+                return Ok(matches!(verifier.accepts(&hello), Ok(true)).then_some(hello));
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(None)
+}
+
+async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Output> {
+    Ok(match deadline {
+        Some(deadline) => timeout_at(deadline, future).await?,
+        None => future.await,
+    })
+}
+
+async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<(Uuid, bool, u8)> {
+    let version = reader.read_u8().await?;
+    if version.is_ascii_hexdigit() {
+        // Possibly a Trojan client: say so in the log if the rest agrees.
+        let mut head = [version; 58];
+        if reader.read_exact(&mut head[1..]).await.is_ok() && retired::opens_as_trojan(&head) {
+            anyhow::bail!("{}", retired::message("Trojan"));
+        }
+    }
+    ensure!(version == 0, "unsupported VLESS version");
+    let mut id = [0; 16];
+    reader.read_exact(&mut id).await?;
+    let mut addons = vec![0; usize::from(reader.read_u8().await?)];
+    reader.read_exact(&mut addons).await?;
+    ensure!(
+        addons.is_empty() || addons == VISION_FLOW,
+        "unsupported VLESS add-ons"
+    );
+    Ok((
+        Uuid::from_bytes(id),
+        !addons.is_empty(),
+        reader.read_u8().await?,
+    ))
+}
+
+async fn reply(writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    writer.write_all(&[0, 0]).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn strip_vision(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    user: Uuid,
+    direct: Option<&AtomicBool>,
+) -> Result<()> {
+    read_vision_prefix(reader, writer, user, direct).await?;
+    half_close::copy(reader, writer).await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+async fn read_vision_prefix(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    user: Uuid,
+    direct: Option<&AtomicBool>,
+) -> Result<bool> {
+    let mut prefix = [0; 16];
+    reader.read_exact(&mut prefix).await?;
+    ensure!(
+        bool::from(prefix.ct_eq(user.as_bytes())),
+        "invalid Vision prefix"
+    );
+    // Shared by consecutive frames, since an upload may stay framed for its whole
+    // life, and released whenever the peer has nothing more to say.
+    let mut buffer = Vec::new();
+    loop {
+        let command = next_command(reader, &mut buffer).await?;
+        let content = usize::from(reader.read_u16().await?);
+        let padding = usize::from(reader.read_u16().await?);
+        ensure!(command <= 2, "invalid Vision command");
+        forward(
+            reader,
+            writer,
+            content,
+            &mut buffer,
+            "incomplete Vision payload",
+        )
+        .await?;
+        forward(
+            reader,
+            &mut tokio::io::sink(),
+            padding,
+            &mut buffer,
+            "incomplete Vision padding",
+        )
+        .await?;
+        if command == 2 {
+            direct
+                .context("direct Vision is only supported for TCP")?
+                .store(true, Ordering::Relaxed);
+            println!("Vision uplink switched to direct");
+        }
+        if command != 0 {
+            return Ok(command == 2);
+        }
+    }
+}
+
+/// Reads the next frame's command, holding no buffer while idle.
+async fn next_command(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<u8> {
+    std::future::poll_fn(|context| {
+        let mut byte = [0];
+        let mut filled = tokio::io::ReadBuf::new(&mut byte);
+        match std::pin::Pin::new(&mut *reader).poll_read(context, &mut filled) {
+            std::task::Poll::Pending => {
+                *buffer = Vec::new();
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(Ok(())) if filled.filled().is_empty() => {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()))
+            }
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(result.map(|()| byte[0])),
+        }
+    })
+    .await
+}
+
+/// Moves exactly `length` bytes through a caller-owned buffer.
+async fn forward(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut length: usize,
+    buffer: &mut Vec<u8>,
+    truncated: &'static str,
+) -> Result<()> {
+    if length != 0 {
+        // Xray's buffer size, which bounds a Vision frame.
+        buffer.resize(8192, 0);
+    }
+    while length != 0 {
+        let limit = length.min(buffer.len());
+        let read = reader.read(&mut buffer[..limit]).await?;
+        ensure!(read != 0, truncated);
+        writer.write_all(&buffer[..read]).await?;
+        length -= read;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
+    let socket = (&*origin.0 as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
+    Some((splice::clone_socket(socket).ok()?, origin.1.clone()))
+}
+
+/// Forwards what the TLS layer had already read before the socket is spliced.
+async fn drain_read_ahead(
+    read: &mut (impl AsyncRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    reader: &SpliceReader,
+) -> Result<()> {
+    let mut buffer = Vec::new();
+    while !reader.at_boundary() {
+        buffer.resize(half_close::COPY_BUFFER, 0);
+        let size = read.read(&mut buffer).await?;
+        if size == 0 {
+            break;
+        }
+        write.write_all(&buffer[..size]).await?;
+    }
+    write.flush().await?;
+    Ok(())
+}
+
+async fn relay_raw_uplink(
+    read: TcpStream,
+    write: &mut (impl AsyncWrite + Unpin),
+    target: Option<(TcpStream, Meter)>,
+    progress: &half_close::Progress,
+) -> Result<()> {
+    if let Some((socket, meter)) = target {
+        match splice::copy(&read, &socket, |size| {
+            meter.add(size, true);
+            progress.add(size);
+        })
+        .await?
+        {
+            splice::Transfer::Complete => return Ok(()),
+            splice::Transfer::Buffered(tail) => write.write_all(&tail).await?,
+        }
+    }
+    let mut read = progress.reader(read);
+    half_close::copy(&mut read, write).await?;
+    Ok(())
+}
+
+async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
+    let progress = half_close::Progress::default();
+    let (read, mut write) = tokio::io::split(stream);
+    let (source, mut destination) = tokio::io::split(origin);
+    let mut read = progress.reader(read);
+    let mut source = progress.reader(source);
+    let uplink = async {
+        half_close::copy(&mut read, &mut destination).await?;
+        destination.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let downlink = async {
+        half_close::copy(&mut source, &mut write).await?;
+        write.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    half_close::join(uplink, downlink, progress).await
+}
+
+async fn relay_vision_downlink(
+    source: &mut (impl AsyncRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    user: Uuid,
+    direct: Option<DirectWrite>,
+    origin: Option<(TcpStream, Meter)>,
+    progress: &half_close::Progress,
+) -> Result<()> {
+    let encoder = std::sync::Mutex::new(vision::Encoder::new(user, direct.is_some()));
+    relay_vision_padded(source, write, &encoder, direct, origin, progress).await
+}
+
+/// Pads `source` into `write` until Vision stops, then copies, directly if it may.
+async fn relay_vision_padded(
+    source: &mut (impl AsyncRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    encoder: &std::sync::Mutex<vision::Encoder>,
+    direct: Option<DirectWrite>,
+    origin: Option<(TcpStream, Meter)>,
+    progress: &half_close::Progress,
+) -> Result<()> {
+    let mut buffer = vec![0; half_close::COPY_BUFFER];
+    while !encoder.lock().unwrap().finished() {
+        let length = source.read(&mut buffer).await?;
+        if length == 0 {
+            return Ok(write.shutdown().await?);
+        }
+        let output = encoder.lock().unwrap().encode(&buffer[..length]);
+        write.write_all(&output.bytes).await?;
+        write.flush().await?;
+        if let Some(direct) = direct.as_ref().filter(|_| output.switch_to_direct) {
+            direct.switch.store(true, Ordering::Relaxed);
+            println!("Vision padded stream switched to direct");
+            if let (true, Some(client), Some((origin, meter))) =
+                (splice::enabled(), &direct.socket, &origin)
+            {
+                match splice::copy(origin, client, |size| {
+                    meter.add(size, false);
+                    progress.add(size);
+                })
+                .await?
+                {
+                    splice::Transfer::Complete => return Ok(write.shutdown().await?),
+                    splice::Transfer::Buffered(tail) => write.write_all(&tail).await?,
+                }
+            }
+            break;
+        }
+    }
+    half_close::copy(source, write).await?;
+    write.shutdown().await?;
+    Ok(())
+}
+
+async fn relay_vision_tcp(
+    stream: impl Tunnel,
+    origin: &mut Metered<Box<dyn Tunnel>>,
+    id: Uuid,
+    direct: Option<&AtomicBool>,
+    raw_reader: Option<SpliceReader>,
+    direct_write: Option<DirectWrite>,
+) -> Result<()> {
+    let progress = half_close::Progress::default();
+    let raw_target = raw_reader.as_ref().and_then(|_| splice_target(origin));
+    let raw_source = splice_target(origin);
+    let (read, mut write) = tokio::io::split(stream);
+    let (source, mut destination) = tokio::io::split(origin);
+    let mut read = progress.reader(read);
+    let mut source = progress.reader(source);
+    let uplink_progress = progress.clone();
+    let uplink = async {
+        let raw = read_vision_prefix(&mut read, &mut destination, id, direct).await?;
+        let raw_reader = raw_reader.filter(|_| raw);
+        if let Some(reader) = &raw_reader {
+            drain_read_ahead(&mut read, &mut destination, reader).await?;
+        }
+        if let Some(socket) = raw_reader.and_then(SpliceReader::into_socket) {
+            relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress).await?;
+        } else {
+            half_close::copy(&mut read, &mut destination).await?;
+        }
+        destination.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let downlink_progress = progress.clone();
+    let downlink = relay_vision_downlink(
+        &mut source,
+        &mut write,
+        id,
+        direct_write,
+        raw_source,
+        &downlink_progress,
+    );
+    half_close::join(uplink, downlink, progress).await
+}
+
+async fn relay_sniffed_tcp(
+    stream: impl Tunnel,
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+    raw_reader: Option<SpliceReader>,
+    direct_write: Option<DirectWrite>,
+) -> Result<()> {
+    let (mut read, mut write) = tokio::io::split(stream);
+    async fn relay(
+        read: &mut (impl AsyncRead + Unpin),
+        write: &mut (impl AsyncWrite + Unpin),
+        backend: &Backend,
+        target: &routing::Target,
+        sniffing: &sniff::Sniffing,
+        flow: Flow<'_>,
+        traffic: Arc<Traffic>,
+        vision: bool,
+        raw_input: Option<oneshot::Receiver<TcpStream>>,
+        direct_write: Option<DirectWrite>,
+    ) -> Result<()> {
+        let progress = half_close::Progress::default();
+        let mut read = progress.reader(read);
+        let origin = open_sniffed_tcp(&mut read, backend, target, sniffing, flow, traffic).await?;
+        let raw_target = raw_input.as_ref().and_then(|_| splice_target(&origin));
+        let raw_source = splice_target(&origin);
+        let (source, mut destination) = tokio::io::split(origin);
+        let mut source = progress.reader(source);
+        let uplink_progress = progress.clone();
+        let up = async {
+            half_close::copy(&mut read, &mut destination).await?;
+            if let Some(raw_input) = raw_input {
+                if let Ok(socket) = raw_input.await {
+                    relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress)
+                        .await?;
+                }
+            }
+            destination.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let down_progress = progress.clone();
+        let down = async {
+            if vision {
+                return relay_vision_downlink(
+                    &mut source,
+                    write,
+                    flow.id,
+                    direct_write,
+                    raw_source,
+                    &down_progress,
+                )
+                .await;
+            }
+            half_close::copy(&mut source, write).await?;
+            write.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        half_close::join(up, down, progress).await
+    }
+    if let Some(direct) = direct {
+        let (mut decoded, mut writer) = tokio::io::duplex(8192);
+        let (handoff, raw_input) = raw_reader.as_ref().map(|_| oneshot::channel()).unzip();
+        let decode = async move {
+            let raw = read_vision_prefix(&mut read, &mut writer, flow.id, Some(&direct)).await?;
+            let raw_reader = raw_reader.filter(|_| raw);
+            if let Some(reader) = &raw_reader {
+                drain_read_ahead(&mut read, &mut writer, reader).await?;
+            }
+            let raw_socket = raw_reader.and_then(SpliceReader::into_socket);
+            if let (Some(handoff), Some(socket)) = (handoff, raw_socket) {
+                // The consumer drains the decoded prefix before reading the socket.
+                let _ = handoff.send(socket);
+            } else {
+                half_close::copy(&mut read, &mut writer).await?;
+            }
+            writer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(
+            decode,
+            relay(
+                &mut decoded,
+                &mut write,
+                backend,
+                target,
+                sniffing,
+                flow,
+                traffic,
+                true,
+                raw_input,
+                direct_write,
+            ),
+        )?;
+        Ok(())
+    } else {
+        relay(
+            &mut read, &mut write, backend, target, sniffing, flow, traffic, false, None, None,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod vision_prefix_tests {
+    use super::*;
+
+    fn frame(command: u8, content: &[u8], padding: usize) -> Vec<u8> {
+        let mut bytes = vec![command];
+        bytes.extend((content.len() as u16).to_be_bytes());
+        bytes.extend((padding as u16).to_be_bytes());
+        bytes.extend(content);
+        bytes.resize(bytes.len() + padding, 0);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn strips_padding_across_frames_larger_than_the_buffer() {
+        let user = Uuid::from_u128(5);
+        let large: Vec<u8> = (0..40_000).map(|i| i as u8).collect();
+        let mut wire = user.as_bytes().to_vec();
+        wire.extend(frame(0, b"first", 900));
+        wire.extend(frame(0, &[], 40_000));
+        wire.extend(frame(1, &large, 3));
+        wire.extend(b"tail");
+        let (mut input, mut output) = (wire.as_slice(), Vec::new());
+        let direct = read_vision_prefix(&mut input, &mut output, user, None)
+            .await
+            .unwrap();
+        assert!(!direct);
+        assert_eq!(output, [b"first".as_slice(), &large].concat());
+        assert_eq!(input, b"tail");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_truncated_frame() {
+        let user = Uuid::from_u128(5);
+        for cut in [1, 10] {
+            let mut wire = user.as_bytes().to_vec();
+            wire.extend(frame(1, b"payload", 4));
+            wire.truncate(wire.len() - cut);
+            let mut output = Vec::new();
+            assert!(
+                read_vision_prefix(&mut wire.as_slice(), &mut output, user, None)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
