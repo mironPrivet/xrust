@@ -56,7 +56,9 @@ pub fn encode(version: u8, source: SocketAddr, destination: SocketAddr) -> Resul
 
 #[cfg(test)]
 mod encode_tests {
-    use super::encode;
+    use super::{addresses, encode};
+    use std::net::SocketAddr;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn proxy_v1_ipv4() {
@@ -81,6 +83,77 @@ mod encode_tests {
         assert_eq!(
             &header[16..],
             &[192, 0, 2, 1, 198, 51, 100, 2, 4, 210, 1, 187]
+        );
+    }
+
+    #[tokio::test]
+    async fn xray_proxy_protocol_v1_v2_roundtrip_and_errors() {
+        let fallback_peer: SocketAddr = "127.0.0.1:1111".parse().unwrap();
+        let fallback_listener: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+        let cases: &[(u8, &str, &str, &str, &str)] = &[
+            (
+                1,
+                "198.51.100.7:12345",
+                "127.0.0.1:8443",
+                "198.51.100.7:12345",
+                "127.0.0.1:8443",
+            ),
+            (
+                1,
+                "[2001:db8::7]:12345",
+                "[::1]:8443",
+                "[2001:db8::7]:12345",
+                "[::1]:8443",
+            ),
+            (
+                2,
+                "198.51.100.7:12345",
+                "127.0.0.1:8443",
+                "198.51.100.7:12345",
+                "127.0.0.1:8443",
+            ),
+            (
+                2,
+                "[2001:db8::7]:12345",
+                "[::1]:8443",
+                "[2001:db8::7]:12345",
+                "[::1]:8443",
+            ),
+            // Mismatched families fall back to UNKNOWN / LOCAL preserving peer/listener.
+            (
+                1,
+                "198.51.100.7:12345",
+                "[::1]:8443",
+                "127.0.0.1:1111",
+                "127.0.0.1:2222",
+            ),
+            (
+                2,
+                "[2001:db8::7]:12345",
+                "127.0.0.1:8443",
+                "127.0.0.1:1111",
+                "127.0.0.1:2222",
+            ),
+        ];
+        for (ver, src, dst, want_src, want_dst) in cases {
+            let mut wire = encode(*ver, src.parse().unwrap(), dst.parse().unwrap()).unwrap();
+            wire.extend_from_slice(b"application payload");
+            let mut cursor = wire.as_slice();
+            let (got_src, got_dst) = addresses(&mut cursor, fallback_peer, fallback_listener)
+                .await
+                .unwrap();
+            assert_eq!(got_src, want_src.parse::<SocketAddr>().unwrap());
+            assert_eq!(got_dst, want_dst.parse::<SocketAddr>().unwrap());
+            let mut rest = String::new();
+            cursor.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "application payload");
+        }
+        assert!(encode(3, fallback_peer, fallback_listener).is_err());
+        let mut bad: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+        assert!(
+            addresses(&mut bad, fallback_peer, fallback_listener)
+                .await
+                .is_err()
         );
     }
 }

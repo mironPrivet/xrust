@@ -5,7 +5,7 @@
 
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use h2::{Ping, PingPong};
@@ -70,13 +70,16 @@ impl Estimator {
 #[derive(Default)]
 pub struct Received {
     bytes: AtomicU64,
+    waiting: AtomicBool,
     arrived: Notify,
 }
 
 impl Received {
     pub fn add(&self, bytes: usize) {
         self.bytes.fetch_add(bytes as u64, Relaxed);
-        self.arrived.notify_one();
+        if self.waiting.swap(false, Relaxed) {
+            self.arrived.notify_one();
+        }
     }
 }
 
@@ -91,7 +94,7 @@ pub struct Keepalive {
 /// polled elsewhere for the pings to travel.
 ///
 /// With `keepalive`, returns once a quiet connection stops answering; without it the
-/// function returns only when the connection or the listener of `grown` is gone.
+/// function returns once `LIMIT` is reached or when the connection or `grown` ends.
 pub async fn run(
     mut ping_pong: PingPong,
     received: Arc<Received>,
@@ -102,11 +105,20 @@ pub async fn run(
     let mut estimator = Estimator::new(window);
     let mut seen = 0;
     loop {
+        if estimator.window == LIMIT && keepalive.is_none() {
+            return;
+        }
         // One ping at a time, and only after new data: an idle connection stays quiet
         // unless it is to be checked.
         let arrived = async {
             while received.bytes.load(Relaxed) == seen || estimator.window == LIMIT {
-                received.arrived.notified().await;
+                let notified = received.arrived.notified();
+                received.waiting.store(true, Relaxed);
+                if received.bytes.load(Relaxed) != seen && estimator.window != LIMIT {
+                    received.waiting.store(false, Relaxed);
+                    break;
+                }
+                notified.await;
                 if estimator.window == LIMIT {
                     seen = received.bytes.load(Relaxed);
                 }

@@ -1,16 +1,19 @@
 use crate::address::Strategy;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::RwLock;
 
 use anyhow::{Context, Result, bail, ensure};
-use ipnet::IpNet;
-use regex::Regex;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use regex::RegexSet;
 use serde::Deserialize;
 use tokio::net::lookup_host;
 
 use crate::backend::Flow;
-use crate::balancer::{Balancer, BalancerConfig, Observatory, ObservatoryConfig};
+use crate::balancer::{
+    Balancer, BalancerConfig, BurstObservatoryConfig, Observatory, ObservatoryConfig, Observer,
+};
 use crate::dns::{self, Resolver};
 use crate::egress::Egress;
 pub use crate::egress::Outbound;
@@ -65,6 +68,43 @@ impl Target {
     }
 }
 
+/// Accepts either a JSON array of strings or a single comma-separated string, matching Xray's `StringList`.
+#[derive(Clone, Default)]
+pub(crate) struct StringList(pub Vec<String>);
+
+impl std::ops::Deref for StringList {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<StringList> for Vec<String> {
+    fn from(value: StringList) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for StringList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            List(Vec<String>),
+            One(String),
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::List(items) => Self(items),
+            Raw::One(text) => Self(if text.is_empty() {
+                Vec::new()
+            } else {
+                text.split(',').map(str::to_owned).collect()
+            }),
+        })
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutingConfig {
@@ -86,20 +126,24 @@ struct RuleConfig {
     kind: String,
     #[serde(default)]
     rule_tag: String,
+    #[serde(default, alias = "domains")]
+    domain: StringList,
     #[serde(default)]
-    domain: Vec<String>,
-    #[serde(default)]
-    ip: Vec<String>,
+    ip: StringList,
     #[serde(default)]
     network: String,
     #[serde(default)]
     port: serde_json::Value,
     #[serde(default)]
-    inbound_tag: Vec<String>,
+    source_port: serde_json::Value,
     #[serde(default)]
-    user: Vec<String>,
+    local_port: serde_json::Value,
     #[serde(default)]
-    protocol: Vec<String>,
+    inbound_tag: StringList,
+    #[serde(default)]
+    user: StringList,
+    #[serde(default)]
+    protocol: StringList,
     #[serde(default)]
     webhook: Option<WebhookConfig>,
     #[serde(default)]
@@ -107,7 +151,9 @@ struct RuleConfig {
     #[serde(default)]
     balancer_tag: String,
     #[serde(default, alias = "sourceIP")]
-    source: Vec<String>,
+    source: StringList,
+    #[serde(default, rename = "localIP")]
+    local_ip: StringList,
     #[serde(default)]
     vless_route: serde_json::Value,
 }
@@ -116,120 +162,196 @@ struct RuleConfig {
 pub(crate) struct Domains {
     exact: HashSet<String>,
     suffix: HashSet<String>,
-    other: Vec<DomainRule>,
-}
-
-enum DomainRule {
-    Keyword(String),
-    Regex(Regex),
+    keywords: Vec<String>,
+    dotless: Vec<String>,
+    regexes: Option<RegexSet>,
 }
 
 impl Domains {
     pub(crate) fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
         let mut result = Self::default();
+        let mut patterns = Vec::new();
         for item in items {
             if let Some(group) = geodata.domains(&item)? {
                 for domain in group {
-                    result.add(&domain)?;
+                    result.add(&domain, &mut patterns)?;
                 }
             } else {
-                result.add(&item)?;
+                result.add(&item, &mut patterns)?;
             }
+        }
+        if !patterns.is_empty() {
+            result.regexes = Some(RegexSet::new(&patterns)?);
         }
         Ok(result)
     }
 
-    fn add(&mut self, value: &str) -> Result<()> {
+    fn add(&mut self, value: &str, patterns: &mut Vec<String>) -> Result<()> {
         match value.split_once(':') {
             Some(("full", text)) => {
                 self.exact.insert(text.to_ascii_lowercase());
             }
             Some(("domain", text)) => {
+                let text = text.strip_prefix('.').unwrap_or(text);
                 self.suffix.insert(text.to_ascii_lowercase());
             }
-            Some(("keyword" | "plain", text)) => self
-                .other
-                .push(DomainRule::Keyword(text.to_ascii_lowercase())),
-            Some(("regexp", text)) => self.other.push(DomainRule::Regex(Regex::new(text)?)),
+            Some(("keyword" | "plain", text)) => self.keywords.push(text.to_ascii_lowercase()),
+            Some(("dotless", text)) => {
+                ensure!(!text.contains('.'), "dotless rule cannot contain '.'");
+                self.dotless.push(text.to_ascii_lowercase());
+            }
+            Some(("regexp", text)) => patterns.push(text.to_owned()),
             Some(_) => bail!("unsupported domain matcher"),
-            None => self
-                .other
-                .push(DomainRule::Keyword(value.to_ascii_lowercase())),
+            None => self.keywords.push(value.to_ascii_lowercase()),
         }
         Ok(())
     }
 
     fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.suffix.is_empty() && self.other.is_empty()
+        self.exact.is_empty()
+            && self.suffix.is_empty()
+            && self.keywords.is_empty()
+            && self.dotless.is_empty()
+            && self.regexes.is_none()
     }
 
     pub(crate) fn matches(&self, name: &str) -> bool {
+        let name: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let name = name.as_ref();
         self.exact.contains(name)
             || self.suffix.contains(name)
             || name
                 .match_indices('.')
                 .any(|(dot, _)| self.suffix.contains(&name[dot + 1..]))
-            || self.other.iter().any(|rule| match rule {
-                DomainRule::Keyword(pattern) => name.contains(pattern),
-                DomainRule::Regex(pattern) => pattern.is_match(name),
-            })
+            || self.keywords.iter().any(|pattern| name.contains(pattern))
+            || (!self.dotless.is_empty()
+                && !name.contains('.')
+                && self.dotless.iter().any(|sub| name.contains(sub)))
+            || self.regexes.as_ref().is_some_and(|set| set.is_match(name))
     }
 }
 
-struct IpGroup {
-    v4: Vec<ipnet::Ipv4Net>,
-    v6: Vec<ipnet::Ipv6Net>,
-    inverse: bool,
+#[derive(Default)]
+struct UsersMatcher {
+    exact: HashSet<String>,
+    regexes: Option<RegexSet>,
 }
 
-impl IpGroup {
-    fn new(networks: Vec<IpNet>, inverse: bool) -> Self {
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        for network in IpNet::aggregate(&networks) {
-            match network {
-                IpNet::V4(net) => v4.push(net),
-                IpNet::V6(net) => v6.push(net),
+impl UsersMatcher {
+    fn compile(items: Vec<String>) -> Result<Self> {
+        let mut exact = HashSet::new();
+        let mut patterns = Vec::new();
+        for item in items {
+            if let Some(pat) = item.strip_prefix("regexp:") {
+                patterns.push(pat.to_owned());
+            } else {
+                exact.insert(item);
             }
         }
-        v4.sort_unstable_by_key(|net| net.network());
-        v6.sort_unstable_by_key(|net| net.network());
-        Self { v4, v6, inverse }
+        let regexes = (!patterns.is_empty())
+            .then(|| RegexSet::new(&patterns))
+            .transpose()?;
+        Ok(Self { exact, regexes })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.regexes.is_none()
+    }
+
+    fn matches(&self, user: &str) -> bool {
+        self.exact.contains(user) || self.regexes.as_ref().is_some_and(|set| set.is_match(user))
+    }
+}
+
+#[derive(Default)]
+struct IpGroups {
+    pos_v4: Vec<Ipv4Net>,
+    pos_v6: Vec<Ipv6Net>,
+    neg_v4: Vec<Ipv4Net>,
+    neg_v6: Vec<Ipv6Net>,
+}
+
+fn build_v4_v6(nets: Vec<IpNet>) -> (Vec<Ipv4Net>, Vec<Ipv6Net>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for net in IpNet::aggregate(&nets) {
+        match net {
+            IpNet::V4(n) => v4.push(n),
+            IpNet::V6(n) => v6.push(n),
+        }
+    }
+    v4.sort_unstable_by_key(|net| net.network());
+    v6.sort_unstable_by_key(|net| net.network());
+    (v4, v6)
+}
+
+fn contains_v4(nets: &[Ipv4Net], ip: std::net::Ipv4Addr) -> bool {
+    let n = nets.partition_point(|net| net.network() <= ip);
+    n > 0 && nets[n - 1].contains(&ip)
+}
+
+fn contains_v6(nets: &[Ipv6Net], ip: std::net::Ipv6Addr) -> bool {
+    let n = nets.partition_point(|net| net.network() <= ip);
+    n > 0 && nets[n - 1].contains(&ip)
+}
+
+impl IpGroups {
+    fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        for item in items {
+            if let Some((networks, inverse)) = geodata.cidrs(&item)? {
+                if inverse {
+                    negative.extend(networks);
+                } else {
+                    positive.extend(networks);
+                }
+            } else {
+                let (stripped, inverse) = crate::geodata::strip_negation(&item);
+                let net = stripped
+                    .parse::<IpNet>()
+                    .or_else(|_| stripped.parse::<IpAddr>().map(IpNet::from))
+                    .context("unsupported IP matcher")?;
+                if inverse {
+                    negative.push(net);
+                } else {
+                    positive.push(net);
+                }
+            }
+        }
+        let (pos_v4, pos_v6) = build_v4_v6(positive);
+        let (neg_v4, neg_v6) = build_v4_v6(negative);
+        Ok(Self {
+            pos_v4,
+            pos_v6,
+            neg_v4,
+            neg_v6,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos_v4.is_empty()
+            && self.pos_v6.is_empty()
+            && self.neg_v4.is_empty()
+            && self.neg_v6.is_empty()
     }
 
     fn matches(&self, ip: IpAddr) -> bool {
-        let matched = match ip {
-            IpAddr::V4(ip) => {
-                let n = self.v4.partition_point(|net| net.network() <= ip);
-                n > 0 && self.v4[n - 1].contains(&ip)
+        match ip {
+            IpAddr::V4(v4) => {
+                (!self.pos_v4.is_empty() && contains_v4(&self.pos_v4, v4))
+                    || (!self.neg_v4.is_empty() && !contains_v4(&self.neg_v4, v4))
             }
-            IpAddr::V6(ip) => {
-                let n = self.v6.partition_point(|net| net.network() <= ip);
-                n > 0 && self.v6[n - 1].contains(&ip)
+            IpAddr::V6(v6) => {
+                (!self.pos_v6.is_empty() && contains_v6(&self.pos_v6, v6))
+                    || (!self.neg_v6.is_empty() && !contains_v6(&self.neg_v6, v6))
             }
-        };
-        matched != self.inverse
-    }
-}
-
-fn ip_groups(items: Vec<String>, geodata: &mut Geodata) -> Result<Vec<IpGroup>> {
-    let mut groups = Vec::new();
-    let mut standalone = Vec::new();
-    for item in items {
-        if let Some((networks, inverse)) = geodata.cidrs(&item)? {
-            groups.push(IpGroup::new(networks, inverse));
-        } else {
-            standalone.push(
-                item.parse::<IpNet>()
-                    .or_else(|_| item.parse::<IpAddr>().map(IpNet::from))
-                    .context("unsupported IP matcher")?,
-            );
         }
     }
-    if !standalone.is_empty() {
-        groups.push(IpGroup::new(standalone, false));
-    }
-    Ok(groups)
 }
 
 /// Xray's port list: a number, or "80,443,1000-2000".
@@ -245,6 +367,7 @@ fn port_ranges(value: serde_json::Value) -> Result<Vec<(u16, u16)>> {
         }
         serde_json::Value::String(text) => text
             .split(',')
+            .filter(|v| !v.trim().is_empty())
             .map(|value| {
                 let (start, end) = value.split_once('-').unwrap_or((value, value));
                 let (start, end) = (start.trim().parse()?, end.trim().parse()?);
@@ -264,14 +387,17 @@ fn in_ranges(ranges: &[(u16, u16)], port: u16) -> bool {
 }
 
 struct Rule {
-    sources: Vec<IpGroup>,
+    sources: IpGroups,
+    source_ports: Vec<(u16, u16)>,
+    locals: IpGroups,
+    local_ports: Vec<(u16, u16)>,
     routes: Vec<(u16, u16)>,
     domains: Domains,
-    ips: Vec<IpGroup>,
+    ips: IpGroups,
     ports: Vec<(u16, u16)>,
     networks: Vec<String>,
     inbounds: Vec<String>,
-    users: Vec<String>,
+    users: UsersMatcher,
     protocols: Vec<String>,
     webhook: Option<Webhook>,
     tag: Destination,
@@ -288,17 +414,20 @@ impl Rule {
             matches!(config.kind.as_str(), "" | "field"),
             "unsupported routing rule type"
         );
-        let domains = Domains::compile(config.domain, geodata)?;
-        let ips = ip_groups(config.ip, geodata)?;
-        let sources = ip_groups(config.source, geodata)?;
+        let domains = Domains::compile(config.domain.into(), geodata)?;
+        let ips = IpGroups::compile(config.ip.into(), geodata)?;
+        let sources = IpGroups::compile(config.source.into(), geodata)?;
+        let locals = IpGroups::compile(config.local_ip.into(), geodata)?;
         let ports = port_ranges(config.port)?;
+        let source_ports = port_ranges(config.source_port)?;
+        let local_ports = port_ranges(config.local_port)?;
         let routes = port_ranges(config.vless_route)?;
         let networks: Vec<_> = config
             .network
             .split(',')
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .map(str::to_owned)
+            .map(str::to_ascii_lowercase)
             .collect();
         ensure!(
             networks.iter().all(|v| matches!(v.as_str(), "tcp" | "udp")),
@@ -313,37 +442,47 @@ impl Rule {
         };
         Ok(Self {
             sources,
+            source_ports,
+            locals,
+            local_ports,
             routes,
             domains,
             ips,
             ports,
             networks,
-            inbounds: config.inbound_tag,
-            users: config.user,
-            protocols: config.protocol,
+            inbounds: config.inbound_tag.into(),
+            users: UsersMatcher::compile(config.user.into())?,
+            protocols: config.protocol.into(),
             webhook: config.webhook.map(Webhook::compile).transpose()?,
             tag,
         })
     }
 
-    fn matches(&self, query: &Query<'_>, ip: Option<IpAddr>) -> bool {
-        let any = |groups: &[IpGroup], ip: Option<IpAddr>| {
-            groups.is_empty() || ip.is_some_and(|ip| groups.iter().any(|group| group.matches(ip)))
+    fn matches_metadata(&self, query: &Query<'_>) -> bool {
+        let match_ip = |groups: &IpGroups, ip: Option<IpAddr>| {
+            groups.is_empty() || ip.is_some_and(|ip| groups.matches(ip))
         };
         (self.domains.is_empty()
             || matches!(&query.target.host, Host::Name(name) if self.domains.matches(name)))
-            && any(&self.ips, ip)
-            && any(&self.sources, query.source)
+            && match_ip(&self.sources, query.source)
+            && in_ranges(&self.source_ports, query.source_port)
+            && match_ip(&self.locals, query.local)
+            && in_ranges(&self.local_ports, query.local_port)
             && in_ranges(&self.ports, query.target.port)
             && in_ranges(&self.routes, query.route)
             && (self.networks.is_empty() || self.networks.iter().any(|v| v == query.network))
             && (self.inbounds.is_empty() || self.inbounds.iter().any(|v| v == query.inbound))
-            && (self.users.is_empty() || self.users.iter().any(|v| v == query.user))
+            && (self.users.is_empty() || self.users.matches(query.user))
             && (self.protocols.is_empty()
                 || self
                     .protocols
                     .iter()
                     .any(|value| query.protocol.starts_with(value)))
+    }
+
+    fn matches(&self, query: &Query<'_>, ip: Option<IpAddr>) -> bool {
+        self.matches_metadata(query)
+            && (self.ips.is_empty() || ip.is_some_and(|ip| self.ips.matches(ip)))
     }
 }
 
@@ -351,6 +490,9 @@ impl Rule {
 struct Query<'a> {
     target: &'a Target,
     source: Option<IpAddr>,
+    source_port: u16,
+    local: Option<IpAddr>,
+    local_port: u16,
     route: u16,
     network: &'a str,
     inbound: &'a str,
@@ -367,7 +509,7 @@ pub struct Router {
     resolve_on_miss: bool,
     allow: Option<Vec<SocketAddr>>,
     dns: Option<Resolver>,
-    observatory: Option<Observatory>,
+    observer: Option<Observer>,
 }
 
 struct Policy {
@@ -434,7 +576,7 @@ impl Router {
         };
         Ok(Self {
             local: HashSet::new(),
-            observatory: None,
+            observer: None,
             policy: RwLock::new(Policy {
                 balancers,
                 rules,
@@ -503,6 +645,9 @@ impl Router {
         let query = Query {
             target: &target,
             source: None,
+            source_port: 0,
+            local: None,
+            local_port: 0,
             route: 0,
             network,
             inbound,
@@ -523,7 +668,7 @@ impl Router {
         match rule.map(|rule| &rule.tag) {
             Some(Destination::Outbound(tag)) => tag,
             Some(Destination::Balancer(tag)) => policy.balancers[tag]
-                .pick(self.observatory.as_ref())
+                .pick(self.observer.as_ref())
                 .unwrap_or(&self.default),
             None => &self.default,
         }
@@ -534,11 +679,22 @@ impl Router {
             let policy = self.policy.read().unwrap();
             policy.outbounds.keys().cloned().collect()
         };
-        self.observatory = Some(Observatory::new(config, &tags));
+        self.observer = Some(Observer::Observatory(Observatory::new(config, &tags)));
     }
 
-    pub fn observatory(&self) -> Option<&Observatory> {
-        self.observatory.as_ref()
+    pub fn observe_burst(&mut self, config: BurstObservatoryConfig) -> Result<()> {
+        let tags: Vec<String> = {
+            let policy = self.policy.read().unwrap();
+            policy.outbounds.keys().cloned().collect()
+        };
+        self.observer = Some(Observer::Burst(crate::balancer::BurstObservatory::new(
+            config, &tags,
+        )?));
+        Ok(())
+    }
+
+    pub fn observer(&self) -> Option<&Observer> {
+        self.observer.as_ref()
     }
 
     pub fn egress(&self, tag: &str) -> Option<Egress> {
@@ -563,38 +719,83 @@ impl Router {
         } else {
             route_target
         };
-        let ip = match connect_target.host {
+        let initial_ip = match route_target.host {
             Host::Ip(ip) => Some(ip),
             Host::Name(_) => None,
         };
         let query = Query {
             target: route_target,
             source: Some(flow.peer.ip()),
+            source_port: flow.peer.port(),
+            local: Some(flow.listener.ip()),
+            local_port: flow.listener.port(),
             route: flow.route,
             network,
             inbound: flow.inbound,
             user: flow.email,
             protocol: detected.protocol,
         };
-        let matches = |rule: &Rule, ip| rule.matches(&query, ip);
-        let needs_dns = ip.is_none()
-            && (self.resolve_before
-                || self.resolve_on_miss && {
+        let mut resolved_ips: Option<Vec<IpAddr>> = None;
+        let matched_rule_idx: Option<usize> = if self.resolve_before && initial_ip.is_none() {
+            let mut idx = 0;
+            loop {
+                let action = {
                     let policy = self.policy.read().unwrap();
-                    !policy.rules.iter().any(|rule| matches(rule, None))
-                });
-        let ips = if needs_dns {
-            self.resolve(connect_target, true, false)
-                .await
-                .unwrap_or_default()
+                    let Some(rule) = policy.rules.get(idx) else {
+                        break None;
+                    };
+                    if !rule.matches_metadata(&query) {
+                        None
+                    } else if rule.ips.is_empty() {
+                        break Some(idx);
+                    } else if let Some(ips) = &resolved_ips {
+                        if ips.iter().any(|&ip| rule.ips.matches(ip)) {
+                            break Some(idx);
+                        }
+                        None
+                    } else {
+                        Some(())
+                    }
+                };
+                if action.is_some() {
+                    let addrs = self
+                        .resolve(route_target, true, false)
+                        .await
+                        .unwrap_or_default();
+                    resolved_ips = Some(addrs.into_iter().map(|a| a.ip()).collect());
+                    // Re-check this same rule with the freshly resolved IPs before advancing.
+                    continue;
+                }
+                idx += 1;
+            }
         } else {
-            Vec::new()
+            let direct_hit = {
+                let policy = self.policy.read().unwrap();
+                policy
+                    .rules
+                    .iter()
+                    .position(|rule| rule.matches(&query, initial_ip))
+            };
+            if direct_hit.is_some() {
+                direct_hit
+            } else if self.resolve_on_miss && initial_ip.is_none() {
+                let addrs = self
+                    .resolve(route_target, true, false)
+                    .await
+                    .unwrap_or_default();
+                let policy = self.policy.read().unwrap();
+                policy.rules.iter().position(|rule| {
+                    rule.matches_metadata(&query)
+                        && (rule.ips.is_empty()
+                            || addrs.iter().any(|addr| rule.ips.matches(addr.ip())))
+                })
+            } else {
+                None
+            }
         };
         let (tag, egress) = {
             let policy = self.policy.read().unwrap();
-            let rule = policy.rules.iter().find(|rule| {
-                matches(rule, ip) || ips.iter().any(|addr| matches(rule, Some(addr.ip())))
-            });
+            let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
             let tag = self.destination(&policy, rule);
             if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
                 webhook.fire(flow, detected.protocol, network, target, route_target, tag);
@@ -634,12 +835,540 @@ impl Router {
     pub fn disable_torrent(&self) {
         let mut policy = self.policy.write().unwrap();
         let tag = crate::go_router::TORRENT_OUTBOUND;
-        policy
-            .rules
-            .retain(|rule| {
-                !matches!(&rule.tag, Destination::Outbound(name) if name == tag)
-                    || rule.webhook.is_none()
-            });
+        policy.rules.retain(|rule| {
+            !matches!(&rule.tag, Destination::Outbound(name) if name == tag)
+                || rule.webhook.is_none()
+        });
         policy.outbounds.remove(tag);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    fn test_router(routing: serde_json::Value) -> Router {
+        let outbounds = vec![
+            serde_json::from_value(json!({
+                "tag": "DEFAULT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "DIRECT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 2}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "EXIT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 3}
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(routing).unwrap();
+        Router::new(routing, outbounds, None, None).unwrap()
+    }
+
+    fn flow<'a>(peer: &str, listener: &str, email: &'a str) -> Flow<'a> {
+        Flow {
+            inbound: "in",
+            email,
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: peer.parse().unwrap(),
+            listener: listener.parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn domains_support_case_folding_leading_dot_dotless_and_regex_set() {
+        let router = test_router(json!({
+            "rules": [
+                {"type": "field", "domains": ["domain:.Sub.Example.COM"], "outboundTag": "DIRECT"},
+                {"type": "field", "domain": ["dotless:local"], "outboundTag": "EXIT"},
+                {"type": "field", "domain": ["regexp:^cdn-[0-9]+\\.test$"], "outboundTag": "EXIT"}
+            ]
+        }));
+        let f = flow("127.0.0.1:100", "127.0.0.1:1080", "");
+        for (domain, expected) in [
+            ("API.SUB.EXAMPLE.COM", "DIRECT"),
+            ("sub.example.com", "DIRECT"),
+            ("intranet-local", "EXIT"),
+            ("intranet.local", "DEFAULT"),
+            ("CDN-42.test", "EXIT"),
+        ] {
+            let t = Target {
+                host: Host::Name(domain.into()),
+                port: 443,
+            };
+            let route = router
+                .route(&t, "tcp", f, &Default::default(), &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(route.tag, expected, "domain {domain}");
+        }
+    }
+
+    #[tokio::test]
+    async fn source_local_port_and_user_regex_rules_match() {
+        let router = test_router(json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "sourcePort": "1000-1010",
+                    "localPort": 1080,
+                    "localIP": "127.0.0.1",
+                    "port": "",
+                    "user": "regexp:^vip-[0-9]+$",
+                    "outboundTag": "EXIT"
+                }
+            ]
+        }));
+        let target = Target::socket("1.1.1.1:443".parse().unwrap());
+        let ok = router
+            .route(
+                &target,
+                "tcp",
+                flow("192.0.2.5:1005", "127.0.0.1:1080", "vip-7"),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.tag, "EXIT");
+        let wrong_port = router
+            .route(
+                &target,
+                "tcp",
+                flow("192.0.2.5:2000", "127.0.0.1:1080", "vip-7"),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_port.tag, "DEFAULT");
+    }
+
+    #[test]
+    fn ip_negation_scopes_by_family_and_unions_excludes() {
+        let mut geodata = Geodata::default();
+        let groups = IpGroups::compile(
+            vec!["!10.0.0.0/8".into(), "!192.168.0.0/16".into()],
+            &mut geodata,
+        )
+        .unwrap();
+        assert!(!groups.matches("10.1.2.3".parse().unwrap()));
+        assert!(!groups.matches("192.168.1.1".parse().unwrap()));
+        assert!(groups.matches("8.8.8.8".parse().unwrap()));
+        // Negating IPv4 CIDRs must not falsely match IPv6 addresses.
+        assert!(!groups.matches("2001:db8::1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn ip_on_demand_skips_dns_until_an_ip_rule_is_reached() {
+        let router = test_router(json!({
+            "domainStrategy": "IPOnDemand",
+            "rules": [
+                {"type": "field", "domain": ["full:fast.test"], "outboundTag": "DIRECT"},
+                {"type": "field", "ip": ["1.2.3.4/32"], "outboundTag": "EXIT"}
+            ]
+        }));
+        let t = Target {
+            host: Host::Name("fast.test".into()),
+            port: 443,
+        };
+        let route = router
+            .route(
+                &t,
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.tag, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn xray_routing_rule_conditions() {
+        let router = test_router(json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "domain": ["example.com", "domain:google.com", "regexp:^facebook\\.com$"],
+                    "outboundTag": "DIRECT"
+                },
+                {
+                    "type": "field",
+                    "ip": ["8.8.8.8/32", "2001:0db8:85a3::8a2e:0370:7334/128"],
+                    "outboundTag": "EXIT"
+                },
+                {"type": "field", "source": ["192.168.0.0/16"], "outboundTag": "EXIT"},
+                {"type": "field", "user": ["admin@example.com"], "outboundTag": "EXIT"},
+                {"type": "field", "protocol": ["http"], "outboundTag": "EXIT"},
+                {"type": "field", "inboundTag": ["test", "test1"], "outboundTag": "EXIT"},
+                {"type": "field", "port": "443,1000-1100", "outboundTag": "EXIT"},
+                {"type": "field", "sourcePort": "123,9993-9999", "outboundTag": "EXIT"}
+            ]
+        }));
+        let check = |target: Target,
+                     peer: &str,
+                     inbound: &'static str,
+                     email: &'static str,
+                     proto: &'static str| {
+            let r = &router;
+            let peer: SocketAddr = peer.parse().unwrap();
+            async move {
+                let f = Flow {
+                    inbound,
+                    email,
+                    id: uuid::Uuid::nil(),
+                    route: 0,
+                    peer,
+                    listener: "127.0.0.1:1080".parse().unwrap(),
+                };
+                let det = Detected {
+                    protocol: proto,
+                    domain: None,
+                };
+                r.route(&target, "tcp", f, &Default::default(), &det)
+                    .await
+                    .unwrap()
+                    .tag
+            }
+        };
+        let dom = |host: &str, port: u16| Target {
+            host: Host::Name(host.into()),
+            port,
+        };
+        let ip = |addr: &str| Target::socket(addr.parse().unwrap());
+
+        assert_eq!(
+            check(dom("example.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("www.example.com.www", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("example.co", 80), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(dom("www.google.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("facebook.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("www.facebook.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+
+        assert_eq!(
+            check(ip("8.8.8.8:80"), "127.0.0.1:1", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("8.8.4.4:80"), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(
+                ip("[2001:0db8:85a3::8a2e:0370:7334]:80"),
+                "127.0.0.1:1",
+                "in",
+                "",
+                ""
+            )
+            .await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "192.168.0.1:80", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "10.0.0.1:80", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(
+                ip("1.1.1.1:80"),
+                "127.0.0.1:1",
+                "in",
+                "admin@example.com",
+                ""
+            )
+            .await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(
+                ip("1.1.1.1:80"),
+                "127.0.0.1:1",
+                "in",
+                "love@example.com",
+                ""
+            )
+            .await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:1", "in", "", "http/1.1").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:1", "test", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:1", "test2", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:443"), "127.0.0.1:1", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:1005"), "127.0.0.1:1", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:53"), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:123", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:9994", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:53", "in", "", "").await,
+            "DEFAULT"
+        );
+    }
+
+    #[tokio::test]
+    async fn xray_router_simple_and_balancer() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({
+                "tag": "fallback",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "test-1",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 2}
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{"type": "field", "network": "tcp", "balancerTag": "balance"}],
+            "balancers": [{"tag": "balance", "selector": ["test-"]}]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, None).unwrap();
+        let target = Target {
+            host: Host::Name("example.com".into()),
+            port: 80,
+        };
+        let route = router
+            .route(
+                &target,
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.tag, "test-1");
+    }
+
+    #[tokio::test]
+    async fn xray_router_ip_on_demand_and_ip_if_non_match() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let queries_srv = queries.clone();
+        let dns_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                queries_srv.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut msg) = Message::from_vec(&buf[..n])
+                    && let Some(q) = msg.queries.first().cloned()
+                {
+                    msg.metadata.message_type = MessageType::Response;
+                    if q.query_type() == RecordType::A {
+                        msg.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            600,
+                            RData::A(A(Ipv4Addr::new(192, 168, 0, 1))),
+                        ));
+                    }
+                    if let Ok(wire) = msg.to_vec() {
+                        let _ = dns_sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+
+        let dns_cfg: dns::Config = serde_json::from_value(json!({
+            "servers": [{"address": "127.0.0.1", "port": dns_port}],
+            "disableCache": true,
+            "queryStrategy": "UseIPv4"
+        }))
+        .unwrap();
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({"tag": "DEFAULT", "protocol": "freedom"})).unwrap(),
+            serde_json::from_value(json!({"tag": "test", "protocol": "freedom"})).unwrap(),
+        ];
+
+        // TestIPOnDemand
+        let routing_ondemand: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPOnDemand",
+            "rules": [{"type": "field", "ip": ["192.168.0.0/16"], "outboundTag": "test"}]
+        }))
+        .unwrap();
+        let r1 = Router::new(
+            routing_ondemand,
+            serde_json::from_value(json!([
+                {"tag": "DEFAULT", "protocol": "freedom"},
+                {"tag": "test", "protocol": "freedom"}
+            ]))
+            .unwrap(),
+            None,
+            Some(
+                serde_json::from_value(json!({
+                    "servers": [{"address": "127.0.0.1", "port": dns_port}],
+                    "disableCache": true,
+                    "queryStrategy": "UseIPv4"
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let res1 = r1
+            .route(
+                &Target {
+                    host: Host::Name("example.com".into()),
+                    port: 80,
+                },
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1.tag, "test");
+        assert!(queries.load(Ordering::Relaxed) >= 1);
+
+        // TestIPIfNonMatchDomain & TestIPIfNonMatchIP
+        let routing_ifnonmatch: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [{"type": "field", "ip": ["192.168.0.0/16", "127.0.0.0/8"], "outboundTag": "test"}]
+        }))
+        .unwrap();
+        let mut r2 = Router::new(routing_ifnonmatch, outbounds, None, Some(dns_cfg)).unwrap();
+        r2.local.insert("in".into());
+        let before = queries.load(Ordering::Relaxed);
+        let res_ip = r2
+            .route(
+                &Target::socket("127.0.0.1:80".parse().unwrap()),
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ip.tag, "test");
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            before,
+            "IP target must not trigger DNS"
+        );
+
+        let res_dom = r2
+            .route(
+                &Target {
+                    host: Host::Name("example.com".into()),
+                    port: 80,
+                },
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_dom.tag, "test");
+        assert!(queries.load(Ordering::Relaxed) > before);
+        dns_task.abort();
+    }
+
+    #[test]
+    fn xray_router_config_json() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({"tag": "direct", "protocol": "freedom"})).unwrap(),
+            serde_json::from_value(json!({"tag": "test", "protocol": "freedom"})).unwrap(),
+            serde_json::from_value(json!({"tag": "fall", "protocol": "freedom"})).unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "AsIs",
+            "rules": [
+                {"domain": ["baidu.com", "qq.com"], "outboundTag": "direct"},
+                {"ip": ["10.0.0.0/8", "::1/128"], "outboundTag": "test"},
+                {"port": "53, 443, 1000-2000", "outboundTag": "test"},
+                {"port": 123, "outboundTag": "test"}
+            ],
+            "balancers": [
+                {"tag": "b1", "selector": ["test"], "fallbackTag": "fall"},
+                {
+                    "tag": "b2",
+                    "selector": ["test"],
+                    "strategy": {
+                        "type": "leastload",
+                        "settings": {
+                            "costs": [{"regexp": true, "match": "\\d+(\\.\\d+)", "value": 5}],
+                            "baselines": ["400ms", "600ms"],
+                            "expected": 6,
+                            "maxRTT": "1000ms",
+                            "tolerance": 0.5
+                        }
+                    },
+                    "fallbackTag": "fall"
+                }
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, None).unwrap();
+        assert_eq!(router.policy.read().unwrap().balancers.len(), 2);
+        assert_eq!(router.policy.read().unwrap().rules.len(), 4);
     }
 }

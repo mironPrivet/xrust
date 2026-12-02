@@ -22,7 +22,11 @@ impl Range {
     }
 
     fn or(self, from: u32, to: u32) -> Self {
-        if self.to == 0 { Self { from, to } } else { self }
+        if self.to == 0 {
+            Self { from, to }
+        } else {
+            self
+        }
     }
 }
 
@@ -192,7 +196,10 @@ fn place(name: &str, allowed: &[Place], default: Place) -> Result<Place> {
         "auto" => Place::Auto,
         other => bail!("unsupported XHTTP placement {other}"),
     };
-    ensure!(allowed.contains(&place), "unsupported XHTTP placement {name}");
+    ensure!(
+        allowed.contains(&place),
+        "unsupported XHTTP placement {name}"
+    );
     Ok(place)
 }
 
@@ -270,7 +277,9 @@ impl Config {
             "downloadSettings cannot be used in stream-one mode"
         );
         ensure!(
-            !raw.headers.keys().any(|key| key.eq_ignore_ascii_case("host")),
+            !raw.headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("host")),
             "XHTTP headers cannot contain host"
         );
         let padding = raw.x_padding_bytes;
@@ -282,7 +291,11 @@ impl Config {
         let anywhere = [Path, Query, Header, Cookie];
         let session_place = place(&raw.session_placement, &anywhere, Path)?;
         let seq_place = place(&raw.seq_placement, &anywhere, Path)?;
-        let data_place = place(&raw.uplink_data_placement, &[Auto, Body, Cookie, Header], Auto)?;
+        let data_place = place(
+            &raw.uplink_data_placement,
+            &[Auto, Body, Cookie, Header],
+            Auto,
+        )?;
         ensure!(
             !matches!(data_place, Cookie | Header) || raw.mode == "packet-up",
             "uplinkDataPlacement needs packet-up mode"
@@ -304,7 +317,11 @@ impl Config {
         let seq_key = or(raw.seq_key, &default_key(seq_place, "X-Seq", "x_seq"));
         let data_key = or(
             raw.uplink_data_key,
-            if data_place == Cookie { "x_data" } else { "X-Data" },
+            if data_place == Cookie {
+                "x_data"
+            } else {
+                "X-Data"
+            },
         );
         let (path, query) = raw.path.split_once('?').unwrap_or((&raw.path, ""));
         let query = query.to_owned();
@@ -455,8 +472,14 @@ impl Config {
     /// Characters of uplink data per header or cookie.
     pub fn chunk_size(&self) -> usize {
         let range = match (self.chunk.to, self.data_place) {
-            (0, Place::Cookie) => Range { from: 2048, to: 3072 },
-            (0, _) => Range { from: 3000, to: 4000 },
+            (0, Place::Cookie) => Range {
+                from: 2048,
+                to: 3072,
+            },
+            (0, _) => Range {
+                from: 3000,
+                to: 4000,
+            },
             _ => Range {
                 from: self.chunk.from.max(64),
                 to: self.chunk.to.max(64),
@@ -469,8 +492,7 @@ impl Config {
         if !self.tokenish {
             return "X".repeat(length);
         }
-        const BASE62: &[u8] =
-            b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         // Huffman shrinks base62 by about a fifth.
         let mut random = vec![0; (length * 5).div_ceil(4).max(1)];
         let _ = aws_lc_rs::rand::fill(&mut random);
@@ -503,7 +525,10 @@ impl Config {
         let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut data = Vec::new();
         let chunks = |read: &dyn Fn(usize) -> String| -> String {
-            (0..).map(read).take_while(|chunk| !chunk.is_empty()).collect()
+            (0..)
+                .map(read)
+                .take_while(|chunk| !chunk.is_empty())
+                .collect()
         };
         if matches!(self.data_place, Place::Auto | Place::Header) {
             let text = chunks(&|i| header_value(headers, &format!("{}-{i}", self.data_key)));
@@ -547,9 +572,7 @@ fn huffman_length(text: &[u8]) -> usize {
     ];
     let bits: usize = text
         .iter()
-        .map(|&byte| {
-            usize::from(*BITS.get(usize::from(byte).wrapping_sub(32)).unwrap_or(&28))
-        })
+        .map(|&byte| usize::from(*BITS.get(usize::from(byte).wrapping_sub(32)).unwrap_or(&28)))
         .sum();
     bits.div_ceil(8)
 }
@@ -638,10 +661,16 @@ mod tests {
         .unwrap();
         assert_eq!(config.path, "/p");
         let uri = "/p?chunk_id=3&auth=ab".parse().unwrap();
-        assert_eq!(config.metadata(&uri, &HeaderMap::new()), ("ab".into(), "3".into()));
+        assert_eq!(
+            config.metadata(&uri, &HeaderMap::new()),
+            ("ab".into(), "3".into())
+        );
         let config = Config::parse(json!({"path": "/p"})).unwrap();
         let uri = "/p/sid/12".parse().unwrap();
-        assert_eq!(config.metadata(&uri, &HeaderMap::new()), ("sid".into(), "12".into()));
+        assert_eq!(
+            config.metadata(&uri, &HeaderMap::new()),
+            ("sid".into(), "12".into())
+        );
     }
 
     #[test]

@@ -92,7 +92,11 @@ impl Target<'_> {
         }
         let seq = seq.map(|seq| seq.to_string());
         let metadata = [
-            (config.session_place, &config.session_key, Some(session).filter(|id| !id.is_empty())),
+            (
+                config.session_place,
+                &config.session_key,
+                Some(session).filter(|id| !id.is_empty()),
+            ),
             (config.seq_place, &config.seq_key, seq.as_deref()),
         ];
         for (place, key, value) in metadata {
@@ -434,11 +438,7 @@ impl Packets {
             }
         }
         let request = target.request(&self.method, &self.session, Some(seq), headers)?;
-        let body = if in_body {
-            data
-        } else {
-            Bytes::new()
-        };
+        let body = if in_body { data } else { Bytes::new() };
         let answer = self.link.post(request, body).await?;
         answers.spawn(drain(answer));
         Ok(())
@@ -494,8 +494,15 @@ mod tests {
                 .request(&Method::POST, "abc", Some(7), Vec::new())
                 .unwrap();
             let (parts, ()) = request.into_parts();
-            assert!(config.padding_valid(&parts.uri, &parts.headers), "{}", parts.uri);
-            assert_eq!(config.metadata(&parts.uri, &parts.headers), ("abc".into(), "7".into()));
+            assert!(
+                config.padding_valid(&parts.uri, &parts.headers),
+                "{}",
+                parts.uri
+            );
+            assert_eq!(
+                config.metadata(&parts.uri, &parts.headers),
+                ("abc".into(), "7".into())
+            );
         }
     }
 }

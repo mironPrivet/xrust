@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,9 +72,22 @@ enum ServerAddress {
     Https(HttpsUpstream),
 }
 
+const POOL_MAX_IDLE: usize = 4;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct PooledH2 {
+    id: u64,
+    peer: SocketAddr,
+    sender: h2::client::SendRequest<bytes::Bytes>,
+    _driver: AbortOnDrop<Result<(), h2::Error>>,
+    last_used: Instant,
+}
+
 struct HttpsUpstream {
     tls: TlsUpstream,
     uri: http::Uri,
+    pool: tokio::sync::Mutex<Option<PooledH2>>,
+    next_id: AtomicU64,
 }
 
 impl HttpsUpstream {
@@ -83,18 +97,28 @@ impl HttpsUpstream {
         let authority = uri.authority().context("DoH URL lacks authority")?;
         ensure!(uri.path().starts_with('/'), "DoH URL lacks path");
         ensure!(uri.query().is_none(), "DoH URL query is unsupported");
-        let tls = TlsUpstream::parse(authority.as_str(), port.or(Some(443)))?;
-        Ok(Self { tls, uri })
+        let tls = TlsUpstream::parse_with_default(authority.as_str(), port, 443)?;
+        Ok(Self {
+            tls,
+            uri,
+            pool: tokio::sync::Mutex::new(None),
+            next_id: AtomicU64::new(1),
+        })
     }
 }
 struct TlsUpstream {
     host: String,
     port: u16,
     server_name: ServerName<'static>,
+    pool: Mutex<Vec<(SocketAddr, TlsStream<rustls::ClientSide>, Instant)>>,
 }
 
 impl TlsUpstream {
     fn parse(address: &str, port: Option<u16>) -> Result<Self> {
+        Self::parse_with_default(address, port, 853)
+    }
+
+    fn parse_with_default(address: &str, port: Option<u16>, default_port: u16) -> Result<Self> {
         let address = address.strip_suffix('/').unwrap_or(address);
         let (host, explicit_port) = if let Some(bracketed) = address.strip_prefix('[') {
             let (host, suffix) = bracketed
@@ -127,7 +151,7 @@ impl TlsUpstream {
                 .is_none_or(|(left, right)| left == right),
             "conflicting DoT ports"
         );
-        let port = explicit_port.or(port).unwrap_or(853);
+        let port = explicit_port.or(port).unwrap_or(default_port);
         ensure!(port != 0, "invalid DoT port");
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let server_name = ServerName::try_from(host.clone()).context("invalid DoT server name")?;
@@ -135,7 +159,29 @@ impl TlsUpstream {
             host,
             port,
             server_name,
+            pool: Mutex::new(Vec::new()),
         })
+    }
+
+    fn take_pooled(
+        &self,
+        allow_tcp: &impl Fn(SocketAddr) -> bool,
+    ) -> Option<(SocketAddr, TlsStream<rustls::ClientSide>)> {
+        let mut pool = self.pool.lock().unwrap();
+        let now = Instant::now();
+        pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+        let pos = pool.iter().rposition(|(peer, _, _)| allow_tcp(*peer))?;
+        let (peer, stream, _) = pool.swap_remove(pos);
+        Some((peer, stream))
+    }
+
+    fn put_pooled(&self, peer: SocketAddr, stream: TlsStream<rustls::ClientSide>) {
+        let mut pool = self.pool.lock().unwrap();
+        let now = Instant::now();
+        pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+        if pool.len() < POOL_MAX_IDLE {
+            pool.push((peer, stream, now));
+        }
     }
 }
 pub fn system_roots() -> Result<RootCertStore> {
@@ -459,6 +505,42 @@ async fn resolve(
     bail!("DNS CNAME chain is too long")
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn send_doh_request(
+    sender: h2::client::SendRequest<bytes::Bytes>,
+    uri: &http::Uri,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let mut sender = sender.ready().await?;
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri.clone())
+        .header(http::header::CONTENT_TYPE, "application/dns-message")
+        .header(http::header::ACCEPT, "application/dns-message")
+        .body(())?;
+    let (response, mut body) = sender.send_request(request, false)?;
+    body.send_data(bytes.to_vec().into(), true)?;
+    let response = response.await?;
+    ensure!(
+        response.status().is_success(),
+        "DoH upstream returned HTTP error"
+    );
+    let mut body = response.into_body();
+    let mut answer = Vec::new();
+    while let Some(chunk) = body.data().await {
+        answer.extend_from_slice(&chunk?);
+        ensure!(answer.len() <= 65535, "DoH response too large");
+    }
+    Ok(answer)
+}
+
 async fn exchange(
     transport: QueryTransport<'_>,
     query: Query,
@@ -477,55 +559,105 @@ async fn exchange(
             udp_exchange(address, &bytes, id, &query, allow_tcp).await?
         }
         QueryTransport::Tls(upstream, tls) => {
-            // Bootstrap with system DNS so resolving the DoT name never recurses into itself.
-            let addresses: Vec<_> = lookup_host((upstream.host.as_str(), upstream.port))
-                .await?
-                .filter(|address| allow_tcp(*address))
-                .collect();
-            ensure!(!addresses.is_empty(), "DoT upstream is blocked by routing");
-            let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
-            let mut stream = TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
-                .await
-                .context("DoT TLS handshake failed")?;
-            checked_reply(&tcp_exchange(&mut stream, &bytes).await?, id, &query)?
+            if let Some((peer, mut stream)) = upstream.take_pooled(&allow_tcp)
+                && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
+                && let Ok(reply) = checked_reply(&raw, id, &query)
+            {
+                upstream.put_pooled(peer, stream);
+                reply
+            } else {
+                // Bootstrap with system DNS so resolving the DoT name never recurses into itself.
+                let addresses: Vec<_> = lookup_host((upstream.host.as_str(), upstream.port))
+                    .await?
+                    .filter(|address| allow_tcp(*address))
+                    .collect();
+                ensure!(!addresses.is_empty(), "DoT upstream is blocked by routing");
+                let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                let peer = socket.peer_addr()?;
+                let mut stream =
+                    TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
+                        .await
+                        .context("DoT TLS handshake failed")?;
+                let reply = checked_reply(&tcp_exchange(&mut stream, &bytes).await?, id, &query)?;
+                upstream.put_pooled(peer, stream);
+                reply
+            }
         }
         QueryTransport::Https(upstream, tls) => {
-            let addresses: Vec<_> = lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
-                .await?
-                .filter(|address| allow_tcp(*address))
-                .collect();
-            ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
-            let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
-            let stream = TlsStream::connect(socket, tls.clone(), upstream.tls.server_name.clone())
-                .await
-                .context("DoH TLS handshake failed")?;
-            let (mut sender, connection) = h2::client::handshake(stream).await?;
-            let driver = tokio::spawn(async move { connection.await });
-            let result = async {
-                let request = http::Request::builder()
-                    .method(http::Method::POST)
-                    .uri(upstream.uri.clone())
-                    .header(http::header::CONTENT_TYPE, "application/dns-message")
-                    .header(http::header::ACCEPT, "application/dns-message")
-                    .body(())?;
-                let (response, mut body) = sender.send_request(request, false)?;
-                body.send_data(bytes.clone().into(), true)?;
-                let response = response.await?;
-                ensure!(
-                    response.status().is_success(),
-                    "DoH upstream returned HTTP error"
-                );
-                let mut body = response.into_body();
-                let mut answer = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    answer.extend_from_slice(&chunk?);
-                    ensure!(answer.len() <= 65535, "DoH response too large");
+            let pooled = {
+                let mut guard = upstream.pool.lock().await;
+                if let Some(conn) = guard.as_mut()
+                    && conn.last_used.elapsed() < POOL_IDLE_TTL
+                    && allow_tcp(conn.peer)
+                {
+                    conn.last_used = Instant::now();
+                    Some((conn.id, conn.sender.clone()))
+                } else {
+                    *guard = None;
+                    None
                 }
-                checked_reply(&answer, id, &query)
+            };
+            let pooled_reply = if let Some((tried_id, sender)) = &pooled {
+                send_doh_request(sender.clone(), &upstream.uri, &bytes)
+                    .await
+                    .and_then(|answer| checked_reply(&answer, id, &query))
+                    .ok()
+                    .map(|reply| (*tried_id, reply))
+            } else {
+                None
+            };
+            if let Some((_, reply)) = pooled_reply {
+                reply
+            } else {
+                let sender = {
+                    let mut guard = upstream.pool.lock().await;
+                    if let Some(conn) = guard.as_mut()
+                        && let Some((tried_id, _)) = pooled.as_ref()
+                        && conn.id == *tried_id
+                    {
+                        *guard = None;
+                    }
+                    if let Some(conn) = guard.as_mut()
+                        && conn.last_used.elapsed() < POOL_IDLE_TTL
+                        && allow_tcp(conn.peer)
+                    {
+                        conn.last_used = Instant::now();
+                        conn.sender.clone()
+                    } else {
+                        let addresses: Vec<_> =
+                            lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
+                                .await?
+                                .filter(|address| allow_tcp(*address))
+                                .collect();
+                        ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
+                        let socket =
+                            crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                        let peer = socket.peer_addr()?;
+                        let stream = TlsStream::connect(
+                            socket,
+                            tls.clone(),
+                            upstream.tls.server_name.clone(),
+                        )
+                        .await
+                        .context("DoH TLS handshake failed")?;
+                        let mut builder = h2::client::Builder::new();
+                        builder.enable_push(false).max_send_buffer_size(64 * 1024);
+                        let (sender, connection) =
+                            builder.handshake::<_, bytes::Bytes>(stream).await?;
+                        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+                        *guard = Some(PooledH2 {
+                            id: conn_id,
+                            peer,
+                            sender: sender.clone(),
+                            _driver: AbortOnDrop(tokio::spawn(connection)),
+                            last_used: Instant::now(),
+                        });
+                        sender
+                    }
+                };
+                let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
+                checked_reply(&answer, id, &query)?
             }
-            .await;
-            driver.abort();
-            result?
         }
     };
     ensure!(
@@ -698,7 +830,10 @@ mod order_tests {
             {"address": "192.0.2.1", "port": 1},
             {"address": "192.0.2.2", "port": 2, "domains": ["domain:ru"], "tag": "ru-dns"},
             {"address": "192.0.2.3", "port": 3, "skipFallback": true}]});
-        config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let config = serde_json::from_value(config).unwrap();
         let resolver = Resolver::compile(config, &mut Geodata::default()).unwrap();
         resolver
@@ -719,6 +854,304 @@ mod order_tests {
         let matched = serde_json::json!({"disableFallbackIfMatch": true});
         assert_eq!(asked(matched.clone(), "a.ru"), [2]);
         assert_eq!(asked(matched, "a.com"), [1, 2]);
-        assert_eq!(asked(serde_json::json!({"disableFallback": true}), "a.com"), [1]);
+        assert_eq!(
+            asked(serde_json::json!({"disableFallback": true}), "a.com"),
+            [1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hickory_proto::rr::{RData, Record, rdata::A};
+    use rustls::ServerConfig as RustlsServerConfig;
+    use rustls::crypto::Identity;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn test_tls_configs(
+        alpn: Vec<&'static [u8]>,
+    ) -> Result<(Arc<RustlsServerConfig>, Arc<ClientConfig>)> {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let identity = Arc::new(Identity::from_cert_chain(vec![cert_der.clone()])?);
+        let mut server = RustlsServerConfig::builder(provider.clone())
+            .with_no_client_auth()
+            .with_single_cert(identity, key_der)?;
+        server.alpn_protocols = alpn.iter().copied().map(Into::into).collect();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der)?;
+        let mut client = ClientConfig::builder(provider)
+            .with_root_certificates(roots)
+            .with_no_client_auth()?;
+        client.alpn_protocols = alpn.iter().copied().map(Into::into).collect();
+        Ok((Arc::new(server), Arc::new(client)))
+    }
+
+    fn dns_reply(request: &[u8], ip: Ipv4Addr) -> Result<Vec<u8>> {
+        let mut message = Message::from_vec(request)?;
+        let query = &message.queries[0];
+        let answer = Record::from_rdata(query.name().clone(), 60, RData::A(A(ip)));
+        message.metadata.message_type = MessageType::Response;
+        message.add_answer(answer);
+        Ok(message.to_vec()?)
+    }
+
+    #[tokio::test]
+    async fn dot_reuses_pooled_tls_connection_across_queries() -> Result<()> {
+        let (server_tls, client_tls) = test_tls_configs(Vec::new())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let ip = Ipv4Addr::new(10, 20, 30, 40);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await?;
+                accepts_srv.fetch_add(1, Ordering::Relaxed);
+                let tls = server_tls.clone();
+                tokio::spawn(async move {
+                    let mut stream =
+                        TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
+                    loop {
+                        let mut len_buf = [0u8; 2];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let len = u16::from_be_bytes(len_buf) as usize;
+                        let mut req = vec![0u8; len];
+                        stream.read_exact(&mut req).await?;
+                        let resp = dns_reply(&req, ip)?;
+                        stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
+                        stream.write_all(&resp).await?;
+                        stream.flush().await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let config = Config {
+            servers: vec![ServerConfig::Address(format!("tls://127.0.0.1:{port}"))],
+            tag: "dns".into(),
+            disable_cache: true,
+            disable_fallback: false,
+            disable_fallback_if_match: false,
+            query_strategy: Strategy::UseIPv4,
+        };
+        let mut resolver = Resolver::compile(config, &mut Geodata::default())?;
+        resolver.tls = Some(client_tls);
+
+        for name in ["a.test", "b.test", "c.test"] {
+            assert_eq!(
+                resolver
+                    .lookup(name, false, |_, _| true, |_, _| true)
+                    .await?,
+                [IpAddr::V4(ip)]
+            );
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doh_reuses_pooled_h2_connection_across_queries() -> Result<()> {
+        let (server_tls, client_tls) = test_tls_configs(vec![b"h2"])?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let ip = Ipv4Addr::new(10, 20, 30, 41);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await?;
+                accepts_srv.fetch_add(1, Ordering::Relaxed);
+                let tls = server_tls.clone();
+                tokio::spawn(async move {
+                    let stream = TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
+                    let mut conn = h2::server::handshake(stream).await?;
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let mut body = req.into_body();
+                        let mut data = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            data.extend_from_slice(&chunk?);
+                        }
+                        let reply = dns_reply(&data, ip)?;
+                        let resp = http::Response::builder().status(200).body(())?;
+                        let mut send = respond.send_response(resp, false)?;
+                        send.send_data(reply.into(), true)?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let config = Config {
+            servers: vec![ServerConfig::Address(format!(
+                "https://127.0.0.1:{port}/dns-query"
+            ))],
+            tag: "dns".into(),
+            disable_cache: true,
+            disable_fallback: false,
+            disable_fallback_if_match: false,
+            query_strategy: Strategy::UseIPv4,
+        };
+        let mut resolver = Resolver::compile(config, &mut Geodata::default())?;
+        resolver.doh_tls = Some(client_tls);
+
+        for name in ["a.test", "b.test", "c.test"] {
+            assert_eq!(
+                resolver
+                    .lookup(name, false, |_, _| true, |_, _| true)
+                    .await?,
+                [IpAddr::V4(ip)]
+            );
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dot_and_doh_reconnect_after_server_closes_idle_connection() -> Result<()> {
+        let (dot_srv_tls, dot_cli_tls) = test_tls_configs(Vec::new())?;
+        let dot_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let dot_port = dot_listener.local_addr()?.port();
+        let dot_accepts = Arc::new(AtomicUsize::new(0));
+        let dot_accepts_srv = dot_accepts.clone();
+        let dot_ip = Ipv4Addr::new(10, 20, 30, 42);
+        let dot_task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = dot_listener.accept().await?;
+                dot_accepts_srv.fetch_add(1, Ordering::Relaxed);
+                let tls = dot_srv_tls.clone();
+                tokio::spawn(async move {
+                    let mut stream =
+                        TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
+                    let mut len_buf = [0u8; 2];
+                    stream.read_exact(&mut len_buf).await?;
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut req = vec![0u8; len];
+                    stream.read_exact(&mut req).await?;
+                    let resp = dns_reply(&req, dot_ip)?;
+                    stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
+                    stream.write_all(&resp).await?;
+                    stream.shutdown().await?;
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut dot_resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!("tls://127.0.0.1:{dot_port}"))],
+                tag: "dns".into(),
+                disable_cache: true,
+                disable_fallback: false,
+                disable_fallback_if_match: false,
+                query_strategy: Strategy::UseIPv4,
+            },
+            &mut Geodata::default(),
+        )?;
+        dot_resolver.tls = Some(dot_cli_tls);
+        assert_eq!(
+            dot_resolver
+                .lookup("one.test", false, |_, _| true, |_, _| true)
+                .await?,
+            [IpAddr::V4(dot_ip)]
+        );
+        // Yield briefly so the server FIN reaches the socket before the second query.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            dot_resolver
+                .lookup("two.test", false, |_, _| true, |_, _| true)
+                .await?,
+            [IpAddr::V4(dot_ip)]
+        );
+        assert_eq!(dot_accepts.load(Ordering::Relaxed), 2);
+        dot_task.abort();
+
+        let (doh_srv_tls, doh_cli_tls) = test_tls_configs(vec![b"h2"])?;
+        let doh_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let doh_port = doh_listener.local_addr()?.port();
+        let doh_accepts = Arc::new(AtomicUsize::new(0));
+        let doh_accepts_srv = doh_accepts.clone();
+        let doh_ip = Ipv4Addr::new(10, 20, 30, 43);
+        let doh_task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = doh_listener.accept().await?;
+                doh_accepts_srv.fetch_add(1, Ordering::Relaxed);
+                let tls = doh_srv_tls.clone();
+                tokio::spawn(async move {
+                    let stream = TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
+                    let mut conn = h2::server::handshake(stream).await?;
+                    if let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let mut body = req.into_body();
+                        let mut data = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            data.extend_from_slice(&chunk?);
+                        }
+                        let reply = dns_reply(&data, doh_ip)?;
+                        let resp = http::Response::builder().status(200).body(())?;
+                        let mut send = respond.send_response(resp, false)?;
+                        send.send_data(reply.into(), true)?;
+                        conn.graceful_shutdown();
+                        while conn.accept().await.is_some() {}
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut doh_resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "https://127.0.0.1:{doh_port}/dns-query"
+                ))],
+                tag: "dns".into(),
+                disable_cache: true,
+                disable_fallback: false,
+                disable_fallback_if_match: false,
+                query_strategy: Strategy::UseIPv4,
+            },
+            &mut Geodata::default(),
+        )?;
+        doh_resolver.doh_tls = Some(doh_cli_tls);
+        assert_eq!(
+            doh_resolver
+                .lookup("one.test", false, |_, _| true, |_, _| true)
+                .await?,
+            [IpAddr::V4(doh_ip)]
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            doh_resolver
+                .lookup("two.test", false, |_, _| true, |_, _| true)
+                .await?,
+            [IpAddr::V4(doh_ip)]
+        );
+        assert_eq!(doh_accepts.load(Ordering::Relaxed), 2);
+        doh_task.abort();
+        Ok(())
     }
 }

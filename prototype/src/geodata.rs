@@ -68,7 +68,12 @@ pub struct Geodata {
 
 impl Geodata {
     pub fn domains(&mut self, matcher: &str) -> Result<Option<Vec<String>>> {
-        let Some((file, name)) = reference(matcher, "geosite", "geosite.dat")? else {
+        let Some((file, name)) = reference(
+            matcher,
+            &["geosite", "ext", "ext-domain", "ext-site"],
+            "geosite.dat",
+        )?
+        else {
             return Ok(None);
         };
         if !self.sites.contains_key(file) {
@@ -114,16 +119,16 @@ impl Geodata {
     }
 
     pub fn cidrs(&mut self, matcher: &str) -> Result<Option<(Vec<IpNet>, bool)>> {
-        let Some((file, name)) = reference(matcher, "geoip", "geoip.dat")? else {
+        let (stripped, outer_invert) = strip_negation(matcher);
+        let Some((file, name)) = reference(stripped, &["geoip", "ext", "ext-ip"], "geoip.dat")?
+        else {
             return Ok(None);
         };
         if !self.ips.contains_key(file) {
             self.ips
                 .insert(file.into(), Ips::decode(asset(file)?.as_slice())?);
         }
-        let (code, invert) = name
-            .strip_prefix('!')
-            .map_or((name, false), |code| (code, true));
+        let (code, inner_invert) = strip_negation(name);
         let group = self.ips[file]
             .groups
             .iter()
@@ -144,26 +149,34 @@ impl Geodata {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(!cidrs.is_empty(), "empty GeoIP group {name}");
-        Ok(Some((cidrs, group.inverse || invert)))
+        Ok(Some((cidrs, outer_invert ^ group.inverse ^ inner_invert)))
     }
+}
+
+pub(crate) fn strip_negation(s: &str) -> (&str, bool) {
+    let trimmed = s.trim_start_matches('!');
+    (trimmed, (s.len() - trimmed.len()) % 2 == 1)
 }
 
 fn reference<'a>(
     matcher: &'a str,
-    kind: &str,
+    prefixes: &[&str],
     default: &'static str,
 ) -> Result<Option<(&'a str, &'a str)>> {
     let Some((prefix, value)) = matcher.split_once(':') else {
         return Ok(None);
     };
-    match prefix {
-        prefix if prefix == kind => Ok(Some((default, value))),
-        "ext" | "ext-domain" | "ext-ip" => Ok(Some(
+    if !prefixes.contains(&prefix) {
+        return Ok(None);
+    }
+    if prefix == "geosite" || prefix == "geoip" {
+        Ok(Some((default, value)))
+    } else {
+        Ok(Some(
             value
                 .split_once(':')
                 .context("invalid external geodata matcher")?,
-        )),
-        _ => Ok(None),
+        ))
     }
 }
 

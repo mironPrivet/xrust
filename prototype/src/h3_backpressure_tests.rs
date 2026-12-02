@@ -20,7 +20,13 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
         quic::Certificate {
             certificate: Some(key.cert.pem().lines().map(str::to_owned).collect()),
             certificate_file: None,
-            key: Some(key.signing_key.serialize_pem().lines().map(str::to_owned).collect()),
+            key: Some(
+                key.signing_key
+                    .serialize_pem()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
             key_file: None,
             ocsp_stapling: 0,
             one_time_loading: true,
@@ -36,9 +42,12 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
     let server = quic::listen("127.0.0.1:0".parse().unwrap(), server, &UdpMask::default()).unwrap();
     let address = server.local_addr().unwrap();
     let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
-    let crypto =
-        quic::client_crypto(vec![pin.as_ref().try_into().unwrap()], || Ok(Vec::new()), b"h3")
-            .unwrap();
+    let crypto = quic::client_crypto(
+        vec![pin.as_ref().try_into().unwrap()],
+        || Ok(Vec::new()),
+        b"h3",
+    )
+    .unwrap();
 
     let sent = Arc::new(AtomicUsize::new(0));
     let counted = sent.clone();
@@ -63,11 +72,10 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
     });
 
     let connection = server.accept().await.unwrap().await.unwrap();
-    let mut http: h3::server::Connection<h3_quinn::Connection, Bytes> =
-        h3::server::builder()
-            .build(h3_quinn::Connection::new(connection))
-            .await
-            .unwrap();
+    let mut http: h3::server::Connection<h3_quinn::Connection, Bytes> = h3::server::builder()
+        .build(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
     let resolver = http.accept().await.unwrap().unwrap();
     let (_, mut stream) = resolver.resolve_request().await.unwrap();
     let (mut read, mut worst) = (0, 0);
@@ -83,6 +91,9 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
     }
     assert_eq!(read, FRAMES * FRAME);
     // The window, what quinn buffers on the sending side, and some slack.
-    assert!(worst < 4 * WINDOW as usize, "sender ran {worst} bytes ahead");
+    assert!(
+        worst < 4 * WINDOW as usize,
+        "sender ran {worst} bytes ahead"
+    );
     client.abort();
 }

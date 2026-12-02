@@ -161,7 +161,14 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
     let rate = Arc::new(AtomicU64::new(0));
     let mut config = quinn::ClientConfig::new(settings.crypto.clone());
     config.transport_config(Arc::new(transport(&settings.params, rate.clone())?));
-    let quic = quic::connect(address, &settings.name, config, &settings.mask, settings.mark).await?;
+    let quic = quic::connect(
+        address,
+        &settings.name,
+        config,
+        &settings.mask,
+        settings.mark,
+    )
+    .await?;
 
     let (mut driver, mut http) = h3::client::builder()
         .send_grease(false)
@@ -258,7 +265,10 @@ impl Session {
             data: Bytes::copy_from_slice(data),
         };
         for part in datagram.fragments(limit, self.next_packet) {
-            self.connection.quic.send_datagram_wait(part.encode()).await?;
+            self.connection
+                .quic
+                .send_datagram_wait(part.encode())
+                .await?;
         }
         Ok(())
     }
@@ -289,7 +299,9 @@ fn response_length(data: &[u8]) -> Result<Option<usize>> {
         let bytes = data.get(at..at + length)?;
         let value = bytes[1..]
             .iter()
-            .fold(u64::from(first & 0x3f), |value, &byte| value << 8 | u64::from(byte));
+            .fold(u64::from(first & 0x3f), |value, &byte| {
+                value << 8 | u64::from(byte)
+            });
         Some((value, at + length))
     };
     let Some(&status) = data.first() else {
@@ -326,7 +338,11 @@ impl AsyncRead for Stream {
         while let Some(header) = &mut this.response {
             let mut chunk = [0; 2048];
             let mut read = ReadBuf::new(&mut chunk);
-            ready!(AsyncRead::poll_read(Pin::new(&mut this.receive), cx, &mut read))?;
+            ready!(AsyncRead::poll_read(
+                Pin::new(&mut this.receive),
+                cx,
+                &mut read
+            ))?;
             if read.filled().is_empty() {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }

@@ -98,11 +98,13 @@ impl Params {
         let or = |value: u64, default: u64| if value == 0 { default } else { value };
         // quinn does not grow its windows, so the largest allowed is used.
         let stream_window = or(
-            self.max_stream_receive_window.max(self.init_stream_receive_window),
+            self.max_stream_receive_window
+                .max(self.init_stream_receive_window),
             defaults.stream_window,
         );
         let connection_window = or(
-            self.max_connection_receive_window.max(self.init_connection_receive_window),
+            self.max_connection_receive_window
+                .max(self.init_connection_receive_window),
             defaults.connection_window,
         );
         let mut transport = quinn::TransportConfig::default();
@@ -114,7 +116,11 @@ impl Params {
                 Duration::from_secs(or(self.max_idle_timeout, defaults.idle)).try_into()?,
             ))
             .max_concurrent_bidi_streams(
-                or(u64::from(self.max_incoming_streams), u64::from(defaults.streams)).try_into()?,
+                or(
+                    u64::from(self.max_incoming_streams),
+                    u64::from(defaults.streams),
+                )
+                .try_into()?,
             )
             .datagram_receive_buffer_size(Some(2 << 20))
             .datagram_send_buffer_size(2 << 20)
@@ -134,13 +140,12 @@ impl Params {
             Congestion::Bbr => {
                 transport.congestion_controller_factory(Arc::new(BbrConfig(profile)))
             }
-            Congestion::Brutal | Congestion::ForceBrutal => {
-                transport.congestion_controller_factory(Arc::new(BrutalConfig {
+            Congestion::Brutal | Congestion::ForceBrutal => transport
+                .congestion_controller_factory(Arc::new(BrutalConfig {
                     rate,
                     profile,
                     compensate: !self.brutal_disable_loss_compensation,
-                }))
-            }
+                })),
         };
         Ok(transport)
     }
@@ -280,10 +285,12 @@ impl ServerCertVerifier for Pins {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, tls::Error> {
-        let pinned = std::iter::once(end_entity).chain(intermediates).any(|certificate| {
-            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
-            self.pins.iter().any(|pin| pin[..] == *digest.as_ref())
-        });
+        let pinned = std::iter::once(end_entity)
+            .chain(intermediates)
+            .any(|certificate| {
+                let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
+                self.pins.iter().any(|pin| pin[..] == *digest.as_ref())
+            });
         match pinned {
             true => Ok(ServerCertVerified::assertion()),
             false => Err(tls::Error::InvalidCertificate(
@@ -489,11 +496,14 @@ impl Brutal {
     /// Bytes sent in one round trip at the compensated rate, if Brutal is on.
     fn per_round_trip(&self) -> Option<u64> {
         let rate = self.rate.load(Relaxed);
-        (rate != 0 && !self.rtt.is_zero())
-            .then(|| {
-                let delivered = if self.compensate { self.losses.ack_rate } else { 1.0 };
-                (rate as f64 * self.rtt.as_secs_f64() / delivered) as u64
-            })
+        (rate != 0 && !self.rtt.is_zero()).then(|| {
+            let delivered = if self.compensate {
+                self.losses.ack_rate
+            } else {
+                1.0
+            };
+            (rate as f64 * self.rtt.as_secs_f64() / delivered) as u64
+        })
     }
 }
 
@@ -503,7 +513,8 @@ impl Controller for Brutal {
     }
 
     fn on_packet_sent(&mut self, now: Instant, number: u64, bytes: u64, in_flight_before: u64) {
-        self.bbr.on_packet_sent(now, number, bytes, in_flight_before);
+        self.bbr
+            .on_packet_sent(now, number, bytes, in_flight_before);
     }
 
     fn on_packet_acked(&mut self, number: u64, bytes: u64) {
@@ -531,7 +542,13 @@ impl Controller for Brutal {
         self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
-    fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest: Option<u64>) {
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest: Option<u64>,
+    ) {
         self.bbr.on_end_acks(now, in_flight, app_limited, largest);
     }
 

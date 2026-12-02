@@ -148,6 +148,8 @@ struct Profile {
     dns: Option<serde_json::Value>,
     #[serde(default)]
     observatory: Option<crate::balancer::ObservatoryConfig>,
+    #[serde(default, rename = "burstObservatory")]
+    burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
 }
 
 #[derive(Deserialize)]
@@ -288,12 +290,12 @@ impl InboundTlsSettings {
         );
         let certificate = self.certificates.pop().unwrap();
         let reload = match (&certificate.certificate_file, &certificate.key_file) {
-            (Some(_), Some(_)) if !certificate.one_time_loading => Some(Duration::from_secs(
-                match certificate.ocsp_stapling {
+            (Some(_), Some(_)) if !certificate.one_time_loading => {
+                Some(Duration::from_secs(match certificate.ocsp_stapling {
                     0 => 3600,
                     seconds => seconds,
-                },
-            )),
+                }))
+            }
             _ => None,
         };
         let source = CertificateSource {
@@ -490,30 +492,56 @@ impl RealityTarget {
 }
 
 fn reality_target<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RealityTarget, D::Error> {
-    let value = String::deserialize(input)?;
-    RealityTarget::parse(&value).map_err(serde::de::Error::custom)
+    let value = serde_json::Value::deserialize(input)?;
+    RealityTarget::from_value(value).map_err(serde::de::Error::custom)
 }
 
 impl RealityTarget {
-    pub fn parse(value: &str) -> Result<RealityTarget> {
-    if value.starts_with('/') && !value.as_bytes().contains(&0) {
-        return Ok(RealityTarget::Unix(PathBuf::from(value)));
-    }
-    if let Ok(address) = value.parse::<SocketAddr>() {
-        if address.port() != 0 {
-            return Ok(RealityTarget::Address(address));
-        }
-    } else if let Some((name, port)) = value.rsplit_once(':') {
-        if let (Ok(name), Ok(port)) = (rustls::pki_types::DnsName::try_from(name), port.parse()) {
-            if port != 0 {
-                return Ok(RealityTarget::Domain(Target {
-                    host: Host::Name(name.as_ref().to_owned()),
+    pub fn from_value(value: serde_json::Value) -> Result<RealityTarget> {
+        match value {
+            serde_json::Value::Number(port) => {
+                let port = port
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p != 0)
+                    .ok_or_else(|| anyhow::anyhow!("invalid target address"))?;
+                Ok(RealityTarget::Address(SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
                     port,
-                }));
+                ))))
+            }
+            serde_json::Value::String(text) => RealityTarget::parse(&text),
+            _ => bail!("invalid target address"),
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<RealityTarget> {
+        if value.starts_with('/') && !value.as_bytes().contains(&0) {
+            return Ok(RealityTarget::Unix(PathBuf::from(value)));
+        }
+        if let Ok(port) = value.parse::<u16>() {
+            if port != 0 {
+                return Ok(RealityTarget::Address(SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))));
+            }
+        } else if let Ok(address) = value.parse::<SocketAddr>() {
+            if address.port() != 0 {
+                return Ok(RealityTarget::Address(address));
+            }
+        } else if let Some((name, port)) = value.rsplit_once(':') {
+            if let (Ok(name), Ok(port)) = (rustls::pki_types::DnsName::try_from(name), port.parse())
+            {
+                if port != 0 {
+                    return Ok(RealityTarget::Domain(Target {
+                        host: Host::Name(name.as_ref().to_owned()),
+                        port,
+                    }));
+                }
             }
         }
-    }
-    bail!("invalid target address")
+        bail!("invalid target address")
     }
 }
 
@@ -555,6 +583,17 @@ mod reality_target_tests {
     #[test]
     fn rejects_relative_socket_target() {
         assert!(serde_json::from_str::<Holder>(r#""nginx.sock""#).is_err());
+    }
+
+    #[test]
+    fn bare_port_defaults_to_loopback_ipv4() {
+        let Holder(from_str) = serde_json::from_str::<Holder>(r#""5555""#).unwrap();
+        let Holder(from_num) = serde_json::from_str::<Holder>("5555").unwrap();
+        let expected: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        assert!(matches!(from_str, RealityTarget::Address(addr) if addr == expected));
+        assert!(matches!(from_num, RealityTarget::Address(addr) if addr == expected));
+        assert!(serde_json::from_str::<Holder>(r#""0""#).is_err());
+        assert!(serde_json::from_str::<Holder>("0").is_err());
     }
 }
 
@@ -756,7 +795,9 @@ fn reconcile_users_from_profile(
 
     ensure!(
         hysteria.len() == state.hysteria.len()
-            && hysteria.iter().all(|inbound| state.hysteria.contains_key(&inbound.tag)),
+            && hysteria
+                .iter()
+                .all(|inbound| state.hysteria.contains_key(&inbound.tag)),
         "reconciliation profile does not match active Hysteria inbounds"
     );
 
@@ -865,7 +906,10 @@ mod retired_tests {
         ] {
             let profile = serde_json::json!({side: [{"tag": "t", "protocol": protocol}]});
             let error = refuse_retired(&profile).unwrap_err().to_string();
-            assert!(error.contains(name) && error.contains("safer alternative"), "{error}");
+            assert!(
+                error.contains(name) && error.contains("safer alternative"),
+                "{error}"
+            );
         }
         refuse_retired(&serde_json::json!({"inbounds": [{"protocol": "vless"}]})).unwrap();
     }
@@ -874,13 +918,16 @@ mod retired_tests {
     #[tokio::test]
     async fn the_loader_refuses_it_in_any_shape_of_file() {
         for (index, side) in ["inbounds", "outbounds"].into_iter().enumerate() {
-            let path = std::env::temp_dir()
-                .join(format!("retired-{}-{index}.json", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("retired-{}-{index}.json", std::process::id()));
             let profile = serde_json::json!({side: [{"tag": "t", "protocol": "vmess"}]});
             std::fs::write(&path, profile.to_string()).unwrap();
             let error = load(path.to_str().unwrap()).await.err().unwrap();
             std::fs::remove_file(&path).unwrap();
-            assert!(format!("{error:#}").contains("VMess is not supported"), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("VMess is not supported"),
+                "{error:#}"
+            );
         }
     }
 }
@@ -1253,8 +1300,14 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .transpose()
             .context("unsupported native DNS settings")?;
         let mut router = Router::new(routing, outbounds, None, dns)?;
+        ensure!(
+            profile.observatory.is_none() || profile.burst_observatory.is_none(),
+            "observatory and burstObservatory cannot both be configured"
+        );
         if let Some(observatory) = profile.observatory {
             router.observe(observatory);
+        } else if let Some(burst) = profile.burst_observatory {
+            router.observe_burst(burst)?;
         }
         router.local = local.iter().map(|inbound| inbound.tag.clone()).collect();
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
@@ -1602,9 +1655,7 @@ fn assemble(
     let state = State {
         ss2022: shadowsocks
             .iter()
-            .filter_map(|inbound| {
-                Some((inbound.tag.clone(), inbound.modern.as_ref()?.method))
-            })
+            .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.method)))
             .collect(),
         inbounds: inbounds
             .iter()

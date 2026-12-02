@@ -6,7 +6,10 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -38,6 +41,7 @@ pub struct Settings {
     config: Config,
     /// Shared by every connection: packet uploads may arrive on any of them.
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
 }
 
@@ -46,6 +50,7 @@ impl Settings {
         Self {
             config,
             sessions: Mutex::default(),
+            reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
         }
     }
@@ -77,6 +82,7 @@ struct Session {
     /// Taken by the download request.
     queue: Mutex<Option<mpsc::Receiver<Packet>>>,
     has_stream: AtomicBool,
+    created_at: tokio::time::Instant,
 }
 
 impl Settings {
@@ -93,25 +99,52 @@ impl Settings {
             packets,
             queue: Mutex::new(Some(queue)),
             has_stream: AtomicBool::new(false),
+            created_at: tokio::time::Instant::now(),
         });
         sessions.insert(id.to_owned(), session.clone());
-        let (settings, id, weak) = (Arc::downgrade(self), id.to_owned(), Arc::downgrade(&session));
+        drop(sessions);
+        self.ensure_reaper();
+        Some(session)
+    }
+
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self
+            .reaper_running
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(SESSION_TTL).await;
-            let (Some(settings), Some(session)) = (settings.upgrade(), weak.upgrade()) else {
-                return;
-            };
-            // Dropping the queue fails the uploads waiting on it.
-            if session.queue.lock().unwrap().take().is_some() {
-                settings.forget(&id, &session);
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(settings) = weak.upgrade() else {
+                    break;
+                };
+                let now = tokio::time::Instant::now();
+                let mut sessions = settings.sessions.lock().unwrap();
+                sessions.retain(|_, session| {
+                    !(now.duration_since(session.created_at) >= SESSION_TTL
+                        && session.queue.lock().unwrap().take().is_some())
+                });
+                if sessions.is_empty() {
+                    settings.reaper_running.store(false, Release);
+                    break;
+                }
             }
         });
-        Some(session)
     }
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.get(id).is_some_and(|old| Arc::ptr_eq(old, session)) {
+        if sessions
+            .get(id)
+            .is_some_and(|old| Arc::ptr_eq(old, session))
+        {
             sessions.remove(id);
         }
     }
@@ -144,11 +177,15 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     use Action::*;
     let config = &settings.config;
     if !config.host.is_empty() {
-        let host = request
-            .uri
-            .authority()
-            .cloned()
-            .or_else(|| request.headers.get(HOST)?.to_str().ok()?.parse::<Authority>().ok());
+        let host = request.uri.authority().cloned().or_else(|| {
+            request
+                .headers
+                .get(HOST)?
+                .to_str()
+                .ok()?
+                .parse::<Authority>()
+                .ok()
+        });
         if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&config.host)) {
             return Refuse(StatusCode::NOT_FOUND);
         }
@@ -157,7 +194,9 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
         return Refuse(StatusCode::NOT_FOUND);
     }
     if request.method == Method::OPTIONS
-        && request.headers.contains_key("access-control-request-method")
+        && request
+            .headers
+            .contains_key("access-control-request-method")
     {
         return Preflight;
     }
@@ -202,8 +241,13 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
         "access-control-allow-origin",
         origin.unwrap_or_else(|| HeaderValue::from_static("*")),
     );
-    if [config.session_place, config.seq_place, config.padding_place, config.data_place]
-        .contains(&Place::Cookie)
+    if [
+        config.session_place,
+        config.seq_place,
+        config.padding_place,
+        config.data_place,
+    ]
+    .contains(&Place::Cookie)
     {
         response = response.header("access-control-allow-credentials", "true");
     }
@@ -216,8 +260,14 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
                 .unwrap_or_else(|| HeaderValue::from_static("*"))
         };
         response = response
-            .header("access-control-allow-methods", asked("access-control-request-method"))
-            .header("access-control-allow-headers", asked("access-control-request-headers"));
+            .header(
+                "access-control-allow-methods",
+                asked("access-control-request-method"),
+            )
+            .header(
+                "access-control-allow-headers",
+                asked("access-control-request-headers"),
+            );
     }
     if let Some((name, value)) = config.response_padding() {
         if let (Ok(name), Ok(mut value)) =
@@ -582,7 +632,8 @@ pub fn server_builder() -> h2::server::Builder {
         .initial_connection_window_size(WINDOW)
         // Go's default; a client holding one connection puts every flow on it.
         .max_concurrent_streams(250)
-        .max_header_list_size(16 * 1024);
+        .max_header_list_size(16 * 1024)
+        .max_send_buffer_size(64 * 1024);
     builder
 }
 
@@ -986,13 +1037,15 @@ where
         .await?;
     let mut requests = JoinSet::new();
     loop {
-        let resolver = match http.accept().await {
-            Ok(Some(resolver)) => resolver,
-            Ok(None) => return Ok(()),
-            Err(error) if error.is_h3_no_error() => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let resolver = tokio::select! {
+            _ = requests.join_next(), if !requests.is_empty() => continue,
+            accepted = http.accept() => match accepted {
+                Ok(Some(resolver)) => resolver,
+                Ok(None) => return Ok(()),
+                Err(error) if error.is_h3_no_error() => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
         };
-        while requests.try_join_next().is_some() {}
         let (settings, trusted, handle) = (settings.clone(), trusted.to_vec(), handle.clone());
         requests.spawn(async move {
             let served = async {

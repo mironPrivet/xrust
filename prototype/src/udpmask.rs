@@ -109,11 +109,17 @@ impl UdpMask {
         for mask in masks {
             match mask.kind.as_str() {
                 "salamander" => {
-                    ensure!(out.obfs.is_none(), "stacked UDP obfuscation is not supported");
+                    ensure!(
+                        out.obfs.is_none(),
+                        "stacked UDP obfuscation is not supported"
+                    );
                     let settings: SalamanderSettings =
                         serde_json::from_value(mask.settings.clone())
                             .context("unsupported salamander settings")?;
-                    ensure!(settings.password.len() >= 4, "salamander password under 4 bytes");
+                    ensure!(
+                        settings.password.len() >= 4,
+                        "salamander password under 4 bytes"
+                    );
                     let size = settings.packet_size;
                     let gecko = if size.to > 0 {
                         ensure!(
@@ -152,9 +158,8 @@ impl UdpMask {
                         .remote_ips
                         .iter()
                         .map(|text| {
-                            text.parse::<ipnet::IpNet>().or_else(|_| {
-                                text.parse::<IpAddr>().map(ipnet::IpNet::from)
-                            })
+                            text.parse::<ipnet::IpNet>()
+                                .or_else(|_| text.parse::<IpAddr>().map(ipnet::IpNet::from))
                         })
                         .collect::<std::result::Result<Vec<_>, _>>()
                         .context("invalid udphop address")?;
@@ -405,11 +410,7 @@ impl std::fmt::Debug for Masked {
 }
 
 impl Masked {
-    fn hop(
-        &self,
-        hop: &Hop,
-        reopen: &impl Fn() -> Result<std::net::UdpSocket>,
-    ) -> Result<()> {
+    fn hop(&self, hop: &Hop, reopen: &impl Fn() -> Result<std::net::UdpSocket>) -> Result<()> {
         let Some(state) = &self.hop else {
             return Ok(());
         };
@@ -488,7 +489,11 @@ impl Masked {
     /// Removes the obfuscation from what one receive put in `buffer`.
     fn unmask(&self, obfs: &Obfs, buffer: &mut [u8], meta: &mut RecvMeta) {
         let stride = meta.stride.max(1);
-        let segments = |len: usize| (0..len).step_by(stride).map(move |at| (at, stride.min(len - at)));
+        let segments = |len: usize| {
+            (0..len)
+                .step_by(stride)
+                .map(move |at| (at, stride.min(len - at)))
+        };
         if obfs.gecko.is_none() {
             let mut written = 0;
             for (at, length) in segments(meta.len) {
@@ -527,7 +532,12 @@ impl AsyncUdpSocket for Masked {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         let (generation, inner) = (
             self.generation.load(Relaxed),
-            self.sockets.read().unwrap().current.clone().create_io_poller(),
+            self.sockets
+                .read()
+                .unwrap()
+                .current
+                .clone()
+                .create_io_poller(),
         );
         Box::pin(Poller {
             socket: self,
@@ -555,7 +565,10 @@ impl AsyncUdpSocket for Masked {
         let Some(obfs) = &self.obfs else {
             return socket.try_send(&transmit);
         };
-        let segment = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
+        let segment = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
         BUFFER.with_borrow_mut(|out| {
             if let Some(range) = obfs.gecko {
                 for packet in transmit.contents.chunks(segment) {
@@ -711,7 +724,10 @@ mod tests {
         };
         assert!(reassembly.push(from, &frame(1, b"world")).is_none());
         assert!(reassembly.push(from, &frame(1, b"world")).is_none());
-        assert_eq!(reassembly.push(from, &frame(0, b"hello ")).unwrap(), b"hello world");
+        assert_eq!(
+            reassembly.push(from, &frame(0, b"hello ")).unwrap(),
+            b"hello world"
+        );
         assert!(reassembly.packets.is_empty());
     }
 
@@ -726,7 +742,12 @@ mod tests {
         for _ in 0..50 {
             let to = hop.pick(from);
             assert!(matches!(to.port(), 1000 | 1001 | 2000));
-            assert!("192.0.2.0/30".parse::<ipnet::IpNet>().unwrap().contains(&to.ip()));
+            assert!(
+                "192.0.2.0/30"
+                    .parse::<ipnet::IpNet>()
+                    .unwrap()
+                    .contains(&to.ip())
+            );
         }
     }
 }

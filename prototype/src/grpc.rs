@@ -1,18 +1,18 @@
 use std::{
-    future::{Future, poll_fn},
+    future::Future,
     io,
     net::IpAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
     time::Duration,
 };
-
-use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
-use http::{HeaderMap, Method, Request, Response};
-use prost::Message;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use http::{HeaderMap, HeaderValue, Method, Request, Response};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -22,8 +22,9 @@ use crate::bdp;
 /// Receive window of a stream until the estimator finds the path needs more.
 const WINDOW: u32 = 1 << 20;
 const CHUNK: usize = 16 * 1024;
-/// Payload per Hunk; the gRPC prefix and protobuf header take the rest of a frame.
-const HUNK_DATA: usize = CHUNK - 16;
+/// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
+/// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
+const HUNK_DATA: usize = CHUNK - 17;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 static STREAM_SLOTS: Semaphore = Semaphore::const_new(1024);
@@ -34,7 +35,7 @@ pub fn paths(service_name: &str) -> (String, String) {
     let escape = |text: &str| {
         let mut out = String::new();
         for byte in text.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&byte) {
+            if byte.is_ascii_alphanumeric() || b"-_.~$&+,;=:@".contains(&byte) {
                 out.push(char::from(byte));
             } else {
                 out.push_str(&format!("%{byte:02X}"));
@@ -69,21 +70,12 @@ pub struct Settings {
 
 impl Settings {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.service_name.len() <= 128, "gRPC serviceName is too long");
+        ensure!(
+            self.service_name.len() <= 128,
+            "gRPC serviceName is too long"
+        );
         Ok(())
     }
-}
-
-#[derive(Message)]
-struct Hunk {
-    #[prost(bytes = "bytes", tag = "1")]
-    data: Bytes,
-}
-
-#[derive(Message)]
-struct MultiHunk {
-    #[prost(bytes = "bytes", repeated, tag = "1")]
-    data: Vec<Bytes>,
 }
 
 pub fn server_builder() -> h2::server::Builder {
@@ -94,6 +86,7 @@ pub fn server_builder() -> h2::server::Builder {
         .initial_window_size(WINDOW)
         // Wider than one stream, so a stalled flow cannot starve the others.
         .initial_connection_window_size(4 * WINDOW)
+        .max_send_buffer_size(64 * 1024)
         .max_header_list_size(16 * 1024);
     builder
 }
@@ -106,7 +99,7 @@ pub async fn serve<S, F, R>(
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    F: Fn(DuplexStream, Option<IpAddr>) -> R,
+    F: Fn(Stream, Option<IpAddr>) -> R,
     R: Future<Output = Result<()>> + Send + 'static,
 {
     let mut connection =
@@ -162,8 +155,7 @@ where
             continue;
         }
         let path = request.uri().path();
-        let is_multi = path == multi;
-        if path != single && !is_multi {
+        if path != single && path != multi {
             let _ = response.send_response(
                 Response::builder()
                     .header("content-type", "application/grpc")
@@ -200,158 +192,584 @@ where
         } else {
             None
         };
-        let (local, remote) = tokio::io::duplex(CHUNK * 2);
-        let run = handle(local, forwarded);
-        let received = received.clone();
+        let tunnel = Stream::server(request.into_body(), send, received.clone());
+        let run = handle(tunnel, forwarded);
         tunnels.spawn(async move {
             let _slot = slot;
-            let _ = tokio::join!(
-                run,
-                relay(request.into_body(), send, remote, is_multi, &received)
-            );
+            let _ = run.await;
         });
     }
 }
 
-async fn relay(
-    mut recv: RecvStream,
-    mut send: SendStream<Bytes>,
-    stream: DuplexStream,
-    multi: bool,
-    arrived: &bdp::Received,
-) -> Result<()> {
-    let (mut input, mut output) = tokio::io::split(stream);
-    let mut pending = Bytes::new();
-    let mut received = BytesMut::new();
-    let receive = async {
-        loop {
-            let mut header = [0; 5];
-            if !read_exact(&mut recv, &mut pending, &mut header, arrived).await? {
-                break;
-            }
-            ensure!(header[0] == 0, "compressed gRPC frame");
-            let size = u32::from_be_bytes(header[1..].try_into()?) as usize;
-            ensure!(size <= MAX_MESSAGE, "oversized gRPC frame");
-            // The previous body is gone by now, so this reuses its allocation.
-            received.resize(size, 0);
-            ensure!(
-                read_exact(&mut recv, &mut pending, &mut received, arrived).await?,
-                "truncated gRPC body"
-            );
-            let body = received.split().freeze();
-            if multi {
-                for bytes in MultiHunk::decode(body)?.data {
-                    output.write_all(&bytes).await?;
-                }
-            } else {
-                output.write_all(&Hunk::decode(body)?.data).await?;
-            }
-        }
-        output.shutdown().await?;
-        Ok::<(), anyhow::Error>(())
-    };
-    let result = {
-        let transmit = async {
-            let mut data = vec![0; HUNK_DATA];
-            let mut frames = BytesMut::new();
-            loop {
-                let n = input.read(&mut data).await?;
-                if n == 0 {
-                    return Ok::<(), anyhow::Error>(());
-                }
-                put_hunk(&mut frames, &data[..n]);
-                send_frame(&mut send, frames.split().freeze()).await?;
-            }
-        };
-        tokio::pin!(transmit);
-        tokio::select! {
-            result = &mut transmit => result,
-            result = receive => match result {
-                Ok(()) => transmit.await,
-                Err(error) => Err(error),
-            },
-        }
-    };
-    let mut trailers = HeaderMap::new();
-    trailers.insert(
-        "grpc-status",
-        if result.is_ok() { "0" } else { "13" }.parse()?,
-    );
-    let _ = send.send_trailers(trailers);
-    result
+enum RecvSource {
+    Response(h2::client::ResponseFuture),
+    Body(RecvStream),
+    Done,
 }
 
-/// The client's half of a `Tun` call: the mirror of `relay`.
-pub async fn client_relay(
-    response: h2::client::ResponseFuture,
-    mut send: SendStream<Bytes>,
-    stream: DuplexStream,
-    multi: bool,
-    arrived: &bdp::Received,
-) -> Result<()> {
-    let (mut input, mut output) = tokio::io::split(stream);
-    let transmit = async {
-        let mut data = vec![0; HUNK_DATA];
-        let mut frames = BytesMut::new();
-        loop {
-            let n = input.read(&mut data).await?;
-            if n == 0 {
-                send.send_data(Bytes::new(), true)?;
-                return Ok::<(), anyhow::Error>(());
-            }
-            put_hunk(&mut frames, &data[..n]);
-            send_frame(&mut send, frames.split().freeze()).await?;
+enum DecodeState {
+    FrameHead {
+        buf: [u8; 5],
+        pos: usize,
+    },
+    FieldTag {
+        msg_left: usize,
+        varint: u64,
+        shift: u32,
+    },
+    FieldLen {
+        msg_left: usize,
+        field_num: u64,
+        varint: u64,
+        shift: u32,
+    },
+    SkipVarint {
+        msg_left: usize,
+    },
+    SkipBytes {
+        left: usize,
+        msg_left: usize,
+    },
+    Payload {
+        left: usize,
+        msg_left: usize,
+    },
+}
+
+/// Read half of a [`Stream`], operating independently from [`GrpcWrite`].
+pub struct GrpcRead {
+    recv: RecvSource,
+    pending_read: Bytes,
+    decode: DecodeState,
+    arrived: Arc<bdp::Received>,
+}
+
+/// Write half of a [`Stream`], operating independently from [`GrpcRead`].
+pub struct GrpcWrite {
+    send: SendStream<Bytes>,
+    pending_write: Bytes,
+    is_server: bool,
+    shutdown_sent: bool,
+}
+
+/// Direct `AsyncRead + AsyncWrite` wrapper over an HTTP/2 gRPC `Tun`/`TunMulti` stream
+/// without an intermediate `DuplexStream` pipe.
+pub struct Stream {
+    read: GrpcRead,
+    write: GrpcWrite,
+}
+
+impl Stream {
+    pub fn server(recv: RecvStream, send: SendStream<Bytes>, arrived: Arc<bdp::Received>) -> Self {
+        Self {
+            read: GrpcRead {
+                recv: RecvSource::Body(recv),
+                pending_read: Bytes::new(),
+                decode: DecodeState::FrameHead {
+                    buf: [0; 5],
+                    pos: 0,
+                },
+                arrived,
+            },
+            write: GrpcWrite {
+                send,
+                pending_write: Bytes::new(),
+                is_server: true,
+                shutdown_sent: false,
+            },
         }
-    };
-    // A Go server answers only once it has something to say.
-    let receive = async {
-        let response = response.await?;
-        ensure!(
-            response.status() == http::StatusCode::OK,
-            "gRPC call refused: {}",
-            response.status()
-        );
-        let mut recv = response.into_body();
-        let mut pending = Bytes::new();
-        let mut received = BytesMut::new();
+    }
+
+    pub fn client(
+        response: h2::client::ResponseFuture,
+        send: SendStream<Bytes>,
+        arrived: Arc<bdp::Received>,
+    ) -> Self {
+        Self {
+            read: GrpcRead {
+                recv: RecvSource::Response(response),
+                pending_read: Bytes::new(),
+                decode: DecodeState::FrameHead {
+                    buf: [0; 5],
+                    pos: 0,
+                },
+                arrived,
+            },
+            write: GrpcWrite {
+                send,
+                pending_write: Bytes::new(),
+                is_server: false,
+                shutdown_sent: false,
+            },
+        }
+    }
+
+    pub fn into_split(self) -> (GrpcRead, GrpcWrite) {
+        (self.read, self.write)
+    }
+}
+
+impl GrpcRead {
+    fn poll_next_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         loop {
-            let mut header = [0; 5];
-            if !read_exact(&mut recv, &mut pending, &mut header, arrived).await? {
-                break;
-            }
-            ensure!(header[0] == 0, "compressed gRPC frame");
-            let size = u32::from_be_bytes(header[1..].try_into()?) as usize;
-            ensure!(size <= MAX_MESSAGE, "oversized gRPC frame");
-            received.resize(size, 0);
-            ensure!(
-                read_exact(&mut recv, &mut pending, &mut received, arrived).await?,
-                "truncated gRPC body"
-            );
-            let body = received.split().freeze();
-            if multi {
-                for bytes in MultiHunk::decode(body)?.data {
-                    output.write_all(&bytes).await?;
+            match &mut self.recv {
+                RecvSource::Response(fut) => {
+                    let response = ready!(Pin::new(fut).poll(cx)).map_err(io::Error::other)?;
+                    if response.status() != http::StatusCode::OK {
+                        self.recv = RecvSource::Done;
+                        return Poll::Ready(Err(io::Error::other(format!(
+                            "gRPC call refused: {}",
+                            response.status()
+                        ))));
+                    }
+                    self.recv = RecvSource::Body(response.into_body());
                 }
-            } else {
-                output.write_all(&Hunk::decode(body)?.data).await?;
+                RecvSource::Body(stream) => match ready!(stream.poll_data(cx)) {
+                    Some(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        self.arrived.add(chunk.len());
+                        self.pending_read = chunk;
+                        return Poll::Ready(Ok(true));
+                    }
+                    Some(Err(err)) => {
+                        self.recv = RecvSource::Done;
+                        return Poll::Ready(Err(io::Error::other(err)));
+                    }
+                    None => {
+                        self.recv = RecvSource::Done;
+                        return Poll::Ready(Ok(false));
+                    }
+                },
+                RecvSource::Done => return Poll::Ready(Ok(false)),
             }
         }
-        output.shutdown().await?;
-        Ok::<(), anyhow::Error>(())
-    };
-    tokio::pin!(transmit, receive);
-    tokio::select! {
-        result = &mut receive => result,
-        result = &mut transmit => match result {
-            Ok(()) => receive.await,
-            Err(error) => Err(error),
-        },
+    }
+
+    fn release_read_capacity(&mut self, bytes: usize) -> io::Result<()> {
+        if bytes != 0
+            && let RecvSource::Body(stream) = &mut self.recv
+        {
+            stream
+                .flow_control()
+                .release_capacity(bytes)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+impl GrpcWrite {
+    fn poll_flush_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.pending_write.is_empty() {
+            self.send.reserve_capacity(self.pending_write.len());
+            let cap = if self.send.capacity() != 0 {
+                self.send.capacity()
+            } else {
+                match ready!(self.send.poll_capacity(cx)) {
+                    Some(Ok(n)) => n,
+                    Some(Err(err)) => return Poll::Ready(Err(io::Error::other(err))),
+                    None => return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+                }
+            };
+            if cap != 0 {
+                let chunk = self
+                    .pending_write
+                    .split_to(cap.min(self.pending_write.len()));
+                self.send
+                    .send_data(chunk, false)
+                    .map_err(io::Error::other)?;
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for GrpcRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let initial_filled = dst.filled().len();
+        loop {
+            if self.pending_read.is_empty() {
+                if dst.filled().len() > initial_filled {
+                    return Poll::Ready(Ok(()));
+                }
+                let more = match self.poll_next_chunk(cx)? {
+                    Poll::Ready(more) => more,
+                    Poll::Pending => {
+                        self.pending_read = Bytes::new();
+                        return Poll::Pending;
+                    }
+                };
+                if !more {
+                    return if matches!(self.decode, DecodeState::FrameHead { pos: 0, .. }) {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::UnexpectedEof)))
+                    };
+                }
+            }
+
+            let mut consumed = 0usize;
+            let this = &mut *self;
+            let res: io::Result<bool> = (|| {
+                let pending_read = &mut this.pending_read;
+                let decode = &mut this.decode;
+                while !pending_read.is_empty() {
+                    match decode {
+                        DecodeState::FrameHead { buf, pos } => {
+                            let need = 5 - *pos;
+                            let take = need.min(pending_read.len());
+                            buf[*pos..*pos + take].copy_from_slice(&pending_read[..take]);
+                            pending_read.advance(take);
+                            consumed += take;
+                            *pos += take;
+                            if *pos == 5 {
+                                if buf[0] != 0 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "compressed gRPC frame",
+                                    ));
+                                }
+                                let size =
+                                    u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                                if size > MAX_MESSAGE {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "oversized gRPC frame",
+                                    ));
+                                }
+                                *decode = if size == 0 {
+                                    DecodeState::FrameHead {
+                                        buf: [0; 5],
+                                        pos: 0,
+                                    }
+                                } else {
+                                    DecodeState::FieldTag {
+                                        msg_left: size,
+                                        varint: 0,
+                                        shift: 0,
+                                    }
+                                };
+                            }
+                        }
+                        DecodeState::FieldTag {
+                            msg_left,
+                            varint,
+                            shift,
+                        } => {
+                            if *msg_left == 0 {
+                                *decode = DecodeState::FrameHead {
+                                    buf: [0; 5],
+                                    pos: 0,
+                                };
+                                continue;
+                            }
+                            let b = pending_read[0];
+                            pending_read.advance(1);
+                            consumed += 1;
+                            *msg_left -= 1;
+                            *varint |= u64::from(b & 0x7f) << *shift;
+                            if (b & 0x80) == 0 {
+                                let wire_type = (*varint & 7) as u8;
+                                let field_num = *varint >> 3;
+                                let left = *msg_left;
+                                match wire_type {
+                                    0 => *decode = DecodeState::SkipVarint { msg_left: left },
+                                    1 => {
+                                        if left < 8 {
+                                            return Err(io::Error::from(
+                                                io::ErrorKind::UnexpectedEof,
+                                            ));
+                                        }
+                                        *decode = DecodeState::SkipBytes {
+                                            left: 8,
+                                            msg_left: left,
+                                        };
+                                    }
+                                    2 => {
+                                        *decode = DecodeState::FieldLen {
+                                            msg_left: left,
+                                            field_num,
+                                            varint: 0,
+                                            shift: 0,
+                                        };
+                                    }
+                                    5 => {
+                                        if left < 4 {
+                                            return Err(io::Error::from(
+                                                io::ErrorKind::UnexpectedEof,
+                                            ));
+                                        }
+                                        *decode = DecodeState::SkipBytes {
+                                            left: 4,
+                                            msg_left: left,
+                                        };
+                                    }
+                                    _ => {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "invalid protobuf wire type",
+                                        ));
+                                    }
+                                }
+                            } else {
+                                *shift += 7;
+                                if *shift >= 64 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "protobuf varint overflow",
+                                    ));
+                                }
+                            }
+                        }
+                        DecodeState::FieldLen {
+                            msg_left,
+                            field_num,
+                            varint,
+                            shift,
+                        } => {
+                            if *msg_left == 0 {
+                                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                            }
+                            let b = pending_read[0];
+                            pending_read.advance(1);
+                            consumed += 1;
+                            *msg_left -= 1;
+                            *varint |= u64::from(b & 0x7f) << *shift;
+                            if (b & 0x80) == 0 {
+                                let len = usize::try_from(*varint).map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "protobuf length overflow",
+                                    )
+                                })?;
+                                let left = *msg_left;
+                                if len > left {
+                                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                                }
+                                if len == 0 {
+                                    *decode = if left == 0 {
+                                        DecodeState::FrameHead {
+                                            buf: [0; 5],
+                                            pos: 0,
+                                        }
+                                    } else {
+                                        DecodeState::FieldTag {
+                                            msg_left: left,
+                                            varint: 0,
+                                            shift: 0,
+                                        }
+                                    };
+                                } else if *field_num == 1 {
+                                    *decode = DecodeState::Payload {
+                                        left: len,
+                                        msg_left: left,
+                                    };
+                                } else {
+                                    *decode = DecodeState::SkipBytes {
+                                        left: len,
+                                        msg_left: left,
+                                    };
+                                }
+                            } else {
+                                *shift += 7;
+                                if *shift >= 64 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "protobuf varint overflow",
+                                    ));
+                                }
+                            }
+                        }
+                        DecodeState::SkipVarint { msg_left } => {
+                            if *msg_left == 0 {
+                                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                            }
+                            let b = pending_read[0];
+                            pending_read.advance(1);
+                            consumed += 1;
+                            *msg_left -= 1;
+                            if (b & 0x80) == 0 {
+                                let left = *msg_left;
+                                *decode = if left == 0 {
+                                    DecodeState::FrameHead {
+                                        buf: [0; 5],
+                                        pos: 0,
+                                    }
+                                } else {
+                                    DecodeState::FieldTag {
+                                        msg_left: left,
+                                        varint: 0,
+                                        shift: 0,
+                                    }
+                                };
+                            }
+                        }
+                        DecodeState::SkipBytes { left, msg_left } => {
+                            let take = (*left).min(pending_read.len());
+                            pending_read.advance(take);
+                            consumed += take;
+                            *left -= take;
+                            *msg_left -= take;
+                            if *left == 0 {
+                                let msg_left = *msg_left;
+                                *decode = if msg_left == 0 {
+                                    DecodeState::FrameHead {
+                                        buf: [0; 5],
+                                        pos: 0,
+                                    }
+                                } else {
+                                    DecodeState::FieldTag {
+                                        msg_left,
+                                        varint: 0,
+                                        shift: 0,
+                                    }
+                                };
+                            }
+                        }
+                        DecodeState::Payload { left, msg_left } => {
+                            if dst.remaining() == 0 {
+                                return Ok(true);
+                            }
+                            let take = dst.remaining().min(*left).min(pending_read.len());
+                            dst.put_slice(&pending_read[..take]);
+                            pending_read.advance(take);
+                            consumed += take;
+                            *left -= take;
+                            *msg_left -= take;
+                            if *left == 0 {
+                                let msg_left = *msg_left;
+                                *decode = if msg_left == 0 {
+                                    DecodeState::FrameHead {
+                                        buf: [0; 5],
+                                        pos: 0,
+                                    }
+                                } else {
+                                    DecodeState::FieldTag {
+                                        msg_left,
+                                        varint: 0,
+                                        shift: 0,
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            })();
+            self.release_read_capacity(consumed)?;
+            if res? || dst.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
+impl AsyncWrite for GrpcWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if src.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(self.poll_flush_pending_send(cx))?;
+        let max_payload = src.len().min(HUNK_DATA);
+        let cap = if self.send.capacity() != 0 {
+            self.send.capacity()
+        } else {
+            let probe_len = 5 + 1 + prost::length_delimiter_len(max_payload) + max_payload;
+            self.send.reserve_capacity(probe_len);
+            match ready!(self.send.poll_capacity(cx)) {
+                Some(Ok(n)) => n,
+                Some(Err(err)) => return Poll::Ready(Err(io::Error::other(err))),
+                None => return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+            }
+        };
+        let payload_len = if cap >= 64 {
+            max_payload.min(cap - 8).max(1)
+        } else {
+            max_payload
+        };
+        let mut frame = BytesMut::with_capacity(8 + payload_len);
+        put_hunk(&mut frame, &src[..payload_len]);
+        let mut frame = frame.freeze();
+        if cap >= frame.len() {
+            self.send
+                .send_data(frame, false)
+                .map_err(io::Error::other)?;
+        } else {
+            if cap != 0 {
+                let first = frame.split_to(cap);
+                self.send
+                    .send_data(first, false)
+                    .map_err(io::Error::other)?;
+            }
+            self.pending_write = frame;
+        }
+        Poll::Ready(Ok(payload_len))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush_pending_send(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush_pending_send(cx))?;
+        if !self.shutdown_sent {
+            self.shutdown_sent = true;
+            if self.is_server {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                let _ = self.send.send_trailers(trailers);
+            } else {
+                let _ = self.send.send_data(Bytes::new(), true);
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.read).poll_read(cx, dst)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.write).poll_write(cx, src)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_shutdown(cx)
     }
 }
 
 /// gRPC prefix and `Hunk { data = 1 }`, written into a reused buffer. A single
 /// repeated bytes field is wire-identical, so this also serves TunMulti.
-fn put_hunk(frame: &mut BytesMut, data: &[u8]) {
+pub(crate) fn put_hunk(frame: &mut BytesMut, data: &[u8]) {
     let length = 1 + prost::length_delimiter_len(data.len()) + data.len();
     frame.reserve(5 + length);
     frame.extend_from_slice(&[0]);
@@ -362,54 +780,17 @@ fn put_hunk(frame: &mut BytesMut, data: &[u8]) {
     frame.extend_from_slice(data);
 }
 
-async fn read_exact(
-    recv: &mut RecvStream,
-    pending: &mut Bytes,
-    target: &mut [u8],
-    arrived: &bdp::Received,
-) -> Result<bool> {
-    let mut offset = 0;
-    while offset < target.len() {
-        if pending.is_empty() {
-            let Some(data) = recv.data().await else {
-                if offset == 0 {
-                    return Ok(false);
-                }
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-            };
-            *pending = data?;
-            arrived.add(pending.len());
-        }
-        let n = (target.len() - offset).min(pending.len());
-        target[offset..offset + n].copy_from_slice(&pending[..n]);
-        offset += n;
-        pending.advance(n);
-        recv.flow_control().release_capacity(n)?;
-    }
-    Ok(true)
-}
-
-async fn send_frame(send: &mut SendStream<Bytes>, mut frame: Bytes) -> Result<()> {
-    while !frame.is_empty() {
-        send.reserve_capacity(frame.len());
-        let n = if send.capacity() != 0 {
-            send.capacity()
-        } else {
-            match poll_fn(|cx| send.poll_capacity(cx)).await {
-                Some(n) => n?,
-                None => return Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
-            }
-        };
-        if n != 0 {
-            send.send_data(frame.split_to(n.min(frame.len())), false)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod frame_tests {
+    use prost::Message;
+
     use super::*;
+
+    #[derive(Message)]
+    struct Hunk {
+        #[prost(bytes = "bytes", tag = "1")]
+        data: Bytes,
+    }
 
     #[test]
     fn a_hunk_is_encoded_as_protobuf_would() {
@@ -427,14 +808,13 @@ mod frame_tests {
         }
     }
 
-    // One tunnel read must fit one HTTP/2 DATA frame, or a tiny second frame
-    // (and with TCP_NODELAY a tiny packet) follows every full one.
+    // One tunnel read plus HTTP/2 framing (9 bytes) fits inside one 16 KiB TLS 1.3 record.
     #[test]
     fn a_full_hunk_fits_one_http2_frame() {
         let hunk = Hunk {
             data: Bytes::from(vec![0; HUNK_DATA]),
         };
-        assert!(5 + hunk.encoded_len() <= 16_384);
+        assert!(9 + 5 + hunk.encoded_len() <= 16_384);
     }
 }
 
@@ -446,14 +826,25 @@ mod path_tests {
         assert_eq!(paths("tun"), ("/tun/Tun".into(), "/tun/TunMulti".into()));
         assert_eq!(paths(""), ("//Tun".into(), "//TunMulti".into()));
         assert_eq!(paths("a b/c").0, "/a%20b%2Fc/Tun");
-        assert_eq!(paths("/x/y/One|Two"), ("/x/y/One".into(), "/x/y/Two".into()));
+        assert_eq!(
+            paths("/x/y/One|Two"),
+            ("/x/y/One".into(), "/x/y/Two".into())
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream as Pipe};
+
     use super::*;
-    use tokio::io::DuplexStream as Pipe;
+
+    #[derive(Message)]
+    struct MultiHunk {
+        #[prost(bytes = "bytes", repeated, tag = "1")]
+        data: Vec<Bytes>,
+    }
 
     async fn write_frame(peer: &mut Pipe, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
         let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
@@ -471,6 +862,63 @@ mod tests {
         peer.read_exact(&mut payload).await.unwrap();
         let stream = u32::from_be_bytes(head[5..].try_into().unwrap());
         (head[3], head[4], stream, payload)
+    }
+
+    #[tokio::test]
+    async fn grpc_stream_roundtrips_multi_hunk_in_tiny_pieces_and_large_writes() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 18);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                ..Settings::default()
+            };
+            serve(server_io, &settings, false, |mut tunnel, _| async move {
+                let mut got = [0u8; 10];
+                tunnel.read_exact(&mut got).await?;
+                assert_eq!(&got, b"helloearth");
+                let reply = vec![42u8; HUNK_DATA + 123];
+                tunnel.write_all(&reply).await?;
+                tunnel.shutdown().await?;
+                Ok(())
+            })
+            .await
+        });
+
+        let (sender, arrived) = crate::transport::connect_grpc(client_io, None)
+            .await
+            .unwrap();
+        let mut sender = sender.ready().await.unwrap();
+        let request = Request::post("http://h/svc/TunMulti")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .unwrap();
+        let (response, mut h2_send) = sender.send_request(request, false).unwrap();
+
+        let multi = MultiHunk {
+            data: vec![
+                Bytes::from_static(b"hello"),
+                Bytes::new(),
+                Bytes::from_static(b"earth"),
+            ],
+        };
+        let mut wire = vec![0u8];
+        wire.extend((multi.encoded_len() as u32).to_be_bytes());
+        multi.encode(&mut wire).unwrap();
+        // Trickle 1 byte per H2 DATA chunk to exercise incremental gRPC + protobuf state machine.
+        for b in wire {
+            h2_send
+                .send_data(Bytes::copy_from_slice(&[b]), false)
+                .unwrap();
+        }
+        h2_send.send_data(Bytes::new(), true).unwrap();
+
+        let mut stream = Stream::client(response, h2_send, arrived);
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), HUNK_DATA + 123);
+        assert!(received.iter().all(|&b| b == 42));
+        server_task.abort();
     }
 
     // The window may have to grow while the peer has not acknowledged the previous
@@ -494,7 +942,9 @@ mod tests {
             })
             .await
         });
-        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
         write_frame(&mut peer, SETTINGS, 0, 0, &[]).await;
         let mut headers = Vec::new();
         for (name, value) in [
@@ -558,5 +1008,113 @@ mod tests {
             panic!("the connection ended: {:?}", server.await.unwrap().err());
         }
         assert!(answered);
+    }
+
+    #[tokio::test]
+    async fn into_split_relays_bidirectionally_without_locking() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = server_builder().handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+            let stream = Stream::server(req.into_body(), send, Arc::new(bdp::Received::default()));
+            let (mut r, mut w) = stream.into_split();
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut buf = [0u8; 32];
+            let n = r.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping-from-client");
+            w.write_all(b"pong-from-server").await.unwrap();
+            w.shutdown().await.unwrap();
+            let mut eof = [0u8; 4];
+            assert_eq!(r.read(&mut eof).await.unwrap(), 0);
+            drop((r, w));
+            let _ = driver.await;
+        });
+
+        let (sender, conn) = h2::client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://h/s/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp, send) = sender
+            .ready()
+            .await
+            .unwrap()
+            .send_request(req, false)
+            .unwrap();
+        let stream = Stream::client(resp, send, Arc::new(bdp::Received::default()));
+        let (mut r, mut w) = stream.into_split();
+        w.write_all(b"ping-from-client").await.unwrap();
+        w.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"pong-from-server");
+        drop((r, w));
+        driver.abort();
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn xray_grpc_service_name_and_stream_paths() {
+        let cases = [
+            ("hello", "/hello/Tun", "/hello/TunMulti"),
+            (
+                "hello/world!",
+                "/hello%2Fworld%21/Tun",
+                "/hello%2Fworld%21/TunMulti",
+            ),
+            (
+                "/my/sample/path/a|b",
+                "/my/sample/path/a",
+                "/my/sample/path/b",
+            ),
+            (
+                "/hello /world!/a|b",
+                "/hello%20/world%21/a",
+                "/hello%20/world%21/b",
+            ),
+            ("/foo", "//foo", "//foo"),
+            (
+                "/my/sample/path/tun_service|multi_service",
+                "/my/sample/path/tun_service",
+                "/my/sample/path/multi_service",
+            ),
+            (
+                "/my/sample/path/tun_service",
+                "/my/sample/path/tun_service",
+                "/my/sample/path/tun_service",
+            ),
+            (
+                "/m y/sa !mple/pa\\th/tun\\_serv!ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/tun%5C_serv%21ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/tun%5C_serv%21ice",
+            ),
+            (
+                "/m y/sa !mple/pa\\th/mu%lti\\_serv!ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/mu%25lti%5C_serv%21ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/mu%25lti%5C_serv%21ice",
+            ),
+        ];
+        for (service_name, want_tun, want_multi) in cases {
+            let (tun, multi) = paths(service_name);
+            assert_eq!(tun, want_tun, "tun for {service_name:?}");
+            assert_eq!(multi, want_multi, "multi for {service_name:?}");
+        }
     }
 }

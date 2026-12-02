@@ -41,8 +41,10 @@ async fn reality_inbound_may_carry_client_side_fields() {
 
 #[tokio::test]
 async fn reality_target_may_share_the_port_of_a_wildcard_listener() {
-    let mut inbound = vless_in(json!({"network": "raw", "security": "reality", "realitySettings": {
-        "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"], "target": "a.test:443"}}));
+    let mut inbound = vless_in(
+        json!({"network": "raw", "security": "reality", "realitySettings": {
+        "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"], "target": "a.test:443"}}),
+    );
     inbound["listen"] = "0.0.0.0".into();
     inbound["port"] = 443.into();
     accepts(inbound, direct()).await;
@@ -51,7 +53,10 @@ async fn reality_target_may_share_the_port_of_a_wildcard_listener() {
 fn grpc_out(extra: Value) -> Value {
     let mut stream = json!({"network": "grpc", "security": "tls",
         "tlsSettings": {"allowInsecure": false, "alpn": ["h2"], "serverName": "a.test"}});
-    stream.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    stream
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
     json!({"tag": "EXIT", "protocol": "vless", "streamSettings": stream, "settings": {"vnext": [
         {"address": "a.test", "port": 443,
          "users": [{"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]}]}})
@@ -64,11 +69,17 @@ fn socks_in() -> Value {
 #[tokio::test]
 async fn grpc_outbound_service_name_is_optional() {
     accepts(socks_in(), grpc_out(json!({}))).await;
-    accepts(socks_in(), grpc_out(json!({"grpcSettings": {"multiMode": true}}))).await;
+    accepts(
+        socks_in(),
+        grpc_out(json!({"grpcSettings": {"multiMode": true}})),
+    )
+    .await;
 }
 
 async fn routed(profile: Value, inbound: &str, id: u128, host: &str, peer: &str) -> String {
-    let config = load(profile).await.unwrap_or_else(|error| panic!("{error:#}"));
+    let config = load(profile)
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
     let crate::backend::Backend::Native(router) = config.backend.as_ref() else {
         panic!("native router");
     };
@@ -76,7 +87,11 @@ async fn routed(profile: Value, inbound: &str, id: u128, host: &str, peer: &str)
         inbound,
         email: "",
         id: uuid::Uuid::from_u128(id),
-        route: u16::from_be_bytes(uuid::Uuid::from_u128(id).as_bytes()[6..8].try_into().unwrap()),
+        route: u16::from_be_bytes(
+            uuid::Uuid::from_u128(id).as_bytes()[6..8]
+                .try_into()
+                .unwrap(),
+        ),
         peer: peer.parse().unwrap(),
         listener: "127.0.0.1:2".parse().unwrap(),
     };
@@ -85,7 +100,13 @@ async fn routed(profile: Value, inbound: &str, id: u128, host: &str, peer: &str)
         port: 443,
     };
     router
-        .route(&target, "tcp", flow, &Default::default(), &Default::default())
+        .route(
+            &target,
+            "tcp",
+            flow,
+            &Default::default(),
+            &Default::default(),
+        )
         .await
         .unwrap()
         .tag
@@ -107,7 +128,13 @@ async fn vless_route_matches_bytes_of_the_sent_uuid() {
     let routing = json!({"rules": [{"type": "field", "vlessRoute": "1001", "outboundTag": "EXIT_A"},
                                    {"type": "field", "vlessRoute": "1002-1004", "outboundTag": "EXIT_B"}]});
     for (route, tag) in [(1001, "EXIT_A"), (1003, "EXIT_B"), (7, "DIRECT")] {
-        let got = routed(exits(routing.clone()), "local", route_id(route), "8.8.8.8", "127.0.0.1:1");
+        let got = routed(
+            exits(routing.clone()),
+            "local",
+            route_id(route),
+            "8.8.8.8",
+            "127.0.0.1:1",
+        );
         assert_eq!(got.await, tag, "route {route}");
     }
 }
@@ -142,7 +169,13 @@ async fn round_robin_balancer_takes_selected_outbounds_in_turn() {
         };
         let target = Target::socket("8.8.8.8:443".parse().unwrap());
         let route = router
-            .route(&target, "tcp", flow, &Default::default(), &Default::default())
+            .route(
+                &target,
+                "tcp",
+                flow,
+                &Default::default(),
+                &Default::default(),
+            )
             .await
             .unwrap();
         tags.push(route.tag);
@@ -158,7 +191,44 @@ async fn least_ping_without_measurements_uses_the_fallback() {
         "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "ALL"}]}));
     profile["observatory"] = json!({"subjectSelector": ["EXIT_"], "probeInterval": "30s",
         "probeUrl": "https://www.gstatic.com/generate_204", "enableConcurrency": true});
-    assert_eq!(routed(profile, "local", 0, "8.8.8.8", "127.0.0.1:1").await, "EXIT_B");
+    assert_eq!(
+        routed(profile, "local", 0, "8.8.8.8", "127.0.0.1:1").await,
+        "EXIT_B"
+    );
+}
+
+#[tokio::test]
+async fn least_load_with_burst_observatory_loads_and_uses_fallback() {
+    let mut profile = exits(json!({
+        "balancers": [{
+            "tag": "ALL",
+            "selector": "EXIT_",
+            "fallbackTag": "EXIT_B",
+            "strategy": {
+                "type": "leastLoad",
+                "settings": {
+                    "expected": 2,
+                    "maxRTT": "1s",
+                    "baselines": ["1s"],
+                    "tolerance": 0.01,
+                    "costs": [{"regexp": false, "match": "EXIT_A", "value": 1.0}]
+                }
+            }
+        }],
+        "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "ALL"}]}));
+    profile["burstObservatory"] = json!({
+        "subjectSelector": ["EXIT_"],
+        "pingConfig": {
+            "destination": "https://connectivitycheck.gstatic.com/generate_204",
+            "interval": "30s",
+            "sampling": 5,
+            "timeout": "5s"
+        }
+    });
+    assert_eq!(
+        routed(profile, "local", 0, "8.8.8.8", "127.0.0.1:1").await,
+        "EXIT_B"
+    );
 }
 
 #[tokio::test]
@@ -183,5 +253,39 @@ async fn shadowsocks_outbound_may_name_its_networks() {
 
 #[tokio::test]
 async fn cleartext_vless_over_tcp_is_an_inbound() {
-    accepts(vless_in(json!({"network": "raw", "security": "none"})), direct()).await;
+    accepts(
+        vless_in(json!({"network": "raw", "security": "none"})),
+        direct(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn routing_accepts_string_list_and_source_local_ports() {
+    let routing = json!({
+        "rules": [{
+            "type": "field",
+            "inboundTag": "local",
+            "network": "tcp",
+            "localIP": "127.0.0.1",
+            "localPort": "2",
+            "sourcePort": "100",
+            "outboundTag": "EXIT_A"
+        }]
+    });
+    assert_eq!(
+        routed(
+            exits(routing.clone()),
+            "local",
+            0,
+            "8.8.8.8",
+            "127.0.0.1:100"
+        )
+        .await,
+        "EXIT_A"
+    );
+    assert_eq!(
+        routed(exits(routing), "local", 0, "8.8.8.8", "127.0.0.1:101").await,
+        "DIRECT"
+    );
 }

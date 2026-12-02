@@ -57,7 +57,10 @@ pub struct Fragment {
 impl FinalMask {
     pub fn compile(mut self) -> Result<Option<Fragment>> {
         ensure!(self.udp.is_empty(), "UDP finalmask needs a QUIC transport");
-        ensure!(self.tcp.len() <= 1, "stacked TCP finalmasks are not supported");
+        ensure!(
+            self.tcp.len() <= 1,
+            "stacked TCP finalmasks are not supported"
+        );
         let Some(mask) = self.tcp.pop() else {
             return Ok(None);
         };
@@ -162,9 +165,16 @@ mod tests {
         first.extend([20, 3, 3, 0, 1, 1]);
         let (records, rest) = fragment.records(&first).unwrap();
         assert!((3..=6).contains(&records.len()), "{}", records.len());
-        assert!(records[..records.len() - 1].iter().all(|r| (105..=205).contains(&r.len())));
+        assert!(
+            records[..records.len() - 1]
+                .iter()
+                .all(|r| (105..=205).contains(&r.len()))
+        );
         assert!(records.iter().all(|record| record[..3] == [22, 3, 1]));
-        let joined: Vec<u8> = records.iter().flat_map(|record| record[5..].to_vec()).collect();
+        let joined: Vec<u8> = records
+            .iter()
+            .flat_map(|record| record[5..].to_vec())
+            .collect();
         assert_eq!(joined, body);
         assert_eq!(rest, [20, 3, 3, 0, 1, 1]);
         assert!(fragment.records(b"GET / HTTP/1.1").is_none());

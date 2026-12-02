@@ -10,7 +10,7 @@ use bytes::Bytes;
 use h2::client::SendRequest;
 use http::Request;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, OnceCell, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HOST, USER_AGENT};
@@ -25,7 +25,6 @@ pub const BROWSER: &str =
 const XHTTP_STREAM_WINDOW: u32 = 4 << 20;
 const XHTTP_CONNECTION_WINDOW: u32 = 16 << 20;
 const GRPC_WINDOW: u32 = 1 << 20;
-const BRIDGE: usize = 32 * 1024;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -129,7 +128,10 @@ impl Lease {
     /// This connection has taken all the requests it may.
     pub fn spent(&self) -> bool {
         self.entry.requests_left.load(Relaxed) <= 0
-            || self.entry.until.is_some_and(|until| Instant::now() >= until)
+            || self
+                .entry
+                .until
+                .is_some_and(|until| Instant::now() >= until)
     }
 
     /// An HTTP/2 connection for a running tunnel's further requests, as Xray
@@ -156,10 +158,21 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.entry.tunnels.fetch_sub(1, Relaxed) != 1 || self.pool.0.connections != 0 {
+        if self.entry.tunnels.fetch_sub(1, Relaxed) != 1 {
             return;
         }
+        let now = Instant::now();
+        let usable = self.entry.uses_left.load(Relaxed) != 0
+            && self.entry.requests_left.load(Relaxed) > 0
+            && self.entry.until.is_none_or(|until| now < until);
         let mut entries = self.pool.0.entries.lock().unwrap();
+        if !usable {
+            entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+            return;
+        }
+        if self.pool.0.connections != 0 {
+            return;
+        }
         let idle = entries
             .iter()
             .filter(|entry| entry.tunnels.load(Relaxed) == 0)
@@ -203,8 +216,7 @@ impl Pool {
             entries
                 .iter()
                 .filter(|entry| {
-                    shared.concurrency == 0
-                        || entry.tunnels.load(Relaxed) < shared.concurrency
+                    shared.concurrency == 0 || entry.tunnels.load(Relaxed) < shared.concurrency
                 })
                 .collect()
         };
@@ -363,9 +375,8 @@ impl Transport {
                 }
             }
             "xhttp" | "splithttp" => {
-                let config = xhttp_config::Config::parse(
-                    xhttp.unwrap_or_else(|| serde_json::json!({})),
-                )?;
+                let config =
+                    xhttp_config::Config::parse(xhttp.unwrap_or_else(|| serde_json::json!({})))?;
                 Self::Xhttp {
                     authority: or_default(config.host.clone()),
                     pool: Pool::new(config.xmux),
@@ -457,6 +468,7 @@ where
     builder
         .initial_window_size(GRPC_WINDOW)
         .initial_connection_window_size(4 * GRPC_WINDOW)
+        .max_send_buffer_size(64 * 1024)
         .enable_push(false);
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::default());
@@ -511,7 +523,7 @@ where
     Ok((sender, received))
 }
 
-/// Opens a gRPC `Tun` call and bridges it to a byte stream.
+/// Opens a gRPC `Tun` call directly over the HTTP/2 stream.
 pub async fn grpc_tunnel(
     sender: SendRequest<Bytes>,
     arrived: Arc<bdp::Received>,
@@ -519,8 +531,8 @@ pub async fn grpc_tunnel(
     authority: &str,
     path: &str,
     user_agent: &str,
-    multi: bool,
-) -> Result<DuplexStream> {
+    _multi: bool,
+) -> Result<grpc::Stream> {
     let request = Request::post(format!("{scheme}://{authority}{path}"))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
@@ -528,13 +540,7 @@ pub async fn grpc_tunnel(
         .body(())?;
     let mut sender = sender.ready().await?;
     let (response, send) = sender.send_request(request, false)?;
-    let (local, remote) = tokio::io::duplex(BRIDGE);
-    tokio::spawn(async move {
-        if let Err(error) = grpc::client_relay(response, send, remote, multi, &arrived).await {
-            eprintln!("outbound gRPC stream closed: {error:#}");
-        }
-    });
-    Ok(local)
+    Ok(grpc::Stream::client(response, send, arrived))
 }
 
 pub fn xhttp_builder() -> h2::client::Builder {
@@ -579,7 +585,9 @@ mod tests {
             if config.path == "/x/" && authority == "cdn.test"));
     }
 
-    async fn h2_link(peers: &std::sync::Mutex<Vec<tokio::io::DuplexStream>>) -> Result<xhttp_link::Link> {
+    async fn h2_link(
+        peers: &std::sync::Mutex<Vec<tokio::io::DuplexStream>>,
+    ) -> Result<xhttp_link::Link> {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let (client, server) = tokio::io::duplex(1 << 16);
         peers.lock().unwrap().push(server);
@@ -598,10 +606,9 @@ mod tests {
     /// How many connections `tunnels` simultaneous tunnels dial.
     async fn burst(pool: &Pool, tunnels: usize) -> (usize, Vec<Lease>) {
         let peers = std::sync::Mutex::new(Vec::new());
-        let opened = futures_util::future::join_all(
-            (0..tunnels).map(|_| pool.get(|| h2_link(&peers))),
-        )
-        .await;
+        let opened =
+            futures_util::future::join_all((0..tunnels).map(|_| pool.get(|| h2_link(&peers))))
+                .await;
         let leases = opened.into_iter().map(|opened| opened.unwrap().1).collect();
         let dialled = peers.lock().unwrap().len();
         (dialled, leases)
@@ -703,5 +710,17 @@ mod tests {
         let grpc = serde_json::from_value(serde_json::json!({"serviceName": "s"})).unwrap();
         assert!(Transport::compile("tcp", "h", None, Some(grpc), None, None).is_err());
         assert!(Transport::compile("kcp", "h", None, None, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn spent_pool_entry_is_evicted_on_lease_drop_even_with_max_connections() {
+        let pool = pool(serde_json::json!({"maxConnections": 2, "hMaxRequestTimes": 1}));
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, lease) = pool.get(|| h2_link(&peers)).await.unwrap();
+        assert_eq!(pool.len(), 1);
+        lease.requested();
+        assert!(lease.spent());
+        drop(lease);
+        assert_eq!(pool.len(), 0);
     }
 }

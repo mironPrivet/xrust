@@ -3,10 +3,11 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
+use bytes::BytesMut;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, interval};
 
 pub const IDLE_AFTER_FIN: Duration = Duration::from_secs(120);
@@ -59,8 +60,105 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let mut reader = BufReader::with_capacity(COPY_BUFFER, reader);
-    tokio::io::copy_buf(&mut reader, writer).await
+    copy_with_capacity(reader, writer, COPY_BUFFER).await
+}
+
+pub async fn copy_with_capacity<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    capacity: usize,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    Copy {
+        reader,
+        writer,
+        buf: None,
+        capacity: capacity.max(1),
+        pos: 0,
+        total: 0,
+        read_done: false,
+        need_flush: false,
+    }
+    .await
+}
+
+struct Copy<'a, R: ?Sized, W: ?Sized> {
+    reader: &'a mut R,
+    writer: &'a mut W,
+    buf: Option<BytesMut>,
+    capacity: usize,
+    pos: usize,
+    total: u64,
+    read_done: bool,
+    need_flush: bool,
+}
+
+impl<R, W> Future for Copy<'_, R, W>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    type Output = io::Result<u64>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            if let Some(buf) = this.buf.as_mut() {
+                while this.pos < buf.len() {
+                    let n = ready!(Pin::new(&mut *this.writer).poll_write(cx, &buf[this.pos..]))?;
+                    if n == 0 {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                    }
+                    this.pos += n;
+                    this.total += n as u64;
+                    this.need_flush = true;
+                }
+                buf.clear();
+                this.pos = 0;
+            }
+            if this.read_done {
+                if this.need_flush {
+                    ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
+                    this.need_flush = false;
+                }
+                this.buf = None;
+                return Poll::Ready(Ok(this.total));
+            }
+            let cap = this.capacity;
+            let buf = this.buf.get_or_insert_with(|| BytesMut::with_capacity(cap));
+            buf.resize(cap, 0);
+            let mut read_buf = ReadBuf::new(&mut buf[..]);
+            match Pin::new(&mut *this.reader).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = read_buf.filled().len();
+                    if filled == 0 {
+                        this.read_done = true;
+                        this.buf = None;
+                    } else {
+                        buf.truncate(filled);
+                        this.pos = 0;
+                    }
+                }
+                Poll::Ready(Err(err)) => {
+                    this.buf = None;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => {
+                    // Release idle copy buffer whenever no data is waiting.
+                    this.buf = None;
+                    this.pos = 0;
+                    if this.need_flush {
+                        ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
+                        this.need_flush = false;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
 }
 
 pub async fn join<E, U, D>(uplink: U, downlink: D, progress: Progress) -> Result<(), E>

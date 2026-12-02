@@ -141,7 +141,9 @@ impl Api {
                     .account
                     .ok_or_else(|| Status::invalid_argument("account missing"))?;
                 if typed.r#type != crate::hysteria::ACCOUNT_TYPE || user.level != 0 {
-                    return Err(Status::unimplemented("only Hysteria accounts are supported"));
+                    return Err(Status::unimplemented(
+                        "only Hysteria accounts are supported",
+                    ));
                 }
                 let client = Client::new(decode::<Account>(&typed.value)?.auth, user.email)
                     .map_err(|_| Status::invalid_argument("invalid account"))?;
