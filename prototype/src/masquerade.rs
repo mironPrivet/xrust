@@ -496,7 +496,10 @@ impl Proxy {
             Upstream::Unix(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
             #[cfg(not(unix))]
             Upstream::Unix(path) => {
-                anyhow::bail!("Unix masquerade upstream '{}' is not supported on this OS", path.display());
+                anyhow::bail!(
+                    "Unix masquerade upstream '{}' is not supported on this OS",
+                    path.display()
+                );
             }
             Upstream::Tcp { host, port, tls } => {
                 let socket = tokio::net::TcpStream::connect((host.as_str(), *port)).await?;
