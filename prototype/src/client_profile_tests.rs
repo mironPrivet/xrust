@@ -62,12 +62,26 @@ async fn handshake_with_openssl(profile: ClientHelloProfile, groups: &str) {
     result.map(drop).unwrap();
 }
 
+fn openssl_supports_mlkem() -> bool {
+    Command::new("openssl")
+        .args(["list", "-kem-algorithms"])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("X25519MLKEM768")
+        })
+}
+
 #[tokio::test]
 async fn every_profile_is_accepted_by_openssl() {
     use ClientHelloProfile::{Chrome, Edge, Firefox, Firefox148, Safari};
+    let primary_groups = if openssl_supports_mlkem() {
+        "X25519MLKEM768:X25519"
+    } else {
+        "X25519"
+    };
     for profile in [Chrome, Safari, Edge, Firefox, Firefox148] {
         println!("{profile:?}");
-        handshake_with_openssl(profile, "X25519MLKEM768:X25519").await;
+        handshake_with_openssl(profile, primary_groups).await;
         // P-256 is offered without a key share, so this goes through a retry.
         handshake_with_openssl(profile, "P-256").await;
     }
