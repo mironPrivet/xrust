@@ -490,30 +490,56 @@ impl RealityTarget {
 }
 
 fn reality_target<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RealityTarget, D::Error> {
-    let value = String::deserialize(input)?;
-    RealityTarget::parse(&value).map_err(serde::de::Error::custom)
+    let value = serde_json::Value::deserialize(input)?;
+    RealityTarget::from_value(value).map_err(serde::de::Error::custom)
 }
 
 impl RealityTarget {
-    pub fn parse(value: &str) -> Result<RealityTarget> {
-    if value.starts_with('/') && !value.as_bytes().contains(&0) {
-        return Ok(RealityTarget::Unix(PathBuf::from(value)));
-    }
-    if let Ok(address) = value.parse::<SocketAddr>() {
-        if address.port() != 0 {
-            return Ok(RealityTarget::Address(address));
-        }
-    } else if let Some((name, port)) = value.rsplit_once(':') {
-        if let (Ok(name), Ok(port)) = (rustls::pki_types::DnsName::try_from(name), port.parse()) {
-            if port != 0 {
-                return Ok(RealityTarget::Domain(Target {
-                    host: Host::Name(name.as_ref().to_owned()),
+    pub fn from_value(value: serde_json::Value) -> Result<RealityTarget> {
+        match value {
+            serde_json::Value::Number(port) => {
+                let port = port
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p != 0)
+                    .ok_or_else(|| anyhow::anyhow!("invalid target address"))?;
+                Ok(RealityTarget::Address(SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
                     port,
-                }));
+                ))))
+            }
+            serde_json::Value::String(text) => RealityTarget::parse(&text),
+            _ => bail!("invalid target address"),
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<RealityTarget> {
+        if value.starts_with('/') && !value.as_bytes().contains(&0) {
+            return Ok(RealityTarget::Unix(PathBuf::from(value)));
+        }
+        if let Ok(port) = value.parse::<u16>() {
+            if port != 0 {
+                return Ok(RealityTarget::Address(SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))));
+            }
+        } else if let Ok(address) = value.parse::<SocketAddr>() {
+            if address.port() != 0 {
+                return Ok(RealityTarget::Address(address));
+            }
+        } else if let Some((name, port)) = value.rsplit_once(':') {
+            if let (Ok(name), Ok(port)) = (rustls::pki_types::DnsName::try_from(name), port.parse())
+            {
+                if port != 0 {
+                    return Ok(RealityTarget::Domain(Target {
+                        host: Host::Name(name.as_ref().to_owned()),
+                        port,
+                    }));
+                }
             }
         }
-    }
-    bail!("invalid target address")
+        bail!("invalid target address")
     }
 }
 
@@ -555,6 +581,17 @@ mod reality_target_tests {
     #[test]
     fn rejects_relative_socket_target() {
         assert!(serde_json::from_str::<Holder>(r#""nginx.sock""#).is_err());
+    }
+
+    #[test]
+    fn bare_port_defaults_to_loopback_ipv4() {
+        let Holder(from_str) = serde_json::from_str::<Holder>(r#""5555""#).unwrap();
+        let Holder(from_num) = serde_json::from_str::<Holder>("5555").unwrap();
+        let expected: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        assert!(matches!(from_str, RealityTarget::Address(addr) if addr == expected));
+        assert!(matches!(from_num, RealityTarget::Address(addr) if addr == expected));
+        assert!(serde_json::from_str::<Holder>(r#""0""#).is_err());
+        assert!(serde_json::from_str::<Holder>("0").is_err());
     }
 }
 
