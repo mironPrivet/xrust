@@ -838,4 +838,94 @@ mod tests {
         let head = "GET /x HTTP/1.1\r\nConnection: close\r\n\r\n";
         assert_eq!(request.unwrap(), connect("a.test", 8080, head));
     }
+
+    #[tokio::test]
+    async fn xray_socks_udp_target_encoding() {
+        let ipv6_target = Target::socket(
+            "[0102:0304:0506:0708:0900:0102:0304:0506]:1024"
+                .parse()
+                .unwrap(),
+        );
+        let domain_target = Target {
+            host: Host::Name("example.com".into()),
+            port: 53,
+        };
+        let ipv4_target = Target::socket("127.0.0.1:8080".parse().unwrap());
+        for target in [ipv6_target, domain_target, ipv4_target] {
+            let mut packet = vec![0u8, 0, 0];
+            put_socks_target(&mut packet, &target).unwrap();
+            packet.push(b'a');
+            assert_eq!(&packet[..3], &[0, 0, 0]);
+            let mut rest = &packet[3..];
+            let decoded = read_socks_target(&mut rest).await.unwrap();
+            assert_eq!(decoded, target);
+            assert_eq!(rest, b"a");
+        }
+    }
+
+    #[tokio::test]
+    async fn xray_socks_read_username_password_and_socks4_null() {
+        let socks = inbound(serde_json::json!({
+            "protocol": "socks",
+            "port": 1,
+            "settings": {"auth": "password", "accounts": [{"user": "a", "pass": "bc"}]}
+        }));
+        let valid = b"\x05\x01\x02\x05\x01a\x02bc\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50";
+        let (req, _, user) = run_with_user(&socks, valid).await;
+        assert_eq!(req.unwrap(), connect("127.0.0.1", 80, ""));
+        assert_eq!(user, "a");
+
+        // Truncated username length (0x18) fails
+        let truncated = b"\x05\x01\x02\x05\x18a\x02bc";
+        let (req, _) = run(&socks, truncated).await;
+        assert!(req.is_err());
+
+        // SOCKS4 read_c_string (TestReadUntilNull equivalent)
+        let mut cursor = b"ab\0tail".as_slice();
+        assert_eq!(read_c_string(&mut cursor, 256).await.unwrap(), b"ab");
+        assert_eq!(cursor, b"tail");
+        let mut unterminated = b"a".as_slice();
+        assert!(read_c_string(&mut unterminated, 256).await.is_err());
+    }
+
+    #[test]
+    fn xray_socks_and_http_config_shapes() {
+        let socks = inbound(serde_json::json!({
+            "protocol": "socks",
+            "port": 1080,
+            "listen": "127.0.0.1",
+            "settings": {
+                "auth": "password",
+                "accounts": [{"user": "my-username", "pass": "my-password"}],
+                "udp": false,
+                "ip": "127.0.0.1",
+                "userLevel": 1
+            }
+        }));
+        assert!(matches!(socks.protocol, Protocol::Socks));
+        assert!(!socks.udp);
+        assert_eq!(
+            socks
+                .authenticate(b"my-username", b"my-password")
+                .as_deref(),
+            Some("my-username")
+        );
+        assert!(socks.authenticate(b"my-username", b"wrong").is_none());
+
+        let http_in = inbound(serde_json::json!({
+            "protocol": "http",
+            "port": 8080,
+            "settings": {
+                "accounts": [{"user": "my-username", "pass": "my-password"}],
+                "userLevel": 1
+            }
+        }));
+        assert!(matches!(http_in.protocol, Protocol::Http));
+        assert_eq!(
+            http_in
+                .authenticate(b"my-username", b"my-password")
+                .as_deref(),
+            Some("my-username")
+        );
+    }
 }

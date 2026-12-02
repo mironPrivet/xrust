@@ -623,4 +623,98 @@ mod tests {
         window.take(1 << 40).unwrap();
         assert!(window.fresh((1 << 40) - 1));
     }
+
+    #[test]
+    fn xray_ss2022_kdf_and_key_parsing() {
+        let m16 = Method::parse("2022-blake3-aes-128-gcm").unwrap();
+        let m32 = Method::parse("2022-blake3-aes-256-gcm").unwrap();
+        assert!(m16.key("").is_err());
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode(b"short");
+        assert!(m16.key(&short_b64).is_err());
+        let exact = b"0123456789abcdef";
+        let exact_b64 = base64::engine::general_purpose::STANDARD.encode(exact);
+        let parsed = m16.key(&exact_b64).unwrap();
+        assert_eq!(parsed.as_slice(), exact);
+        let long_b64 = base64::engine::general_purpose::STANDARD
+            .encode(b"0123456789abcdef_longer_key_for_testing");
+        assert!(m16.key(&long_b64).is_err());
+        assert_eq!(m32.key_length(), 32);
+
+        let salt = b"random_salt_1234";
+        let sk1 = m16.derive("shadowsocks 2022 session subkey", &parsed, salt);
+        let sk2 = m16.derive("shadowsocks 2022 session subkey", &parsed, salt);
+        let idk = m16.derive("shadowsocks 2022 identity subkey", &parsed, salt);
+        assert_eq!(sk1, sk2);
+        assert_ne!(sk1, idk);
+        assert_eq!(key_hash(&parsed), key_hash(&parsed));
+    }
+
+    #[test]
+    fn xray_ss2022_sliding_window() {
+        let mut w = Window::default();
+        assert!(w.fresh(1));
+        w.take(1).unwrap();
+        assert!(!w.fresh(1));
+        assert!(w.fresh(100));
+        w.take(100).unwrap();
+        assert!(!w.fresh(100));
+        assert!(w.fresh(50));
+        w.take(50).unwrap();
+        assert!(!w.fresh(50));
+        w.take(10_000).unwrap();
+        assert!(!w.fresh(1));
+    }
+
+    #[tokio::test]
+    async fn xray_ss2022_udp_replay_and_multi_destination() {
+        for (name, len) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+        ] {
+            let method = Method::parse(name).unwrap();
+            let psk = vec![0x37u8; len];
+            let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+            let keys = Keys::parse(method, &psk_b64).unwrap();
+            let sid = 0x1122_3344_5566_7788;
+            let dest1 = Target::socket("127.0.0.1:53".parse().unwrap());
+            let dest2 = Target::socket("127.0.0.2:53".parse().unwrap());
+
+            let pkt1 = keys
+                .seal_datagram(sid, 0, &dest1, b"query-google-dns")
+                .unwrap();
+            let pkt2 = keys
+                .seal_datagram(sid, 1, &dest2, b"query-cloudflare-dns")
+                .unwrap();
+
+            let mut win = Window::default();
+            for (pkt, want_target, want_payload) in [
+                (&pkt1, &dest1, b"query-google-dns".as_slice()),
+                (&pkt2, &dest2, b"query-cloudflare-dns".as_slice()),
+            ] {
+                let (hdr, id) = packet_identity(method, &psk, pkt, false).unwrap();
+                assert!(id.is_none());
+                assert_eq!(u64::from_be_bytes(hdr[..8].try_into().unwrap()), sid);
+                let seq = u64::from_be_bytes(hdr[8..].try_into().unwrap());
+                win.take(seq).unwrap();
+                assert!(win.take(seq).is_err(), "replay must fail");
+                let mut body = pkt[BLOCK..].to_vec();
+                let (got_target, got_payload) =
+                    packet_payload(method, &psk, &hdr, &mut body).await.unwrap();
+                assert_eq!(&got_target, want_target);
+                assert_eq!(got_payload, want_payload);
+            }
+
+            let mut replies = Replies::new(method, &psk, sid).unwrap();
+            let mut r1 = replies.seal(&dest1, b"reply-google-dns").unwrap();
+            let mut r2 = replies.seal(&dest2, b"reply-cloudflare-dns").unwrap();
+            assert_eq!(
+                keys.open_datagram(sid, &mut r1).await.unwrap(),
+                b"reply-google-dns"
+            );
+            assert_eq!(
+                keys.open_datagram(sid, &mut r2).await.unwrap(),
+                b"reply-cloudflare-dns"
+            );
+        }
+    }
 }

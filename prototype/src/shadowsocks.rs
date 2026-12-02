@@ -1861,4 +1861,64 @@ mod remote_tests {
         assert!(empty.is_empty());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn xray_ss_legacy_udp_roundtrip_and_short_payload() {
+        let remote = Remote::parse(serde_json::json!({
+            "address": "192.0.2.1",
+            "port": 8388,
+            "method": METHOD,
+            "password": "test-password"
+        }))
+        .unwrap();
+        let targets = [
+            Target::socket("127.0.0.1:1234".parse().unwrap()),
+            Target::socket("[::1]:1234".parse().unwrap()),
+            Target {
+                host: crate::routing::Host::Name("example.com".into()),
+                port: 123,
+            },
+        ];
+        for (i, target) in targets.iter().enumerate() {
+            let msg = format!("test payload {i}");
+            let mut pkt = remote.seal_datagram(target, msg.as_bytes()).unwrap();
+            assert_eq!(
+                remote.open_datagram(&mut pkt).await.unwrap(),
+                msg.as_bytes()
+            );
+        }
+        let mut too_short = b"short payload".to_vec();
+        assert!(remote.open_datagram(&mut too_short).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn xray_ss_large_stream_transfer_100k() -> Result<()> {
+        let client = Client::new(Uuid::nil(), "u@test".into(), "large-stream-pass".into())?;
+        let client_reader = client.clone();
+        let (srv_io, mut cli_io) = tokio::io::duplex(256 * 1024);
+        let payload: Vec<u8> = (0..(100 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let writer_task = tokio::spawn(async move {
+            let salts = Mutex::new(Salts::default());
+            let mut w = SsChunkWriter::legacy(srv_io, &client, &salts);
+            w.write_all(&payload).await?;
+            w.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut salt = [0u8; SALT_SIZE];
+        cli_io.read_exact(&mut salt).await?;
+        let key = session_key(&client_reader, &salt);
+        let mut first_len_buf = [0u8; 2 + TAG_SIZE];
+        cli_io.read_exact(&mut first_len_buf).await?;
+        open(&key, 0, &mut first_len_buf)?;
+        let first_len = usize::from(u16::from_be_bytes([first_len_buf[0], first_len_buf[1]]));
+        let mut reader = SsChunkReader::legacy(cli_io, key, first_len);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await?;
+        writer_task.await??;
+        assert_eq!(got, expected);
+        Ok(())
+    }
 }

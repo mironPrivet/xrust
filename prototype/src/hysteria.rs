@@ -823,4 +823,38 @@ mod tests {
         ));
         assert!(parse_target("a.test").is_err());
     }
+
+    #[test]
+    fn xray_hysteria_udp_message_valid_and_invalid() {
+        let want = Datagram {
+            session: 1,
+            packet: 2,
+            fragment: 0,
+            count: 1,
+            address: "example.com:443".into(),
+            data: Bytes::from_static(b"hello"),
+        };
+        let wire = want.encode();
+        let parsed = Datagram::parse(wire.clone()).unwrap();
+        assert_eq!(parsed, want);
+
+        // Short header (< 8 bytes)
+        assert!(Datagram::parse(wire.slice(..7)).is_none());
+
+        // Zero address length varint after the 8-byte header
+        let mut zero_addr_len = wire.to_vec();
+        zero_addr_len[8] = 0;
+        assert!(Datagram::parse(Bytes::from(zero_addr_len)).is_none());
+
+        // No payload after address
+        let no_data = Datagram {
+            session: 1,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address: "example.com:443".into(),
+            data: Bytes::new(),
+        };
+        assert!(Datagram::parse(no_data.encode()).is_none());
+    }
 }

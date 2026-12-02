@@ -394,3 +394,107 @@ pub async fn relay(
         result = write => result,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_wire(
+        id: u16,
+        status: u8,
+        options: u8,
+        body: &[u8],
+        payload: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let meta_len = (4 + body.len()) as u16;
+        wire.extend_from_slice(&meta_len.to_be_bytes());
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.push(status);
+        wire.push(options);
+        wire.extend_from_slice(body);
+        if let Some(data) = payload {
+            wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            wire.extend_from_slice(data);
+        }
+        wire
+    }
+
+    #[tokio::test]
+    async fn xray_mux_frame_decode_new_keep_end_heartbeat() {
+        let target = Target {
+            host: crate::routing::Host::Name("example.test".into()),
+            port: 443,
+        };
+        let mut new_tcp_body = vec![TCP];
+        put_target(&mut new_tcp_body, &target);
+
+        let mut new_xudp_body = vec![UDP];
+        put_target(&mut new_xudp_body, &target);
+        new_xudp_body.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mut keep_udp_body = vec![UDP];
+        put_target(
+            &mut keep_udp_body,
+            &Target::socket("1.1.1.1:53".parse().unwrap()),
+        );
+
+        let mut stream = Vec::new();
+        stream.extend(frame_wire(7, NEW, DATA, &new_tcp_body, Some(b"hello")));
+        stream.extend(frame_wire(8, NEW, 0, &new_xudp_body, None));
+        stream.extend(frame_wire(8, KEEP, DATA, &keep_udp_body, Some(b"dgram")));
+        stream.extend(frame_wire(9, HEARTBEAT, 0, &[], None));
+        stream.extend(frame_wire(7, END, ERROR, &[], None));
+
+        let mut cursor = stream.as_slice();
+        let f1 = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!((f1.id, f1.status, f1.network), (7, NEW, Some(TCP)));
+        assert_eq!(f1.target.unwrap(), target);
+        assert_eq!(f1.payload.as_deref(), Some(b"hello".as_slice()));
+
+        let f2 = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!((f2.id, f2.status, f2.network), (8, NEW, Some(UDP)));
+        assert!(f2.payload.is_none());
+
+        let f3 = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!((f3.id, f3.status, f3.network), (8, KEEP, Some(UDP)));
+        assert_eq!(f3.target.unwrap().port, 53);
+        assert_eq!(f3.payload.as_deref(), Some(b"dgram".as_slice()));
+
+        let f4 = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!((f4.id, f4.status), (9, HEARTBEAT));
+        let f5 = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!((f5.id, f5.status), (7, END));
+        assert!(Frame::read(&mut cursor).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn xray_mux_frame_rejects_invalid_headers() {
+        let mut tcp_body = vec![TCP];
+        put_target(
+            &mut tcp_body,
+            &Target::socket("127.0.0.1:80".parse().unwrap()),
+        );
+        let mut tcp_extra = tcp_body.clone();
+        tcp_extra.extend_from_slice(&[0; 8]);
+
+        let cases = [
+            // Metadata length < 4
+            vec![0, 3, 0, 1, HEARTBEAT],
+            // Metadata length > 512
+            vec![2, 1, 0, 1, HEARTBEAT, 0],
+            // Invalid options bitmask
+            frame_wire(1, HEARTBEAT, 0x04, &[], None),
+            // Invalid status
+            frame_wire(1, 99, 0, &[], None),
+            // Invalid network byte on NEW
+            frame_wire(1, NEW, 0, &[9, 0, 80, 1, 127, 0, 0, 1], None),
+            // Extra global ID trailing TCP NEW (only UDP supports XUDP 8-byte global ID)
+            frame_wire(1, NEW, 0, &tcp_extra, None),
+        ];
+        for wire in cases {
+            let mut cursor = wire.as_slice();
+            assert!(Frame::read(&mut cursor).await.is_err());
+        }
+    }
+}

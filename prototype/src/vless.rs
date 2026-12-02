@@ -68,3 +68,86 @@ pub async fn vision_first(
     writer.flush().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn xray_vless_target_serialization() {
+        let targets = [
+            Target {
+                host: Host::Name("www.example.com".into()),
+                port: 443,
+            },
+            Target {
+                host: Host::Name("Mixed.CASE.Example.COM".into()),
+                port: 80,
+            },
+            Target::socket("127.0.0.1:8080".parse().unwrap()),
+            Target::socket("[2001:db8::1]:8443".parse().unwrap()),
+        ];
+        for target in targets {
+            let mut wire = Vec::new();
+            put_target(&mut wire, &target);
+            let mut cursor = wire.as_slice();
+            let decoded = read_target(&mut cursor).await.unwrap();
+            assert!(cursor.is_empty());
+            let expected_host = match &target.host {
+                Host::Name(name) => Host::Name(name.to_ascii_lowercase()),
+                Host::Ip(ip) => Host::Ip(*ip),
+            };
+            assert_eq!(decoded.port, target.port);
+            assert_eq!(decoded.host, expected_host);
+        }
+    }
+
+    #[tokio::test]
+    async fn xray_vless_invalid_target_rejected() {
+        let invalid_wires: &[&[u8]] = &[
+            // Port 0
+            &[0x00, 0x00, 1, 127, 0, 0, 1],
+            // Invalid address type (0, 4, 100)
+            &[0x01, 0xbb, 0, 127, 0, 0, 1],
+            &[0x01, 0xbb, 4, 127, 0, 0, 1],
+            &[0x01, 0xbb, 100, 127, 0, 0, 1],
+            // Empty domain name
+            &[0x01, 0xbb, 2, 0],
+            // Truncated IPv4 / IPv6
+            &[0x01, 0xbb, 1, 127, 0, 0],
+            &[0x01, 0xbb, 3, 0, 1, 2],
+        ];
+        for wire in invalid_wires {
+            let mut cursor = *wire;
+            assert!(read_target(&mut cursor).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn xray_vless_vision_first_frame() {
+        assert_eq!(VISION_FLOW, b"\x0a\x10xtls-rprx-vision");
+        let id = uuid::Uuid::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10);
+        let payload = b"hello vision";
+        let mut wire = Vec::new();
+        vision_first(&mut wire, id, payload).await.unwrap();
+        assert_eq!(&wire[..16], id.as_bytes());
+        assert_eq!(wire[16], 1);
+        assert_eq!(
+            u16::from_be_bytes([wire[17], wire[18]]) as usize,
+            payload.len()
+        );
+        assert_eq!(&wire[19..21], &[0, 0]);
+        assert_eq!(&wire[21..], payload);
+
+        let mut target_wire = Vec::new();
+        put_target(
+            &mut target_wire,
+            &Target {
+                host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port: 53,
+            },
+        );
+        assert_eq!(target_wire, &[0, 53, 1, 127, 0, 0, 1]);
+    }
+}

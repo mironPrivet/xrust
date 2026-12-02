@@ -35,7 +35,7 @@ pub fn paths(service_name: &str) -> (String, String) {
     let escape = |text: &str| {
         let mut out = String::new();
         for byte in text.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&byte) {
+            if byte.is_ascii_alphanumeric() || b"-_.~$&+,;=:@".contains(&byte) {
                 out.push(char::from(byte));
             } else {
                 out.push_str(&format!("%{byte:02X}"));
@@ -1068,5 +1068,53 @@ mod tests {
         drop((r, w));
         driver.abort();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn xray_grpc_service_name_and_stream_paths() {
+        let cases = [
+            ("hello", "/hello/Tun", "/hello/TunMulti"),
+            (
+                "hello/world!",
+                "/hello%2Fworld%21/Tun",
+                "/hello%2Fworld%21/TunMulti",
+            ),
+            (
+                "/my/sample/path/a|b",
+                "/my/sample/path/a",
+                "/my/sample/path/b",
+            ),
+            (
+                "/hello /world!/a|b",
+                "/hello%20/world%21/a",
+                "/hello%20/world%21/b",
+            ),
+            ("/foo", "//foo", "//foo"),
+            (
+                "/my/sample/path/tun_service|multi_service",
+                "/my/sample/path/tun_service",
+                "/my/sample/path/multi_service",
+            ),
+            (
+                "/my/sample/path/tun_service",
+                "/my/sample/path/tun_service",
+                "/my/sample/path/tun_service",
+            ),
+            (
+                "/m y/sa !mple/pa\\th/tun\\_serv!ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/tun%5C_serv%21ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/tun%5C_serv%21ice",
+            ),
+            (
+                "/m y/sa !mple/pa\\th/mu%lti\\_serv!ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/mu%25lti%5C_serv%21ice",
+                "/m%20y/sa%20%21mple/pa%5Cth/mu%25lti%5C_serv%21ice",
+            ),
+        ];
+        for (service_name, want_tun, want_multi) in cases {
+            let (tun, multi) = paths(service_name);
+            assert_eq!(tun, want_tun, "tun for {service_name:?}");
+            assert_eq!(multi, want_multi, "multi for {service_name:?}");
+        }
     }
 }

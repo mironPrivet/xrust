@@ -399,4 +399,13 @@ mod tests {
         assert!(!counters.contains_key("user>>>user@test>>>traffic>>>uplink"));
         assert!(!counters.contains_key("user>>>user@test>>>traffic>>>downlink"));
     }
+
+    #[test]
+    fn xray_stats_counter_add_reset_value() {
+        let counter = Counter::new(true);
+        counter.add(0, 1);
+        assert_eq!(read_counter(&counter, false), 1);
+        assert_eq!(read_counter(&counter, true), 1);
+        assert_eq!(read_counter(&counter, false), 0);
+    }
 }

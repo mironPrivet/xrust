@@ -847,6 +847,8 @@ impl Router {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
 
     fn test_router(routing: serde_json::Value) -> Router {
         let outbounds = vec![
@@ -992,5 +994,381 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(route.tag, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn xray_routing_rule_conditions() {
+        let router = test_router(json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "domain": ["example.com", "domain:google.com", "regexp:^facebook\\.com$"],
+                    "outboundTag": "DIRECT"
+                },
+                {
+                    "type": "field",
+                    "ip": ["8.8.8.8/32", "2001:0db8:85a3::8a2e:0370:7334/128"],
+                    "outboundTag": "EXIT"
+                },
+                {"type": "field", "source": ["192.168.0.0/16"], "outboundTag": "EXIT"},
+                {"type": "field", "user": ["admin@example.com"], "outboundTag": "EXIT"},
+                {"type": "field", "protocol": ["http"], "outboundTag": "EXIT"},
+                {"type": "field", "inboundTag": ["test", "test1"], "outboundTag": "EXIT"},
+                {"type": "field", "port": "443,1000-1100", "outboundTag": "EXIT"},
+                {"type": "field", "sourcePort": "123,9993-9999", "outboundTag": "EXIT"}
+            ]
+        }));
+        let check = |target: Target,
+                     peer: &str,
+                     inbound: &'static str,
+                     email: &'static str,
+                     proto: &'static str| {
+            let r = &router;
+            let peer: SocketAddr = peer.parse().unwrap();
+            async move {
+                let f = Flow {
+                    inbound,
+                    email,
+                    id: uuid::Uuid::nil(),
+                    route: 0,
+                    peer,
+                    listener: "127.0.0.1:1080".parse().unwrap(),
+                };
+                let det = Detected {
+                    protocol: proto,
+                    domain: None,
+                };
+                r.route(&target, "tcp", f, &Default::default(), &det)
+                    .await
+                    .unwrap()
+                    .tag
+            }
+        };
+        let dom = |host: &str, port: u16| Target {
+            host: Host::Name(host.into()),
+            port,
+        };
+        let ip = |addr: &str| Target::socket(addr.parse().unwrap());
+
+        assert_eq!(
+            check(dom("example.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("www.example.com.www", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("example.co", 80), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(dom("www.google.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("facebook.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DIRECT"
+        );
+        assert_eq!(
+            check(dom("www.facebook.com", 80), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+
+        assert_eq!(
+            check(ip("8.8.8.8:80"), "127.0.0.1:1", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("8.8.4.4:80"), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(
+                ip("[2001:0db8:85a3::8a2e:0370:7334]:80"),
+                "127.0.0.1:1",
+                "in",
+                "",
+                ""
+            )
+            .await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "192.168.0.1:80", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "10.0.0.1:80", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(
+                ip("1.1.1.1:80"),
+                "127.0.0.1:1",
+                "in",
+                "admin@example.com",
+                ""
+            )
+            .await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(
+                ip("1.1.1.1:80"),
+                "127.0.0.1:1",
+                "in",
+                "love@example.com",
+                ""
+            )
+            .await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:1", "in", "", "http/1.1").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:1", "test", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:1", "test2", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:443"), "127.0.0.1:1", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:1005"), "127.0.0.1:1", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:53"), "127.0.0.1:1", "in", "", "").await,
+            "DEFAULT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:123", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:9994", "in", "", "").await,
+            "EXIT"
+        );
+        assert_eq!(
+            check(ip("1.1.1.1:80"), "127.0.0.1:53", "in", "", "").await,
+            "DEFAULT"
+        );
+    }
+
+    #[tokio::test]
+    async fn xray_router_simple_and_balancer() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({
+                "tag": "fallback",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "test-1",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 2}
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{"type": "field", "network": "tcp", "balancerTag": "balance"}],
+            "balancers": [{"tag": "balance", "selector": ["test-"]}]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, None).unwrap();
+        let target = Target {
+            host: Host::Name("example.com".into()),
+            port: 80,
+        };
+        let route = router
+            .route(
+                &target,
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.tag, "test-1");
+    }
+
+    #[tokio::test]
+    async fn xray_router_ip_on_demand_and_ip_if_non_match() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let queries_srv = queries.clone();
+        let dns_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                queries_srv.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut msg) = Message::from_vec(&buf[..n])
+                    && let Some(q) = msg.queries.first().cloned()
+                {
+                    msg.metadata.message_type = MessageType::Response;
+                    if q.query_type() == RecordType::A {
+                        msg.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            600,
+                            RData::A(A(Ipv4Addr::new(192, 168, 0, 1))),
+                        ));
+                    }
+                    if let Ok(wire) = msg.to_vec() {
+                        let _ = dns_sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+
+        let dns_cfg: dns::Config = serde_json::from_value(json!({
+            "servers": [{"address": "127.0.0.1", "port": dns_port}],
+            "disableCache": true,
+            "queryStrategy": "UseIPv4"
+        }))
+        .unwrap();
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({"tag": "DEFAULT", "protocol": "freedom"})).unwrap(),
+            serde_json::from_value(json!({"tag": "test", "protocol": "freedom"})).unwrap(),
+        ];
+
+        // TestIPOnDemand
+        let routing_ondemand: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPOnDemand",
+            "rules": [{"type": "field", "ip": ["192.168.0.0/16"], "outboundTag": "test"}]
+        }))
+        .unwrap();
+        let r1 = Router::new(
+            routing_ondemand,
+            serde_json::from_value(json!([
+                {"tag": "DEFAULT", "protocol": "freedom"},
+                {"tag": "test", "protocol": "freedom"}
+            ]))
+            .unwrap(),
+            None,
+            Some(
+                serde_json::from_value(json!({
+                    "servers": [{"address": "127.0.0.1", "port": dns_port}],
+                    "disableCache": true,
+                    "queryStrategy": "UseIPv4"
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let res1 = r1
+            .route(
+                &Target {
+                    host: Host::Name("example.com".into()),
+                    port: 80,
+                },
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1.tag, "test");
+        assert!(queries.load(Ordering::Relaxed) >= 1);
+
+        // TestIPIfNonMatchDomain & TestIPIfNonMatchIP
+        let routing_ifnonmatch: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [{"type": "field", "ip": ["192.168.0.0/16", "127.0.0.0/8"], "outboundTag": "test"}]
+        }))
+        .unwrap();
+        let mut r2 = Router::new(routing_ifnonmatch, outbounds, None, Some(dns_cfg)).unwrap();
+        r2.local.insert("in".into());
+        let before = queries.load(Ordering::Relaxed);
+        let res_ip = r2
+            .route(
+                &Target::socket("127.0.0.1:80".parse().unwrap()),
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ip.tag, "test");
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            before,
+            "IP target must not trigger DNS"
+        );
+
+        let res_dom = r2
+            .route(
+                &Target {
+                    host: Host::Name("example.com".into()),
+                    port: 80,
+                },
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_dom.tag, "test");
+        assert!(queries.load(Ordering::Relaxed) > before);
+        dns_task.abort();
+    }
+
+    #[test]
+    fn xray_router_config_json() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({"tag": "direct", "protocol": "freedom"})).unwrap(),
+            serde_json::from_value(json!({"tag": "test", "protocol": "freedom"})).unwrap(),
+            serde_json::from_value(json!({"tag": "fall", "protocol": "freedom"})).unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "AsIs",
+            "rules": [
+                {"domain": ["baidu.com", "qq.com"], "outboundTag": "direct"},
+                {"ip": ["10.0.0.0/8", "::1/128"], "outboundTag": "test"},
+                {"port": "53, 443, 1000-2000", "outboundTag": "test"},
+                {"port": 123, "outboundTag": "test"}
+            ],
+            "balancers": [
+                {"tag": "b1", "selector": ["test"], "fallbackTag": "fall"},
+                {
+                    "tag": "b2",
+                    "selector": ["test"],
+                    "strategy": {
+                        "type": "leastload",
+                        "settings": {
+                            "costs": [{"regexp": true, "match": "\\d+(\\.\\d+)", "value": 5}],
+                            "baselines": ["400ms", "600ms"],
+                            "expected": 6,
+                            "maxRTT": "1000ms",
+                            "tolerance": 0.5
+                        }
+                    },
+                    "fallbackTag": "fall"
+                }
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, None).unwrap();
+        assert_eq!(router.policy.read().unwrap().balancers.len(), 2);
+        assert_eq!(router.policy.read().unwrap().rules.len(), 4);
     }
 }

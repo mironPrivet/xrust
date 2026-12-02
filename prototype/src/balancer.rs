@@ -251,6 +251,30 @@ impl LeastLoad {
         }
     }
 
+    fn select_least_load_count(&self, sorted_costs: &[Duration]) -> usize {
+        let available = sorted_costs.len();
+        if self.expected > available {
+            return available;
+        }
+        let expected = self.expected.max(1);
+        if self.baselines.is_empty() {
+            return expected;
+        }
+        let mut count = 0;
+        for baseline in &self.baselines {
+            while count < available && sorted_costs[count] < *baseline {
+                count += 1;
+            }
+            if count >= expected {
+                break;
+            }
+        }
+        if self.expected > 0 && count < expected {
+            count = expected;
+        }
+        count
+    }
+
     fn pick<'a>(&self, tags: &'a [String], observer: Option<&Observer>) -> Option<&'a str> {
         let observer = observer?;
         struct Node<'a> {
@@ -310,29 +334,9 @@ impl LeastLoad {
                 .then_with(|| a.tag.cmp(b.tag))
         });
 
-        let available = nodes.len();
-        let selected = if self.expected > available {
-            &nodes[..]
-        } else {
-            let expected = self.expected.max(1);
-            if self.baselines.is_empty() {
-                &nodes[..expected]
-            } else {
-                let mut count = 0;
-                for baseline in &self.baselines {
-                    while count < available && nodes[count].rtt_deviation_cost < *baseline {
-                        count += 1;
-                    }
-                    if count >= expected {
-                        break;
-                    }
-                }
-                if self.expected > 0 && count < expected {
-                    count = expected;
-                }
-                &nodes[..count]
-            }
-        };
+        let sorted_costs: Vec<Duration> = nodes.iter().map(|n| n.rtt_deviation_cost).collect();
+        let count = self.select_least_load_count(&sorted_costs);
+        let selected = &nodes[..count];
         if selected.is_empty() {
             return None;
         }
@@ -1200,5 +1204,196 @@ mod tests {
         assert_eq!(burst.sampling, 10);
         assert_eq!(burst.http_method, "HEAD");
         assert_eq!(burst.validity, Duration::from_secs(200));
+    }
+
+    #[test]
+    fn xray_weight_manager() {
+        let ll = LeastLoad::compile(serde_json::json!({
+            "costs": [
+                {"regexp": false, "match": "x5", "value": 100},
+                {"regexp": false, "match": "x8", "value": 0},
+                {"regexp": true, "match": r"\bx0+(\.\d+)?\b", "value": 1},
+                {"regexp": true, "match": r"\bx\d+(\.\d+)?\b", "value": 0}
+            ]
+        }))
+        .unwrap();
+        let tags = [
+            ("node name, x5, and more", 100.0),
+            ("node name, x8", 8.0),
+            ("node name, x15", 15.0),
+            ("node name, x0100, and more", 100.0),
+            ("node name, x10.1", 10.1),
+            ("node name, x00.1, and more", 1.0),
+        ];
+        for (tag, want) in tags {
+            assert_eq!(ll.weight(tag), want, "tag {tag}");
+        }
+        assert_eq!(
+            ll.apply_cost("node name, x5, and more", Duration::from_millis(10)),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn xray_least_load_selection_cases() {
+        let ms = |vals: &[u64]| {
+            vals.iter()
+                .copied()
+                .map(Duration::from_millis)
+                .collect::<Vec<_>>()
+        };
+        let make = |expected: i32, baselines: Vec<&str>| {
+            LeastLoad::compile(serde_json::json!({
+                "expected": expected,
+                "baselines": baselines
+            }))
+            .unwrap()
+        };
+
+        // TestSelectLeastExpected
+        assert_eq!(
+            make(3, vec![]).select_least_load_count(&ms(&[100, 200, 300, 350])),
+            3
+        );
+        // TestSelectLeastExpected2
+        assert_eq!(make(3, vec![]).select_least_load_count(&ms(&[100, 200])), 2);
+        // TestSelectLeastExpectedAndBaselines
+        assert_eq!(
+            make(3, vec!["200ms", "300ms", "400ms"])
+                .select_least_load_count(&ms(&[100, 200, 250, 300, 310])),
+            3
+        );
+        // TestSelectLeastExpectedAndBaselines2
+        assert_eq!(
+            make(3, vec!["200ms", "300ms", "400ms"])
+                .select_least_load_count(&ms(&[500, 600, 700, 800, 900])),
+            3
+        );
+        // TestSelectLeastLoadBaselines
+        assert_eq!(
+            make(0, vec!["200ms", "400ms", "600ms"]).select_least_load_count(&ms(&[100, 200, 300])),
+            1
+        );
+        // TestSelectLeastLoadBaselinesNoQualified
+        assert_eq!(
+            make(0, vec!["200ms", "400ms", "600ms"]).select_least_load_count(&ms(&[800, 1000])),
+            0
+        );
+
+        // TestSelectLeastLoad + TestSelectLeastLoadWithCost via LeastLoad::pick
+        let outbounds = ["a", "b", "c", "untested"].map(String::from);
+        let obs = burst_observed(&[
+            (
+                "a",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(100),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(100),
+                        deviation: Duration::from_millis(40),
+                    }),
+                },
+            ),
+            (
+                "b",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(100),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(100),
+                        deviation: Duration::from_millis(60),
+                    }),
+                },
+            ),
+            (
+                "c",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(1000),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(1000),
+                        deviation: Duration::from_millis(0),
+                    }),
+                },
+            ),
+        ]);
+        let ll_no_cost = LeastLoad::compile(serde_json::json!({
+            "expected": 1,
+            "maxRTT": "800ms"
+        }))
+        .unwrap();
+        assert_eq!(ll_no_cost.pick(&outbounds, Some(&obs)), Some("a"));
+
+        let ll_with_cost = LeastLoad::compile(serde_json::json!({
+            "costs": [{"match": "a", "value": 9}],
+            "expected": 1
+        }))
+        .unwrap();
+        assert_eq!(ll_with_cost.pick(&outbounds[..2], Some(&obs)), Some("b"));
+    }
+
+    #[test]
+    fn xray_health_ping_results_and_expiration() {
+        let mut hr = HealthPingRtts::new(4, Duration::from_secs(3600));
+        let t0 = Instant::now();
+        for rtt in [60, 140, 60, 140, 60, 60, 140, 60, 140] {
+            hr.put(t0, Some(Duration::from_millis(rtt)));
+        }
+        let s1 = hr.stats(t0).health_ping.unwrap();
+        assert_eq!(
+            (s1.all, s1.fail, s1.deviation, s1.average),
+            (4, 0, Duration::from_millis(40), Duration::from_millis(100))
+        );
+
+        hr.put(t0, None);
+        hr.put(t0, None);
+        let s2 = hr.stats(t0).health_ping.unwrap();
+        assert_eq!(
+            (s2.all, s2.fail, s2.deviation, s2.average),
+            (4, 2, Duration::from_millis(40), Duration::from_millis(100))
+        );
+
+        hr.put(t0, None);
+        hr.put(t0, None);
+        let h3 = hr.stats(t0);
+        assert!(!h3.alive);
+        let s3 = h3.health_ping.unwrap();
+        assert_eq!(
+            (s3.all, s3.fail, s3.deviation, s3.average),
+            (4, 4, Duration::ZERO, Duration::ZERO)
+        );
+
+        // TestHealthPingResultsIgnoreOutdated (deterministic Instant without sleeps)
+        let mut hr2 = HealthPingRtts::new(4, Duration::from_millis(10));
+        hr2.put(t0, Some(Duration::from_millis(60)));
+        hr2.put(t0, Some(Duration::from_millis(140)));
+        let t1 = t0 + Duration::from_millis(11);
+        hr2.put(t1, Some(Duration::from_millis(60)));
+        hr2.put(t1, Some(Duration::from_millis(140)));
+        let half = hr2.stats(t1).health_ping.unwrap();
+        assert_eq!(
+            (half.all, half.fail, half.deviation, half.average),
+            (2, 0, Duration::from_millis(40), Duration::from_millis(100))
+        );
+
+        let t2 = t1 + Duration::from_millis(11);
+        let gone = hr2.stats(t2).health_ping.unwrap();
+        assert_eq!(
+            (gone.all, gone.fail, gone.deviation, gone.average),
+            (0, 0, Duration::ZERO, Duration::ZERO)
+        );
+
+        hr2.put(t2, Some(Duration::from_millis(60)));
+        let single = hr2.stats(t2).health_ping.unwrap();
+        assert_eq!(
+            (single.all, single.fail, single.deviation, single.average),
+            (1, 0, Duration::from_millis(30), Duration::from_millis(60))
+        );
     }
 }
