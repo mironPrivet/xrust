@@ -221,32 +221,26 @@ async fn encrypt_chunks(
     Ok(())
 }
 
-/// The server's direction: the response header leaves with the first payload.
-pub async fn respond(
-    mut reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+/// Appends a Shadowsocks 2022 response header and first payload chunk, returning
+/// the session key starting at nonce 2.
+pub fn encode_response_header(
     method: Method,
     user: &[u8],
     request_salt: &[u8],
-) -> Result<()> {
-    let mut payload = vec![0; MAX_CHUNK];
-    let size = reader.read(&mut payload).await?;
+    first: &[u8],
+    wire: &mut Vec<u8>,
+) -> Result<aead::LessSafeKey> {
     let mut salt = vec![0; method.key_length()];
     random(&mut salt)?;
     let key = method.session(user, &salt);
     let mut fixed = vec![SERVER];
     fixed.extend_from_slice(&now().to_be_bytes());
     fixed.extend_from_slice(request_salt);
-    fixed.extend_from_slice(&(size as u16).to_be_bytes());
-    let mut wire = salt;
-    append_sealed(&key, 0, &fixed, &mut wire)?;
-    append_sealed(&key, 1, &payload[..size], &mut wire)?;
-    if size == 0 {
-        writer.write_all(&wire).await?;
-        writer.shutdown().await?;
-        return Ok(());
-    }
-    encrypt_chunks(reader, writer, key, 2, wire).await
+    fixed.extend_from_slice(&u16::try_from(first.len())?.to_be_bytes());
+    wire.extend_from_slice(&salt);
+    append_sealed(&key, 0, &fixed, wire)?;
+    append_sealed(&key, 1, first, wire)?;
+    Ok(key)
 }
 
 /// A client's keys: the servers' identity keys, if any, then its own.

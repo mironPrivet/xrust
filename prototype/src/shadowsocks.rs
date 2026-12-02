@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::{aead, digest, hkdf, rand};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, timeout};
@@ -15,6 +18,7 @@ use uuid::Uuid;
 
 use crate::backend::{Backend, Flow};
 use crate::egress::{put_socks_target, read_socks_target};
+use crate::half_close;
 use crate::routing::Target;
 use crate::sniff::{Detected, Sniffing};
 use crate::ss2022::{self, Keys, Method};
@@ -393,7 +397,7 @@ struct Salts {
 }
 
 impl Salts {
-    fn accept(&mut self, key_scope: [u8; 16], salt: Salt) -> Result<()> {
+    fn prune(&mut self) {
         let now = Instant::now();
         while self
             .expiry
@@ -404,6 +408,15 @@ impl Salts {
                 self.seen.remove(&entry);
             }
         }
+        if self.seen.is_empty() {
+            self.seen.shrink_to_fit();
+            self.expiry.shrink_to_fit();
+        }
+    }
+
+    fn accept(&mut self, key_scope: [u8; 16], salt: Salt) -> Result<()> {
+        self.prune();
+        let now = Instant::now();
         ensure!(self.seen.len() < MAX_SALTS, "Shadowsocks replay cache full");
         let entry = (key_scope, salt);
         ensure!(self.seen.insert(entry), "duplicate Shadowsocks salt");
@@ -555,70 +568,497 @@ async fn tcp_session(
     })
     .await??;
     let client = opening.client().clone();
-    let (recv, mut send) = socket.split();
-    // Length and body of a chunk usually arrive together.
-    let mut recv = BufReader::with_capacity(BATCH, recv);
-    let (mut proxy, clear) = tokio::io::duplex(BATCH / 2);
-    let (clear_recv, mut clear_send) = tokio::io::split(clear);
-    let transport = async {
-        match opening {
-            Opening::Legacy { client, key, length } => {
-                tokio::try_join!(
-                    decrypt_tcp(&mut recv, clear_send, key, length),
-                    encrypt_tcp(clear_recv, &mut send, &client, &inbound.salts),
-                )?;
-            }
-            Opening::Modern { client, key, salt, head } => {
-                let method = inbound.modern.as_ref().context("not a 2022 inbound")?.method;
-                let (psk, _) = client.psk.as_ref().context("not a 2022 account")?;
-                tokio::try_join!(
-                    async {
-                        clear_send.write_all(&head).await?;
-                        ss2022::decrypt_chunks(&mut recv, clear_send, key, 2).await
-                    },
-                    ss2022::respond(clear_recv, &mut send, method, psk, &salt),
-                )?;
-            }
+    let (recv, send) = socket.into_split();
+    let (mut ss_reader, mut ss_writer, target) = match opening {
+        Opening::Legacy {
+            client: _,
+            key,
+            length,
+        } => {
+            let first_len = usize::from(length.as_slice().try_into().map(u16::from_be_bytes)?);
+            ensure!(first_len <= MAX_CHUNK, "oversize Shadowsocks TCP chunk");
+            let mut reader = SsChunkReader::legacy(recv, key, first_len);
+            let target = timeout(CONNECT_TIMEOUT, read_socks_target(&mut reader)).await??;
+            let writer = SsChunkWriter::legacy(send, &client, &inbound.salts);
+            (reader, writer, target)
         }
+        Opening::Modern {
+            client: _,
+            key,
+            salt,
+            target,
+            payload,
+        } => {
+            let method = inbound.modern.as_ref().context("not a 2022 inbound")?.method;
+            let reader = SsChunkReader::modern(recv, key, payload);
+            let writer = SsChunkWriter::modern(send, method, &client, salt)?;
+            (reader, writer, target)
+        }
+    };
+    let flow = Flow {
+        inbound: &inbound.tag,
+        email: &client.user.email,
+        id: client.id,
+        route: 0,
+        peer,
+        listener,
+    };
+    let origin = if inbound.sniffing.enabled {
+        crate::open_sniffed_tcp(
+            &mut ss_reader,
+            backend,
+            &target,
+            &inbound.sniffing,
+            flow,
+            traffic,
+        )
+        .await?
+    } else {
+        crate::open_metered_tcp(
+            backend,
+            &target,
+            &inbound.sniffing,
+            flow,
+            traffic,
+            &Detected::default(),
+        )
+        .await?
+    };
+    let progress = half_close::Progress::default();
+    let (source, mut destination) = origin.into_split();
+    let mut ss_reader = progress.reader(ss_reader);
+    let mut source = progress.reader(source);
+    let uplink = async {
+        half_close::copy_with_capacity(&mut ss_reader, &mut destination, 2 * MAX_CHUNK).await?;
+        destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
-    let forward = async {
-        let target = timeout(CONNECT_TIMEOUT, read_socks_target(&mut proxy)).await??;
-        let flow = Flow {
-            inbound: &inbound.tag,
-            email: &client.user.email,
-            id: client.id,
-            route: 0,
-            peer,
-            listener,
-        };
-        let mut origin = if inbound.sniffing.enabled {
-            crate::open_sniffed_tcp(
-                &mut proxy,
-                backend,
-                &target,
-                &inbound.sniffing,
-                flow,
-                traffic,
-            )
-            .await?
-        } else {
-            crate::open_metered_tcp(
-                backend,
-                &target,
-                &inbound.sniffing,
-                flow,
-                traffic,
-                &Detected::default(),
-            )
-            .await?
-        };
-        tokio::io::copy_bidirectional_with_sizes(&mut proxy, &mut origin, BATCH, BATCH).await?;
+    let downlink = async {
+        half_close::copy_with_capacity(&mut source, &mut ss_writer, 2 * MAX_CHUNK).await?;
+        ss_writer.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
-        result = async { tokio::try_join!(transport, forward).map(|_| ()) } => result,
+        result = half_close::join(uplink, downlink, progress) => result,
         _ = client.user.revoked() => Ok(()),
+    }
+}
+
+enum ReadPhase {
+    Initial { data: Vec<u8>, pos: usize },
+    NeedLen,
+    NeedChunk { len: usize },
+    Plain { pos: usize, end: usize },
+    Eof,
+}
+
+/// Streaming AEAD chunk reader that decrypts in place and frees its ciphertext
+/// buffer whenever stalled between chunks.
+struct SsChunkReader<R> {
+    inner: R,
+    key: aead::LessSafeKey,
+    sequence: u64,
+    max_chunk: usize,
+    phase: ReadPhase,
+    wire: Vec<u8>,
+    wire_pos: usize,
+    wire_filled: usize,
+}
+
+impl<R> SsChunkReader<R> {
+    fn legacy(inner: R, key: aead::LessSafeKey, first_len: usize) -> Self {
+        Self {
+            inner,
+            key,
+            sequence: 1,
+            max_chunk: MAX_CHUNK,
+            phase: ReadPhase::NeedChunk { len: first_len },
+            wire: Vec::new(),
+            wire_pos: 0,
+            wire_filled: 0,
+        }
+    }
+
+    fn modern(inner: R, key: aead::LessSafeKey, initial_plain: Vec<u8>) -> Self {
+        let phase = if initial_plain.is_empty() {
+            ReadPhase::NeedLen
+        } else {
+            ReadPhase::Initial {
+                data: initial_plain,
+                pos: 0,
+            }
+        };
+        Self {
+            inner,
+            key,
+            sequence: 2,
+            max_chunk: usize::from(u16::MAX),
+            phase,
+            wire: Vec::new(),
+            wire_pos: 0,
+            wire_filled: 0,
+        }
+    }
+
+    fn release_wire_if_empty(&mut self) {
+        if self.wire_pos == self.wire_filled {
+            self.wire = Vec::new();
+            self.wire_pos = 0;
+            self.wire_filled = 0;
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for SsChunkReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let initial_filled = dst.filled().len();
+        let this = &mut *self;
+        loop {
+            match &mut this.phase {
+                ReadPhase::Eof => return Poll::Ready(Ok(())),
+                ReadPhase::Initial { data, pos } => {
+                    let take = dst.remaining().min(data.len() - *pos);
+                    dst.put_slice(&data[*pos..*pos + take]);
+                    *pos += take;
+                    if *pos == data.len() {
+                        this.phase = ReadPhase::NeedLen;
+                    }
+                    if dst.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                ReadPhase::Plain { pos, end } => {
+                    let take = dst.remaining().min(*end - *pos);
+                    dst.put_slice(&this.wire[*pos..*pos + take]);
+                    *pos += take;
+                    if *pos == *end {
+                        this.phase = ReadPhase::NeedLen;
+                        if this.wire_pos == this.wire_filled {
+                            this.wire_pos = 0;
+                            this.wire_filled = 0;
+                        }
+                    }
+                    if dst.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                ReadPhase::NeedLen | ReadPhase::NeedChunk { .. } => {
+                    let needed = match this.phase {
+                        ReadPhase::NeedLen => 2 + TAG_SIZE,
+                        ReadPhase::NeedChunk { len } => len + TAG_SIZE,
+                        _ => unreachable!(),
+                    };
+                    if this.wire_filled - this.wire_pos < needed {
+                        if this.wire.len() - this.wire_pos < needed
+                            || this.wire_filled == this.wire.len()
+                        {
+                            this.wire.copy_within(this.wire_pos..this.wire_filled, 0);
+                            this.wire_filled -= this.wire_pos;
+                            this.wire_pos = 0;
+                            let want = needed.max(2 * MAX_CHUNK + 2 * (2 + TAG_SIZE) + 2 * TAG_SIZE);
+                            if this.wire.len() < want {
+                                this.wire.resize(want, 0);
+                            }
+                        }
+                        let mut rb = ReadBuf::new(&mut this.wire[this.wire_filled..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    let clean_eof = matches!(this.phase, ReadPhase::NeedLen)
+                                        && this.wire_pos == this.wire_filled;
+                                    this.phase = ReadPhase::Eof;
+                                    this.wire = Vec::new();
+                                    this.wire_pos = 0;
+                                    this.wire_filled = 0;
+                                    if clean_eof {
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::from(
+                                        io::ErrorKind::UnexpectedEof,
+                                    )));
+                                }
+                                this.wire_filled += n;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Pending => {
+                                if dst.filled().len() > initial_filled {
+                                    return Poll::Ready(Ok(()));
+                                }
+                                this.release_wire_if_empty();
+                                return Poll::Pending;
+                            }
+                        }
+                        if this.wire_filled - this.wire_pos < needed {
+                            continue;
+                        }
+                    }
+
+                    let start = this.wire_pos;
+                    let end = start + needed;
+                    match this.phase {
+                        ReadPhase::NeedLen => {
+                            open(&this.key, this.sequence, &mut this.wire[start..end])
+                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                            let len = usize::from(u16::from_be_bytes([
+                                this.wire[start],
+                                this.wire[start + 1],
+                            ]));
+                            if len > this.max_chunk {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "oversize Shadowsocks TCP chunk",
+                                )));
+                            }
+                            this.wire_pos = end;
+                            this.sequence += 1;
+                            this.phase = ReadPhase::NeedChunk { len };
+                        }
+                        ReadPhase::NeedChunk { len: _ } => {
+                            let plain_len =
+                                open(&this.key, this.sequence, &mut this.wire[start..end])
+                                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                            this.wire_pos = end;
+                            this.sequence += 1;
+                            if plain_len == 0 {
+                                this.phase = ReadPhase::NeedLen;
+                                if this.wire_pos == this.wire_filled {
+                                    this.wire_pos = 0;
+                                    this.wire_filled = 0;
+                                }
+                            } else {
+                                this.phase = ReadPhase::Plain {
+                                    pos: start,
+                                    end: start + plain_len,
+                                };
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum WriterMode<'a> {
+    Legacy {
+        client: &'a Client,
+        salts: &'a Mutex<Salts>,
+        state: Option<(aead::LessSafeKey, u64)>,
+    },
+    Modern {
+        method: Method,
+        psk: &'a [u8],
+        request_salt: Vec<u8>,
+        state: Option<(aead::LessSafeKey, u64)>,
+    },
+}
+
+/// Streaming AEAD chunk writer that batches ciphertext frames directly into the
+/// socket and drops its buffer when flushed or shut down.
+struct SsChunkWriter<'a, W> {
+    inner: W,
+    mode: WriterMode<'a>,
+    wire: Vec<u8>,
+    wire_pos: usize,
+}
+
+impl<'a, W> SsChunkWriter<'a, W> {
+    fn legacy(inner: W, client: &'a Client, salts: &'a Mutex<Salts>) -> Self {
+        Self {
+            inner,
+            mode: WriterMode::Legacy {
+                client,
+                salts,
+                state: None,
+            },
+            wire: Vec::new(),
+            wire_pos: 0,
+        }
+    }
+
+    fn modern(
+        inner: W,
+        method: Method,
+        client: &'a Client,
+        request_salt: Vec<u8>,
+    ) -> Result<Self> {
+        let (psk, _) = client.psk.as_ref().context("not a 2022 account")?;
+        Ok(Self {
+            inner,
+            mode: WriterMode::Modern {
+                method,
+                psk,
+                request_salt,
+                state: None,
+            },
+            wire: Vec::new(),
+            wire_pos: 0,
+        })
+    }
+
+    fn poll_drain_wire(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        while self.wire_pos < self.wire.len() {
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wire[self.wire_pos..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+            }
+            self.wire_pos += n;
+        }
+        self.wire.clear();
+        self.wire_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        ready!(this.poll_drain_wire(cx))?;
+        if src.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = src.len().min(2 * MAX_CHUNK);
+        let input = &src[..take];
+        match &mut this.mode {
+            WriterMode::Legacy {
+                client,
+                salts,
+                state,
+            } => {
+                let (key, sequence) = match state {
+                    Some((key, seq)) => (key, seq),
+                    None => {
+                        let salt = response_salt(client, salts).map_err(io::Error::other)?;
+                        let key = session_key(client, &salt);
+                        this.wire.extend_from_slice(&salt);
+                        let entry = state.insert((key, 0));
+                        (&mut entry.0, &mut entry.1)
+                    }
+                };
+                for chunk in input.chunks(MAX_CHUNK) {
+                    append_sealed(
+                        key,
+                        *sequence,
+                        &(chunk.len() as u16).to_be_bytes(),
+                        &mut this.wire,
+                    )
+                    .map_err(io::Error::other)?;
+                    append_sealed(key, *sequence + 1, chunk, &mut this.wire)
+                        .map_err(io::Error::other)?;
+                    *sequence += 2;
+                }
+            }
+            WriterMode::Modern {
+                method,
+                psk,
+                request_salt,
+                state,
+            } => match state {
+                Some((key, sequence)) => {
+                    for chunk in input.chunks(MAX_CHUNK) {
+                        append_sealed(
+                            key,
+                            *sequence,
+                            &(chunk.len() as u16).to_be_bytes(),
+                            &mut this.wire,
+                        )
+                        .map_err(io::Error::other)?;
+                        append_sealed(key, *sequence + 1, chunk, &mut this.wire)
+                            .map_err(io::Error::other)?;
+                        *sequence += 2;
+                    }
+                }
+                None => {
+                    let first_len = input.len().min(MAX_CHUNK);
+                    let key = ss2022::encode_response_header(
+                        *method,
+                        psk,
+                        request_salt,
+                        &input[..first_len],
+                        &mut this.wire,
+                    )
+                    .map_err(io::Error::other)?;
+                    let mut sequence = 2;
+                    for chunk in input[first_len..].chunks(MAX_CHUNK) {
+                        append_sealed(
+                            &key,
+                            sequence,
+                            &(chunk.len() as u16).to_be_bytes(),
+                            &mut this.wire,
+                        )
+                        .map_err(io::Error::other)?;
+                        append_sealed(&key, sequence + 1, chunk, &mut this.wire)
+                            .map_err(io::Error::other)?;
+                        sequence += 2;
+                    }
+                    *state = Some((key, sequence));
+                }
+            },
+        }
+        while this.wire_pos < this.wire.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.wire[this.wire_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(n)) => this.wire_pos += n,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => break,
+            }
+        }
+        if this.wire_pos == this.wire.len() {
+            this.wire.clear();
+            this.wire_pos = 0;
+        }
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(this.poll_drain_wire(cx))?;
+        this.wire = Vec::new();
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(this.poll_drain_wire(cx))?;
+        if let WriterMode::Modern {
+            method,
+            psk,
+            request_salt,
+            state,
+        } = &mut this.mode
+            && state.is_none()
+        {
+            let key = ss2022::encode_response_header(
+                *method,
+                psk,
+                request_salt,
+                &[],
+                &mut this.wire,
+            )
+            .map_err(io::Error::other)?;
+            *state = Some((key, 2));
+            ready!(this.poll_drain_wire(cx))?;
+        }
+        this.wire = Vec::new();
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -633,8 +1073,9 @@ enum Opening {
         client: Client,
         key: aead::LessSafeKey,
         salt: Vec<u8>,
-        /// The destination, as the relay reads it, and the first payload.
-        head: Vec<u8>,
+        target: Target,
+        /// The first payload bytes decrypted from the request header.
+        payload: Vec<u8>,
     },
 }
 
@@ -687,14 +1128,12 @@ async fn accept_modern(
     let mut seen = [0; SALT_SIZE];
     seen[..salt.len()].copy_from_slice(&salt);
     inbound.salts.lock().unwrap().accept(client.salt_scope, seen)?;
-    let mut head = Vec::new();
-    put_socks_target(&mut head, &target)?;
-    head.extend_from_slice(&payload);
     Ok(Opening::Modern {
         client,
         key,
         salt,
-        head,
+        target,
+        payload,
     })
 }
 
@@ -787,9 +1226,18 @@ async fn serve_udp(
     println!("Shadowsocks UDP listener ready on {listener}");
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<(SocketAddr, Uuid), mpsc::Sender<Packet>>::new();
-    let mut cleanup = Instant::now();
+    let mut cleanup = tokio::time::interval(Duration::from_secs(30));
+    cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    cleanup.tick().await;
     loop {
-        let (size, peer) = socket.recv_from(&mut data).await?;
+        let (size, peer) = tokio::select! {
+            _ = cleanup.tick() => {
+                sessions.retain(|_, sender| !sender.is_closed());
+                inbound.salts.lock().unwrap().prune();
+                continue;
+            }
+            received = socket.recv_from(&mut data) => received?,
+        };
         if size < SALT_SIZE + TAG_SIZE + 1 {
             continue;
         }
@@ -803,10 +1251,6 @@ async fn serve_udp(
         let Ok(target) = read_socks_target(&mut body).await else {
             continue;
         };
-        if cleanup.elapsed() >= Duration::from_secs(1) {
-            sessions.retain(|_, sender| !sender.is_closed());
-            cleanup = Instant::now();
-        }
         let key = (peer, client.id);
         if sessions.get(&key).is_some_and(mpsc::Sender::is_closed) {
             sessions.remove(&key);
@@ -873,9 +1317,17 @@ async fn serve_modern_udp(
     println!("Shadowsocks UDP listener ready on {listener}");
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<u64, Session>::new();
-    let mut cleanup = Instant::now();
+    let mut cleanup = tokio::time::interval(Duration::from_secs(30));
+    cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    cleanup.tick().await;
     loop {
-        let (size, peer) = socket.recv_from(&mut data).await?;
+        let (size, peer) = tokio::select! {
+            _ = cleanup.tick() => {
+                sessions.retain(|_, session| !session.sender.is_closed());
+                continue;
+            }
+            received = socket.recv_from(&mut data) => received?,
+        };
         let packet = &mut data[..size];
         let Ok((header, identity)) =
             ss2022::packet_identity(modern.method, &modern.key, packet, modern.many)
@@ -884,10 +1336,6 @@ async fn serve_modern_udp(
         };
         let id = u64::from_be_bytes(header[..8].try_into()?);
         let number = u64::from_be_bytes(header[8..].try_into()?);
-        if cleanup.elapsed() >= Duration::from_secs(1) {
-            sessions.retain(|_, session| !session.sender.is_closed());
-            cleanup = Instant::now();
-        }
         if sessions.get(&id).is_some_and(|session| session.sender.is_closed()) {
             sessions.remove(&id);
         }
@@ -1331,5 +1779,75 @@ mod remote_tests {
         let target = Target::socket("1.2.3.4:53".parse().unwrap());
         let mut packet = remote.seal_datagram(&target, b"query").unwrap();
         assert_eq!(remote.open_datagram(&mut packet).await.unwrap(), b"query");
+    }
+
+    #[tokio::test]
+    async fn chunk_io_roundtrips_large_stream_and_empty_2022_shutdown() -> Result<()> {
+        let psk = vec![0x42u8; 16];
+        let request_salt = vec![0x11u8; 16];
+        let client = Client::modern(
+            Method::Aes128,
+            "u@test".into(),
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &psk),
+        )?;
+
+        // Multi-chunk (> 2 * MAX_CHUNK) response round-trip via SsChunkWriter + SsChunkReader.
+        let (srv_io, mut cli_io) = tokio::io::duplex(256 * 1024);
+        let payload: Vec<u8> = (0..(2 * MAX_CHUNK + 123)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let req_salt_srv = request_salt.clone();
+        let writer_task = tokio::spawn(async move {
+            let mut w = SsChunkWriter::modern(srv_io, Method::Aes128, &client, req_salt_srv)?;
+            w.write_all(&payload).await?;
+            w.flush().await?;
+            assert!(w.wire.is_empty());
+            w.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut hdr = vec![0u8; 16 + 1 + 8 + 16 + 2 + ss2022::TAG];
+        cli_io.read_exact(&mut hdr).await?;
+        let key = Method::Aes128.session(&psk, &hdr[..16]);
+        let fixed = &mut hdr[16..];
+        open(&key, 0, fixed)?;
+        let first_len = usize::from(u16::from_be_bytes([fixed[25], fixed[26]]));
+        let mut first = vec![0u8; first_len + ss2022::TAG];
+        cli_io.read_exact(&mut first).await?;
+        let n = open(&key, 1, &mut first)?;
+        first.truncate(n);
+        let mut reader = SsChunkReader::modern(cli_io, key, first);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await?;
+        writer_task.await??;
+        assert_eq!(got, expected);
+
+        // Empty shutdown emits a valid 2022 empty first chunk so reader sees clean EOF.
+        let client2 = Client::modern(
+            Method::Aes128,
+            "u2@test".into(),
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &psk),
+        )?;
+        let (srv_io, mut cli_io) = tokio::io::duplex(4096);
+        let empty_writer = tokio::spawn(async move {
+            let mut w = SsChunkWriter::modern(srv_io, Method::Aes128, &client2, request_salt)?;
+            w.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut hdr = vec![0u8; 16 + 1 + 8 + 16 + 2 + ss2022::TAG];
+        cli_io.read_exact(&mut hdr).await?;
+        let key = Method::Aes128.session(&psk, &hdr[..16]);
+        let fixed = &mut hdr[16..];
+        open(&key, 0, fixed)?;
+        let first_len = usize::from(u16::from_be_bytes([fixed[25], fixed[26]]));
+        assert_eq!(first_len, 0);
+        let mut first = vec![0u8; ss2022::TAG];
+        cli_io.read_exact(&mut first).await?;
+        assert_eq!(open(&key, 1, &mut first)?, 0);
+        let mut reader = SsChunkReader::modern(cli_io, key, Vec::new());
+        let mut empty = Vec::new();
+        reader.read_to_end(&mut empty).await?;
+        empty_writer.await??;
+        assert!(empty.is_empty());
+        Ok(())
     }
 }
