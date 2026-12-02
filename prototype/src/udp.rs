@@ -418,7 +418,7 @@ async fn open(
             let stream = router
                 .open(flow.inbound, flow.id, flow.peer, flow.listener, &target, 2)
                 .await?;
-            let (reader, writer) = stream.into_split();
+            let (reader, writer) = tokio::io::split(stream);
             let meter = Meter::new(
                 ctx.traffic.clone(),
                 flow.inbound,

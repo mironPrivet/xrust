@@ -12,7 +12,7 @@ index 80a3871a..14ba8c02 100644
  ], default-features = false }
  webpki-roots = "1.0.9"
 diff --git a/rustls-aws-lc-rs/src/reality.rs b/rustls-aws-lc-rs/src/reality.rs
-index 3a1f0f92..adeccbf6 100644
+index 3a1f0f92..519ac8de 100644
 --- a/rustls-aws-lc-rs/src/reality.rs
 +++ b/rustls-aws-lc-rs/src/reality.rs
 @@ -13,20 +13,21 @@ use core::time::Duration;
@@ -43,7 +43,7 @@ index 3a1f0f92..adeccbf6 100644
 @@ -35,7 +36,18 @@ use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
  use rustls::{ClientConfig, RootCertStore};
  use subtle::ConstantTimeEq;
-
+ 
 -static REALITY_X25519_KX_GROUPS: &[&dyn SupportedKxGroup] = &[crate::kx_group::X25519];
 +// The REALITY server negotiates whatever its target chose, which may be either.
 +// X25519 stays first for handshakes without a target template.
@@ -76,7 +76,7 @@ index 3a1f0f92..adeccbf6 100644
 +    template_der: Vec<u8>,
 +    signing_key: Arc<dyn rustls::crypto::SigningKey>,
  }
-
+ 
  /// A server verifier that recognizes REALITY's HMAC-authenticated Ed25519 certificates.
 @@ -56,46 +79,104 @@ pub struct RealityServerVerifier {
  impl RealityServerCredentialResolver {
@@ -98,7 +98,7 @@ index 3a1f0f92..adeccbf6 100644
 -        let Some(auth_key) = client_hello.reality_auth_key() else {
 -            return self.fallback.resolve(client_hello);
 -        };
-
+ 
 +    fn build_template(
 +        &self,
 +        cache_key: &str,
@@ -118,9 +118,10 @@ index 3a1f0f92..adeccbf6 100644
 -            })?;
 +        // Xray clients read the ML-DSA-65 signature from the first extension, so
 +        // it must be the only one: placeholder now, signed after ServerHello.
-+        let names = match self.mldsa65 {
-+            true => Vec::new(),
-+            false => vec![cache_key.to_string()],
++        let names = if self.mldsa65 || cache_key.is_empty() {
++            Vec::new()
++        } else {
++            vec![cache_key.to_string()]
 +        };
 +        let mut params = rcgen::CertificateParams::new(names).map_err(|_| {
 +            Error::General("failed to create REALITY certificate parameters".into())
@@ -152,13 +153,12 @@ index 3a1f0f92..adeccbf6 100644
 +        let Some(auth_key) = client_hello.reality_auth_key() else {
 +            return self.fallback.resolve(client_hello);
 +        };
-+        let server_name = client_hello
-+            .server_name()
-+            .ok_or(Error::NoSuitableCertificate)?;
 +        let cache_key = if self.mldsa65 {
 +            ""
 +        } else {
-+            server_name.as_ref()
++            client_hello
++                .server_name()
++                .map_or("", |server_name| server_name.as_ref())
 +        };
 +
 +        #[cfg(any(feature = "std", test))]
@@ -189,7 +189,7 @@ index 3a1f0f92..adeccbf6 100644
 +
          let signature = reality_certificate_signature(auth_key, &public_key);
          replace_outer_signature(&mut cert_der, &signature)?;
-
+ 
          let identity = Arc::new(Identity::from_cert_chain(vec![CertificateDer::from(
              cert_der,
          )])?);
@@ -224,11 +224,11 @@ index 3a1f0f92..adeccbf6 100644
 +        }
          Ok(VerifiedIdentity::assertion(identity.identity.clone()))
      }
-
+ 
 @@ -283,6 +375,43 @@ fn reality_certificate_fields(
      )))
  }
-
+ 
 +const MLDSA65_SIGNATURE_LEN: usize = 3309;
 +
 +/// Writes the ML-DSA-65 signature of `HMAC-SHA512(auth_key, public key ||
@@ -291,7 +291,7 @@ index 3a1f0f92..adeccbf6 100644
 +    timestamp: u64,
 +    auth_key: [u8; 32],
  }
-
+ 
  /// aws-lc-rs backed REALITY verifier for incoming TLS 1.3 client hellos.
  pub struct AwsLcRsRealityClientHelloVerifier {
      version: [u8; 3],
@@ -305,7 +305,7 @@ index 3a1f0f92..adeccbf6 100644
 +    #[cfg(any(feature = "std", test))]
 +    auth_cache: std::sync::Mutex<alloc::collections::VecDeque<CachedAuth>>,
  }
-
+ 
  impl fmt::Debug for AwsLcRsRealityClientHelloVerifier {
 @@ -500,7 +646,45 @@ impl RealitySessionIdConfig {
          &self,
@@ -366,11 +366,11 @@ index 3a1f0f92..adeccbf6 100644
 +            mldsa65_seed: None,
          }
      }
-
+ 
 @@ -570,12 +756,26 @@ impl RealityServerVerifierConfig {
          self
      }
-
+ 
 +    /// Adds Xray's `mldsa65Seed`: certificates then also carry an ML-DSA-65
 +    /// signature over both hellos.
 +    pub fn with_mldsa65_seed(mut self, seed: [u8; 32]) -> Self {
@@ -383,7 +383,7 @@ index 3a1f0f92..adeccbf6 100644
          self.max_time_skew = max_time_skew;
          self
      }
-
+ 
 +    /// Sets the inclusive bounds of the authenticated Xray client version.
 +    pub fn with_client_version_range(mut self, minimum: [u8; 3], maximum: [u8; 3]) -> Self {
 +        self.version = minimum;
@@ -413,7 +413,7 @@ index 3a1f0f92..adeccbf6 100644
 +            auth_cache: std::sync::Mutex::new(alloc::collections::VecDeque::with_capacity(64)),
          })
      }
-
+ 
      /// Installs this REALITY configuration onto a server config.
      pub fn install_into(&self, config: &mut ServerConfig) -> Result<(), Error> {
          let fallback = config.cert_resolver.clone();
@@ -479,13 +479,13 @@ index 3a1f0f92..adeccbf6 100644
 +                return Ok(());
 +            }
 +        }
-
+ 
          let reality_key = agreement::agree(
              &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
 @@ -751,11 +997,7 @@ impl AwsLcRsRealityClientHelloVerifier {
              ));
          }
-
+ 
 -        if plaintext[..3]
 -            .ct_eq(&self.version)
 -            .unwrap_u8()
@@ -507,7 +507,7 @@ index 3a1f0f92..adeccbf6 100644
                  "REALITY server verifier rejected a stale timestamp".into(),
              ));
          }
-
+ 
 +        #[cfg(any(feature = "std", test))]
 +        if let (Some(key_share), Some(hash)) = (key_share_arr, ch_hash) {
 +            let mut cache = self.auth_cache.lock().unwrap();
@@ -527,7 +527,7 @@ index 3a1f0f92..adeccbf6 100644
          Ok(())
      }
  }
-
+ 
  impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
 +    fn finish_reality_certificate(
 +        &self,
@@ -578,7 +578,7 @@ index 3a1f0f92..adeccbf6 100644
              &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
                  .map_err(|_| Error::General("failed to parse REALITY X25519 private key".into()))?,
 @@ -829,6 +1124,7 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
-
+ 
      fn hash_config(&self, h: &mut dyn Hasher) {
          h.write(&self.version);
 +        h.write(&self.max_client_version);
@@ -596,7 +596,7 @@ index 3a1f0f92..adeccbf6 100644
 @@ -1285,6 +1580,93 @@ mod tests {
              .collect()
      }
-
+ 
 +    #[test]
 +    fn outbound_browser_profiles_emit_distinct_reality_client_hellos() {
 +        let private_key = agreement::PrivateKey::generate(&agreement::X25519).unwrap();
@@ -690,7 +690,7 @@ index 3a1f0f92..adeccbf6 100644
 @@ -1333,7 +1715,11 @@ mod tests {
                  );
              }
-
+ 
 -            assert_eq!(normalize_grease(&hello.supported_groups), [0x001d, 0xffff]);
 +            // Current Xray REALITY requires X25519MLKEM768 ahead of X25519.
 +            assert_eq!(
@@ -703,7 +703,7 @@ index 3a1f0f92..adeccbf6 100644
 @@ -1481,6 +1867,43 @@ mod tests {
          );
      }
-
+ 
 +    #[test]
 +    fn reality_server_verifier_accepts_go_cert_without_san_only_with_authentication() {
 +        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
@@ -785,7 +785,7 @@ index 8b67f8ba..6d5780b0 100644
 +            ],
          }
      }
-
+ 
      pub(crate) fn named_groups(self) -> &'static [NamedGroup] {
          match self {
              Self::Default => &[],
@@ -817,7 +817,7 @@ index 8b67f8ba..6d5780b0 100644
 -            Self::Safari => &[NamedGroup::X25519, NamedGroup::secp256r1],
          }
      }
-
+ 
 @@ -259,6 +291,28 @@ impl ClientHelloProfile {
                  SignatureScheme::RSA_PSS_SHA384,
                  SignatureScheme::ED25519,
@@ -891,7 +891,7 @@ index 8b67f8ba..6d5780b0 100644
                  ExtensionType::GREASE,
 @@ -313,7 +402,11 @@ impl ClientHelloProfile {
      }
-
+ 
      pub(crate) fn uses_grease(self) -> bool {
 -        !matches!(self, Self::Default)
 +        !matches!(self, Self::Default | Self::Firefox148)
@@ -901,7 +901,7 @@ index 8b67f8ba..6d5780b0 100644
 +        matches!(self, Self::Firefox148 | Self::Edge)
      }
  }
-
+ 
 diff --git a/rustls/src/client/ech.rs b/rustls/src/client/ech.rs
 index 2fb313b2..07ff81c7 100644
 --- a/rustls/src/client/ech.rs
@@ -968,7 +968,7 @@ index c4c27be3..cdc8c325 100644
 @@ -308,7 +311,14 @@ impl ExpectServerHelloOrHelloRetryRequest {
                  .as_hybrid_checked(&config.provider().kx_groups, ProtocolVersion::TLSv1_3)
                  .map(|(hybrid, _)| hybrid.component().0);
-
+ 
 -            if req_group == offered_key_share.share.group() || Some(req_group) == offered_hybrid {
 +            if req_group == offered_key_share.share.group()
 +                || Some(req_group) == offered_hybrid
@@ -984,7 +984,7 @@ index c4c27be3..cdc8c325 100644
 @@ -583,6 +593,38 @@ fn grease_value(secure_random: &dyn crate::crypto::SecureRandom) -> Result<u16,
      Ok(nibble * 0x1010 + 0x0a0a)
  }
-
+ 
 +fn firefox_reality_grease_ech(provider: &CryptoProvider) -> Result<EncryptedClientHello, Error> {
 +    // The Firefox uTLS profile sends a dummy X25519 encapsulation and a
 +    // 223-byte inner payload plus the AEAD's 16-byte tag.
@@ -1042,7 +1042,7 @@ index c4c27be3..cdc8c325 100644
      // Defense in depth: the ECH state should be None if ECH is disabled based on config
      // builder semantics.
      let forbids_tls12 = input.protocol.is_quic() || ech_state.is_some();
-
+ 
      let supported_versions = SupportedProtocolVersions {
 +        grease: if edge_grease {
 +            Some(ProtocolVersion(grease_value(
@@ -1056,7 +1056,7 @@ index c4c27be3..cdc8c325 100644
      };
 @@ -613,13 +677,13 @@ fn emit_client_hello_for_retry(
      assert!(supported_versions.any(|_| true));
-
+ 
      let mut exts = Box::new(ClientExtensions {
 -        certificate_status_request: match config
 +        certificate_status_request: (config
@@ -1125,7 +1125,7 @@ index c4c27be3..cdc8c325 100644
 @@ -687,6 +763,13 @@ fn emit_client_hello_for_retry(
          exts.grease_extension = Some(ExtensionType(grease.expect("GREASE value is present")));
      }
-
+ 
 +    if config
 +        .client_hello_profile
 +        .sends_renegotiation_info()
@@ -1139,7 +1139,7 @@ index c4c27be3..cdc8c325 100644
 @@ -735,6 +818,7 @@ fn emit_client_hello_for_retry(
          (None, false) => None,
      };
-
+ 
 +    let mut additional_key_share = None;
      if let Some(GroupAndKeyShare { share, .. }) = &key_share {
          debug_assert!(supported_versions.tls13);
@@ -1147,7 +1147,7 @@ index c4c27be3..cdc8c325 100644
 @@ -755,6 +839,28 @@ fn emit_client_hello_for_retry(
              }
          }
-
+ 
 +        if reality_browser_hello
 +            && firefox_profile
 +            && let Some(group) = config
@@ -1172,11 +1172,11 @@ index c4c27be3..cdc8c325 100644
 +        }
          exts.key_shares = Some(shares);
      }
-
+ 
 @@ -836,6 +942,61 @@ fn emit_client_hello_for_retry(
          _ => (None, false),
      };
-
+ 
 +    if reality_browser_hello {
 +        if edge_profile || firefox_profile {
 +            exts.sct_request = Some(());
@@ -1245,7 +1245,7 @@ index c4c27be3..cdc8c325 100644
 +            CipherSuite(grease_cipher.expect("GREASE value is present")),
 +        );
      }
-
+ 
 -    if supported_versions.tls12 {
 +    if supported_versions.tls12
 +        && !config
@@ -1255,7 +1255,7 @@ index c4c27be3..cdc8c325 100644
          // We don't do renegotiation at all, in fact.
          cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
      }
-
+ 
 +    if reality_browser_hello && firefox_profile {
 +        cipher_suites.extend(
 +            [
@@ -1273,7 +1273,7 @@ index c4c27be3..cdc8c325 100644
 @@ -891,7 +1070,7 @@ fn emit_client_hello_for_retry(
          extensions: exts,
      };
-
+ 
 -    let ech_grease_ext = config
 +    let mut ech_grease_ext = config
          .ech_mode
@@ -1282,7 +1282,7 @@ index c4c27be3..cdc8c325 100644
 @@ -903,6 +1082,10 @@ fn emit_client_hello_for_retry(
              _ => None,
          });
-
+ 
 +    if reality_browser_hello && firefox_profile && config.ech_mode.is_none() {
 +        ech_grease_ext = Some(firefox_reality_grease_ech(config.provider()));
 +    }
@@ -1304,7 +1304,7 @@ index 0659961e..71ab5152 100644
 +++ b/rustls/src/client/tls13.rs
 @@ -127,7 +127,11 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
          };
-
+ 
          // We always send a key share when TLS 1.3 is enabled.
 -        let our_key_share = st.offered_key_share.unwrap();
 +        let our_key_share = st
@@ -1314,23 +1314,23 @@ index 0659961e..71ab5152 100644
 +            .unwrap();
          let our_key_share = KeyExchangeChoice::new(&config, output, our_key_share, their_key_share)
              .map_err(|_| PeerMisbehaved::WrongGroupForKeyShare)?;
-
+ 
 diff --git a/rustls/src/common_state.rs b/rustls/src/common_state.rs
 index 1a9ccae0..e02d73b9 100644
 --- a/rustls/src/common_state.rs
 +++ b/rustls/src/common_state.rs
 @@ -5,6 +5,7 @@ use core::ops::{Deref, DerefMut, Range};
-
+ 
  use pki_types::{DnsName, FipsStatus};
-
+ 
 +use crate::enums::ContentType;
  use crate::client::EchStatus;
  use crate::conn::{DataKind, Exporter, KeyingMaterialExporter, ReceivePath, SendOutput, SendPath};
  use crate::crypto::cipher::{EncodableVersion, Payload};
 @@ -295,6 +296,13 @@ pub(crate) trait Output<'m> {
-
+ 
      fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) -> Result<(), Error>;
-
+ 
 +    fn send_shaped(
 +        &mut self,
 +        content: &[u8],
@@ -1344,7 +1344,7 @@ index 1a9ccae0..e02d73b9 100644
 @@ -437,6 +445,38 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
              .add(&self.body[start_len..]);
      }
-
+ 
 +    /// Send the flight with the record layout of a REALITY target: one record
 +    /// per message, or one for all when the target coalesced them.
 +    pub(crate) fn finish_shaped(
@@ -1387,7 +1387,7 @@ index eba92a64..15e3f27e 100644
 @@ -126,7 +126,25 @@ impl<Side: SideData> Connection<Side, Tcp> {
          MessageHandler::new(input, tls, self)
      }
-
+ 
 -    /// Writes the application data from `plaintext` into TLS records and appends them to `tls`.
 +    /// Append an empty application-data record of exactly `record_len` bytes,
 +    /// as a REALITY target does after its handshake. The peer discards it.
@@ -1414,7 +1414,7 @@ index eba92a64..15e3f27e 100644
 @@ -716,6 +734,17 @@ impl<'q> Output<'_> for SideCommonOutput<'_, 'q> {
          }
      }
-
+ 
 +    fn send_shaped(
 +        &mut self,
 +        content: &[u8],
@@ -1436,7 +1436,7 @@ index 30129c27..95cd124f 100644
 @@ -439,6 +439,12 @@ impl ReceivePath {
          }))
      }
-
+ 
 +    /// Go REALITY tolerates this many useless records during its handshake, and
 +    /// a path observer can count them.
 +    pub(crate) fn allow_reality_ccs(&mut self) {
@@ -1449,7 +1449,7 @@ index 30129c27..95cd124f 100644
 @@ -706,6 +712,17 @@ impl<'a, 'm, Send: SendOutput + 'a> Output<'m> for CaptureAppData<'a, '_, 'm, Se
          }
      }
-
+ 
 +    fn send_shaped(
 +        &mut self,
 +        content: &[u8],
@@ -1470,7 +1470,7 @@ index 7690cc98..40330361 100644
 +++ b/rustls/src/conn/send.rs
 @@ -128,6 +128,41 @@ impl SendPath {
  }
-
+ 
  impl SendOutput for SendPath {
 +    fn send_shaped(
 +        &mut self,
@@ -1512,7 +1512,7 @@ index 7690cc98..40330361 100644
      }
 @@ -459,6 +494,15 @@ impl KeyUpdateRemote {
  }
-
+ 
  pub(crate) trait SendOutput {
 +    /// Send one TLS 1.3 record of exactly `record_len` wire bytes.
 +    fn send_shaped(
@@ -1524,7 +1524,7 @@ index 7690cc98..40330361 100644
 +    ) -> Result<(), Error>;
 +
      fn negotiated_version(&mut self, version: ProtocolVersion);
-
+ 
      fn queue_requested_key_update(&mut self) -> Result<(), Error>;
 diff --git a/rustls/src/conn/split.rs b/rustls/src/conn/split.rs
 index ab1a3458..1186140e 100644
@@ -1540,7 +1540,7 @@ index ab1a3458..1186140e 100644
  use crate::crypto::cipher::OutboundPlain;
 @@ -535,6 +536,17 @@ impl<'a> SendAdapter<'a> {
  }
-
+ 
  impl SendOutput for SendAdapter<'_> {
 +    fn send_shaped(
 +        &mut self,
@@ -1563,7 +1563,7 @@ index 1f640ff1..a9707fb7 100644
 @@ -129,6 +129,11 @@ impl ActiveKeyExchange for ActiveHybrid {
          &self.combined_pub_key
      }
-
+ 
 +    fn extract_reality_key(&self, server_pub_key: &[u8]) -> Option<Vec<u8>> {
 +        self.classical
 +            .extract_reality_key(server_pub_key)
@@ -1579,7 +1579,7 @@ index 7837d0b4..71d84f13 100644
 @@ -179,10 +179,22 @@ extension_struct! {
          ExtensionType::ExtendedMainSecret =>
              pub(crate) extended_main_secret_request: Option<()>,
-
+ 
 +        /// Request signed certificate timestamps (RFC 6962).
 +        ExtensionType::SCT =>
 +            pub(crate) sct_request: Option<()>,
@@ -1591,7 +1591,7 @@ index 7837d0b4..71d84f13 100644
          /// Offered certificate compression methods (RFC 8879)
          ExtensionType::CompressCertificate =>
              pub(crate) certificate_compression_algorithms: Option<Vec<CertificateCompressionAlgorithm>>,
-
+ 
 +        /// Delegated credential signature schemes (RFC 9345).
 +        ExtensionType::DelegatedCredentials =>
 +            pub(crate) delegated_credentials: Option<Vec<SignatureScheme>>,
@@ -1600,7 +1600,7 @@ index 7837d0b4..71d84f13 100644
          ExtensionType::SessionTicket =>
              pub(crate) session_ticket: Option<ClientSessionTicket>,
 @@ -244,19 +256,23 @@ extension_struct! {
-
+ 
          /// The per-ClientHello GREASE extension type, when enabled.
          pub(crate) grease_extension: Option<ExtensionType>,
 +
@@ -1608,7 +1608,7 @@ index 7837d0b4..71d84f13 100644
 +        pub(crate) grease_extension_tail: Option<ExtensionType>,
      }
  }
-
+ 
  impl ClientExtensions<'_> {
      pub(crate) fn set_extension_order(&mut self, preferred: &[ExtensionType]) {
          let mut used = self.collect_used();
@@ -1648,7 +1648,7 @@ index 7837d0b4..71d84f13 100644
 +            delegated_credentials,
          }
      }
-
+ 
 @@ -363,9 +387,8 @@ impl ClientExtensions<'_> {
      ///   are required to be last by the standard.
      fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
@@ -1658,7 +1658,7 @@ index 7837d0b4..71d84f13 100644
 -        }
 +        order.extend(self.grease_extension);
 +        order.extend(self.grease_extension_tail);
-
+ 
          // Remove extensions which have specific order requirements.
          order.retain(|ext| {
 @@ -399,6 +422,9 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
@@ -1689,7 +1689,7 @@ index d2d41e55..1c76ef10 100644
      /// The reserved GREASE extension value from RFC 8701.
      pub(crate) const GREASE: Self = Self(0x0a0a);
 +    pub(crate) const GREASE_TAIL: Self = Self(0x1a1a);
-
+ 
      pub(crate) fn is_grease(self) -> bool {
          u16::from(self) & 0x0f0f == 0x0a0a
 diff --git a/rustls/src/msgs/handshake.rs b/rustls/src/msgs/handshake.rs
@@ -1717,7 +1717,7 @@ index 95791594..a8ac4056 100644
 @@ -331,7 +335,11 @@ impl Codec<'_> for SupportedProtocolVersions {
              };
          }
-
+ 
 -        Ok(Self { tls13, tls12 })
 +        Ok(Self {
 +            grease: None,
@@ -1726,7 +1726,7 @@ index 95791594..a8ac4056 100644
 +        })
      }
  }
-
+ 
 diff --git a/rustls/src/msgs/handshake_test.rs b/rustls/src/msgs/handshake_test.rs
 index 88775502..a4ab967e 100644
 --- a/rustls/src/msgs/handshake_test.rs
@@ -1746,7 +1746,7 @@ index 801ae383..96b530cd 100644
 @@ -345,6 +345,20 @@ pub trait ClientHelloVerifier: Debug + Send + Sync + Any {
          Ok(None)
      }
-
+ 
 +    /// Lets REALITY finish its certificate once the ServerHello is known.
 +    ///
 +    /// `client_hello` and `server_hello` are the handshake messages as they
@@ -1771,7 +1771,7 @@ index 04f6faac..42b974c9 100644
 @@ -28,6 +28,24 @@ impl Connection<ServerSide, Tcp> {
          Self::for_server(config, ServerExtensionsInput::default(), Tcp)
      }
-
+ 
 +    /// Reproduce the record layout of the REALITY target. Call this together
 +    /// with [`Self::set_reality_server_hello_template`].
 +    pub fn set_reality_record_shape(
@@ -1815,7 +1815,7 @@ index fe10e09f..371c2f4f 100644
 @@ -495,6 +496,19 @@ impl From<Box<ChooseConfig>> for ServerState {
      }
  }
-
+ 
 +/// The cipher suite and key share group a ServerHello handshake message selected.
 +fn server_hello_choices(message: &[u8]) -> Result<(CipherSuite, NamedGroup), Error> {
 +    let parsed = MessagePayload::new(ContentType::Handshake, ProtocolVersion::TLSv1_2, message)?;
@@ -1839,7 +1839,7 @@ index fe10e09f..371c2f4f 100644
 +    pub(super) reality_record_shape: Option<super::RealityRecordShape>,
 +    pub(super) reality_auth_key: Option<[u8; 32]>,
  }
-
+ 
  impl ExpectClientHello {
 @@ -534,6 +550,8 @@ impl ExpectClientHello {
              previous_hello: None,
@@ -1849,10 +1849,10 @@ index fe10e09f..371c2f4f 100644
 +            reality_auth_key: None,
          }
      }
-
+ 
 @@ -575,7 +593,7 @@ impl ExpectClientHello {
      }
-
+ 
      fn with_version<T: Suite + 'static>(
 -        self,
 +        mut self,
@@ -1862,7 +1862,7 @@ index fe10e09f..371c2f4f 100644
 @@ -635,6 +653,8 @@ impl ExpectClientHello {
              sig_schemes.retain(SignatureScheme::supported_in_tls13);
          }
-
+ 
 +        self.reality_auth_key = reality_auth_key;
 +
          // Choose a certificate.
@@ -1871,7 +1871,7 @@ index fe10e09f..371c2f4f 100644
 @@ -664,7 +684,7 @@ impl ExpectClientHello {
          self.sni = sni;
          let suites = <CryptoProvider as Borrow<[&'static T]>>::borrow(&self.config.provider);
-
+ 
 -        let (suite, skxg) = self.choose_suite_and_kx_group(
 +        let (mut suite, mut skxg) = self.choose_suite_and_kx_group(
              suites,
@@ -1880,7 +1880,7 @@ index fe10e09f..371c2f4f 100644
 @@ -680,6 +700,35 @@ impl ExpectClientHello {
              &input.client_hello.cipher_suites,
          )?;
-
+ 
 +        // A REALITY server answers with the target's suite and key exchange group.
 +        if let Some(template) = &self.reality_server_hello_template {
 +            let (target_suite, target_group) = server_hello_choices(template)?;
@@ -1919,13 +1919,13 @@ index ff4a399f..cd60cece 100644
 +++ b/rustls/src/server/mod.rs
 @@ -46,7 +46,9 @@ use tls13::Tls13ServerSessionValue;
  pub use config::danger;
-
+ 
  mod reality;
 -pub use reality::{RealityClientHello, RealityClientHelloProbe, RealityServerHelloAction};
 +pub use reality::{
 +    RealityClientHello, RealityClientHelloProbe, RealityRecordShape, RealityServerHelloAction,
 +};
-
+ 
  #[cfg(test)]
  mod test;
 diff --git a/rustls/src/server/reality.rs b/rustls/src/server/reality.rs
@@ -1948,7 +1948,7 @@ index 30e51560..5bbeb377 100644
 +    /// Length of a ticket record already seen after Finished, or zero.
 +    pub ticket: usize,
  }
-
+ 
  /// The protocol-level outcome after trying to obtain the SNI target's ServerHello.
 @@ -99,6 +110,7 @@ impl RealityClientHelloProbe {
                          raw_client_hello: parsed.raw_client_hello,
@@ -1961,7 +1961,7 @@ index 30e51560..5bbeb377 100644
 @@ -137,6 +149,11 @@ impl RealityClientHelloProbe {
          &self.x25519_key_share
      }
-
+ 
 +    /// Returns the first ALPN protocol the client offered, if any.
 +    pub fn first_alpn(&self) -> Option<&[u8]> {
 +        self.first_alpn.as_deref()
@@ -1976,7 +1976,7 @@ index 30e51560..5bbeb377 100644
      server_name: Option<String>,
 +    first_alpn: Option<Vec<u8>>,
  }
-
+ 
  fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello, Error> {
 @@ -281,6 +299,8 @@ fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello,
      let mut extension_offset = 0;
@@ -2002,7 +2002,7 @@ index 30e51560..5bbeb377 100644
 +                .map(<[u8]>::to_vec);
          }
      }
-
+ 
 @@ -304,8 +331,13 @@ fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello,
          random,
          session_id,
@@ -2017,11 +2017,11 @@ index 30e51560..5bbeb377 100644
 +        first_alpn,
      })
  }
-
+ 
 @@ -351,7 +383,12 @@ fn parse_reality_server_name(extension: &[u8]) -> Result<Option<String>, Error>
      Ok(None)
  }
-
+ 
 -fn parse_reality_x25519_key_share(extension: &[u8]) -> Result<Option<Vec<u8>>, Error> {
 +/// The trailing X25519 public key of an X25519MLKEM768 client share.
 +fn hybrid_x25519(share: &[u8]) -> Option<Vec<u8>> {
@@ -2044,7 +2044,7 @@ index 30e51560..5bbeb377 100644
 @@ -442,6 +479,16 @@ impl<'a> RealityClientHello<'a> {
          self.raw_client_hello.as_deref()
      }
-
+ 
 +    /// The X25519 public key REALITY authenticates with: the plain share, or
 +    /// else the X25519 half of an X25519MLKEM768 share.
 +    pub fn x25519_public_key(&self) -> Option<&[u8]> {
@@ -2085,7 +2085,7 @@ index ec01d6c0..4f72b667 100644
 @@ -124,6 +125,8 @@ mod client_hello {
                  return Err(PeerMisbehaved::OfferedDuplicateCertificateCompressions.into());
              }
-
+ 
 +            // A shaped REALITY flight carries the plain Certificate, as Go REALITY does.
 +            let record_shape = st.reality_record_shape.take();
              let cert_compressor = input
@@ -2093,7 +2093,7 @@ index ec01d6c0..4f72b667 100644
                  .certificate_compression_algorithms
 @@ -256,7 +259,11 @@ mod client_hello {
              }
-
+ 
              let full_handshake = resuming.is_none();
 +            let client_hello_bytes = st
 +                .reality_auth_key
@@ -2132,7 +2132,7 @@ index ec01d6c0..4f72b667 100644
 @@ -307,7 +332,11 @@ mod client_hello {
              let doing_client_auth = if full_handshake {
                  let client_auth = emit_certificate_req_tls13(&mut flight, &st.config)?;
-
+ 
 -                if let Some(compressor) = cert_compressor {
 +                // A compressed certificate is cached from the resolved identity,
 +                // without REALITY's signature.
@@ -2172,7 +2172,7 @@ index ec01d6c0..4f72b667 100644
                  emit_certificate_verify_tls13(&mut flight, signer.signer)?;
                  client_auth
 @@ -359,6 +397,7 @@ mod client_hello {
-
+ 
              let key_schedule_traffic = emit_finished_tls13(
                  flight,
 +                record_shape.as_ref(),
@@ -2182,7 +2182,7 @@ index ec01d6c0..4f72b667 100644
 @@ -538,6 +577,13 @@ mod client_hello {
          ConstantTimeEq::ct_eq(real_binder.as_ref(), binder).into()
      }
-
+ 
 +    fn encoded_handshake(message: &Message<'_>) -> Vec<u8> {
 +        match &message.payload {
 +            MessagePayload::Handshake { encoded, .. } => encoded.bytes().to_vec(),
@@ -2203,16 +2203,16 @@ index ec01d6c0..4f72b667 100644
          let (share, kxgroup) = share_and_kxgroup;
 @@ -597,6 +644,7 @@ mod client_hello {
          let client_hello_hash = transcript.hash_given(&[]);
-
+ 
          trace!("sending server hello {sh:?}");
 +        *server_hello_bytes = encoded_handshake(&sh);
          transcript.add_message(&sh);
          output.send_msg(sh, false)?;
-
+ 
 @@ -921,6 +969,12 @@ mod client_hello {
              config,
          )?;
-
+ 
 +        // Go REALITY sends nothing but ALPN here, and the message must fit the
 +        // target's record.
 +        if config.client_hello_verifier.is_some() {
@@ -2223,7 +2223,7 @@ index ec01d6c0..4f72b667 100644
              extensions.ticket_request = Some(ServerTicketRequestHint {
                  expected_count: Ord::min(send_tickets, u8::MAX as usize) as u8,
 @@ -1042,6 +1096,7 @@ mod client_hello {
-
+ 
      fn emit_finished_tls13(
          mut flight: HandshakeFlightTls13<'_>,
 +        record_shape: Option<&RealityRecordShape>,
@@ -2239,13 +2239,13 @@ index ec01d6c0..4f72b667 100644
 +            Some(shape) => flight.finish_shaped(&shape.encrypted, output)?,
 +            None => flight.finish(output)?,
 +        }
-
+ 
          // Now move to application data keys.  Read key change is deferred until
          // the Finish message is received & validated.
 @@ -1073,6 +1131,10 @@ mod client_hello {
-
+ 
          output.send().set_encrypter(encrypter);
-
+ 
 +        if let Some(shape) = record_shape.filter(|shape| shape.ticket != 0) {
 +            output.send_shaped(&[], ContentType::ApplicationData, shape.ticket)?;
 +        }
@@ -2269,7 +2269,7 @@ index 1af822c7..0b2ca786 100644
 @@ -353,18 +353,16 @@ impl ClientVerifier for WebPkiClientVerifier {
              )
          };
-
+ 
 -        cert.0
 -            .verify_for_usage(
 -                self.supported_algs.all,
@@ -2293,7 +2293,7 @@ index 1af822c7..0b2ca786 100644
 +        .map_err(pki_error)
 +        .map(|_| VerifiedIdentity::assertion(identity.identity.clone()))
      }
-
+ 
      fn verify_tls12_signature(
 diff --git a/rustls/src/webpki/verify.rs b/rustls/src/webpki/verify.rs
 index 67eca519..b704fe8c 100644

@@ -381,7 +381,7 @@ async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
 
 /// Accepts any certificate, for `insecure`.
 #[derive(Debug)]
-struct Unverified;
+pub(crate) struct Unverified;
 
 impl ServerVerifier for Unverified {
     fn verify_identity<'a>(
@@ -492,7 +492,15 @@ impl Proxy {
 
     async fn connect(&self) -> Result<Box<dyn Tunnel>> {
         Ok(match &self.upstream {
+            #[cfg(unix)]
             Upstream::Unix(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
+            #[cfg(not(unix))]
+            Upstream::Unix(path) => {
+                anyhow::bail!(
+                    "Unix masquerade upstream '{}' is not supported on this OS",
+                    path.display()
+                );
+            }
             Upstream::Tcp { host, port, tls } => {
                 let socket = tokio::net::TcpStream::connect((host.as_str(), *port)).await?;
                 match tls {

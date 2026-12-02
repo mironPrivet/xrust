@@ -394,9 +394,12 @@ pub async fn connect(
     };
     let open = move || {
         let socket = socket(local)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if mark != 0 {
             socket2::SockRef::from(&socket).set_mark(mark)?;
         }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = mark;
         Ok(socket)
     };
     let socket = mask.wrap(open()?, Some(address), open)?;
