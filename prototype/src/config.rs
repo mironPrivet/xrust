@@ -148,6 +148,8 @@ struct Profile {
     dns: Option<serde_json::Value>,
     #[serde(default)]
     observatory: Option<crate::balancer::ObservatoryConfig>,
+    #[serde(default, rename = "burstObservatory")]
+    burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
 }
 
 #[derive(Deserialize)]
@@ -1290,8 +1292,14 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .transpose()
             .context("unsupported native DNS settings")?;
         let mut router = Router::new(routing, outbounds, None, dns)?;
+        ensure!(
+            profile.observatory.is_none() || profile.burst_observatory.is_none(),
+            "observatory and burstObservatory cannot both be configured"
+        );
         if let Some(observatory) = profile.observatory {
             router.observe(observatory);
+        } else if let Some(burst) = profile.burst_observatory {
+            router.observe_burst(burst)?;
         }
         router.local = local.iter().map(|inbound| inbound.tag.clone()).collect();
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);

@@ -1,28 +1,34 @@
-//! Xray's balancers and the observatory that measures their outbounds.
+//! Xray's balancers, observatory, and burst observatory that measure outbounds.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use crate::backend::{Backend, Tunnel, dial};
-use crate::routing::{Host, Router, Target};
+use crate::routing::{Host, Router, StringList, Target};
 use crate::tls_stream::TlsStream;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_URL: &str = "https://www.google.com/generate_204";
+const BURST_PROBE_URL: &str = "https://connectivitycheck.gstatic.com/generate_204";
+const MIN_BURST_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_BURST_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BalancerConfig {
     tag: String,
-    selector: Vec<String>,
+    #[serde(default)]
+    selector: StringList,
     #[serde(default)]
     fallback_tag: String,
     #[serde(default)]
@@ -34,13 +40,95 @@ pub struct BalancerConfig {
 struct StrategyConfig {
     #[serde(rename = "type", default)]
     kind: String,
+    #[serde(default)]
+    settings: serde_json::Value,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeastLoadConfig {
+    #[serde(default)]
+    costs: Vec<CostConfig>,
+    #[serde(default)]
+    baselines: Vec<String>,
+    #[serde(default)]
+    expected: i32,
+    #[serde(default, rename = "maxRTT", alias = "maxRtt")]
+    max_rtt: String,
+    #[serde(default)]
+    tolerance: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CostConfig {
+    #[serde(default)]
+    regexp: bool,
+    #[serde(rename = "match", default)]
+    matcher: String,
+    #[serde(default)]
+    value: f64,
+}
+
+struct CostWeight {
+    matcher: CostMatcher,
+    value: f64,
+}
+
+enum CostMatcher {
+    Substring(String),
+    Regex(Regex),
+}
+
+struct LeastLoad {
+    costs: Vec<CostWeight>,
+    baselines: Vec<Duration>,
+    expected: usize,
+    max_rtt: Option<Duration>,
+    tolerance: f64,
+}
+
 enum Strategy {
     Random,
     RoundRobin,
     LeastPing,
+    LeastLoad(LeastLoad),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealthStats {
+    pub all: usize,
+    pub fail: usize,
+    pub average: Duration,
+    pub deviation: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundHealth {
+    pub alive: bool,
+    pub delay: Duration,
+    pub health_ping: Option<HealthStats>,
+}
+
+pub enum Observer {
+    Observatory(Observatory),
+    Burst(BurstObservatory),
+}
+
+impl Observer {
+    fn status(&self, tag: &str) -> Option<OutboundHealth> {
+        match self {
+            Self::Observatory(observatory) => observatory.status(tag),
+            Self::Burst(burst) => burst.status(tag),
+        }
+    }
+
+    fn tags(&self) -> &[String] {
+        match self {
+            Self::Observatory(observatory) => &observatory.tags,
+            Self::Burst(burst) => &burst.tags,
+        }
+    }
 }
 
 pub struct Balancer {
@@ -60,21 +148,217 @@ fn selected<'a>(tags: impl Iterator<Item = &'a String>, selector: &[String]) -> 
     tags
 }
 
+fn extract_first_number(text: &str) -> Option<f64> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let rest = &text[start..];
+    let mut end = 0;
+    let mut seen_dot = false;
+    for (idx, ch) in rest.char_indices() {
+        if ch.is_ascii_digit() {
+            end = idx + 1;
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+            end = idx + 1;
+        } else {
+            break;
+        }
+    }
+    let slice = rest[..end].trim_end_matches('.');
+    slice.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+impl LeastLoad {
+    fn compile(settings: serde_json::Value) -> Result<Self> {
+        let config: LeastLoadConfig = if settings.is_null() {
+            LeastLoadConfig::default()
+        } else {
+            serde_json::from_value(settings).context("invalid leastLoad strategy settings")?
+        };
+        let mut costs = Vec::with_capacity(config.costs.len());
+        for cost in config.costs {
+            let matcher = if cost.regexp {
+                CostMatcher::Regex(
+                    Regex::new(&cost.matcher).context("invalid leastLoad cost regexp")?,
+                )
+            } else {
+                CostMatcher::Substring(cost.matcher)
+            };
+            costs.push(CostWeight {
+                matcher,
+                value: cost.value,
+            });
+        }
+        let mut baselines = Vec::new();
+        for text in config.baselines {
+            let parsed = parse_signed_duration(&text)
+                .with_context(|| format!("invalid leastLoad baseline {text:?}"))?;
+            if parsed > 0 {
+                baselines.push(Duration::from_nanos(parsed as u64));
+            }
+        }
+        let max_rtt = if config.max_rtt.is_empty() {
+            None
+        } else {
+            let parsed = parse_signed_duration(&config.max_rtt)
+                .with_context(|| format!("invalid leastLoad maxRTT {:?}", config.max_rtt))?;
+            (parsed > 0).then(|| Duration::from_nanos(parsed as u64))
+        };
+        let tolerance = if !config.tolerance.is_finite() {
+            0.0
+        } else {
+            config.tolerance.clamp(0.0, 1.0)
+        };
+        Ok(Self {
+            costs,
+            baselines,
+            expected: config.expected.max(0) as usize,
+            max_rtt,
+            tolerance,
+        })
+    }
+
+    fn weight(&self, tag: &str) -> f64 {
+        for cost in &self.costs {
+            let matched = match &cost.matcher {
+                CostMatcher::Substring(needle) => (!needle.is_empty() && tag.contains(needle))
+                    .then_some(needle.as_str()),
+                CostMatcher::Regex(regex) => regex.find(tag).map(|m| m.as_str()),
+            };
+            let Some(matched) = matched else {
+                continue;
+            };
+            if cost.value > 0.0 && cost.value.is_finite() {
+                return cost.value;
+            }
+            return extract_first_number(matched).unwrap_or(1.0);
+        }
+        1.0
+    }
+
+    fn apply_cost(&self, tag: &str, value: Duration) -> Duration {
+        let weight = self.weight(tag);
+        if weight == 1.0 {
+            return value;
+        }
+        let scaled = (value.as_secs_f64() * 1e9) * weight.sqrt();
+        if !scaled.is_finite() || scaled <= 0.0 {
+            Duration::ZERO
+        } else if scaled >= u64::MAX as f64 {
+            Duration::from_nanos(u64::MAX)
+        } else {
+            Duration::from_nanos(scaled as u64)
+        }
+    }
+
+    fn pick<'a>(&self, tags: &'a [String], observer: Option<&Observer>) -> Option<&'a str> {
+        let observer = observer?;
+        struct Node<'a> {
+            tag: &'a str,
+            count_all: usize,
+            count_fail: usize,
+            rtt_average: Duration,
+            rtt_deviation_cost: Duration,
+        }
+
+        let mut nodes = Vec::new();
+        for tag in tags {
+            let Some(health) = observer.status(tag) else {
+                continue;
+            };
+            if !health.alive {
+                continue;
+            }
+            if let Some(max_rtt) = self.max_rtt
+                && health.delay >= max_rtt
+            {
+                continue;
+            }
+            if let Some(hp) = health.health_ping {
+                if hp.all > 0
+                    && self.tolerance > 0.0
+                    && (hp.fail as f64 / hp.all as f64) > self.tolerance
+                {
+                    continue;
+                }
+                nodes.push(Node {
+                    tag,
+                    count_all: hp.all,
+                    count_fail: hp.fail,
+                    rtt_average: hp.average,
+                    rtt_deviation_cost: self.apply_cost(tag, hp.deviation),
+                });
+            } else {
+                nodes.push(Node {
+                    tag,
+                    count_all: 1,
+                    count_fail: 1,
+                    rtt_average: health.delay,
+                    rtt_deviation_cost: self.apply_cost(tag, health.delay),
+                });
+            }
+        }
+        if nodes.is_empty() {
+            return None;
+        }
+        nodes.sort_by(|a, b| {
+            a.rtt_deviation_cost
+                .cmp(&b.rtt_deviation_cost)
+                .then_with(|| a.rtt_average.cmp(&b.rtt_average))
+                .then_with(|| a.count_fail.cmp(&b.count_fail))
+                .then_with(|| Reverse(a.count_all).cmp(&Reverse(b.count_all)))
+                .then_with(|| a.tag.cmp(b.tag))
+        });
+
+        let available = nodes.len();
+        let selected = if self.expected > available {
+            &nodes[..]
+        } else {
+            let expected = self.expected.max(1);
+            if self.baselines.is_empty() {
+                &nodes[..expected]
+            } else {
+                let mut count = 0;
+                for baseline in &self.baselines {
+                    while count < available && nodes[count].rtt_deviation_cost < *baseline {
+                        count += 1;
+                    }
+                    if count >= expected {
+                        break;
+                    }
+                }
+                if self.expected > 0 && count < expected {
+                    count = expected;
+                }
+                &nodes[..count]
+            }
+        };
+        if selected.is_empty() {
+            return None;
+        }
+        if selected.len() == 1 {
+            return Some(selected[0].tag);
+        }
+        let mut random = [0; 8];
+        aws_lc_rs::rand::fill(&mut random).ok()?;
+        let idx = usize::from_ne_bytes(random) % selected.len();
+        Some(selected[idx].tag)
+    }
+}
+
 impl Balancer {
     pub fn compile<'a>(
         config: BalancerConfig,
         outbounds: impl Iterator<Item = &'a String> + Clone,
     ) -> Result<(String, Self)> {
-        let strategy = match config
-            .strategy
-            .map_or_else(String::new, |strategy| strategy.kind)
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "" | "random" => Strategy::Random,
-            "roundrobin" => Strategy::RoundRobin,
-            "leastping" => Strategy::LeastPing,
-            other => bail!("unsupported balancing strategy {other}"),
+        let strategy = match config.strategy {
+            None => Strategy::Random,
+            Some(strategy) => match strategy.kind.to_ascii_lowercase().as_str() {
+                "" | "random" => Strategy::Random,
+                "roundrobin" => Strategy::RoundRobin,
+                "leastping" => Strategy::LeastPing,
+                "leastload" => Strategy::LeastLoad(LeastLoad::compile(strategy.settings)?),
+                other => bail!("unsupported balancing strategy {other}"),
+            },
         };
         ensure!(!config.tag.is_empty(), "balancer without a tag");
         let fallback = Some(config.fallback_tag).filter(|tag| !tag.is_empty());
@@ -96,24 +380,30 @@ impl Balancer {
     }
 
     /// `None` leaves the choice to the default outbound.
-    pub fn pick(&self, observatory: Option<&Observatory>) -> Option<&str> {
-        let measured = |tag: &String| observatory.and_then(|observatory| observatory.delay(tag));
-        let picked = match self.strategy {
-            // Only outbounds that have answered a probe.
+    pub fn pick(&self, observer: Option<&Observer>) -> Option<&str> {
+        let status = |tag: &String| observer.and_then(|observer| observer.status(tag));
+        let picked = match &self.strategy {
             Strategy::LeastPing => self
                 .tags
                 .iter()
-                .filter_map(|tag| Some((measured(tag)??, tag)))
+                .filter_map(|tag| {
+                    let health = status(tag)?;
+                    health.alive.then_some((health.delay, tag.as_str()))
+                })
                 .min_by_key(|(delay, _)| *delay)
                 .map(|(_, tag)| tag),
-            strategy => {
+            Strategy::LeastLoad(settings) => settings.pick(&self.tags, observer),
+            Strategy::Random | Strategy::RoundRobin => {
                 // Dead outbounds are skipped only when there is somewhere to fall back.
                 let alive: Vec<&String> = self
                     .tags
                     .iter()
-                    .filter(|tag| self.fallback.is_none() || measured(tag) != Some(None))
+                    .filter(|tag| {
+                        self.fallback.is_none()
+                            || !matches!(status(tag), Some(health) if !health.alive)
+                    })
                     .collect();
-                let index = match strategy {
+                let index = match &self.strategy {
                     Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
                     _ => {
                         let mut random = [0; 8];
@@ -121,10 +411,13 @@ impl Balancer {
                         usize::from_ne_bytes(random)
                     }
                 };
-                alive.get(index.checked_rem(alive.len())?).copied()
+                alive
+                    .get(index.checked_rem(alive.len())?)
+                    .copied()
+                    .map(String::as_str)
             }
         };
-        picked.or(self.fallback.as_ref()).map(String::as_str)
+        picked.or(self.fallback.as_deref())
     }
 }
 
@@ -132,7 +425,7 @@ impl Balancer {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservatoryConfig {
     #[serde(default)]
-    subject_selector: Vec<String>,
+    subject_selector: StringList,
     #[serde(default, alias = "probeURL")]
     probe_url: String,
     #[serde(default)]
@@ -150,27 +443,301 @@ pub struct Observatory {
     status: RwLock<HashMap<String, Option<Duration>>>,
 }
 
-/// Go durations as configs write them: "30s", "1m30s", "500ms".
-fn duration(text: &str) -> Option<Duration> {
-    let mut total = Duration::ZERO;
-    let mut rest = text;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BurstObservatoryConfig {
+    #[serde(default)]
+    subject_selector: StringList,
+    #[serde(alias = "pingConfig")]
+    ping_config: PingConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PingConfig {
+    #[serde(default)]
+    destination: String,
+    #[serde(default)]
+    connectivity: String,
+    #[serde(default)]
+    interval: String,
+    #[serde(default, alias = "samplingCount")]
+    sampling: usize,
+    #[serde(default)]
+    timeout: String,
+    #[serde(default)]
+    http_method: String,
+}
+
+#[derive(Clone, Copy)]
+enum PingEntry {
+    Untested,
+    Failed { at: Instant },
+    Ok { at: Instant, rtt: Duration },
+}
+
+struct HealthPingRtts {
+    idx: usize,
+    validity: Duration,
+    entries: Vec<PingEntry>,
+}
+
+impl HealthPingRtts {
+    fn new(cap: usize, validity: Duration) -> Self {
+        Self {
+            idx: cap.saturating_sub(1),
+            validity,
+            entries: vec![PingEntry::Untested; cap],
+        }
+    }
+
+    fn put(&mut self, now: Instant, sample: Option<Duration>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.idx = (self.idx + 1) % self.entries.len();
+        self.entries[self.idx] = match sample {
+            Some(rtt) => PingEntry::Ok { at: now, rtt },
+            None => PingEntry::Failed { at: now },
+        };
+    }
+
+    fn stats(&self, now: Instant) -> OutboundHealth {
+        let mut fail = 0usize;
+        let mut sum_nanos = 0u128;
+        let mut rtts_nanos = Vec::with_capacity(self.entries.len());
+        for &entry in &self.entries {
+            match entry {
+                PingEntry::Untested => {}
+                PingEntry::Failed { at } => {
+                    if now.saturating_duration_since(at) <= self.validity {
+                        fail += 1;
+                    }
+                }
+                PingEntry::Ok { at, rtt } => {
+                    if now.saturating_duration_since(at) <= self.validity {
+                        let nanos = rtt.as_nanos();
+                        sum_nanos += nanos;
+                        rtts_nanos.push(nanos);
+                    }
+                }
+            }
+        }
+        let cnt = rtts_nanos.len();
+        let all = cnt + fail;
+        if cnt == 0 {
+            return OutboundHealth {
+                alive: false,
+                delay: Duration::ZERO,
+                health_ping: Some(HealthStats {
+                    all,
+                    fail,
+                    average: Duration::ZERO,
+                    deviation: Duration::ZERO,
+                }),
+            };
+        }
+        let avg_nanos = sum_nanos / cnt as u128;
+        let std_nanos = if cnt < 2 {
+            // Matching Xray's HealthPingRTTS: single sample assumes half of average as deviation
+            // so 1-sample nodes do not look artificially zero-jitter before more rounds complete.
+            (avg_nanos / 2) as f64
+        } else {
+            let avg_f = avg_nanos as f64;
+            let variance: f64 = rtts_nanos
+                .iter()
+                .map(|&nanos| {
+                    let diff = nanos as f64 - avg_f;
+                    diff * diff
+                })
+                .sum::<f64>()
+                / cnt as f64;
+            variance.sqrt()
+        };
+        let average = Duration::from_nanos(avg_nanos.min(u64::MAX as u128) as u64);
+        let deviation = Duration::from_nanos(std_nanos.min(u64::MAX as f64) as u64);
+        OutboundHealth {
+            alive: true,
+            delay: average,
+            health_ping: Some(HealthStats {
+                all,
+                fail,
+                average,
+                deviation,
+            }),
+        }
+    }
+}
+
+pub struct BurstObservatory {
+    tags: Vec<String>,
+    destination: String,
+    connectivity: String,
+    interval: Duration,
+    sampling: usize,
+    timeout: Duration,
+    http_method: String,
+    validity: Duration,
+    results: RwLock<HashMap<String, HealthPingRtts>>,
+}
+
+impl BurstObservatory {
+    pub fn new(config: BurstObservatoryConfig, outbounds: &[String]) -> Result<Self> {
+        let destination = config.ping_config.destination.trim();
+        let destination = if destination.is_empty() {
+            BURST_PROBE_URL.to_owned()
+        } else {
+            destination.to_owned()
+        };
+        let connectivity = config.ping_config.connectivity.trim().to_owned();
+        let interval = match config.ping_config.interval.as_str() {
+            "" => DEFAULT_BURST_INTERVAL,
+            text => {
+                let parsed = duration(text)
+                    .with_context(|| format!("invalid burstObservatory interval {text:?}"))?;
+                if parsed.is_zero() {
+                    DEFAULT_BURST_INTERVAL
+                } else {
+                    parsed.max(MIN_BURST_INTERVAL)
+                }
+            }
+        };
+        let sampling = if config.ping_config.sampling == 0 {
+            10
+        } else {
+            config.ping_config.sampling
+        };
+        let probe_timeout = match config.ping_config.timeout.as_str() {
+            "" => PROBE_TIMEOUT,
+            text => duration(text)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(PROBE_TIMEOUT),
+        };
+        let http_method = {
+            let trimmed = config.ping_config.http_method.trim();
+            if trimmed.is_empty() {
+                "HEAD".to_owned()
+            } else {
+                ensure!(
+                    trimmed.bytes().all(|b| b.is_ascii_alphanumeric()),
+                    "invalid burstObservatory httpMethod"
+                );
+                trimmed.to_ascii_uppercase()
+            }
+        };
+        let validity = interval.saturating_mul(sampling.saturating_mul(2) as u32);
+        Ok(Self {
+            tags: selected(outbounds.iter(), &config.subject_selector),
+            destination,
+            connectivity,
+            interval,
+            sampling,
+            timeout: probe_timeout,
+            http_method,
+            validity,
+            results: RwLock::default(),
+        })
+    }
+
+    fn status(&self, tag: &str) -> Option<OutboundHealth> {
+        let now = Instant::now();
+        self.results
+            .read()
+            .unwrap()
+            .get(tag)
+            .map(|rtts| rtts.stats(now))
+    }
+
+    fn record(&self, tag: String, sample: Option<Duration>) {
+        let now = Instant::now();
+        let mut results = self.results.write().unwrap();
+        let rtts = results
+            .entry(tag)
+            .or_insert_with(|| HealthPingRtts::new(self.sampling, self.validity));
+        rtts.put(now, sample);
+    }
+}
+
+/// Go durations as configs write them: `"30s"`, `"1m30s"`, `"500ms"`, `"1.5s"`, `"-10ms"`, `"0"`.
+fn parse_signed_duration(text: &str) -> Option<i128> {
+    if text.is_empty() {
+        return None;
+    }
+    let (neg, mut rest) = if let Some(r) = text.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = text.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, text)
+    };
+    if rest == "0" {
+        return Some(0);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total: i128 = 0;
     while !rest.is_empty() {
-        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-        let number: u64 = rest[..digits].parse().ok()?;
-        rest = &rest[digits..];
-        let unit = rest
-            .find(|c: char| c.is_ascii_digit())
+        let mut num_end = 0;
+        let mut seen_dot = false;
+        let mut seen_digit = false;
+        for (idx, ch) in rest.char_indices() {
+            if ch.is_ascii_digit() {
+                seen_digit = true;
+                num_end = idx + 1;
+            } else if ch == '.' && !seen_dot {
+                seen_dot = true;
+                num_end = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if !seen_digit || num_end == rest.len() {
+            return None;
+        }
+        let num_str = &rest[..num_end];
+        rest = &rest[num_end..];
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
             .unwrap_or(rest.len());
-        total += match &rest[..unit] {
-            "ms" => Duration::from_millis(number),
-            "s" => Duration::from_secs(number),
-            "m" => Duration::from_secs(number.checked_mul(60)?),
-            "h" => Duration::from_secs(number.checked_mul(3600)?),
+        let unit_ns: i128 = match &rest[..unit_end] {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3_600 * 1_000_000_000,
             _ => return None,
         };
-        rest = &rest[unit..];
+        rest = &rest[unit_end..];
+
+        let (whole_str, frac_str) = num_str.split_once('.').unwrap_or((num_str, ""));
+        let whole: i128 = if whole_str.is_empty() {
+            0
+        } else {
+            whole_str.parse().ok()?
+        };
+        let mut part = whole.checked_mul(unit_ns)?;
+        if !frac_str.is_empty() {
+            let mut scale = unit_ns;
+            let mut frac_val: i128 = 0;
+            for b in frac_str.bytes() {
+                scale /= 10;
+                if scale == 0 {
+                    break;
+                }
+                frac_val = frac_val.checked_add(i128::from(b - b'0') * scale)?;
+            }
+            part = part.checked_add(frac_val)?;
+        }
+        total = total.checked_add(part)?;
     }
-    Some(total)
+    Some(if neg { -total } else { total })
+}
+
+fn duration(text: &str) -> Option<Duration> {
+    let nanos = parse_signed_duration(text)?;
+    u64::try_from(nanos).ok().map(Duration::from_nanos)
 }
 
 impl Observatory {
@@ -190,9 +757,19 @@ impl Observatory {
         }
     }
 
-    /// `None` before the first probe, `Some(None)` while dead.
-    fn delay(&self, tag: &str) -> Option<Option<Duration>> {
-        self.status.read().unwrap().get(tag).copied()
+    fn status(&self, tag: &str) -> Option<OutboundHealth> {
+        self.status.read().unwrap().get(tag).map(|delay| match delay {
+            Some(delay) => OutboundHealth {
+                alive: true,
+                delay: *delay,
+                health_ping: None,
+            },
+            None => OutboundHealth {
+                alive: false,
+                delay: Duration::ZERO,
+                health_ping: None,
+            },
+        })
     }
 
     fn record(&self, tag: String, result: Result<Duration>) {
@@ -208,41 +785,120 @@ pub async fn observe(backend: Arc<Backend>) -> Result<()> {
     let Backend::Native(router) = backend.as_ref() else {
         bail!("observatory needs native routing");
     };
-    let observatory = router.observatory().context("no observatory")?;
-    if observatory.tags.is_empty() {
+    let observer = router.observer().context("no observatory")?;
+    if observer.tags().is_empty() {
         eprintln!("observatory: no outbound matches subjectSelector");
         std::future::pending::<()>().await;
     }
-    loop {
-        if observatory.concurrent {
+    match observer {
+        Observer::Observatory(observatory) => loop {
+            if observatory.concurrent {
+                let mut probes = JoinSet::new();
+                for tag in observatory.tags.clone() {
+                    let (backend, url) = (backend.clone(), observatory.url.clone());
+                    probes.spawn(async move {
+                        let result = match backend.as_ref() {
+                            Backend::Native(router) => {
+                                probe(router, Some(&tag), &url, "GET", PROBE_TIMEOUT).await
+                            }
+                            Backend::Go(_) => Err(anyhow::anyhow!("no native router")),
+                        };
+                        (tag, result)
+                    });
+                }
+                while let Some(done) = probes.join_next().await {
+                    let (tag, result) = done?;
+                    observatory.record(tag, result);
+                }
+                tokio::time::sleep(observatory.interval).await;
+            } else {
+                for tag in &observatory.tags {
+                    let result = probe(router, Some(tag), &observatory.url, "GET", PROBE_TIMEOUT)
+                        .await;
+                    observatory.record(tag.clone(), result);
+                    tokio::time::sleep(observatory.interval).await;
+                }
+            }
+        },
+        Observer::Burst(burst) => loop {
             let mut probes = JoinSet::new();
-            for tag in observatory.tags.clone() {
-                let (backend, url) = (backend.clone(), observatory.url.clone());
+            for tag in burst.tags.clone() {
+                let backend = backend.clone();
                 probes.spawn(async move {
-                    let result = match backend.as_ref() {
-                        Backend::Native(router) => probe(router, &tag, &url).await,
-                        Backend::Go(_) => Err(anyhow::anyhow!("no native router")),
+                    let Backend::Native(router) = backend.as_ref() else {
+                        return (tag, Err(anyhow::anyhow!("no native router")));
                     };
+                    let Some(Observer::Burst(burst)) = router.observer() else {
+                        return (tag, Err(anyhow::anyhow!("no burst observatory")));
+                    };
+                    let result = probe(
+                        router,
+                        Some(&tag),
+                        &burst.destination,
+                        &burst.http_method,
+                        burst.timeout,
+                    )
+                    .await;
                     (tag, result)
                 });
             }
+            let mut failures = Vec::new();
             while let Some(done) = probes.join_next().await {
                 let (tag, result) = done?;
-                observatory.record(tag, result);
+                match result {
+                    Ok(rtt) => burst.record(tag, Some(rtt)),
+                    Err(error) => failures.push((tag, error)),
+                }
             }
-            tokio::time::sleep(observatory.interval).await;
-        } else {
-            for tag in &observatory.tags {
-                let result = probe(router, tag, &observatory.url).await;
-                observatory.record(tag.clone(), result);
-                tokio::time::sleep(observatory.interval).await;
+            if !failures.is_empty() {
+                let network_up = if burst.connectivity.is_empty() {
+                    true
+                } else {
+                    probe(
+                        router,
+                        None,
+                        &burst.connectivity,
+                        &burst.http_method,
+                        burst.timeout,
+                    )
+                    .await
+                    .is_ok()
+                };
+                if network_up {
+                    for (tag, error) in failures {
+                        eprintln!("outbound {tag} failed its health ping: {error:#}");
+                        burst.record(tag, None);
+                    }
+                } else {
+                    eprintln!("burstObservatory: connectivity check failed, skipping failure record");
+                }
             }
-        }
+            tokio::time::sleep(burst.interval).await;
+        },
     }
 }
 
-/// How long a GET of `url` through the outbound takes.
-async fn probe(router: &Router, tag: &str, url: &str) -> Result<Duration> {
+fn probe_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = TLS.get() {
+        return Ok(config.clone());
+    }
+    let mut tls = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+        .with_root_certificates(crate::dns::system_roots()?)
+        .with_no_client_auth()?;
+    tls.alpn_protocols = vec![b"http/1.1".as_slice().into()];
+    let arc = Arc::new(tls);
+    Ok(TLS.get_or_init(|| arc.clone()).clone())
+}
+
+/// How long an HTTP request (`method`) to `url` takes; when `tag` is `None`, dials directly.
+async fn probe(
+    router: &Router,
+    tag: Option<&str>,
+    url: &str,
+    method: &str,
+    probe_timeout: Duration,
+) -> Result<Duration> {
     let uri: http::Uri = url.parse().context("invalid probeUrl")?;
     let secure = uri.scheme_str() == Some("https");
     let name = uri.host().context("probeUrl without a host")?.to_owned();
@@ -256,8 +912,11 @@ async fn probe(router: &Router, tag: &str, url: &str) -> Result<Duration> {
         port,
     };
     let started = Instant::now();
-    timeout(PROBE_TIMEOUT, async {
-        let egress = router.egress(tag).context("outbound unavailable")?;
+    timeout(probe_timeout, async {
+        let egress = match tag {
+            Some(tag) => router.egress(tag).context("outbound unavailable")?,
+            None => crate::egress::Egress::Direct(Default::default()),
+        };
         let addresses = match &egress {
             crate::egress::Egress::Direct(direct) => {
                 direct.addresses(router, &target, false).await?
@@ -266,18 +925,14 @@ async fn probe(router: &Router, tag: &str, url: &str) -> Result<Duration> {
         };
         let stream = dial(router, egress, &target, &addresses).await?;
         let mut stream: Box<dyn Tunnel> = if secure {
-            let mut tls =
-                rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
-                    .with_root_certificates(crate::dns::system_roots()?)
-                    .with_no_client_auth()?;
-            tls.alpn_protocols = vec![b"http/1.1".as_slice().into()];
+            let tls = probe_tls_config()?;
             let name = rustls::pki_types::ServerName::try_from(name.clone())?;
-            Box::new(TlsStream::connect(stream, Arc::new(tls), name).await?)
+            Box::new(TlsStream::connect(stream, tls, name).await?)
         } else {
             stream
         };
         let request =
-            format!("GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+            format!("{method} {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
         let mut status = [0; 5];
@@ -301,14 +956,56 @@ mod tests {
         Balancer::compile(config, outbounds.iter()).unwrap().1
     }
 
-    fn observed(results: &[(&str, Option<u64>)]) -> Observatory {
-        let config = serde_json::from_value(serde_json::json!({"subjectSelector": ["x-"]})).unwrap();
+    fn observed(results: &[(&str, Option<u64>)]) -> Observer {
+        let config =
+            serde_json::from_value(serde_json::json!({"subjectSelector": ["x-"]})).unwrap();
         let observatory = Observatory::new(config, &["x-1".into(), "x-2".into()]);
         for (tag, delay) in results {
             let delay = delay.map(Duration::from_millis);
             observatory.status.write().unwrap().insert(tag.to_string(), delay);
         }
-        observatory
+        Observer::Observatory(observatory)
+    }
+
+    fn burst_observed(entries: &[(&str, OutboundHealth)]) -> Observer {
+        let config: BurstObservatoryConfig = serde_json::from_value(serde_json::json!({
+            "subjectSelector": ["x-"],
+            "pingConfig": {}
+        }))
+        .unwrap();
+        let mut burst = BurstObservatory::new(
+            config,
+            &entries.iter().map(|(t, _)| (*t).to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        burst.validity = Duration::from_secs(600);
+        let now = Instant::now();
+        {
+            let mut map = burst.results.write().unwrap();
+            for (tag, h) in entries {
+                let hp = h.health_ping.unwrap();
+                let mut rtts = HealthPingRtts::new(hp.all.max(2), burst.validity);
+                let ok_count = hp.all - hp.fail;
+                for _ in 0..hp.fail {
+                    rtts.put(now, None);
+                }
+                if ok_count == 1 {
+                    rtts.put(now, Some(hp.average));
+                } else if ok_count >= 2 {
+                    // Place symmetric samples around average so average and stddev match closely.
+                    for i in 0..ok_count {
+                        let sample = if i % 2 == 0 {
+                            hp.average + hp.deviation
+                        } else {
+                            hp.average.saturating_sub(hp.deviation)
+                        };
+                        rtts.put(now, Some(sample));
+                    }
+                }
+                map.insert((*tag).to_string(), rtts);
+            }
+        }
+        Observer::Burst(burst)
     }
 
     #[test]
@@ -336,6 +1033,146 @@ mod tests {
         assert_eq!(duration("30s"), Some(Duration::from_secs(30)));
         assert_eq!(duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(duration("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(duration("1.5s"), Some(Duration::from_millis(1500)));
+        assert_eq!(duration("100µs"), Some(Duration::from_micros(100)));
+        assert_eq!(duration("0"), Some(Duration::ZERO));
+        assert_eq!(parse_signed_duration("-10ms"), Some(-10_000_000));
+        assert_eq!(duration("-10ms"), None);
         assert_eq!(duration("soon"), None);
+    }
+
+    #[test]
+    fn string_list_selector_accepts_comma_separated_strings() {
+        let config: BalancerConfig = serde_json::from_value(serde_json::json!({
+            "tag": "b",
+            "selector": "a-,b-",
+            "strategy": {"type": "random", "settings": {}}
+        }))
+        .unwrap();
+        let outbounds = ["a-1", "b-1", "c-1"].map(String::from);
+        let (_, compiled) = Balancer::compile(config, outbounds.iter()).unwrap();
+        assert_eq!(compiled.tags, vec!["a-1".to_string(), "b-1".to_string()]);
+    }
+
+    #[test]
+    fn least_load_applies_costs_baselines_max_rtt_and_tolerance() {
+        let outbounds = ["fast-cost2", "steady-1", "slow-max", "flaky"].map(String::from);
+        let config: BalancerConfig = serde_json::from_value(serde_json::json!({
+            "tag": "ll",
+            "selector": ["fast-", "steady-", "slow-", "flaky"],
+            "fallbackTag": "steady-1",
+            "strategy": {
+                "type": "leastLoad",
+                "settings": {
+                    "costs": [{"regexp": false, "match": "cost", "value": 9.0}],
+                    "baselines": ["25ms"],
+                    "expected": 1,
+                    "maxRTT": "200ms",
+                    "tolerance": 0.25
+                }
+            }
+        }))
+        .unwrap();
+        let (_, ll) = Balancer::compile(config, outbounds.iter()).unwrap();
+
+        let obs = burst_observed(&[
+            // deviation 10ms * sqrt(9) = 30ms weighted (> 25ms baseline, loses to steady-1)
+            (
+                "fast-cost2",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(50),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(50),
+                        deviation: Duration::from_millis(10),
+                    }),
+                },
+            ),
+            // deviation 15ms * 1.0 = 15ms weighted -> wins!
+            (
+                "steady-1",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(60),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(60),
+                        deviation: Duration::from_millis(15),
+                    }),
+                },
+            ),
+            // rejected by maxRTT (250ms >= 200ms)
+            (
+                "slow-max",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(250),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(250),
+                        deviation: Duration::from_millis(1),
+                    }),
+                },
+            ),
+            // rejected by tolerance (2/4 = 0.5 > 0.25)
+            (
+                "flaky",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(20),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 2,
+                        average: Duration::from_millis(20),
+                        deviation: Duration::from_millis(2),
+                    }),
+                },
+            ),
+        ]);
+        assert_eq!(ll.pick(Some(&obs)), Some("steady-1"));
+    }
+
+    #[test]
+    fn health_ping_rtts_computes_single_sample_deviation_and_expires_old_entries() {
+        let mut rtts = HealthPingRtts::new(4, Duration::from_secs(20));
+        let start = Instant::now();
+        rtts.put(start, Some(Duration::from_millis(40)));
+        let one = rtts.stats(start);
+        assert!(one.alive);
+        assert_eq!(one.health_ping.unwrap().average, Duration::from_millis(40));
+        assert_eq!(one.health_ping.unwrap().deviation, Duration::from_millis(20));
+
+        rtts.put(start + Duration::from_secs(1), Some(Duration::from_millis(60)));
+        rtts.put(start + Duration::from_secs(2), None);
+        let three = rtts.stats(start + Duration::from_secs(2));
+        let hp = three.health_ping.unwrap();
+        assert_eq!(hp.all, 3);
+        assert_eq!(hp.fail, 1);
+        assert_eq!(hp.average, Duration::from_millis(50));
+        assert_eq!(hp.deviation, Duration::from_millis(10));
+
+        let expired = rtts.stats(start + Duration::from_secs(30));
+        assert!(!expired.alive);
+        assert_eq!(expired.health_ping.unwrap().all, 0);
+    }
+
+    #[test]
+    fn burst_observatory_defaults_and_interval_floor() {
+        let cfg: BurstObservatoryConfig = serde_json::from_value(serde_json::json!({
+            "subjectSelector": "x-",
+            "pingConfig": {"interval": "2s"}
+        }))
+        .unwrap();
+        let burst = BurstObservatory::new(cfg, &["x-1".into(), "y-1".into()]).unwrap();
+        assert_eq!(burst.tags, vec!["x-1".to_string()]);
+        assert_eq!(burst.destination, BURST_PROBE_URL);
+        assert_eq!(burst.interval, MIN_BURST_INTERVAL);
+        assert_eq!(burst.sampling, 10);
+        assert_eq!(burst.http_method, "HEAD");
+        assert_eq!(burst.validity, Duration::from_secs(200));
     }
 }

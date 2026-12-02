@@ -217,7 +217,7 @@ async fn main() -> Result<()> {
             config.state.stats.clone(),
         )?;
     }
-    if matches!(config.backend.as_ref(), Backend::Native(router) if router.observatory().is_some()) {
+    if matches!(config.backend.as_ref(), Backend::Native(router) if router.observer().is_some()) {
         services.spawn(balancer::observe(config.backend.clone()));
     }
     let api_socket = remnanode_api_socket(

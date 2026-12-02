@@ -162,6 +162,37 @@ async fn least_ping_without_measurements_uses_the_fallback() {
 }
 
 #[tokio::test]
+async fn least_load_with_burst_observatory_loads_and_uses_fallback() {
+    let mut profile = exits(json!({
+        "balancers": [{
+            "tag": "ALL",
+            "selector": "EXIT_",
+            "fallbackTag": "EXIT_B",
+            "strategy": {
+                "type": "leastLoad",
+                "settings": {
+                    "expected": 2,
+                    "maxRTT": "1s",
+                    "baselines": ["1s"],
+                    "tolerance": 0.01,
+                    "costs": [{"regexp": false, "match": "EXIT_A", "value": 1.0}]
+                }
+            }
+        }],
+        "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "ALL"}]}));
+    profile["burstObservatory"] = json!({
+        "subjectSelector": ["EXIT_"],
+        "pingConfig": {
+            "destination": "https://connectivitycheck.gstatic.com/generate_204",
+            "interval": "30s",
+            "sampling": 5,
+            "timeout": "5s"
+        }
+    });
+    assert_eq!(routed(profile, "local", 0, "8.8.8.8", "127.0.0.1:1").await, "EXIT_B");
+}
+
+#[tokio::test]
 async fn shadowsocks_inbound_takes_one_account_or_a_client_list() {
     for settings in [
         json!({"method": "chacha20-ietf-poly1305", "password": "p", "network": "tcp,udp"}),
@@ -184,4 +215,27 @@ async fn shadowsocks_outbound_may_name_its_networks() {
 #[tokio::test]
 async fn cleartext_vless_over_tcp_is_an_inbound() {
     accepts(vless_in(json!({"network": "raw", "security": "none"})), direct()).await;
+}
+
+#[tokio::test]
+async fn routing_accepts_string_list_and_source_local_ports() {
+    let routing = json!({
+        "rules": [{
+            "type": "field",
+            "inboundTag": "local",
+            "network": "tcp",
+            "localIP": "127.0.0.1",
+            "localPort": "2",
+            "sourcePort": "100",
+            "outboundTag": "EXIT_A"
+        }]
+    });
+    assert_eq!(
+        routed(exits(routing.clone()), "local", 0, "8.8.8.8", "127.0.0.1:100").await,
+        "EXIT_A"
+    );
+    assert_eq!(
+        routed(exits(routing), "local", 0, "8.8.8.8", "127.0.0.1:101").await,
+        "DIRECT"
+    );
 }
