@@ -231,10 +231,7 @@ impl Domains {
             || (!self.dotless.is_empty()
                 && !name.contains('.')
                 && self.dotless.iter().any(|sub| name.contains(sub)))
-            || self
-                .regexes
-                .as_ref()
-                .is_some_and(|set| set.is_match(name))
+            || self.regexes.as_ref().is_some_and(|set| set.is_match(name))
     }
 }
 
@@ -266,11 +263,7 @@ impl UsersMatcher {
     }
 
     fn matches(&self, user: &str) -> bool {
-        self.exact.contains(user)
-            || self
-                .regexes
-                .as_ref()
-                .is_some_and(|set| set.is_match(user))
+        self.exact.contains(user) || self.regexes.as_ref().is_some_and(|set| set.is_match(user))
     }
 }
 
@@ -842,12 +835,10 @@ impl Router {
     pub fn disable_torrent(&self) {
         let mut policy = self.policy.write().unwrap();
         let tag = crate::go_router::TORRENT_OUTBOUND;
-        policy
-            .rules
-            .retain(|rule| {
-                !matches!(&rule.tag, Destination::Outbound(name) if name == tag)
-                    || rule.webhook.is_none()
-            });
+        policy.rules.retain(|rule| {
+            !matches!(&rule.tag, Destination::Outbound(name) if name == tag)
+                || rule.webhook.is_none()
+        });
         policy.outbounds.remove(tag);
     }
 }

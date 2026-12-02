@@ -128,7 +128,10 @@ impl Lease {
     /// This connection has taken all the requests it may.
     pub fn spent(&self) -> bool {
         self.entry.requests_left.load(Relaxed) <= 0
-            || self.entry.until.is_some_and(|until| Instant::now() >= until)
+            || self
+                .entry
+                .until
+                .is_some_and(|until| Instant::now() >= until)
     }
 
     /// An HTTP/2 connection for a running tunnel's further requests, as Xray
@@ -213,8 +216,7 @@ impl Pool {
             entries
                 .iter()
                 .filter(|entry| {
-                    shared.concurrency == 0
-                        || entry.tunnels.load(Relaxed) < shared.concurrency
+                    shared.concurrency == 0 || entry.tunnels.load(Relaxed) < shared.concurrency
                 })
                 .collect()
         };
@@ -373,9 +375,8 @@ impl Transport {
                 }
             }
             "xhttp" | "splithttp" => {
-                let config = xhttp_config::Config::parse(
-                    xhttp.unwrap_or_else(|| serde_json::json!({})),
-                )?;
+                let config =
+                    xhttp_config::Config::parse(xhttp.unwrap_or_else(|| serde_json::json!({})))?;
                 Self::Xhttp {
                     authority: or_default(config.host.clone()),
                     pool: Pool::new(config.xmux),
@@ -584,7 +585,9 @@ mod tests {
             if config.path == "/x/" && authority == "cdn.test"));
     }
 
-    async fn h2_link(peers: &std::sync::Mutex<Vec<tokio::io::DuplexStream>>) -> Result<xhttp_link::Link> {
+    async fn h2_link(
+        peers: &std::sync::Mutex<Vec<tokio::io::DuplexStream>>,
+    ) -> Result<xhttp_link::Link> {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let (client, server) = tokio::io::duplex(1 << 16);
         peers.lock().unwrap().push(server);
@@ -603,10 +606,9 @@ mod tests {
     /// How many connections `tunnels` simultaneous tunnels dial.
     async fn burst(pool: &Pool, tunnels: usize) -> (usize, Vec<Lease>) {
         let peers = std::sync::Mutex::new(Vec::new());
-        let opened = futures_util::future::join_all(
-            (0..tunnels).map(|_| pool.get(|| h2_link(&peers))),
-        )
-        .await;
+        let opened =
+            futures_util::future::join_all((0..tunnels).map(|_| pool.get(|| h2_link(&peers))))
+                .await;
         let leases = opened.into_iter().map(|opened| opened.unwrap().1).collect();
         let dialled = peers.lock().unwrap().len();
         (dialled, leases)

@@ -26,15 +26,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use uuid::Uuid;
 
+use crate::address::{self, HappyEyeballs, Strategy};
 use crate::backend::Tunnel;
 use crate::quic::Congestion;
-use crate::xhttp_client;
-use crate::address::{self, HappyEyeballs, Strategy};
-use crate::xhttp_link::{self, Link, Version};
 use crate::routing::{Host, Router, Target, validate_domain};
 use crate::tls_stream::TlsStream;
 use crate::transport::{self, GrpcSettings, Transport, WsSettings};
 use crate::vless::{VISION_FLOW, put_target};
+use crate::xhttp_client;
+use crate::xhttp_link::{self, Link, Version};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -603,7 +603,10 @@ fn hysteria(
     let tls = stream.tls_settings;
     ensure!(!tls.allow_insecure, "allowInsecure is not supported");
     let finalmask = stream.finalmask.unwrap_or_default();
-    ensure!(!settings.address.is_empty() && settings.port != 0, "Hysteria server missing");
+    ensure!(
+        !settings.address.is_empty() && settings.port != 0,
+        "Hysteria server missing"
+    );
     let host = settings
         .address
         .parse()
@@ -970,8 +973,12 @@ impl VlessProxy {
             } if matches!(transport, Transport::Xhttp { .. })
                 && xhttp_link::version(false, Some(alpn)) == Version::H3 =>
             {
-                udp_mask = crate::udpmask::UdpMask::compile(&std::mem::take(&mut finalmask.udp), true)?;
-                Some(h3_client(pins, &finalmask.quic_params.clone().unwrap_or_default())?)
+                udp_mask =
+                    crate::udpmask::UdpMask::compile(&std::mem::take(&mut finalmask.udp), true)?;
+                Some(h3_client(
+                    pins,
+                    &finalmask.quic_params.clone().unwrap_or_default(),
+                )?)
             }
             _ => None,
         };
@@ -1155,9 +1162,7 @@ impl VlessProxy {
         match &self.security {
             VlessSecurity::Plain if self.plain_http1 => Version::H1,
             VlessSecurity::Plain => xhttp_link::version(false, None),
-            VlessSecurity::Tls { reality, alpn, .. } => {
-                xhttp_link::version(*reality, Some(alpn))
-            }
+            VlessSecurity::Tls { reality, alpn, .. } => xhttp_link::version(*reality, Some(alpn)),
         }
     }
 
@@ -1281,7 +1286,7 @@ impl VlessProxy {
                     transport::grpc_tunnel(
                         sender, arrived, scheme, authority, path, user_agent, *multi,
                     )
-                        .await?,
+                    .await?,
                 ))
             }
             Transport::Xhttp { config, .. } => {
@@ -1357,21 +1362,20 @@ impl CascadeTls {
 }
 
 fn parse_pins(text: &str) -> Result<Vec<[u8; 32]>> {
-    text
-            .split(',')
-            .filter(|text| !text.is_empty())
-            .map(|text| {
-                ensure!(
-                    text.len() == 64 && text.is_ascii(),
-                    "invalid pinned certificate digest"
-                );
-                let mut pin = [0; 32];
-                for (index, byte) in pin.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)?;
-                }
-                Ok(pin)
-            })
-            .collect::<Result<Vec<_>>>()
+    text.split(',')
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            ensure!(
+                text.len() == 64 && text.is_ascii(),
+                "invalid pinned certificate digest"
+            );
+            let mut pin = [0; 32];
+            for (index, byte) in pin.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)?;
+            }
+            Ok(pin)
+        })
+        .collect::<Result<Vec<_>>>()
 }
 
 /// Xray's H3 client: BBR, no idle drop for five minutes, a ping every ten seconds.

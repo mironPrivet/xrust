@@ -55,7 +55,10 @@ pub const H1_IN_FLIGHT: usize = 8;
 pub enum Link {
     H2(SendRequest<Bytes>),
     /// Every request takes a connection, as Go's transport does for Xray.
-    H1 { dial: Dial, idle: Idle },
+    H1 {
+        dial: Dial,
+        idle: Idle,
+    },
     H3 {
         sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         connection: quinn::Connection,
@@ -206,7 +209,12 @@ fn origin_form(request: Request<()>, body: Outgoing) -> Result<Request<Outgoing>
         .insert(HOST, HeaderValue::from_str(host.as_str())?);
     parts.uri = Uri::try_from(uri.path_and_query().map_or("/", |path| path.as_str()))?;
     // One Cookie header, as Go writes it.
-    let cookies: Vec<&[u8]> = parts.headers.get_all(COOKIE).iter().map(|v| v.as_bytes()).collect();
+    let cookies: Vec<&[u8]> = parts
+        .headers
+        .get_all(COOKIE)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
     if cookies.len() > 1 {
         let joined = HeaderValue::from_bytes(&cookies.join(&b"; "[..]))?;
         parts.headers.insert(COOKIE, joined);

@@ -72,7 +72,10 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(String, Vec
             return Ok((String::from_utf8(data).context("header is not text")?, rest));
         }
         ensure!(data.len() < HEADER_LIMIT, "oversized HTTPUpgrade header");
-        ensure!(stream.read_buf(&mut data).await? != 0, "closed during HTTPUpgrade");
+        ensure!(
+            stream.read_buf(&mut data).await? != 0,
+            "closed during HTTPUpgrade"
+        );
     }
 }
 
@@ -109,7 +112,10 @@ where
     let path = target.split('?').next().unwrap_or_default();
     let normalized = settings.normalized_path();
     let expected = normalized.split('?').next().unwrap_or_default();
-    ensure!(method == Some("GET") && path == expected, "bad HTTPUpgrade path");
+    ensure!(
+        method == Some("GET") && path == expected,
+        "bad HTTPUpgrade path"
+    );
     if !settings.host.is_empty() {
         let host = header(&head, "host")
             .and_then(|host| host.parse::<http::uri::Authority>().ok())
@@ -161,7 +167,10 @@ where
     } else {
         &settings.host
     };
-    let mut request = format!("GET {} HTTP/1.1\r\nHost: {host}\r\n", settings.normalized_path());
+    let mut request = format!(
+        "GET {} HTTP/1.1\r\nHost: {host}\r\n",
+        settings.normalized_path()
+    );
     let given = |wanted: &str| {
         settings
             .headers
@@ -222,9 +231,11 @@ mod tests {
             ..Default::default()
         };
         let (mut near, far) = tokio::io::duplex(4096);
-        near.write_all(b"GET /u HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nearly")
-            .await
-            .unwrap();
+        near.write_all(
+            b"GET /u HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nearly",
+        )
+        .await
+        .unwrap();
         let (mut server, _) = accept(far, &settings, &[]).await.unwrap();
         let mut got = [0; 5];
         server.read_exact(&mut got).await.unwrap();

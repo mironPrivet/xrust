@@ -99,10 +99,8 @@ impl Body {
             }
             Self::Upstream(body) => {
                 use http_body::Body as _;
-                while let Some(frame) = std::future::poll_fn(|cx| {
-                    std::pin::Pin::new(&mut *body).poll_frame(cx)
-                })
-                .await
+                while let Some(frame) =
+                    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await
                 {
                     if let Ok(data) = frame?.into_data() {
                         return Ok(Some(data));
@@ -140,7 +138,10 @@ impl Masquerade {
                 },
             },
             "file" => {
-                ensure!(!settings.dir.as_os_str().is_empty(), "masquerade dir missing");
+                ensure!(
+                    !settings.dir.as_os_str().is_empty(),
+                    "masquerade dir missing"
+                );
                 Self::Files(settings.dir)
             }
             "proxy" => Self::Proxy(Proxy::compile(&settings)?),
@@ -225,7 +226,10 @@ fn redirect(to: String) -> Result<Response<Body>> {
 }
 
 fn content_type(path: &Path) -> &'static str {
-    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     match extension.to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -253,7 +257,10 @@ fn content_type(path: &Path) -> &'static str {
 fn range(value: &str, length: u64) -> Option<(u64, u64)> {
     let (first, last) = value.strip_prefix("bytes=")?.split_once('-')?;
     let (start, end) = if first.is_empty() {
-        (length.checked_sub(last.parse::<u64>().ok()?.min(length))?, length)
+        (
+            length.checked_sub(last.parse::<u64>().ok()?.min(length))?,
+            length,
+        )
     } else {
         let end = if last.is_empty() {
             length
@@ -276,10 +283,19 @@ async fn listing(directory: &Path) -> Result<Response<Body>> {
         names.push(name);
     }
     names.sort();
-    let mut page = String::from("<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n");
+    let mut page = String::from(
+        "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
+    );
     for name in names {
-        let escaped = name.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&#34;");
-        let url = name.replace('%', "%25").replace('"', "%22").replace('#', "%23").replace('?', "%3F");
+        let escaped = name
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&#34;");
+        let url = name
+            .replace('%', "%25")
+            .replace('"', "%22")
+            .replace('#', "%23")
+            .replace('?', "%3F");
         page.push_str(&format!("<a href=\"{url}\">{escaped}</a>\n"));
     }
     page.push_str("</pre>\n");
@@ -305,7 +321,11 @@ async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
         return not_found();
     };
     let slash = path.ends_with('/');
-    let name = raw.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let name = raw
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
     if about.is_dir() {
         if !slash {
             return redirect(format!("{name}/"));
@@ -347,9 +367,10 @@ async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
         };
         open.seek(SeekFrom::Start(start)).await?;
         size = end - start;
-        response = response
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header("content-range", format!("bytes {start}-{}/{length}", end - 1));
+        response = response.status(StatusCode::PARTIAL_CONTENT).header(
+            "content-range",
+            format!("bytes {start}-{}/{length}", end - 1),
+        );
     }
     let response = response.header("content-length", size);
     if request.method() == Method::HEAD {
@@ -414,10 +435,16 @@ const HOP_BY_HOP: [&str; 9] = [
 impl Proxy {
     fn compile(settings: &Settings) -> Result<Self> {
         let url = settings.url.as_str();
-        let unix = url.strip_prefix("unix:").or(url.starts_with('/').then_some(url));
+        let unix = url
+            .strip_prefix("unix:")
+            .or(url.starts_with('/').then_some(url));
         let (upstream, authority, base) = if let Some(path) = unix {
             let path = path.trim_start_matches("//");
-            (Upstream::Unix(path.into()), "localhost".to_owned(), String::new())
+            (
+                Upstream::Unix(path.into()),
+                "localhost".to_owned(),
+                String::new(),
+            )
         } else {
             let uri: Uri = url.parse().context("invalid masquerade url")?;
             let secure = match uri.scheme_str() {
@@ -445,7 +472,9 @@ impl Proxy {
             } else {
                 None
             };
-            let port = authority.port_u16().unwrap_or(if secure { 443 } else { 80 });
+            let port = authority
+                .port_u16()
+                .unwrap_or(if secure { 443 } else { 80 });
             (
                 Upstream::Tcp { host, port, tls },
                 authority.as_str().to_owned(),
@@ -493,7 +522,12 @@ impl Proxy {
         for name in HOP_BY_HOP {
             parts.headers.remove(name);
         }
-        for name in ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"] {
+        for name in [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+        ] {
             parts.headers.remove(name);
         }
         let host = if self.rewrite_host || incoming.is_empty() {
@@ -556,14 +590,16 @@ impl Proxy {
 }
 
 /// Moves a visitor's request body into the queue the proxy reads.
-pub async fn collect<S>(
-    mut stream: h3::server::RequestStream<S, Bytes>,
-    queue: mpsc::Sender<Bytes>,
-) where
+pub async fn collect<S>(mut stream: h3::server::RequestStream<S, Bytes>, queue: mpsc::Sender<Bytes>)
+where
     S: h3::quic::RecvStream,
 {
     while let Ok(Some(mut data)) = stream.recv_data().await {
-        if queue.send(data.copy_to_bytes(data.remaining())).await.is_err() {
+        if queue
+            .send(data.copy_to_bytes(data.remaining()))
+            .await
+            .is_err()
+        {
             break;
         }
     }
@@ -574,7 +610,9 @@ mod tests {
     use super::*;
 
     async fn get(masquerade: &Masquerade, path: &str) -> (u16, Vec<u8>) {
-        let request = Request::get(format!("https://site.test{path}")).body(()).unwrap();
+        let request = Request::get(format!("https://site.test{path}"))
+            .body(())
+            .unwrap();
         let (_, body) = mpsc::channel(1);
         let response = masquerade
             .serve(request, body, "127.0.0.1".parse().unwrap())
@@ -599,7 +637,10 @@ mod tests {
         let masquerade = Masquerade::Files(root.join("site"));
         assert_eq!(get(&masquerade, "/").await, (200, b"home".to_vec()));
         assert_eq!(get(&masquerade, "/sub").await.0, 301);
-        assert_eq!(get(&masquerade, "/sub/a%20b.txt").await, (200, b"text".to_vec()));
+        assert_eq!(
+            get(&masquerade, "/sub/a%20b.txt").await,
+            (200, b"text".to_vec())
+        );
         for escape in ["/../secret", "/%2e%2e/secret", "/sub/..%2f..%2fsecret"] {
             assert_eq!(get(&masquerade, escape).await.0, 404, "{escape}");
         }

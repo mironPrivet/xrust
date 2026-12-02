@@ -587,7 +587,10 @@ mod tests {
 
     #[tokio::test]
     async fn datagrams_go_both_ways() {
-        for (name, length) in [("2022-blake3-aes-128-gcm", 16), ("2022-blake3-aes-256-gcm", 32)] {
+        for (name, length) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+        ] {
             let method = Method::parse(name).unwrap();
             let server = vec![1; length];
             let user = vec![2; length];

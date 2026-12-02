@@ -286,7 +286,10 @@ impl Inbound {
                     Client::modern(method, config.email, config.password)?
                 }
                 None => {
-                    ensure!(config.method == METHOD, "unsupported Shadowsocks client settings");
+                    ensure!(
+                        config.method == METHOD,
+                        "unsupported Shadowsocks client settings"
+                    );
                     Client::from_account(
                         config.email,
                         Account {
@@ -562,7 +565,11 @@ async fn tcp_session(
                     header[..SALT_SIZE].try_into()?,
                     &header[SALT_SIZE..],
                 )?;
-                Ok(Opening::Legacy { client, key, length })
+                Ok(Opening::Legacy {
+                    client,
+                    key,
+                    length,
+                })
             }
         }
     })
@@ -589,7 +596,11 @@ async fn tcp_session(
             target,
             payload,
         } => {
-            let method = inbound.modern.as_ref().context("not a 2022 inbound")?.method;
+            let method = inbound
+                .modern
+                .as_ref()
+                .context("not a 2022 inbound")?
+                .method;
             let reader = SsChunkReader::modern(recv, key, payload);
             let writer = SsChunkWriter::modern(send, method, &client, salt)?;
             (reader, writer, target)
@@ -762,7 +773,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for SsChunkReader<R> {
                             this.wire.copy_within(this.wire_pos..this.wire_filled, 0);
                             this.wire_filled -= this.wire_pos;
                             this.wire_pos = 0;
-                            let want = needed.max(2 * MAX_CHUNK + 2 * (2 + TAG_SIZE) + 2 * TAG_SIZE);
+                            let want =
+                                needed.max(2 * MAX_CHUNK + 2 * (2 + TAG_SIZE) + 2 * TAG_SIZE);
                             if this.wire.len() < want {
                                 this.wire.resize(want, 0);
                             }
@@ -824,7 +836,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for SsChunkReader<R> {
                         ReadPhase::NeedChunk { len: _ } => {
                             let plain_len =
                                 open(&this.key, this.sequence, &mut this.wire[start..end])
-                                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                                    .map_err(|err| {
+                                        io::Error::new(io::ErrorKind::InvalidData, err)
+                                    })?;
                             this.wire_pos = end;
                             this.sequence += 1;
                             if plain_len == 0 {
@@ -885,12 +899,7 @@ impl<'a, W> SsChunkWriter<'a, W> {
         }
     }
 
-    fn modern(
-        inner: W,
-        method: Method,
-        client: &'a Client,
-        request_salt: Vec<u8>,
-    ) -> Result<Self> {
+    fn modern(inner: W, method: Method, client: &'a Client, request_salt: Vec<u8>) -> Result<Self> {
         let (psk, _) = client.psk.as_ref().context("not a 2022 account")?;
         Ok(Self {
             inner,
@@ -1046,14 +1055,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
         } = &mut this.mode
             && state.is_none()
         {
-            let key = ss2022::encode_response_header(
-                *method,
-                psk,
-                request_salt,
-                &[],
-                &mut this.wire,
-            )
-            .map_err(io::Error::other)?;
+            let key =
+                ss2022::encode_response_header(*method, psk, request_salt, &[], &mut this.wire)
+                    .map_err(io::Error::other)?;
             *state = Some((key, 2));
             ready!(this.poll_drain_wire(cx))?;
         }
@@ -1127,7 +1131,11 @@ async fn accept_modern(
     // Only an authentic request may take a place in the replay cache.
     let mut seen = [0; SALT_SIZE];
     seen[..salt.len()].copy_from_slice(&salt);
-    inbound.salts.lock().unwrap().accept(client.salt_scope, seen)?;
+    inbound
+        .salts
+        .lock()
+        .unwrap()
+        .accept(client.salt_scope, seen)?;
     Ok(Opening::Modern {
         client,
         key,
@@ -1336,7 +1344,10 @@ async fn serve_modern_udp(
         };
         let id = u64::from_be_bytes(header[..8].try_into()?);
         let number = u64::from_be_bytes(header[8..].try_into()?);
-        if sessions.get(&id).is_some_and(|session| session.sender.is_closed()) {
+        if sessions
+            .get(&id)
+            .is_some_and(|session| session.sender.is_closed())
+        {
             sessions.remove(&id);
         }
         let known = sessions.get(&id);
@@ -1365,10 +1376,8 @@ async fn serve_modern_udp(
             }
             let (sender, input) = mpsc::channel(32);
             let at = Arc::new(Mutex::new(peer));
-            let answers = Answers::Modern(
-                ss2022::Replies::new(modern.method, &psk, id)?,
-                at.clone(),
-            );
+            let answers =
+                Answers::Modern(ss2022::Replies::new(modern.method, &psk, id)?, at.clone());
             let (socket, inbound, backend, traffic, owner) = (
                 socket.clone(),
                 inbound.clone(),
@@ -1793,7 +1802,9 @@ mod remote_tests {
 
         // Multi-chunk (> 2 * MAX_CHUNK) response round-trip via SsChunkWriter + SsChunkReader.
         let (srv_io, mut cli_io) = tokio::io::duplex(256 * 1024);
-        let payload: Vec<u8> = (0..(2 * MAX_CHUNK + 123)).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..(2 * MAX_CHUNK + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let expected = payload.clone();
         let req_salt_srv = request_salt.clone();
         let writer_task = tokio::spawn(async move {

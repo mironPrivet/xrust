@@ -50,7 +50,8 @@ impl Backend {
                     let route = router
                         .route(target, "tcp", flow, sniffing, detected)
                         .await?;
-                    let stream = dial(router, route.egress, &route.target, &route.addresses).await?;
+                    let stream =
+                        dial(router, route.egress, &route.target, &route.addresses).await?;
                     Ok((stream, Some(route.tag)))
                 }
                 Self::Go(router) => {

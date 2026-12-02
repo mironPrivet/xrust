@@ -288,7 +288,10 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert_eq!(order(false, 1), "10.0.0.1 fd00::1 10.0.0.2 fd00::2 10.0.0.3");
+        assert_eq!(
+            order(false, 1),
+            "10.0.0.1 fd00::1 10.0.0.2 fd00::2 10.0.0.3"
+        );
         assert_eq!(order(true, 2), "fd00::1 fd00::2 10.0.0.1 10.0.0.2 10.0.0.3");
     }
 

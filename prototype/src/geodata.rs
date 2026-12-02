@@ -68,8 +68,11 @@ pub struct Geodata {
 
 impl Geodata {
     pub fn domains(&mut self, matcher: &str) -> Result<Option<Vec<String>>> {
-        let Some((file, name)) =
-            reference(matcher, &["geosite", "ext", "ext-domain", "ext-site"], "geosite.dat")?
+        let Some((file, name)) = reference(
+            matcher,
+            &["geosite", "ext", "ext-domain", "ext-site"],
+            "geosite.dat",
+        )?
         else {
             return Ok(None);
         };

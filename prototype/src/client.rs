@@ -773,7 +773,8 @@ mod tests {
                 "users": [{"user": "u1", "pass": "p:2"}]}]}
         }))
         .unwrap();
-        let crate::egress::Egress::Socks(proxy) = crate::egress::Egress::compile(outbound).unwrap() else {
+        let crate::egress::Egress::Socks(proxy) = crate::egress::Egress::compile(outbound).unwrap()
+        else {
             panic!("expected socks egress");
         };
         let target = Target {

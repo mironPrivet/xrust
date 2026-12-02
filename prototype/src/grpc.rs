@@ -70,7 +70,10 @@ pub struct Settings {
 
 impl Settings {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.service_name.len() <= 128, "gRPC serviceName is too long");
+        ensure!(
+            self.service_name.len() <= 128,
+            "gRPC serviceName is too long"
+        );
         Ok(())
     }
 }
@@ -205,12 +208,32 @@ enum RecvSource {
 }
 
 enum DecodeState {
-    FrameHead { buf: [u8; 5], pos: usize },
-    FieldTag { msg_left: usize, varint: u64, shift: u32 },
-    FieldLen { msg_left: usize, field_num: u64, varint: u64, shift: u32 },
-    SkipVarint { msg_left: usize },
-    SkipBytes { left: usize, msg_left: usize },
-    Payload { left: usize, msg_left: usize },
+    FrameHead {
+        buf: [u8; 5],
+        pos: usize,
+    },
+    FieldTag {
+        msg_left: usize,
+        varint: u64,
+        shift: u32,
+    },
+    FieldLen {
+        msg_left: usize,
+        field_num: u64,
+        varint: u64,
+        shift: u32,
+    },
+    SkipVarint {
+        msg_left: usize,
+    },
+    SkipBytes {
+        left: usize,
+        msg_left: usize,
+    },
+    Payload {
+        left: usize,
+        msg_left: usize,
+    },
 }
 
 /// Read half of a [`Stream`], operating independently from [`GrpcWrite`].
@@ -351,8 +374,12 @@ impl GrpcWrite {
                 }
             };
             if cap != 0 {
-                let chunk = self.pending_write.split_to(cap.min(self.pending_write.len()));
-                self.send.send_data(chunk, false).map_err(io::Error::other)?;
+                let chunk = self
+                    .pending_write
+                    .split_to(cap.min(self.pending_write.len()));
+                self.send
+                    .send_data(chunk, false)
+                    .map_err(io::Error::other)?;
             }
         }
         Poll::Ready(Ok(()))
@@ -677,11 +704,15 @@ impl AsyncWrite for GrpcWrite {
         put_hunk(&mut frame, &src[..payload_len]);
         let mut frame = frame.freeze();
         if cap >= frame.len() {
-            self.send.send_data(frame, false).map_err(io::Error::other)?;
+            self.send
+                .send_data(frame, false)
+                .map_err(io::Error::other)?;
         } else {
             if cap != 0 {
                 let first = frame.split_to(cap);
-                self.send.send_data(first, false).map_err(io::Error::other)?;
+                self.send
+                    .send_data(first, false)
+                    .map_err(io::Error::other)?;
             }
             self.pending_write = frame;
         }
@@ -795,7 +826,10 @@ mod path_tests {
         assert_eq!(paths("tun"), ("/tun/Tun".into(), "/tun/TunMulti".into()));
         assert_eq!(paths(""), ("//Tun".into(), "//TunMulti".into()));
         assert_eq!(paths("a b/c").0, "/a%20b%2Fc/Tun");
-        assert_eq!(paths("/x/y/One|Two"), ("/x/y/One".into(), "/x/y/Two".into()));
+        assert_eq!(
+            paths("/x/y/One|Two"),
+            ("/x/y/One".into(), "/x/y/Two".into())
+        );
     }
 }
 
@@ -862,14 +896,20 @@ mod tests {
         let (response, mut h2_send) = sender.send_request(request, false).unwrap();
 
         let multi = MultiHunk {
-            data: vec![Bytes::from_static(b"hello"), Bytes::new(), Bytes::from_static(b"earth")],
+            data: vec![
+                Bytes::from_static(b"hello"),
+                Bytes::new(),
+                Bytes::from_static(b"earth"),
+            ],
         };
         let mut wire = vec![0u8];
         wire.extend((multi.encoded_len() as u32).to_be_bytes());
         multi.encode(&mut wire).unwrap();
         // Trickle 1 byte per H2 DATA chunk to exercise incremental gRPC + protobuf state machine.
         for b in wire {
-            h2_send.send_data(Bytes::copy_from_slice(&[b]), false).unwrap();
+            h2_send
+                .send_data(Bytes::copy_from_slice(&[b]), false)
+                .unwrap();
         }
         h2_send.send_data(Bytes::new(), true).unwrap();
 
@@ -902,7 +942,9 @@ mod tests {
             })
             .await
         });
-        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
         write_frame(&mut peer, SETTINGS, 0, 0, &[]).await;
         let mut headers = Vec::new();
         for (name, value) in [
@@ -987,9 +1029,7 @@ mod tests {
                 .unwrap();
             let stream = Stream::server(req.into_body(), send, Arc::new(bdp::Received::default()));
             let (mut r, mut w) = stream.into_split();
-            let driver = tokio::spawn(async move {
-                while conn.accept().await.is_some() {}
-            });
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
             let mut buf = [0u8; 32];
             let n = r.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"ping-from-client");
@@ -1012,7 +1052,12 @@ mod tests {
             .header("content-type", "application/grpc")
             .body(())
             .unwrap();
-        let (resp, send) = sender.ready().await.unwrap().send_request(req, false).unwrap();
+        let (resp, send) = sender
+            .ready()
+            .await
+            .unwrap()
+            .send_request(req, false)
+            .unwrap();
         let stream = Stream::client(resp, send, Arc::new(bdp::Received::default()));
         let (mut r, mut w) = stream.into_split();
         w.write_all(b"ping-from-client").await.unwrap();

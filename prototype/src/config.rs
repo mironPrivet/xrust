@@ -290,12 +290,12 @@ impl InboundTlsSettings {
         );
         let certificate = self.certificates.pop().unwrap();
         let reload = match (&certificate.certificate_file, &certificate.key_file) {
-            (Some(_), Some(_)) if !certificate.one_time_loading => Some(Duration::from_secs(
-                match certificate.ocsp_stapling {
+            (Some(_), Some(_)) if !certificate.one_time_loading => {
+                Some(Duration::from_secs(match certificate.ocsp_stapling {
                     0 => 3600,
                     seconds => seconds,
-                },
-            )),
+                }))
+            }
             _ => None,
         };
         let source = CertificateSource {
@@ -795,7 +795,9 @@ fn reconcile_users_from_profile(
 
     ensure!(
         hysteria.len() == state.hysteria.len()
-            && hysteria.iter().all(|inbound| state.hysteria.contains_key(&inbound.tag)),
+            && hysteria
+                .iter()
+                .all(|inbound| state.hysteria.contains_key(&inbound.tag)),
         "reconciliation profile does not match active Hysteria inbounds"
     );
 
@@ -904,7 +906,10 @@ mod retired_tests {
         ] {
             let profile = serde_json::json!({side: [{"tag": "t", "protocol": protocol}]});
             let error = refuse_retired(&profile).unwrap_err().to_string();
-            assert!(error.contains(name) && error.contains("safer alternative"), "{error}");
+            assert!(
+                error.contains(name) && error.contains("safer alternative"),
+                "{error}"
+            );
         }
         refuse_retired(&serde_json::json!({"inbounds": [{"protocol": "vless"}]})).unwrap();
     }
@@ -913,13 +918,16 @@ mod retired_tests {
     #[tokio::test]
     async fn the_loader_refuses_it_in_any_shape_of_file() {
         for (index, side) in ["inbounds", "outbounds"].into_iter().enumerate() {
-            let path = std::env::temp_dir()
-                .join(format!("retired-{}-{index}.json", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("retired-{}-{index}.json", std::process::id()));
             let profile = serde_json::json!({side: [{"tag": "t", "protocol": "vmess"}]});
             std::fs::write(&path, profile.to_string()).unwrap();
             let error = load(path.to_str().unwrap()).await.err().unwrap();
             std::fs::remove_file(&path).unwrap();
-            assert!(format!("{error:#}").contains("VMess is not supported"), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("VMess is not supported"),
+                "{error:#}"
+            );
         }
     }
 }
@@ -1647,9 +1655,7 @@ fn assemble(
     let state = State {
         ss2022: shadowsocks
             .iter()
-            .filter_map(|inbound| {
-                Some((inbound.tag.clone(), inbound.modern.as_ref()?.method))
-            })
+            .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.method)))
             .collect(),
         inbounds: inbounds
             .iter()

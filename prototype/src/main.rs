@@ -1,8 +1,8 @@
 mod address;
 mod api;
 mod backend;
-mod bbr;
 mod balancer;
+mod bbr;
 mod bdp;
 mod client;
 #[cfg(test)]
@@ -16,11 +16,11 @@ mod finalmask;
 mod geodata;
 mod go_router;
 mod grpc;
-mod half_close;
 #[cfg(test)]
 mod h3_backpressure_tests;
-mod hysteria;
+mod half_close;
 mod httpupgrade;
+mod hysteria;
 mod hysteria_out;
 mod masquerade;
 mod mimic;
@@ -378,8 +378,7 @@ async fn serve_http3(
                 };
                 let connection = timeout(CONNECT_TIMEOUT, incoming).await??;
                 let peer = canonical_address(connection.remote_address());
-                let (owner, backend, traffic) =
-                    (inbound.clone(), backend.clone(), traffic.clone());
+                let (owner, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
                 let session = move |stream, _| {
                     let (inbound, backend, traffic) =
                         (owner.clone(), backend.clone(), traffic.clone());
@@ -410,12 +409,30 @@ async fn cleartext_session(
 ) -> Result<()> {
     match &inbound.transport {
         Transport::Grpc(settings) => {
-            grpc_session(socket, settings, trusted_proxy, peer, listener, inbound, backend, traffic)
-                .await
+            grpc_session(
+                socket,
+                settings,
+                trusted_proxy,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
+            )
+            .await
         }
         Transport::Xhttp(settings) => {
-            xhttp_session(socket, settings, trusted_proxy, peer, listener, inbound, backend, traffic)
-                .await
+            xhttp_session(
+                socket,
+                settings,
+                trusted_proxy,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
+            )
+            .await
         }
         Transport::WebSocket(settings) => {
             let (stream, forwarded_ip) = timeout(
@@ -555,9 +572,13 @@ async fn raw_session(
             eprintln!("client {peer}: {}", retired::message("Trojan"));
         }
         if !ours {
-            let fallback =
-                fallback::select(&inbound.fallbacks, stream.server_name(), stream.alpn(), &head)
-                    .context("no fallback matches this connection")?;
+            let fallback = fallback::select(
+                &inbound.fallbacks,
+                stream.server_name(),
+                stream.alpn(),
+                &head,
+            )
+            .context("no fallback matches this connection")?;
             let site = RealitySite {
                 target: &fallback.target,
                 fragment: None,
@@ -572,7 +593,16 @@ async fn raw_session(
         }
     }
     let direct = stream.direct_read_control();
-    vless_session(stream, peer, listener, inbound, backend, traffic, Some(direct)).await
+    vless_session(
+        stream,
+        peer,
+        listener,
+        inbound,
+        backend,
+        traffic,
+        Some(direct),
+    )
+    .await
 }
 
 async fn serve(
@@ -696,7 +726,12 @@ async fn session(
                 None => {
                     timeout(
                         CONNECT_TIMEOUT,
-                        TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+                        TlsStream::accept_masked(
+                            socket,
+                            tls.clone(),
+                            Vec::new(),
+                            inbound.fragment.as_ref(),
+                        ),
                     )
                     .await??
                 }
@@ -705,7 +740,7 @@ async fn session(
                 return xhttp_session(
                     stream, settings, false, peer, listener, inbound, backend, traffic,
                 )
-                    .await;
+                .await;
             }
             if let Some(settings) = grpc {
                 return grpc_session(
@@ -728,7 +763,12 @@ async fn session(
         Transport::WebSocketTls { tls, settings } => {
             let stream = timeout(
                 CONNECT_TIMEOUT,
-                TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+                TlsStream::accept_masked(
+                    socket,
+                    tls.clone(),
+                    Vec::new(),
+                    inbound.fragment.as_ref(),
+                ),
             )
             .await??;
             let (stream, forwarded_ip) = timeout(
@@ -755,7 +795,12 @@ async fn session(
         Transport::HttpUpgradeTls { tls, settings } => {
             let stream = timeout(
                 CONNECT_TIMEOUT,
-                TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+                TlsStream::accept_masked(
+                    socket,
+                    tls.clone(),
+                    Vec::new(),
+                    inbound.fragment.as_ref(),
+                ),
             )
             .await??;
             upgrade_session(stream, settings, peer, listener, inbound, backend, traffic).await
@@ -764,14 +809,19 @@ async fn session(
         Transport::Tls { tls, xhttp, grpc } => {
             let stream = timeout(
                 CONNECT_TIMEOUT,
-                TlsStream::accept_masked(socket, tls.clone(), Vec::new(), inbound.fragment.as_ref()),
+                TlsStream::accept_masked(
+                    socket,
+                    tls.clone(),
+                    Vec::new(),
+                    inbound.fragment.as_ref(),
+                ),
             )
             .await??;
             if let Some(settings) = xhttp {
                 return xhttp_session(
                     stream, settings, false, peer, listener, inbound, backend, traffic,
                 )
-                    .await;
+                .await;
             }
             if let Some(settings) = grpc {
                 return grpc_session(
@@ -1416,7 +1466,9 @@ async fn next_command(
             std::task::Poll::Ready(Ok(())) if filled.filled().is_empty() => {
                 std::task::Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()))
             }
-            std::task::Poll::Ready(result) => std::task::Poll::Ready(result.map(|()| Some(byte[0]))),
+            std::task::Poll::Ready(result) => {
+                std::task::Poll::Ready(result.map(|()| Some(byte[0])))
+            }
         }
     })
     .await?;
@@ -1474,7 +1526,10 @@ async fn skip_exact(
 
 pub(crate) fn split_boxed_tunnel(
     stream: Box<dyn Tunnel>,
-) -> (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>) {
+) -> (
+    Box<dyn AsyncRead + Unpin + Send>,
+    Box<dyn AsyncWrite + Unpin + Send>,
+) {
     let type_id = (&*stream as &dyn std::any::Any).type_id();
     if type_id == std::any::TypeId::of::<TcpStream>() {
         let tcp = (stream as Box<dyn std::any::Any>)
@@ -1496,7 +1551,10 @@ pub(crate) fn split_boxed_tunnel(
 
 fn split_stream<S: Tunnel>(
     stream: S,
-) -> (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>) {
+) -> (
+    Box<dyn AsyncRead + Unpin + Send>,
+    Box<dyn AsyncWrite + Unpin + Send>,
+) {
     let type_id = std::any::TypeId::of::<S>();
     if type_id == std::any::TypeId::of::<TcpStream>() {
         let tcp = (Box::new(stream) as Box<dyn std::any::Any>)
@@ -1615,7 +1673,9 @@ async fn relay_vision_padded(
             direct.switch.store(true, Ordering::Relaxed);
             println!("Vision padded stream switched to direct");
             if output.raw_tail_start < length {
-                write.write_all(&buffer[output.raw_tail_start..length]).await?;
+                write
+                    .write_all(&buffer[output.raw_tail_start..length])
+                    .await?;
             }
             if let (true, Some(client), Some((origin, meter))) =
                 (splice::enabled(), &direct.socket, &origin)
@@ -1682,10 +1742,23 @@ async fn relay_vision_tcp(
 }
 
 enum VisionReadState {
-    Uuid { buf: [u8; 16], pos: usize },
-    Header { buf: [u8; 5], pos: usize },
-    Content { cmd: u8, left: usize, padding: usize },
-    Padding { cmd: u8, left: usize },
+    Uuid {
+        buf: [u8; 16],
+        pos: usize,
+    },
+    Header {
+        buf: [u8; 5],
+        pos: usize,
+    },
+    Content {
+        cmd: u8,
+        left: usize,
+        padding: usize,
+    },
+    Padding {
+        cmd: u8,
+        left: usize,
+    },
     Passthrough,
     Stopped,
 }
@@ -1890,9 +1963,7 @@ async fn relay_sniffed_tcp(
             }
             let switched = vision.switched_direct;
             let mut read = vision.into_inner();
-            if switched
-                && let Some(reader) = raw_reader
-            {
+            if switched && let Some(reader) = raw_reader {
                 drain_read_ahead(&mut read, &mut destination, &reader).await?;
                 if let Some(socket) = reader.into_socket() {
                     relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress)

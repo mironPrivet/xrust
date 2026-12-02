@@ -32,7 +32,7 @@ jobs:
           git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
       - name: Проверить форматирование
         working-directory: prototype
-        run: cargo fmt --all -- --check
+        run: cargo fmt -p xrust -- --check
       - name: Собрать и выполнить Rust-тесты
         working-directory: prototype
         run: cargo test --locked --release

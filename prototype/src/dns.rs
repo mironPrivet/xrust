@@ -574,9 +574,10 @@ async fn exchange(
                 ensure!(!addresses.is_empty(), "DoT upstream is blocked by routing");
                 let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
                 let peer = socket.peer_addr()?;
-                let mut stream = TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
-                    .await
-                    .context("DoT TLS handshake failed")?;
+                let mut stream =
+                    TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
+                        .await
+                        .context("DoT TLS handshake failed")?;
                 let reply = checked_reply(&tcp_exchange(&mut stream, &bytes).await?, id, &query)?;
                 upstream.put_pooled(peer, stream);
                 reply
@@ -629,7 +630,8 @@ async fn exchange(
                                 .filter(|address| allow_tcp(*address))
                                 .collect();
                         ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
-                        let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                        let socket =
+                            crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
                         let peer = socket.peer_addr()?;
                         let stream = TlsStream::connect(
                             socket,
@@ -828,7 +830,10 @@ mod order_tests {
             {"address": "192.0.2.1", "port": 1},
             {"address": "192.0.2.2", "port": 2, "domains": ["domain:ru"], "tag": "ru-dns"},
             {"address": "192.0.2.3", "port": 3, "skipFallback": true}]});
-        config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let config = serde_json::from_value(config).unwrap();
         let resolver = Resolver::compile(config, &mut Geodata::default()).unwrap();
         resolver
@@ -849,7 +854,10 @@ mod order_tests {
         let matched = serde_json::json!({"disableFallbackIfMatch": true});
         assert_eq!(asked(matched.clone(), "a.ru"), [2]);
         assert_eq!(asked(matched, "a.com"), [1, 2]);
-        assert_eq!(asked(serde_json::json!({"disableFallback": true}), "a.com"), [1]);
+        assert_eq!(
+            asked(serde_json::json!({"disableFallback": true}), "a.com"),
+            [1]
+        );
     }
 }
 
@@ -913,7 +921,8 @@ mod pool_tests {
                 accepts_srv.fetch_add(1, Ordering::Relaxed);
                 let tls = server_tls.clone();
                 tokio::spawn(async move {
-                    let mut stream = TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
+                    let mut stream =
+                        TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
                     loop {
                         let mut len_buf = [0u8; 2];
                         if stream.read_exact(&mut len_buf).await.is_err() {
@@ -923,9 +932,7 @@ mod pool_tests {
                         let mut req = vec![0u8; len];
                         stream.read_exact(&mut req).await?;
                         let resp = dns_reply(&req, ip)?;
-                        stream
-                            .write_all(&(resp.len() as u16).to_be_bytes())
-                            .await?;
+                        stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
                         stream.write_all(&resp).await?;
                         stream.flush().await?;
                     }
@@ -949,7 +956,9 @@ mod pool_tests {
 
         for name in ["a.test", "b.test", "c.test"] {
             assert_eq!(
-                resolver.lookup(name, false, |_, _| true, |_, _| true).await?,
+                resolver
+                    .lookup(name, false, |_, _| true, |_, _| true)
+                    .await?,
                 [IpAddr::V4(ip)]
             );
         }
@@ -1008,7 +1017,9 @@ mod pool_tests {
 
         for name in ["a.test", "b.test", "c.test"] {
             assert_eq!(
-                resolver.lookup(name, false, |_, _| true, |_, _| true).await?,
+                resolver
+                    .lookup(name, false, |_, _| true, |_, _| true)
+                    .await?,
                 [IpAddr::V4(ip)]
             );
         }
@@ -1031,16 +1042,15 @@ mod pool_tests {
                 dot_accepts_srv.fetch_add(1, Ordering::Relaxed);
                 let tls = dot_srv_tls.clone();
                 tokio::spawn(async move {
-                    let mut stream = TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
+                    let mut stream =
+                        TlsStream::accept_masked(socket, tls, Vec::new(), None).await?;
                     let mut len_buf = [0u8; 2];
                     stream.read_exact(&mut len_buf).await?;
                     let len = u16::from_be_bytes(len_buf) as usize;
                     let mut req = vec![0u8; len];
                     stream.read_exact(&mut req).await?;
                     let resp = dns_reply(&req, dot_ip)?;
-                    stream
-                        .write_all(&(resp.len() as u16).to_be_bytes())
-                        .await?;
+                    stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
                     stream.write_all(&resp).await?;
                     stream.shutdown().await?;
                     Ok::<_, anyhow::Error>(())
@@ -1063,13 +1073,17 @@ mod pool_tests {
         )?;
         dot_resolver.tls = Some(dot_cli_tls);
         assert_eq!(
-            dot_resolver.lookup("one.test", false, |_, _| true, |_, _| true).await?,
+            dot_resolver
+                .lookup("one.test", false, |_, _| true, |_, _| true)
+                .await?,
             [IpAddr::V4(dot_ip)]
         );
         // Yield briefly so the server FIN reaches the socket before the second query.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
-            dot_resolver.lookup("two.test", false, |_, _| true, |_, _| true).await?,
+            dot_resolver
+                .lookup("two.test", false, |_, _| true, |_, _| true)
+                .await?,
             [IpAddr::V4(dot_ip)]
         );
         assert_eq!(dot_accepts.load(Ordering::Relaxed), 2);
@@ -1124,12 +1138,16 @@ mod pool_tests {
         )?;
         doh_resolver.doh_tls = Some(doh_cli_tls);
         assert_eq!(
-            doh_resolver.lookup("one.test", false, |_, _| true, |_, _| true).await?,
+            doh_resolver
+                .lookup("one.test", false, |_, _| true, |_, _| true)
+                .await?,
             [IpAddr::V4(doh_ip)]
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
-            doh_resolver.lookup("two.test", false, |_, _| true, |_, _| true).await?,
+            doh_resolver
+                .lookup("two.test", false, |_, _| true, |_, _| true)
+                .await?,
             [IpAddr::V4(doh_ip)]
         );
         assert_eq!(doh_accepts.load(Ordering::Relaxed), 2);

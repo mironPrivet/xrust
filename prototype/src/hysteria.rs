@@ -22,9 +22,9 @@ use crate::masquerade::Masquerade;
 use crate::quic::{self, Certificate, Certificates, Congestion, Params};
 use crate::routing::{Host, Target};
 use crate::sniff::{Detected, Sniffing};
-use crate::udpmask::UdpMask;
 use crate::state::{Traffic, User, user_key};
 use crate::udp::{self, ContextInfo, Packet};
+use crate::udpmask::UdpMask;
 use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, canonical_address};
 
 pub const ACCOUNT_TYPE: &str = "xray.proxy.hysteria.account.Account";
@@ -186,7 +186,10 @@ impl Inbound {
             );
         }
         let mut certificates = stream.tls_settings.certificates;
-        ensure!(certificates.len() == 1, "expected one inbound TLS certificate");
+        ensure!(
+            certificates.len() == 1,
+            "expected one inbound TLS certificate"
+        );
         let certificates = Certificates::new(
             certificates.pop().unwrap(),
             stream.tls_settings.reject_unknown_sni,
@@ -342,7 +345,8 @@ async fn visit(
     let _upload = AbortOnDrop(tokio::spawn(crate::masquerade::collect(receive, queue)));
     let response = masquerade.serve(request, body, peer).await?;
     let (head, mut body) = response.into_parts();
-    send.send_response(http::Response::from_parts(head, ())).await?;
+    send.send_response(http::Response::from_parts(head, ()))
+        .await?;
     while let Some(data) = body.next().await? {
         send.send_data(data).await?;
     }
@@ -427,8 +431,7 @@ async fn connection(
         .send_grease(false)
         .build(h3_quinn::Connection::new(connection.clone()))
         .await?;
-    let Some((client, route)) = authenticate(&mut http, &inbound, &rate, peer.ip()).await?
-    else {
+    let Some((client, route)) = authenticate(&mut http, &inbound, &rate, peer.ip()).await? else {
         return Ok(());
     };
     let session = Arc::new(Session {
@@ -506,7 +509,9 @@ fn parse_target(address: &str) -> Result<Target> {
         ensure!(address.port() != 0, "destination without a port");
         return Ok(Target::socket(address));
     }
-    let (host, port) = address.rsplit_once(':').context("destination without a port")?;
+    let (host, port) = address
+        .rsplit_once(':')
+        .context("destination without a port")?;
     let port: u16 = port.parse().context("invalid destination port")?;
     ensure!(port != 0, "destination without a port");
     Ok(Target {
@@ -526,7 +531,10 @@ async fn tcp_stream(
             "not a Hysteria TCP request"
         );
         let length = read_varint(&mut receive).await? as usize;
-        ensure!((1..=MAX_ADDRESS).contains(&length), "invalid address length");
+        ensure!(
+            (1..=MAX_ADDRESS).contains(&length),
+            "invalid address length"
+        );
         let mut address = vec![0; length];
         receive.read_exact(&mut address).await?;
         let padding = read_varint(&mut receive).await?;
@@ -568,7 +576,8 @@ async fn tcp_stream(
         )
         .await?
     };
-    tokio::io::copy_bidirectional_with_sizes(&mut tunnel, &mut origin, 64 * 1024, 64 * 1024).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut tunnel, &mut origin, 64 * 1024, 64 * 1024)
+        .await?;
     tunnel.writer_mut().shutdown().await?;
     Ok(())
 }
@@ -799,13 +808,19 @@ mod tests {
             assert_eq!(&parsed, part);
             whole = defragmenter.push(&parsed);
         }
-        assert_eq!(whole.unwrap(), (0..3000).map(|i| i as u8).collect::<Vec<_>>());
+        assert_eq!(
+            whole.unwrap(),
+            (0..3000).map(|i| i as u8).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn targets_take_names_and_addresses() {
         assert_eq!(parse_target("[::1]:80").unwrap().port, 80);
-        assert!(matches!(parse_target("a.test:443").unwrap().host, Host::Name(_)));
+        assert!(matches!(
+            parse_target("a.test:443").unwrap().host,
+            Host::Name(_)
+        ));
         assert!(parse_target("a.test").is_err());
     }
 }

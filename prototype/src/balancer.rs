@@ -220,8 +220,9 @@ impl LeastLoad {
     fn weight(&self, tag: &str) -> f64 {
         for cost in &self.costs {
             let matched = match &cost.matcher {
-                CostMatcher::Substring(needle) => (!needle.is_empty() && tag.contains(needle))
-                    .then_some(needle.as_str()),
+                CostMatcher::Substring(needle) => {
+                    (!needle.is_empty() && tag.contains(needle)).then_some(needle.as_str())
+                }
                 CostMatcher::Regex(regex) => regex.find(tag).map(|m| m.as_str()),
             };
             let Some(matched) = matched else {
@@ -758,18 +759,22 @@ impl Observatory {
     }
 
     fn status(&self, tag: &str) -> Option<OutboundHealth> {
-        self.status.read().unwrap().get(tag).map(|delay| match delay {
-            Some(delay) => OutboundHealth {
-                alive: true,
-                delay: *delay,
-                health_ping: None,
-            },
-            None => OutboundHealth {
-                alive: false,
-                delay: Duration::ZERO,
-                health_ping: None,
-            },
-        })
+        self.status
+            .read()
+            .unwrap()
+            .get(tag)
+            .map(|delay| match delay {
+                Some(delay) => OutboundHealth {
+                    alive: true,
+                    delay: *delay,
+                    health_ping: None,
+                },
+                None => OutboundHealth {
+                    alive: false,
+                    delay: Duration::ZERO,
+                    health_ping: None,
+                },
+            })
     }
 
     fn record(&self, tag: String, result: Result<Duration>) {
@@ -813,8 +818,8 @@ pub async fn observe(backend: Arc<Backend>) -> Result<()> {
                 tokio::time::sleep(observatory.interval).await;
             } else {
                 for tag in &observatory.tags {
-                    let result = probe(router, Some(tag), &observatory.url, "GET", PROBE_TIMEOUT)
-                        .await;
+                    let result =
+                        probe(router, Some(tag), &observatory.url, "GET", PROBE_TIMEOUT).await;
                     observatory.record(tag.clone(), result);
                     tokio::time::sleep(observatory.interval).await;
                 }
@@ -870,7 +875,9 @@ pub async fn observe(backend: Arc<Backend>) -> Result<()> {
                         burst.record(tag, None);
                     }
                 } else {
-                    eprintln!("burstObservatory: connectivity check failed, skipping failure record");
+                    eprintln!(
+                        "burstObservatory: connectivity check failed, skipping failure record"
+                    );
                 }
             }
             tokio::time::sleep(burst.interval).await;
@@ -962,7 +969,11 @@ mod tests {
         let observatory = Observatory::new(config, &["x-1".into(), "x-2".into()]);
         for (tag, delay) in results {
             let delay = delay.map(Duration::from_millis);
-            observatory.status.write().unwrap().insert(tag.to_string(), delay);
+            observatory
+                .status
+                .write()
+                .unwrap()
+                .insert(tag.to_string(), delay);
         }
         Observer::Observatory(observatory)
     }
@@ -975,7 +986,10 @@ mod tests {
         .unwrap();
         let mut burst = BurstObservatory::new(
             config,
-            &entries.iter().map(|(t, _)| (*t).to_string()).collect::<Vec<_>>(),
+            &entries
+                .iter()
+                .map(|(t, _)| (*t).to_string())
+                .collect::<Vec<_>>(),
         )
         .unwrap();
         burst.validity = Duration::from_secs(600);
@@ -1011,9 +1025,15 @@ mod tests {
     #[test]
     fn least_ping_takes_the_fastest_live_outbound() {
         let observatory = observed(&[("x-1", Some(90)), ("x-2", Some(20))]);
-        assert_eq!(balancer("leastPing", "other").pick(Some(&observatory)), Some("x-2"));
+        assert_eq!(
+            balancer("leastPing", "other").pick(Some(&observatory)),
+            Some("x-2")
+        );
         let observatory = observed(&[("x-1", None), ("x-2", None)]);
-        assert_eq!(balancer("leastPing", "other").pick(Some(&observatory)), Some("other"));
+        assert_eq!(
+            balancer("leastPing", "other").pick(Some(&observatory)),
+            Some("other")
+        );
         assert_eq!(balancer("leastPing", "").pick(Some(&observatory)), None);
     }
 
@@ -1144,9 +1164,15 @@ mod tests {
         let one = rtts.stats(start);
         assert!(one.alive);
         assert_eq!(one.health_ping.unwrap().average, Duration::from_millis(40));
-        assert_eq!(one.health_ping.unwrap().deviation, Duration::from_millis(20));
+        assert_eq!(
+            one.health_ping.unwrap().deviation,
+            Duration::from_millis(20)
+        );
 
-        rtts.put(start + Duration::from_secs(1), Some(Duration::from_millis(60)));
+        rtts.put(
+            start + Duration::from_secs(1),
+            Some(Duration::from_millis(60)),
+        );
         rtts.put(start + Duration::from_secs(2), None);
         let three = rtts.stats(start + Duration::from_secs(2));
         let hp = three.health_ping.unwrap();

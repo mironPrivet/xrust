@@ -6,7 +6,10 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -138,7 +141,10 @@ impl Settings {
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.get(id).is_some_and(|old| Arc::ptr_eq(old, session)) {
+        if sessions
+            .get(id)
+            .is_some_and(|old| Arc::ptr_eq(old, session))
+        {
             sessions.remove(id);
         }
     }
@@ -171,11 +177,15 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     use Action::*;
     let config = &settings.config;
     if !config.host.is_empty() {
-        let host = request
-            .uri
-            .authority()
-            .cloned()
-            .or_else(|| request.headers.get(HOST)?.to_str().ok()?.parse::<Authority>().ok());
+        let host = request.uri.authority().cloned().or_else(|| {
+            request
+                .headers
+                .get(HOST)?
+                .to_str()
+                .ok()?
+                .parse::<Authority>()
+                .ok()
+        });
         if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&config.host)) {
             return Refuse(StatusCode::NOT_FOUND);
         }
@@ -184,7 +194,9 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
         return Refuse(StatusCode::NOT_FOUND);
     }
     if request.method == Method::OPTIONS
-        && request.headers.contains_key("access-control-request-method")
+        && request
+            .headers
+            .contains_key("access-control-request-method")
     {
         return Preflight;
     }
@@ -229,8 +241,13 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
         "access-control-allow-origin",
         origin.unwrap_or_else(|| HeaderValue::from_static("*")),
     );
-    if [config.session_place, config.seq_place, config.padding_place, config.data_place]
-        .contains(&Place::Cookie)
+    if [
+        config.session_place,
+        config.seq_place,
+        config.padding_place,
+        config.data_place,
+    ]
+    .contains(&Place::Cookie)
     {
         response = response.header("access-control-allow-credentials", "true");
     }
@@ -243,8 +260,14 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
                 .unwrap_or_else(|| HeaderValue::from_static("*"))
         };
         response = response
-            .header("access-control-allow-methods", asked("access-control-request-method"))
-            .header("access-control-allow-headers", asked("access-control-request-headers"));
+            .header(
+                "access-control-allow-methods",
+                asked("access-control-request-method"),
+            )
+            .header(
+                "access-control-allow-headers",
+                asked("access-control-request-headers"),
+            );
     }
     if let Some((name, value)) = config.response_padding() {
         if let (Ok(name), Ok(mut value)) =

@@ -243,7 +243,10 @@ impl TlsStream<ServerSide> {
     }
 
     pub fn server_name(&self) -> &str {
-        self.conn.side().server_name().map_or("", |name| name.as_ref())
+        self.conn
+            .side()
+            .server_name()
+            .map_or("", |name| name.as_ref())
     }
 
     pub fn alpn(&self) -> &str {
@@ -669,9 +672,15 @@ mod receive_tests {
             async {
                 let socket = Counted(listener.accept().await.unwrap().0, counter);
                 let conn = Connection::new(Arc::new(server)).unwrap();
-                TlsStream::<ServerSide, Counted>::handshake(socket, Vec::new(), conn, Vec::new(), None)
-                    .await
-                    .unwrap()
+                TlsStream::<ServerSide, Counted>::handshake(
+                    socket,
+                    Vec::new(),
+                    conn,
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap()
             },
             async {
                 let socket = TcpStream::connect(address).await.unwrap();
