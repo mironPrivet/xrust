@@ -761,6 +761,7 @@ struct CascadeTls {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CascadeReality {
+    #[serde(default)]
     server_name: String,
     #[serde(alias = "password")]
     public_key: String,
@@ -830,9 +831,12 @@ impl OutboundSockopt {
 
     fn apply_tcp(&self, socket: &TcpStream) -> Result<()> {
         socket.set_nodelay(true)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.mark != 0 {
             SockRef::from(socket).set_mark(self.mark)?;
         }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = self.mark;
         if self.tcp_keep_alive_idle != 0 || self.tcp_keep_alive_interval != 0 {
             let mut settings = TcpKeepalive::new();
             if self.tcp_keep_alive_idle != 0 {
@@ -1418,8 +1422,13 @@ impl CascadeReality {
             self.mldsa65_verify.is_empty(),
             "mldsa65Verify is not supported by this client yet"
         );
-        validate_domain(&self.server_name)?;
-        let name = ServerName::try_from(self.server_name)?;
+        let enable_sni = !self.server_name.is_empty();
+        let name = if enable_sni {
+            validate_domain(&self.server_name)?;
+            ServerName::try_from(self.server_name)?
+        } else {
+            ServerName::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into())
+        };
         let version = [
             env!("CARGO_PKG_VERSION_MAJOR").parse()?,
             env!("CARGO_PKG_VERSION_MINOR").parse()?,
@@ -1434,6 +1443,7 @@ impl CascadeReality {
             ClientHelloProfile::Firefox148,
             rustls::RootCertStore::empty(),
         )?;
+        config.enable_sni = enable_sni;
         config.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
         Ok(VlessSecurity::Tls {
             config: Arc::new(config),

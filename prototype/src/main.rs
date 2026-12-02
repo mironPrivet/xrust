@@ -65,7 +65,9 @@ use state::{Meter, Metered, Traffic};
 use subtle::ConstantTimeEq;
 use tls_stream::{DirectWrite, SpliceReader, TlsStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -180,9 +182,17 @@ async fn main() -> Result<()> {
         let backend = config.backend.clone();
         let stats = config.state.stats.clone();
         if let Some(unix) = &inbound.unix {
-            let listener = bind_unix(unix)?;
-            services.spawn(serve_unix(listener, Arc::new(inbound), backend, stats));
-            continue;
+            #[cfg(unix)]
+            {
+                let listener = bind_unix(unix)?;
+                services.spawn(serve_unix(listener, Arc::new(inbound), backend, stats));
+                continue;
+            }
+            #[cfg(not(unix))]
+            bail!(
+                "Unix socket inbound '{}' is not supported on this OS",
+                unix.path.display()
+            );
         }
         if let config::Transport::Http3 { server, mask, .. } = &inbound.transport {
             let endpoint = quic::listen(inbound.address, server.clone(), mask)?;
@@ -227,9 +237,6 @@ async fn main() -> Result<()> {
     if let Some(name) = api_socket {
         services.spawn(api::serve(name, config.state, config.backend.clone()));
     }
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
     let monitor = async {
         match config.companion.as_mut() {
             Some(child) => child.wait().await,
@@ -237,8 +244,7 @@ async fn main() -> Result<()> {
         }
     };
     tokio::select! {
-        _ = terminate.recv() => {},
-        _ = interrupt.recv() => {},
+        result = shutdown_signal() => result?,
         result = monitor => bail!("routing companion exited ({})", result?),
         result = services.join_next() => {
             result.context("no services running")???;
@@ -251,8 +257,25 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+    }
+    Ok(())
+}
+
 fn bind(inbound: &Inbound) -> Result<TcpListener> {
-    use std::os::fd::AsRawFd;
     let mut address = inbound.address;
     if address.is_ipv4() && address.ip().is_unspecified() {
         address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()));
@@ -266,7 +289,9 @@ fn bind(inbound: &Inbound) -> Result<TcpListener> {
         socket.set_only_v6(false)?;
     }
     socket.set_reuse_address(true)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if inbound.socket_options.tcp_fast_open {
+        use std::os::fd::AsRawFd;
         let queue: libc::c_int = 256;
         // The value is a valid pointer for the duration of this setsockopt call.
         let result = unsafe {
@@ -288,6 +313,7 @@ fn bind(inbound: &Inbound) -> Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into())?)
 }
 
+#[cfg(unix)]
 fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     // A socket left behind by an earlier run refuses connections.
@@ -304,6 +330,7 @@ fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 async fn serve_unix(
     listener: UnixListener,
     inbound: Arc<Inbound>,
@@ -336,6 +363,7 @@ async fn serve_unix(
 }
 
 /// The reverse proxy on this host is the peer, and it is trusted.
+#[cfg(unix)]
 async fn unix_session(
     mut socket: UnixStream,
     inbound: &Arc<Inbound>,
@@ -634,12 +662,17 @@ async fn serve(
 async fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
     loop {
         match listener.accept().await {
+            #[cfg(unix)]
             Err(error)
                 if matches!(
                     error.raw_os_error(),
                     Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
                 ) =>
             {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            #[cfg(windows)]
+            Err(error) if matches!(error.raw_os_error(), Some(10024 | 10055)) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
@@ -902,7 +935,7 @@ async fn accept_reality(
         pass_through(socket, target, site.limits, site.fragment).await?;
         return Ok(None);
     };
-    let name = hello.server_name().context("REALITY client without SNI")?;
+    let name = hello.server_name().unwrap_or("");
     let handshake = timeout(
         CONNECT_TIMEOUT,
         TlsStream::accept_mimic(socket, tls.clone(), preface, flight, site.fragment),
@@ -955,6 +988,7 @@ async fn pass_through(
                 let (read, write) = site.into_split();
                 (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
             }
+            #[cfg(unix)]
             RealityConnection::Unix(site) => {
                 let (read, write) = site.into_split();
                 (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
@@ -974,6 +1008,7 @@ async fn pass_through(
                 tokio::io::copy_bidirectional(&mut socket, &mut site).await?;
             }
         }
+        #[cfg(unix)]
         RealityConnection::Unix(mut site) => {
             tokio::io::copy_bidirectional(&mut socket, &mut site).await?;
         }
@@ -986,10 +1021,21 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
     static ROOTS: std::sync::LazyLock<Option<Arc<rustls::RootCertStore>>> =
         std::sync::LazyLock::new(|| dns::system_roots().ok().map(Arc::new));
     let probe = async {
-        let mut config =
+        let mut config = if name.is_empty() {
+            let mut config =
+                rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth()?;
+            config
+                .dangerous()
+                .set_certificate_verifier(Arc::new(crate::masquerade::Unverified));
+            config.enable_sni = false;
+            config
+        } else {
             rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
                 .with_root_certificates(ROOTS.clone().context("no system roots")?)
-                .with_no_client_auth()?;
+                .with_no_client_auth()?
+        };
         config.alpn_protocols = match class {
             0 => Vec::new(),
             1 => vec![b"http/1.1".as_slice().into()],
@@ -999,13 +1045,20 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
             // The profile the cascade outbound already uses against real servers.
             config.client_hello_profile = rustls::client::ClientHelloProfile::Firefox148;
         }
-        let name = rustls::pki_types::ServerName::try_from(name.to_owned())?;
+        let name = if name.is_empty() {
+            rustls::pki_types::ServerName::IpAddress(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
+            )
+        } else {
+            rustls::pki_types::ServerName::try_from(name.to_owned())?
+        };
         let lengths = match site.open(&[]).await? {
             RealityConnection::Tcp(socket) => {
                 let tls = TlsStream::connect(socket, Arc::new(config), name).await?;
                 let (ahead, socket) = tls.into_socket();
                 mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
             }
+            #[cfg(unix)]
             RealityConnection::Unix(socket) => {
                 let tls = TlsStream::connect(socket, Arc::new(config), name).await?;
                 let (ahead, socket) = tls.into_socket();
@@ -1073,6 +1126,7 @@ type SiteWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
 enum RealityConnection {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -1083,6 +1137,7 @@ impl RealityConnection {
     fn io(&mut self) -> &mut dyn SiteIo {
         match self {
             Self::Tcp(stream) => stream,
+            #[cfg(unix)]
             Self::Unix(stream) => stream,
         }
     }
@@ -1107,7 +1162,13 @@ async fn connect_reality_target(
                 TcpStream::connect(addresses.as_slice()).await?,
             )?))
         }
+        #[cfg(unix)]
         RealityTarget::Unix(path) => Ok(RealityConnection::Unix(UnixStream::connect(path).await?)),
+        #[cfg(not(unix))]
+        RealityTarget::Unix(path) => bail!(
+            "Unix REALITY target '{}' is not supported on this OS",
+            path.display()
+        ),
     }
 }
 
@@ -1124,6 +1185,7 @@ mod reality_unix_target_tests {
         assert!(accepted.unwrap().0.nodelay().unwrap());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn connects_to_unix_fallback() {
         let path = std::env::temp_dir().join(format!("xxrust-{}.sock", Uuid::new_v4()));

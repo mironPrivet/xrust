@@ -595,6 +595,37 @@ mod reality_target_tests {
         assert!(serde_json::from_str::<Holder>(r#""0""#).is_err());
         assert!(serde_json::from_str::<Holder>("0").is_err());
     }
+
+    #[test]
+    fn verify_server_name_supports_empty_sni_only_when_configured() {
+        let (_tls, empty_allowed) = reality_tls(
+            "Ocuri4kkSgShfsHt1JuHZnLQcH2ifM2xCbKTI3j_CRk",
+            &["0123456789abcdef".to_owned()],
+            vec![String::new()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+        assert!(empty_allowed.matches(None));
+        assert!(empty_allowed.matches(Some("")));
+        assert!(!empty_allowed.matches(Some("example.com")));
+
+        let (_tls, domain_only) = reality_tls(
+            "Ocuri4kkSgShfsHt1JuHZnLQcH2ifM2xCbKTI3j_CRk",
+            &["0123456789abcdef".to_owned()],
+            vec!["example.com".to_owned()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+        assert!(domain_only.matches(Some("Example.COM")));
+        assert!(!domain_only.matches(None));
+        assert!(!domain_only.matches(Some("")));
+    }
 }
 
 #[derive(Debug)]
@@ -618,11 +649,10 @@ impl VerifyServerName {
     }
 
     fn matches(&self, name: Option<&str>) -> bool {
-        name.is_some_and(|name| {
-            self.names
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(name))
-        })
+        let name = name.unwrap_or("");
+        self.names
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
     }
 
     pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {

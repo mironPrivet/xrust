@@ -1,9 +1,14 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use anyhow::Context;
+use anyhow::Result;
 use prost::Message;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::net::UnixListener;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio_stream::StreamExt;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 
@@ -23,14 +28,12 @@ mod routing {
     tonic::include_proto!("xray.app.router.command");
 }
 
-use handler::{
-    handler_service_server::{HandlerService, HandlerServiceServer},
-    *,
-};
-use stats::{
-    stats_service_server::{StatsService, StatsServiceServer},
-    *,
-};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use handler::handler_service_server::HandlerServiceServer;
+use handler::{handler_service_server::HandlerService, *};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use stats::stats_service_server::StatsServiceServer;
+use stats::{stats_service_server::StatsService, *};
 
 #[derive(Clone)]
 struct Api {
@@ -186,7 +189,13 @@ impl Api {
             .ok_or_else(|| Status::not_found("unknown inbound"))
     }
 }
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Result<()> {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+
     let name = name
         .strip_prefix('@')
         .context("API listen must be an abstract Unix socket")?;
@@ -215,7 +224,10 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
     Ok(())
 }
 
-use std::os::linux::net::SocketAddrExt;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub async fn serve(_name: String, _state: Arc<State>, _backend: Arc<Backend>) -> Result<()> {
+    anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
+}
 
 #[tonic::async_trait]
 impl HandlerService for Api {

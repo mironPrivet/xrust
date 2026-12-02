@@ -175,12 +175,17 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
         TcpSocket::new_v6()?
     };
     let raw = SockRef::from(&socket);
+    #[cfg(unix)]
     if options.max_segment != 0 {
         raw.set_tcp_mss(options.max_segment)?;
     }
+    #[cfg(not(unix))]
+    let _ = raw;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if options.user_timeout_ms != 0 {
         raw.set_tcp_user_timeout(Some(Duration::from_millis(options.user_timeout_ms)))?;
     }
+    #[cfg(target_os = "linux")]
     if !options.congestion.is_empty() {
         raw.set_tcp_congestion(options.congestion.as_bytes())?;
     }
