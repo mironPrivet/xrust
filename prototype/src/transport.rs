@@ -10,7 +10,7 @@ use bytes::Bytes;
 use h2::client::SendRequest;
 use http::Request;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, OnceCell, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HOST, USER_AGENT};
@@ -25,7 +25,6 @@ pub const BROWSER: &str =
 const XHTTP_STREAM_WINDOW: u32 = 4 << 20;
 const XHTTP_CONNECTION_WINDOW: u32 = 16 << 20;
 const GRPC_WINDOW: u32 = 1 << 20;
-const BRIDGE: usize = 32 * 1024;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -468,6 +467,7 @@ where
     builder
         .initial_window_size(GRPC_WINDOW)
         .initial_connection_window_size(4 * GRPC_WINDOW)
+        .max_send_buffer_size(64 * 1024)
         .enable_push(false);
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::default());
@@ -522,7 +522,7 @@ where
     Ok((sender, received))
 }
 
-/// Opens a gRPC `Tun` call and bridges it to a byte stream.
+/// Opens a gRPC `Tun` call directly over the HTTP/2 stream.
 pub async fn grpc_tunnel(
     sender: SendRequest<Bytes>,
     arrived: Arc<bdp::Received>,
@@ -530,8 +530,8 @@ pub async fn grpc_tunnel(
     authority: &str,
     path: &str,
     user_agent: &str,
-    multi: bool,
-) -> Result<DuplexStream> {
+    _multi: bool,
+) -> Result<grpc::Stream> {
     let request = Request::post(format!("{scheme}://{authority}{path}"))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
@@ -539,13 +539,7 @@ pub async fn grpc_tunnel(
         .body(())?;
     let mut sender = sender.ready().await?;
     let (response, send) = sender.send_request(request, false)?;
-    let (local, remote) = tokio::io::duplex(BRIDGE);
-    tokio::spawn(async move {
-        if let Err(error) = grpc::client_relay(response, send, remote, multi, &arrived).await {
-            eprintln!("outbound gRPC stream closed: {error:#}");
-        }
-    });
-    Ok(local)
+    Ok(grpc::Stream::client(response, send, arrived))
 }
 
 pub fn xhttp_builder() -> h2::client::Builder {

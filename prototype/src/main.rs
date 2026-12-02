@@ -132,7 +132,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: &[u8] =
-    b"background_thread:true,narenas:2,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:8192\0";
+    b"background_thread:true,narenas:4,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:32768\0";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -1173,7 +1173,7 @@ async fn vless_session(
                 )
                 .await;
             }
-            let mut origin = open_metered_tcp(
+            let origin = open_metered_tcp(
                 backend,
                 &target,
                 &inbound.sniffing,
@@ -1186,7 +1186,7 @@ async fn vless_session(
             if vision {
                 relay_vision_tcp(
                     stream,
-                    &mut origin,
+                    origin,
                     id,
                     direct.as_deref(),
                     raw_reader,
@@ -1204,7 +1204,7 @@ async fn vless_session(
                 flow,
                 sniffing: &inbound.sniffing,
             };
-            let (read, write) = tokio::io::split(stream);
+            let (read, write) = split_stream(stream);
             udp::relay(read, write, target, ctx, None).await
         } else {
             reply(&mut stream).await?;
@@ -1217,7 +1217,7 @@ async fn vless_session(
                 peer,
                 listener,
             };
-            let (mut read, write) = tokio::io::split(stream);
+            let (mut read, write) = split_stream(stream);
             if vision {
                 let (mut unpacked, mut input) = tokio::io::duplex(128 * 1024);
                 tokio::select! {
@@ -1441,6 +1441,50 @@ async fn forward(
     Ok(())
 }
 
+pub(crate) fn split_boxed_tunnel(
+    stream: Box<dyn Tunnel>,
+) -> (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>) {
+    let type_id = (&*stream as &dyn std::any::Any).type_id();
+    if type_id == std::any::TypeId::of::<TcpStream>() {
+        let tcp = (stream as Box<dyn std::any::Any>)
+            .downcast::<TcpStream>()
+            .expect("verified TcpStream TypeId");
+        let (r, w) = tcp.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if type_id == std::any::TypeId::of::<grpc::Stream>() {
+        let grpc = (stream as Box<dyn std::any::Any>)
+            .downcast::<grpc::Stream>()
+            .expect("verified grpc::Stream TypeId");
+        let (r, w) = grpc.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    let (r, w) = tokio::io::split(stream);
+    (Box::new(r), Box::new(w))
+}
+
+fn split_stream<S: Tunnel>(
+    stream: S,
+) -> (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>) {
+    let type_id = std::any::TypeId::of::<S>();
+    if type_id == std::any::TypeId::of::<TcpStream>() {
+        let tcp = (Box::new(stream) as Box<dyn std::any::Any>)
+            .downcast::<TcpStream>()
+            .expect("verified TcpStream TypeId");
+        let (r, w) = tcp.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if type_id == std::any::TypeId::of::<grpc::Stream>() {
+        let grpc = (Box::new(stream) as Box<dyn std::any::Any>)
+            .downcast::<grpc::Stream>()
+            .expect("verified grpc::Stream TypeId");
+        let (r, w) = grpc.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    let (r, w) = tokio::io::split(stream);
+    (Box::new(r), Box::new(w))
+}
+
 fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
     let socket = (&*origin.0 as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
     Some((splice::clone_socket(socket).ok()?, origin.1.clone()))
@@ -1489,8 +1533,8 @@ async fn relay_raw_uplink(
 
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
     let progress = half_close::Progress::default();
-    let (read, mut write) = tokio::io::split(stream);
-    let (source, mut destination) = tokio::io::split(origin);
+    let (read, mut write) = split_stream(stream);
+    let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
     let mut source = progress.reader(source);
     let uplink = async {
@@ -1562,17 +1606,17 @@ async fn relay_vision_padded(
 
 async fn relay_vision_tcp(
     stream: impl Tunnel,
-    origin: &mut Metered<Box<dyn Tunnel>>,
+    origin: Metered<Box<dyn Tunnel>>,
     id: Uuid,
     direct: Option<&AtomicBool>,
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
     let progress = half_close::Progress::default();
-    let raw_target = raw_reader.as_ref().and_then(|_| splice_target(origin));
-    let raw_source = splice_target(origin);
-    let (read, mut write) = tokio::io::split(stream);
-    let (source, mut destination) = tokio::io::split(origin);
+    let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
+    let raw_source = splice_target(&origin);
+    let (read, mut write) = split_stream(stream);
+    let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
     let mut source = progress.reader(source);
     let uplink_progress = progress.clone();
@@ -1613,7 +1657,7 @@ async fn relay_sniffed_tcp(
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
-    let (mut read, mut write) = tokio::io::split(stream);
+    let (mut read, mut write) = split_stream(stream);
     async fn relay(
         read: &mut (impl AsyncRead + Unpin),
         write: &mut (impl AsyncWrite + Unpin),
@@ -1631,7 +1675,7 @@ async fn relay_sniffed_tcp(
         let origin = open_sniffed_tcp(&mut read, backend, target, sniffing, flow, traffic).await?;
         let raw_target = raw_input.as_ref().and_then(|_| splice_target(&origin));
         let raw_source = splice_target(&origin);
-        let (source, mut destination) = tokio::io::split(origin);
+        let (source, mut destination) = origin.into_split();
         let mut source = progress.reader(source);
         let uplink_progress = progress.clone();
         let up = async {

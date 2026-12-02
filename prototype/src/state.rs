@@ -296,6 +296,18 @@ impl Meter {
 
 pub struct Metered<T>(pub T, pub Meter);
 
+impl Metered<Box<dyn crate::backend::Tunnel>> {
+    pub fn into_split(
+        self,
+    ) -> (
+        Metered<Box<dyn AsyncRead + Unpin + Send>>,
+        Metered<Box<dyn AsyncWrite + Unpin + Send>>,
+    ) {
+        let (read, write) = crate::split_boxed_tunnel(self.0);
+        (Metered(read, self.1.clone()), Metered(write, self.1))
+    }
+}
+
 impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,

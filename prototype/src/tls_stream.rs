@@ -142,6 +142,7 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     conn: Box<Connection<Side, Tcp>>,
     input: Input,
     plaintext: Vec<u8>,
+    plaintext_offset: usize,
     outgoing: Vec<u8>,
     write_offset: usize,
     /// Reused to join vectored writes without allocating per frame.
@@ -232,13 +233,13 @@ impl TlsStream<ServerSide> {
 
     /// The first bytes from the client, still unread afterwards.
     pub async fn peek(&mut self) -> io::Result<&[u8]> {
-        while self.plaintext.is_empty() {
+        while self.plaintext_offset == self.plaintext.len() {
             std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await?;
             if !std::future::poll_fn(|cx| self.poll_record(cx)).await? {
                 break;
             }
         }
-        Ok(&self.plaintext)
+        Ok(&self.plaintext[self.plaintext_offset..])
     }
 
     pub fn server_name(&self) -> &str {
@@ -320,6 +321,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             conn: Box::new(conn),
             input: Input::new(preface),
             plaintext: Vec::new(),
+            plaintext_offset: 0,
             outgoing,
             write_offset: 0,
             joined: Vec::new(),
@@ -360,7 +362,21 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
     }
 
     fn read_boundary(&self) -> bool {
-        self.plaintext.is_empty() && self.input.pending() == 0
+        self.plaintext_offset == self.plaintext.len() && self.input.pending() == 0
+    }
+
+    fn release_idle_buffers(&mut self) {
+        if self.plaintext_offset == self.plaintext.len() {
+            self.plaintext = Vec::new();
+            self.plaintext_offset = 0;
+        }
+        if self.write_offset == self.outgoing.len() {
+            self.outgoing = Vec::new();
+            self.write_offset = 0;
+        }
+        if !self.joined.is_empty() || self.joined.capacity() != 0 {
+            self.joined = Vec::new();
+        }
     }
 
     // Process at most one outer TLS record. What follows it in the buffer may
@@ -395,6 +411,8 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 return Poll::Ready(Ok(false));
             }
         };
+        self.plaintext.clear();
+        self.plaintext_offset = 0;
         input.end = input.record + size;
         self.conn
             .read_tls(input, &mut self.outgoing)
@@ -440,7 +458,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        while self.plaintext.is_empty() {
+        while self.plaintext_offset == self.plaintext.len() {
             if self.direct_read.load(Ordering::Relaxed) {
                 if self.input.pending() == 0 {
                     return Pin::new(&mut self.socket).poll_read(cx, dst);
@@ -449,14 +467,29 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
                 self.note_boundary();
                 return Poll::Ready(Ok(()));
             }
-            ready!(self.poll_flush_pending(cx))?;
-            if !ready!(self.poll_record(cx))? {
-                return Poll::Ready(Ok(()));
+            if self.poll_flush_pending(cx)?.is_pending() {
+                return Poll::Pending;
+            }
+            match self.poll_record(cx)? {
+                Poll::Pending => {
+                    self.release_idle_buffers();
+                    return Poll::Pending;
+                }
+                Poll::Ready(false) => {
+                    self.release_idle_buffers();
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(true) => {}
             }
         }
-        let size = dst.remaining().min(self.plaintext.len());
-        dst.put_slice(&self.plaintext[..size]);
-        self.plaintext.drain(..size);
+        let avail = self.plaintext.len() - self.plaintext_offset;
+        let size = dst.remaining().min(avail);
+        dst.put_slice(&self.plaintext[self.plaintext_offset..self.plaintext_offset + size]);
+        self.plaintext_offset += size;
+        if self.plaintext_offset == self.plaintext.len() {
+            self.plaintext.clear();
+            self.plaintext_offset = 0;
+        }
         self.note_boundary();
         Poll::Ready(Ok(()))
     }
@@ -500,8 +533,22 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write_vectored(cx, slices);
         }
+        let mut non_empty = slices.iter().filter(|s| !s.is_empty());
+        if let (Some(first), None) = (non_empty.next(), non_empty.next()) {
+            let size = first.len().min(4 * 16_384);
+            for record in first[..size].chunks(16_384) {
+                stream
+                    .conn
+                    .write(record.into(), &mut stream.outgoing)
+                    .map_err(io::Error::other)?;
+            }
+            if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
+                return Poll::Ready(Err(error));
+            }
+            return Poll::Ready(Ok(size));
+        }
         let total: usize = slices.iter().map(|slice| slice.len()).sum();
-        let size = total.min(2 * 16_384 + 256);
+        let size = total.min(4 * 16_384);
         stream.joined.clear();
         for slice in slices {
             let take = slice.len().min(size - stream.joined.len());
@@ -513,6 +560,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
                 .write(record.into(), &mut stream.outgoing)
                 .map_err(io::Error::other)?;
         }
+        stream.joined.clear();
         if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
             return Poll::Ready(Err(error));
         }
