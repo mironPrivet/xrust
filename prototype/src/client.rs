@@ -32,6 +32,7 @@ pub struct Inbound {
     protocol: Protocol,
     accounts: Vec<Account>,
     udp: bool,
+    udp_ip: Option<IpAddr>,
     sniffing: Sniffing,
 }
 
@@ -44,29 +45,39 @@ enum Protocol {
 #[derive(Deserialize)]
 struct Account {
     user: String,
+    #[serde(default)]
     pass: String,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Profile {
     protocol: String,
     #[serde(default)]
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     #[serde(default)]
     settings: Option<Settings>,
     sniffing: Option<Sniffing>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Settings {
     #[serde(default)]
     auth: String,
     #[serde(default)]
-    accounts: Vec<Account>,
+    users: Vec<Account>,
+    #[serde(default)]
+    accounts: Option<Vec<Account>>,
     #[serde(default)]
     udp: bool,
+    #[serde(default)]
+    ip: Option<IpAddr>,
+    #[serde(default)]
+    user_level: u32,
 }
 
 impl Inbound {
@@ -79,35 +90,55 @@ impl Inbound {
             other => bail!("unsupported local inbound {other}"),
         };
         let settings = profile.settings.unwrap_or_default();
+        let _ = settings.user_level;
+        // Xray: when `accounts` is set it takes precedence over `users`.
+        let configured = settings.accounts.unwrap_or(settings.users);
         let accounts = match (protocol, settings.auth.as_str()) {
-            (Protocol::Socks, "" | "noauth") => Vec::new(),
+            (Protocol::Socks, "noauth") => Vec::new(),
             (Protocol::Socks, "password") => {
-                ensure!(!settings.accounts.is_empty(), "SOCKS accounts are missing");
-                settings.accounts
+                ensure!(!configured.is_empty(), "SOCKS accounts are missing");
+                configured
             }
-            (Protocol::Http, "") => settings.accounts,
+            (Protocol::Socks, "") => configured,
+            (Protocol::Http, "noauth") => Vec::new(),
+            (Protocol::Http, "password") => {
+                ensure!(!configured.is_empty(), "HTTP accounts are missing");
+                configured
+            }
+            (Protocol::Http, "") => configured,
             _ => bail!("unsupported local inbound authentication"),
         };
+        if protocol == Protocol::Socks {
+            for account in &accounts {
+                ensure!(
+                    account.user.len() <= 255 && account.pass.len() <= 255,
+                    "SOCKS credentials exceed 255 bytes"
+                );
+            }
+        }
         ensure!(profile.port != 0, "invalid local inbound port");
+        let listen = match profile.listen.as_deref() {
+            None | Some("") => Ipv4Addr::LOCALHOST.into(),
+            Some(text) => text.parse::<IpAddr>().context("invalid local listen IP")?,
+        };
         Ok(Self {
             tag: profile.tag,
             // Xray's default is every address; a client proxy without a password
             // must not become an open proxy by omission.
-            address: SocketAddr::new(
-                profile.listen.unwrap_or(Ipv4Addr::LOCALHOST.into()),
-                profile.port,
-            ),
+            address: SocketAddr::new(listen, profile.port),
             protocol,
             accounts,
             udp: settings.udp,
+            udp_ip: settings.ip,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
 
-    fn allows(&self, user: &[u8], pass: &[u8]) -> bool {
+    fn authenticate(&self, user: &[u8], pass: &[u8]) -> Option<String> {
         use subtle::ConstantTimeEq;
-        self.accounts.iter().any(|account| {
+        self.accounts.iter().find_map(|account| {
             bool::from(account.user.as_bytes().ct_eq(user) & account.pass.as_bytes().ct_eq(pass))
+                .then(|| account.user.clone())
         })
     }
 }
@@ -137,6 +168,11 @@ pub async fn serve(
     }
 }
 
+struct Handshake {
+    request: Request,
+    user: String,
+}
+
 /// What the application asked for.
 #[derive(Debug, PartialEq)]
 enum Request {
@@ -157,10 +193,11 @@ async fn session(
 ) -> Result<()> {
     let listener = canonical_address(socket.local_addr()?);
     let mut stream = BufReader::new(socket);
-    let request = timeout(CONNECT_TIMEOUT, handshake(&mut stream, inbound)).await??;
+    let Handshake { request, user } =
+        timeout(CONNECT_TIMEOUT, handshake(&mut stream, inbound)).await??;
     let flow = Flow {
         inbound: &inbound.tag,
-        email: "",
+        email: &user,
         id: Uuid::nil(),
         route: 0,
         peer,
@@ -168,7 +205,8 @@ async fn session(
     };
     match request {
         Request::Associate => {
-            let relay = UdpSocket::bind((listener.ip(), 0)).await?;
+            let bind_ip = inbound.udp_ip.unwrap_or_else(|| listener.ip());
+            let relay = UdpSocket::bind((bind_ip, 0)).await?;
             let mut reply = vec![5, 0, 0];
             put_socks_target(&mut reply, &Target::socket(relay.local_addr()?))?;
             stream.write_all(&reply).await?;
@@ -221,7 +259,7 @@ async fn session(
 /// Reads the proxy request and answers it, except for UDP ASSOCIATE.
 ///
 /// Success is reported before the destination is reached, as Xray does.
-async fn handshake<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Request>
+async fn handshake<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Handshake>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -229,12 +267,66 @@ where
     let first = *stream.fill_buf().await?.first().context("closed at once")?;
     if inbound.protocol == Protocol::Socks && first == 5 {
         socks(stream, inbound).await
+    } else if inbound.protocol == Protocol::Socks && first == 4 {
+        socks4(stream, inbound).await
     } else {
         http(stream, inbound).await
     }
 }
 
-async fn socks<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Request>
+async fn read_c_string<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let b = stream.read_u8().await?;
+        if b == 0 {
+            return Ok(out);
+        }
+        ensure!(out.len() < max, "SOCKS4 field exceeds limit");
+        out.push(b);
+    }
+}
+
+async fn socks4<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Handshake>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut head = [0u8; 8];
+    stream.read_exact(&mut head).await?;
+    ensure!(head[0] == 4, "invalid SOCKS4 version");
+    if !inbound.accounts.is_empty() {
+        stream.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
+        stream.flush().await?;
+        bail!("SOCKS4 rejected when authentication is required");
+    }
+    let _userid = read_c_string(stream, 256).await?;
+    let port = u16::from_be_bytes([head[2], head[3]]);
+    let ip = [head[4], head[5], head[6], head[7]];
+    let host = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
+        let domain = read_c_string(stream, 256).await?;
+        let name = std::str::from_utf8(&domain).context("SOCKS4a domain is not UTF-8")?;
+        validate_domain(name)?;
+        Host::Name(name.to_ascii_lowercase())
+    } else {
+        Host::Ip(Ipv4Addr::from(ip).into())
+    };
+    if head[1] != 1 {
+        stream.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
+        stream.flush().await?;
+        bail!("unsupported SOCKS4 command {}", head[1]);
+    }
+    ensure!(port != 0, "invalid SOCKS4 destination port");
+    stream.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
+    stream.flush().await?;
+    Ok(Handshake {
+        request: Request::Connect {
+            target: Target { host, port },
+            pending: Vec::new(),
+        },
+        user: String::new(),
+    })
+}
+
+async fn socks<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Handshake>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -249,16 +341,24 @@ where
     }
     stream.write_all(&[5, wanted]).await?;
     stream.flush().await?;
+    let mut authed_user = String::new();
     if wanted == 2 {
-        ensure!(stream.read_u8().await? == 1, "unknown SOCKS auth version");
+        let auth_ver = stream.read_u8().await?;
+        ensure!(matches!(auth_ver, 1 | 5), "unknown SOCKS auth version");
         let mut user = vec![0; stream.read_u8().await?.into()];
         stream.read_exact(&mut user).await?;
         let mut pass = vec![0; stream.read_u8().await?.into()];
         stream.read_exact(&mut pass).await?;
-        let allowed = inbound.allows(&user, &pass);
-        stream.write_all(&[1, u8::from(!allowed)]).await?;
-        stream.flush().await?;
-        ensure!(allowed, "wrong SOCKS password");
+        let matched = inbound.authenticate(&user, &pass);
+        if let Some(username) = matched {
+            stream.write_all(&[1, 0]).await?;
+            stream.flush().await?;
+            authed_user = username;
+        } else {
+            stream.write_all(&[1, 0xff]).await?;
+            stream.flush().await?;
+            bail!("wrong SOCKS password");
+        }
     }
     let mut header = [0; 3];
     stream.read_exact(&mut header).await?;
@@ -271,13 +371,19 @@ where
             // The bound address is not known yet and no client needs it.
             stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             stream.flush().await?;
-            Ok(Request::Connect {
-                target,
-                pending: Vec::new(),
+            Ok(Handshake {
+                request: Request::Connect {
+                    target,
+                    pending: Vec::new(),
+                },
+                user: authed_user,
             })
         }
         // The address a client announces for UDP is usually 0.0.0.0:0.
-        3 if inbound.udp => Ok(Request::Associate),
+        3 if inbound.udp => Ok(Handshake {
+            request: Request::Associate,
+            user: authed_user,
+        }),
         _ => {
             stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             stream.flush().await?;
@@ -286,7 +392,7 @@ where
     }
 }
 
-async fn http<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Request>
+async fn http<S>(stream: &mut BufReader<S>, inbound: &Inbound) -> Result<Handshake>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -316,7 +422,11 @@ where
         bail!("invalid HTTP request line");
     };
     ensure!(version.starts_with("HTTP/1."), "unsupported HTTP version");
-    if !inbound.accounts.is_empty() && !headers.iter().any(|line| authorized(line, inbound)) {
+    let authed_user = if inbound.accounts.is_empty() {
+        String::new()
+    } else if let Some(user) = headers.iter().find_map(|line| authorized(line, inbound)) {
+        user
+    } else {
         stream
             .write_all(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\
@@ -326,16 +436,19 @@ where
             .await?;
         stream.flush().await?;
         bail!("HTTP proxy request without credentials");
-    }
+    };
     if method.eq_ignore_ascii_case("CONNECT") {
         let target = authority(uri, None)?;
         stream
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
         stream.flush().await?;
-        return Ok(Request::Connect {
-            target,
-            pending: Vec::new(),
+        return Ok(Handshake {
+            request: Request::Connect {
+                target,
+                pending: Vec::new(),
+            },
+            user: authed_user,
         });
     }
     // A plain request names the whole URL; the server expects only its path.
@@ -359,27 +472,29 @@ where
     }
     // One request per connection: the next one may name another server.
     head.push_str("Connection: close\r\n\r\n");
-    Ok(Request::Connect {
-        target,
-        pending: head.into_bytes(),
+    Ok(Handshake {
+        request: Request::Connect {
+            target,
+            pending: head.into_bytes(),
+        },
+        user: authed_user,
     })
 }
 
-fn authorized(line: &str, inbound: &Inbound) -> bool {
-    let Some((name, value)) = line.split_once(':') else {
-        return false;
-    };
-    let value = value.trim();
-    name.eq_ignore_ascii_case("proxy-authorization")
-        && value
-            .split_once(' ')
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
-            .and_then(|(_, encoded)| STANDARD.decode(encoded.trim()).ok())
-            .is_some_and(|decoded| {
-                let mut pair = decoded.splitn(2, |byte| *byte == b':');
-                let user = pair.next().unwrap_or_default();
-                pair.next().is_some_and(|pass| inbound.allows(user, pass))
-            })
+fn authorized(line: &str, inbound: &Inbound) -> Option<String> {
+    let (name, value) = line.split_once(':')?;
+    if !name.eq_ignore_ascii_case("proxy-authorization") {
+        return None;
+    }
+    let decoded = value
+        .trim()
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        .and_then(|(_, encoded)| STANDARD.decode(encoded.trim()).ok())?;
+    let mut pair = decoded.splitn(2, |byte| *byte == b':');
+    let user = pair.next().unwrap_or_default();
+    let pass = pair.next()?;
+    inbound.authenticate(user, pass)
 }
 
 fn authority(text: &str, default_port: Option<u16>) -> Result<Target> {
@@ -524,6 +639,11 @@ mod tests {
 
     /// Feeds `sent` to the handshake; returns its result and what it answered.
     async fn run(inbound: &Inbound, sent: &[u8]) -> (Result<Request>, Vec<u8>) {
+        let (request, answer, _) = run_with_user(inbound, sent).await;
+        (request, answer)
+    }
+
+    async fn run_with_user(inbound: &Inbound, sent: &[u8]) -> (Result<Request>, Vec<u8>, String) {
         let (mut application, proxy) = tokio::io::duplex(64 * 1024);
         application.write_all(sent).await.unwrap();
         application.shutdown().await.unwrap();
@@ -532,7 +652,10 @@ mod tests {
         drop(stream);
         let mut answer = Vec::new();
         application.read_to_end(&mut answer).await.unwrap();
-        (result, answer)
+        match result {
+            Ok(h) => (Ok(h.request), answer, h.user),
+            Err(e) => (Err(e), answer, String::new()),
+        }
     }
 
     fn connect(host: &str, port: u16, pending: &str) -> Request {
@@ -573,10 +696,94 @@ mod tests {
         assert_eq!(answer, b"\x05\xff");
         let (request, answer) = run(&socks, b"\x05\x01\x02\x01\x01u\x05wrong").await;
         assert!(request.is_err());
-        assert_eq!(answer, b"\x05\x02\x01\x01");
+        assert_eq!(answer, b"\x05\x02\x01\xff");
         let sent = b"\x05\x01\x02\x01\x01u\x06secret\x05\x01\x00\x01\x01\x02\x03\x04\x00\x50";
-        let (request, _) = run(&socks, sent).await;
+        let (request, _, user) = run_with_user(&socks, sent).await;
         assert_eq!(request.unwrap(), connect("1.2.3.4", 80, ""));
+        assert_eq!(user, "u");
+        // Xray auth version 5 is accepted on SOCKS5 password sub-negotiation too.
+        let sent_v5 = b"\x05\x01\x02\x05\x01u\x06secret\x05\x01\x00\x01\x01\x02\x03\x04\x00\x50";
+        let (request, _, user) = run_with_user(&socks, sent_v5).await;
+        assert_eq!(request.unwrap(), connect("1.2.3.4", 80, ""));
+        assert_eq!(user, "u");
+    }
+
+    #[tokio::test]
+    async fn socks_users_alias_accounts_precedence_and_socks4_rejection() {
+        let mixed = inbound(serde_json::json!({
+            "protocol": "mixed",
+            "port": 1,
+            "listen": "",
+            "settings": {"users": [{"user": "alice", "pass": "pw"}]}
+        }));
+        assert_eq!(mixed.address, "127.0.0.1:1".parse().unwrap());
+        let (res, _) = run(&mixed, b"\x05\x01\x00").await;
+        assert!(res.is_err(), "omitted auth with users must enforce auth");
+        // SOCKS4 must be rejected when auth is enabled.
+        let (res, ans) = run(&mixed, b"\x04\x01\x00\x50\x01\x02\x03\x04\x00").await;
+        assert!(res.is_err());
+        assert_eq!(ans, b"\x00\x5b\0\0\0\0\0\0");
+        // `accounts` overrides `users`.
+        let overridden = inbound(serde_json::json!({
+            "protocol": "socks",
+            "port": 1,
+            "settings": {
+                "users": [{"user": "old", "pass": "1"}],
+                "accounts": [{"user": "new", "pass": "2"}]
+            }
+        }));
+        let (res, _) = run(&overridden, b"\x05\x01\x02\x01\x03old\x011").await;
+        assert!(res.is_err());
+        let (res, _, user) = run_with_user(
+            &overridden,
+            b"\x05\x01\x02\x01\x03new\x012\x05\x01\x00\x01\x01\x02\x03\x04\x00\x50",
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(user, "new");
+    }
+
+    #[tokio::test]
+    async fn socks4a_connect_without_auth_succeeds() {
+        let socks = inbound(serde_json::json!({"protocol": "socks", "port": 1}));
+        let sent = b"\x04\x01\x01\xbb\x00\x00\x00\x01u\x00Example.com\x00";
+        let (req, ans) = run(&socks, sent).await;
+        assert_eq!(req.unwrap(), connect("example.com", 443, ""));
+        assert_eq!(ans, b"\x00\x5a\0\0\0\0\0\0");
+    }
+
+    #[tokio::test]
+    async fn socks_outbound_authenticates_with_socks_inbound() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let socks_in = Arc::new(inbound(serde_json::json!({
+            "protocol": "socks",
+            "port": addr.port(),
+            "settings": {"auth": "password", "accounts": [{"user": "u1", "pass": "p:2"}]}
+        })));
+        let task = tokio::spawn(async move {
+            let (sock, _) = server.accept().await.unwrap();
+            let mut stream = BufReader::new(sock);
+            handshake(&mut stream, &socks_in).await.unwrap()
+        });
+        let outbound: crate::routing::Outbound = serde_json::from_value(serde_json::json!({
+            "tag": "s",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": addr.port(),
+                "users": [{"user": "u1", "pass": "p:2"}]}]}
+        }))
+        .unwrap();
+        let crate::egress::Egress::Socks(proxy) = crate::egress::Egress::compile(outbound).unwrap() else {
+            panic!("expected socks egress");
+        };
+        let target = Target {
+            host: Host::Name("example.com".into()),
+            port: 443,
+        };
+        let (_stream, _bound) = proxy.socks_request(1, &target).await.unwrap();
+        let hs = task.await.unwrap();
+        assert_eq!(hs.user, "u1");
+        assert_eq!(hs.request, connect("example.com", 443, ""));
     }
 
     #[tokio::test]

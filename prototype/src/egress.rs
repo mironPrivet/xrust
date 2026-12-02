@@ -62,7 +62,7 @@ pub enum Egress {
     Direct(Direct),
     Block,
     Http(HttpProxy),
-    Socks(Endpoint),
+    Socks(SocksProxy),
     Vless(VlessProxy),
     Shadowsocks(crate::shadowsocks::Remote),
     Hysteria(crate::hysteria_out::Outbound),
@@ -109,14 +109,17 @@ impl Egress {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
                 Self::Http(only(proxy.servers, "HTTP server")?)
             }
-            "socks" => Self::Socks(if settings.get("servers").is_some() {
-                only(
-                    serde_json::from_value::<SocksSettings>(settings)?.servers,
-                    "SOCKS server",
-                )?
-            } else {
-                serde_json::from_value(settings)?
-            }),
+            "socks" => {
+                let server = if settings.get("servers").is_some() {
+                    only(
+                        serde_json::from_value::<SocksSettings>(settings)?.servers,
+                        "SOCKS server",
+                    )?
+                } else {
+                    serde_json::from_value(settings)?
+                };
+                Self::Socks(SocksProxy::from_config(server)?)
+            }
             "vless" => Self::Vless(VlessProxy::compile(settings, stream)?),
             "shadowsocks" => Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?),
             "hysteria" => Self::Hysteria(hysteria(settings, stream)?),
@@ -347,14 +350,107 @@ impl Endpoint {
             port: self.port,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocksUserConfig {
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    pass: String,
+    #[serde(default)]
+    level: u32,
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocksServerConfig {
+    address: String,
+    port: u16,
+    #[serde(default)]
+    users: Vec<SocksUserConfig>,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    pass: String,
+    #[serde(default)]
+    level: u32,
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocksSettings {
+    servers: Vec<SocksServerConfig>,
+}
+
+#[derive(Clone)]
+pub struct SocksProxy {
+    address: String,
+    port: u16,
+    auth: Option<(String, String)>,
+}
+
+impl SocksProxy {
+    fn from_config(config: SocksServerConfig) -> Result<Self> {
+        let _ = (config.level, config.email);
+        ensure!(config.port != 0, "invalid SOCKS server port");
+        let auth = if !config.users.is_empty() {
+            let entry = only(config.users, "SOCKS user")?;
+            let _ = (entry.level, entry.email);
+            (!entry.user.is_empty() || !entry.pass.is_empty()).then_some((entry.user, entry.pass))
+        } else if !config.user.is_empty() || !config.pass.is_empty() {
+            Some((config.user, config.pass))
+        } else {
+            None
+        };
+        if let Some((user, pass)) = &auth {
+            ensure!(
+                user.len() <= 255 && pass.len() <= 255,
+                "SOCKS credentials exceed 255 bytes"
+            );
+        }
+        Ok(Self {
+            address: config.address,
+            port: config.port,
+            auth,
+        })
+    }
 
     pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
         let mut stream =
             crate::nodelay(TcpStream::connect((self.address.as_str(), self.port)).await?)?;
-        stream.write_all(&[5, 1, 0]).await?;
-        let mut hello = [0; 2];
-        stream.read_exact(&mut hello).await?;
-        ensure!(hello == [5, 0], "SOCKS proxy rejected authentication");
+        if let Some((user, pass)) = &self.auth {
+            stream.write_all(&[5, 2, 0, 2]).await?;
+            let mut hello = [0; 2];
+            stream.read_exact(&mut hello).await?;
+            ensure!(hello[0] == 5, "SOCKS proxy returned unexpected version");
+            match hello[1] {
+                0 => {}
+                2 => {
+                    let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+                    auth.push(1);
+                    auth.push(user.len() as u8);
+                    auth.extend_from_slice(user.as_bytes());
+                    auth.push(pass.len() as u8);
+                    auth.extend_from_slice(pass.as_bytes());
+                    stream.write_all(&auth).await?;
+                    let mut auth_reply = [0; 2];
+                    stream.read_exact(&mut auth_reply).await?;
+                    ensure!(auth_reply[1] == 0, "SOCKS username/password rejected");
+                }
+                _ => bail!("SOCKS proxy rejected authentication"),
+            }
+        } else {
+            stream.write_all(&[5, 1, 0]).await?;
+            let mut hello = [0; 2];
+            stream.read_exact(&mut hello).await?;
+            ensure!(hello == [5, 0], "SOCKS proxy rejected authentication");
+        }
         let mut request = vec![5, command, 0];
         put_socks_target(&mut request, target)?;
         stream.write_all(&request).await?;
@@ -367,12 +463,6 @@ impl Endpoint {
         }
         Ok((stream, bound))
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SocksSettings {
-    servers: Vec<Endpoint>,
 }
 
 pub fn put_socks_target(buf: &mut Vec<u8>, target: &Target) -> Result<()> {
@@ -403,7 +493,7 @@ pub async fn read_socks_target(input: &mut (impl AsyncRead + Unpin)) -> Result<T
             input.read_exact(&mut bytes).await?;
             let name = std::str::from_utf8(&bytes)?;
             validate_domain(name)?;
-            Host::Name(name.to_owned())
+            Host::Name(name.to_ascii_lowercase())
         }
         _ => bail!("invalid SOCKS address"),
     };
@@ -1451,10 +1541,12 @@ mod send_through_tests {
     }
 
     #[test]
-    fn socks_outbound_accepts_both_xray_forms() {
+    fn socks_outbound_accepts_both_xray_forms_and_auth() {
         for settings in [
             json!({"servers": [{"address": "127.0.0.1", "port": 1080}]}),
             json!({"address": "127.0.0.1", "port": 1080}),
+            json!({"address": "127.0.0.1", "port": 1080, "user": "u", "pass": "p", "level": 1, "email": "u@t"}),
+            json!({"servers": [{"address": "127.0.0.1", "port": 1080, "users": [{"user": "u", "pass": "p"}]}]}),
         ] {
             let outbound: Outbound = serde_json::from_value(
                 json!({"tag": "s", "protocol": "socks", "settings": settings}),
@@ -1462,6 +1554,13 @@ mod send_through_tests {
             .unwrap();
             assert!(matches!(Egress::compile(outbound), Ok(Egress::Socks(_))));
         }
+        let overlong: Outbound = serde_json::from_value(json!({
+            "tag": "s",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": 1080, "user": "x".repeat(256), "pass": "p"}
+        }))
+        .unwrap();
+        assert!(Egress::compile(overlong).is_err());
     }
 
     fn direct(source: &str) -> Direct {
