@@ -109,7 +109,7 @@ pub fn vision_cascade(
     id: Uuid,
     header: Vec<u8>,
 ) -> tokio::io::DuplexStream {
-    let (client, bridge) = tokio::io::duplex(crate::half_close::COPY_BUFFER);
+    let (client, bridge) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let direct_read = stream.direct_read_control();
         let direct_write = stream.direct_write();
@@ -118,9 +118,10 @@ pub fn vision_cascade(
         let (mut remote_read, mut remote_write) = tokio::io::split(stream);
         let (mut from_client, mut to_client) = tokio::io::split(bridge);
         let uplink = async {
-            let mut first = vec![0; crate::half_close::COPY_BUFFER];
+            let mut first = vec![0; 64 * 1024];
             let mut request = header;
             let mut switch = false;
+            let mut raw_tail = None;
             match timeout(FIRST_PAYLOAD, from_client.read(&mut first)).await {
                 Ok(size) => {
                     let size = size?;
@@ -128,6 +129,9 @@ pub fn vision_cascade(
                         let output = encoder.lock().unwrap().encode(&first[..size]);
                         request.extend(output.bytes);
                         switch = output.switch_to_direct;
+                        if switch && output.raw_tail_start < size {
+                            raw_tail = Some((output.raw_tail_start, size));
+                        }
                     }
                 }
                 Err(_) => request.extend(encoder.lock().unwrap().empty_frame()),
@@ -136,7 +140,11 @@ pub fn vision_cascade(
             remote_write.flush().await?;
             if let Some(direct) = direct_write.as_ref().filter(|_| switch) {
                 direct.switch.store(true, Ordering::Relaxed);
+                if let Some((start, end)) = raw_tail {
+                    remote_write.write_all(&first[start..end]).await?;
+                }
             }
+            drop(first);
             let progress = crate::half_close::Progress::default();
             crate::relay_vision_padded(
                 &mut from_client,

@@ -27,12 +27,18 @@ pub struct Encoder {
     direct_allowed: bool,
     cipher: u16,
     remaining_server_hello: i64,
+    /// Remaining bytes of a fragmented inner TLS Application Data record started
+    /// in an earlier read chunk.
+    app_record_remaining: usize,
 }
 
 pub struct Output {
     pub bytes: Vec<u8>,
     /// Everything after these bytes goes to the raw socket.
     pub switch_to_direct: bool,
+    /// Byte offset inside the caller's input slice where unpadded raw tail begins
+    /// when `switch_to_direct` is true; equals `data.len()` otherwise.
+    pub raw_tail_start: usize,
 }
 
 impl Encoder {
@@ -47,6 +53,7 @@ impl Encoder {
             direct_allowed: false,
             cipher: 0,
             remaining_server_hello: -1,
+            app_record_remaining: 0,
         }
     }
 
@@ -71,36 +78,63 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, data: &[u8]) -> Output {
-        let mut buffers: Vec<&[u8]> = data.chunks(BUFFER).collect();
         if self.packets_to_filter > 0 {
+            let buffers: Vec<&[u8]> = data.chunks(BUFFER).collect();
             self.filter(&buffers);
         }
         if !self.padding {
             return Output {
                 bytes: data.to_vec(),
                 switch_to_direct: false,
+                raw_tail_start: data.len(),
             };
         }
-        let complete = is_complete_record(data);
-        buffers = reshape(buffers);
+        if self.is_tls {
+            if self.app_record_remaining > 0 {
+                if data.len() < self.app_record_remaining {
+                    self.app_record_remaining -= data.len();
+                    let buffers = reshape(data.chunks(BUFFER).collect());
+                    let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
+                    for buffer in buffers {
+                        self.pad(&mut bytes, buffer, CONTINUE, true);
+                    }
+                    return Output {
+                        bytes,
+                        switch_to_direct: false,
+                        raw_tail_start: data.len(),
+                    };
+                }
+                let split = self.app_record_remaining;
+                self.app_record_remaining = 0;
+                return self.finish_tls_padding(data, split);
+            }
+            if data.len() >= 5 && data.starts_with(APPLICATION_DATA) {
+                let complete_prefix = complete_record_prefix(data);
+                if complete_prefix > 0 {
+                    return self.finish_tls_padding(data, complete_prefix);
+                }
+                let rec_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
+                if rec_len > 0 && 5 + rec_len > data.len() {
+                    self.app_record_remaining = 5 + rec_len - data.len();
+                    let buffers = reshape(data.chunks(BUFFER).collect());
+                    let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
+                    for buffer in buffers {
+                        self.pad(&mut bytes, buffer, CONTINUE, true);
+                    }
+                    return Output {
+                        bytes,
+                        switch_to_direct: false,
+                        raw_tail_start: data.len(),
+                    };
+                }
+            }
+        }
+        let buffers = reshape(data.chunks(BUFFER).collect());
         let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
-        let mut switch_to_direct = false;
-        let mut long = self.is_tls;
+        let long = self.is_tls;
         let last = buffers.len().saturating_sub(1);
         for (index, buffer) in buffers.iter().enumerate() {
-            if self.is_tls && buffer.len() >= 6 && buffer.starts_with(APPLICATION_DATA) && complete
-            {
-                switch_to_direct |= self.direct_allowed;
-                let command = match (index == last, self.direct_allowed) {
-                    (false, _) => CONTINUE,
-                    (true, false) => END,
-                    (true, true) => DIRECT,
-                };
-                self.pad(&mut bytes, buffer, command, true);
-                self.padding = false;
-                long = false;
-                continue;
-            } else if !self.tls12_or_above && self.packets_to_filter <= 1 {
+            if !self.tls12_or_above && self.packets_to_filter <= 1 {
                 // As Xray: end padding one packet early for older receivers.
                 self.padding = false;
                 self.pad(&mut bytes, buffer, END, long);
@@ -118,7 +152,37 @@ impl Encoder {
         }
         Output {
             bytes,
-            switch_to_direct,
+            switch_to_direct: false,
+            raw_tail_start: data.len(),
+        }
+    }
+
+    fn finish_tls_padding(&mut self, data: &[u8], prefix_len: usize) -> Output {
+        let buffers = reshape(data[..prefix_len].chunks(BUFFER).collect());
+        let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
+        let last = buffers.len().saturating_sub(1);
+        for (index, buffer) in buffers.iter().enumerate() {
+            let command = match (index == last, self.direct_allowed) {
+                (false, _) => CONTINUE,
+                (true, false) => END,
+                (true, true) => DIRECT,
+            };
+            self.pad(&mut bytes, buffer, command, index == 0);
+        }
+        self.padding = false;
+        if self.direct_allowed {
+            Output {
+                bytes,
+                switch_to_direct: true,
+                raw_tail_start: prefix_len,
+            }
+        } else {
+            bytes.extend_from_slice(&data[prefix_len..]);
+            Output {
+                bytes,
+                switch_to_direct: false,
+                raw_tail_start: data.len(),
+            }
         }
     }
 
@@ -185,19 +249,17 @@ fn random(bound: usize) -> usize {
     u32::from_ne_bytes(bytes) as usize % bound
 }
 
-/// Whether the bytes are exactly a sequence of whole application-data records.
-fn is_complete_record(mut data: &[u8]) -> bool {
-    while !data.is_empty() {
-        if data.len() < 5 || !data.starts_with(APPLICATION_DATA) {
-            return false;
+/// Length of the longest prefix consisting of complete `0x17 0x03 0x03` TLS records.
+fn complete_record_prefix(data: &[u8]) -> usize {
+    let mut pos = 0;
+    while pos + 5 <= data.len() && data[pos..].starts_with(APPLICATION_DATA) {
+        let length = usize::from(u16::from_be_bytes([data[pos + 3], data[pos + 4]]));
+        if length == 0 || pos + 5 + length > data.len() {
+            break;
         }
-        let length = usize::from(u16::from_be_bytes([data[3], data[4]]));
-        match data.get(5 + length..) {
-            Some(rest) if length > 0 => data = rest,
-            _ => return false,
-        }
+        pos += 5 + length;
     }
-    true
+    pos
 }
 
 /// Splits full buffers so each one leaves room for the frame header.
@@ -359,5 +421,23 @@ mod tests {
             .flat_map(|(_, content)| content)
             .collect();
         assert_eq!(joined, data);
+    }
+
+    #[test]
+    fn split_16k_tls_record_and_trailing_partial_switch_to_direct() {
+        let user = Uuid::from_u128(6);
+        let mut encoder = Encoder::new(user, true);
+        let _ = encoder.encode(&server_hello(0x1301, true));
+        // A full TLS 1.3 record (16,406 B) split across a 16,384 B read boundary and a 22 B tail + next record start.
+        let full = application_data(16_401);
+        assert_eq!(full.len(), 16_406);
+        let mut second_read = full[16_384..].to_vec();
+        second_read.extend_from_slice(&[0x17, 0x03, 0x03, 0x00]);
+        let part1 = encoder.encode(&full[..16_384]);
+        assert!(!part1.switch_to_direct);
+        let part2 = encoder.encode(&second_read);
+        assert!(part2.switch_to_direct);
+        assert_eq!(part2.raw_tail_start, 22);
+        assert!(encoder.finished());
     }
 }

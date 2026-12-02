@@ -66,7 +66,7 @@ use subtle::ConstantTimeEq;
 use tls_stream::{DirectWrite, SpliceReader, TlsStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
@@ -1363,27 +1363,26 @@ async fn read_vision_prefix(
     // Shared by consecutive frames, since an upload may stay framed for its whole
     // life, and released whenever the peer has nothing more to say.
     let mut buffer = Vec::new();
+    let mut dirty = false;
     loop {
-        let command = next_command(reader, &mut buffer).await?;
-        let content = usize::from(reader.read_u16().await?);
-        let padding = usize::from(reader.read_u16().await?);
+        let command = next_command(reader, writer, &mut buffer, &mut dirty).await?;
+        let mut head = [0u8; 4];
+        reader.read_exact(&mut head).await?;
+        let content = usize::from(u16::from_be_bytes([head[0], head[1]]));
+        let padding = usize::from(u16::from_be_bytes([head[2], head[3]]));
         ensure!(command <= 2, "invalid Vision command");
-        forward(
-            reader,
-            writer,
-            content,
-            &mut buffer,
-            "incomplete Vision payload",
-        )
-        .await?;
-        forward(
-            reader,
-            &mut tokio::io::sink(),
-            padding,
-            &mut buffer,
-            "incomplete Vision padding",
-        )
-        .await?;
+        if content != 0 {
+            forward(
+                reader,
+                writer,
+                content,
+                &mut buffer,
+                "incomplete Vision payload",
+            )
+            .await?;
+            dirty = true;
+        }
+        skip_exact(reader, padding, &mut buffer, "incomplete Vision padding").await?;
         if command == 2 {
             direct
                 .context("direct Vision is only supported for TCP")?
@@ -1391,31 +1390,45 @@ async fn read_vision_prefix(
             println!("Vision uplink switched to direct");
         }
         if command != 0 {
+            if dirty {
+                writer.flush().await?;
+            }
             return Ok(command == 2);
         }
     }
 }
 
-/// Reads the next frame's command, holding no buffer while idle.
+/// Reads the next frame's command, flushing and freeing the scratch buffer when idle.
 async fn next_command(
     reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
     buffer: &mut Vec<u8>,
+    dirty: &mut bool,
 ) -> std::io::Result<u8> {
-    std::future::poll_fn(|context| {
-        let mut byte = [0];
+    let mut byte = [0];
+    let poll = std::future::poll_fn(|context| {
         let mut filled = tokio::io::ReadBuf::new(&mut byte);
         match std::pin::Pin::new(&mut *reader).poll_read(context, &mut filled) {
             std::task::Poll::Pending => {
                 *buffer = Vec::new();
-                std::task::Poll::Pending
+                std::task::Poll::Ready(Ok(None))
             }
             std::task::Poll::Ready(Ok(())) if filled.filled().is_empty() => {
                 std::task::Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()))
             }
-            std::task::Poll::Ready(result) => std::task::Poll::Ready(result.map(|()| byte[0])),
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(result.map(|()| Some(byte[0]))),
         }
     })
-    .await
+    .await?;
+    if let Some(cmd) = poll {
+        return Ok(cmd);
+    }
+    if *dirty {
+        writer.flush().await?;
+        *dirty = false;
+    }
+    reader.read_exact(&mut byte).await?;
+    Ok(byte[0])
 }
 
 /// Moves exactly `length` bytes through a caller-owned buffer.
@@ -1426,7 +1439,7 @@ async fn forward(
     buffer: &mut Vec<u8>,
     truncated: &'static str,
 ) -> Result<()> {
-    if length != 0 {
+    if length != 0 && buffer.len() < 8192 {
         // Xray's buffer size, which bounds a Vision frame.
         buffer.resize(8192, 0);
     }
@@ -1437,7 +1450,25 @@ async fn forward(
         writer.write_all(&buffer[..read]).await?;
         length -= read;
     }
-    writer.flush().await?;
+    Ok(())
+}
+
+/// Discards `length` padding bytes without calling `write` or `flush` on a sink.
+async fn skip_exact(
+    reader: &mut (impl AsyncRead + Unpin),
+    mut length: usize,
+    buffer: &mut Vec<u8>,
+    truncated: &'static str,
+) -> Result<()> {
+    if length != 0 && buffer.len() < 8192 {
+        buffer.resize(8192, 0);
+    }
+    while length != 0 {
+        let limit = length.min(buffer.len());
+        let read = reader.read(&mut buffer[..limit]).await?;
+        ensure!(read != 0, truncated);
+        length -= read;
+    }
     Ok(())
 }
 
@@ -1571,7 +1602,7 @@ async fn relay_vision_padded(
     origin: Option<(TcpStream, Meter)>,
     progress: &half_close::Progress,
 ) -> Result<()> {
-    let mut buffer = vec![0; half_close::COPY_BUFFER];
+    let mut buffer = vec![0; 64 * 1024];
     while !encoder.lock().unwrap().finished() {
         let length = source.read(&mut buffer).await?;
         if length == 0 {
@@ -1583,6 +1614,9 @@ async fn relay_vision_padded(
         if let Some(direct) = direct.as_ref().filter(|_| output.switch_to_direct) {
             direct.switch.store(true, Ordering::Relaxed);
             println!("Vision padded stream switched to direct");
+            if output.raw_tail_start < length {
+                write.write_all(&buffer[output.raw_tail_start..length]).await?;
+            }
             if let (true, Some(client), Some((origin, meter))) =
                 (splice::enabled(), &direct.socket, &origin)
             {
@@ -1599,6 +1633,7 @@ async fn relay_vision_padded(
             break;
         }
     }
+    drop(buffer);
     half_close::copy(source, write).await?;
     write.shutdown().await?;
     Ok(())
@@ -1646,6 +1681,181 @@ async fn relay_vision_tcp(
     half_close::join(uplink, downlink, progress).await
 }
 
+enum VisionReadState {
+    Uuid { buf: [u8; 16], pos: usize },
+    Header { buf: [u8; 5], pos: usize },
+    Content { cmd: u8, left: usize, padding: usize },
+    Padding { cmd: u8, left: usize },
+    Passthrough,
+    Stopped,
+}
+
+/// Zero-copy `AsyncRead` Vision deframer eliminating intermediate `duplex` pipes.
+struct VisionStreamReader<R> {
+    inner: R,
+    user: Uuid,
+    direct: Arc<AtomicBool>,
+    state: VisionReadState,
+    stop_on_direct: bool,
+    switched_direct: bool,
+}
+
+impl<R> VisionStreamReader<R> {
+    fn new(inner: R, user: Uuid, direct: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            user,
+            direct,
+            state: VisionReadState::Uuid {
+                buf: [0; 16],
+                pos: 0,
+            },
+            stop_on_direct: false,
+            switched_direct: false,
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+
+    fn finish_frame(&mut self, cmd: u8) {
+        if cmd == 2 {
+            self.direct.store(true, Ordering::Relaxed);
+            println!("Vision uplink switched to direct");
+            self.switched_direct = true;
+            self.state = if self.stop_on_direct {
+                VisionReadState::Stopped
+            } else {
+                VisionReadState::Passthrough
+            };
+        } else if cmd != 0 {
+            self.state = VisionReadState::Passthrough;
+        } else {
+            self.state = VisionReadState::Header {
+                buf: [0; 5],
+                pos: 0,
+            };
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        dst: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::{Poll, ready};
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                VisionReadState::Uuid { buf, pos } => {
+                    let start = *pos;
+                    let mut rb = tokio::io::ReadBuf::new(&mut buf[start..]);
+                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    *pos += n;
+                    if *pos == 16 {
+                        if !bool::from(buf.ct_eq(this.user.as_bytes())) {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid Vision prefix",
+                            )));
+                        }
+                        this.state = VisionReadState::Header {
+                            buf: [0; 5],
+                            pos: 0,
+                        };
+                    }
+                }
+                VisionReadState::Header { buf, pos } => {
+                    let start = *pos;
+                    let mut rb = tokio::io::ReadBuf::new(&mut buf[start..]);
+                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return if start == 0 {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()))
+                        };
+                    }
+                    *pos += n;
+                    if *pos == 5 {
+                        let cmd = buf[0];
+                        if cmd > 2 {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid Vision command",
+                            )));
+                        }
+                        let content = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+                        let padding = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+                        if content > 0 {
+                            this.state = VisionReadState::Content {
+                                cmd,
+                                left: content,
+                                padding,
+                            };
+                        } else if padding > 0 {
+                            this.state = VisionReadState::Padding { cmd, left: padding };
+                        } else {
+                            this.finish_frame(cmd);
+                        }
+                    }
+                }
+                VisionReadState::Content { cmd, left, padding } => {
+                    let limit = (*left).min(dst.remaining());
+                    let unfilled = dst.initialize_unfilled_to(limit);
+                    let mut rb = tokio::io::ReadBuf::new(unfilled);
+                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    dst.advance(n);
+                    *left -= n;
+                    if *left == 0 {
+                        let (cmd, padding) = (*cmd, *padding);
+                        if padding > 0 {
+                            this.state = VisionReadState::Padding { cmd, left: padding };
+                        } else {
+                            this.finish_frame(cmd);
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                VisionReadState::Padding { cmd, left } => {
+                    let mut scratch = [0u8; 1024];
+                    let limit = (*left).min(scratch.len());
+                    let mut rb = tokio::io::ReadBuf::new(&mut scratch[..limit]);
+                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    *left -= n;
+                    if *left == 0 {
+                        let cmd = *cmd;
+                        this.finish_frame(cmd);
+                    }
+                }
+                VisionReadState::Passthrough => {
+                    return std::pin::Pin::new(&mut this.inner).poll_read(cx, dst);
+                }
+                VisionReadState::Stopped => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
 async fn relay_sniffed_tcp(
     stream: impl Tunnel,
     backend: &Backend,
@@ -1657,31 +1867,34 @@ async fn relay_sniffed_tcp(
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
-    let (mut read, mut write) = split_stream(stream);
-    async fn relay(
-        read: &mut (impl AsyncRead + Unpin),
-        write: &mut (impl AsyncWrite + Unpin),
-        backend: &Backend,
-        target: &routing::Target,
-        sniffing: &sniff::Sniffing,
-        flow: Flow<'_>,
-        traffic: Arc<Traffic>,
-        vision: bool,
-        raw_input: Option<oneshot::Receiver<TcpStream>>,
-        direct_write: Option<DirectWrite>,
-    ) -> Result<()> {
+    let (read, mut write) = split_stream(stream);
+    if let Some(direct) = direct {
+        let mut vision = VisionStreamReader::new(read, flow.id, direct);
         let progress = half_close::Progress::default();
-        let mut read = progress.reader(read);
-        let origin = open_sniffed_tcp(&mut read, backend, target, sniffing, flow, traffic).await?;
-        let raw_target = raw_input.as_ref().and_then(|_| splice_target(&origin));
+        let origin = {
+            let mut metered = progress.reader(&mut vision);
+            open_sniffed_tcp(&mut metered, backend, target, sniffing, flow, traffic).await?
+        };
+        if raw_reader.is_some() && !vision.switched_direct {
+            vision.stop_on_direct = true;
+        }
+        let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
         let raw_source = splice_target(&origin);
         let (source, mut destination) = origin.into_split();
         let mut source = progress.reader(source);
         let uplink_progress = progress.clone();
         let up = async {
-            half_close::copy(&mut read, &mut destination).await?;
-            if let Some(raw_input) = raw_input {
-                if let Ok(socket) = raw_input.await {
+            {
+                let mut metered = uplink_progress.reader(&mut vision);
+                half_close::copy(&mut metered, &mut destination).await?;
+            }
+            let switched = vision.switched_direct;
+            let mut read = vision.into_inner();
+            if switched
+                && let Some(reader) = raw_reader
+            {
+                drain_read_ahead(&mut read, &mut destination, &reader).await?;
+                if let Some(socket) = reader.into_socket() {
                     relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress)
                         .await?;
                 }
@@ -1690,64 +1903,32 @@ async fn relay_sniffed_tcp(
             Ok::<_, anyhow::Error>(())
         };
         let down_progress = progress.clone();
+        let down = relay_vision_downlink(
+            &mut source,
+            &mut write,
+            flow.id,
+            direct_write,
+            raw_source,
+            &down_progress,
+        );
+        half_close::join(up, down, progress).await
+    } else {
+        let progress = half_close::Progress::default();
+        let mut read = progress.reader(read);
+        let origin = open_sniffed_tcp(&mut read, backend, target, sniffing, flow, traffic).await?;
+        let (source, mut destination) = origin.into_split();
+        let mut source = progress.reader(source);
+        let up = async {
+            half_close::copy(&mut read, &mut destination).await?;
+            destination.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
         let down = async {
-            if vision {
-                return relay_vision_downlink(
-                    &mut source,
-                    write,
-                    flow.id,
-                    direct_write,
-                    raw_source,
-                    &down_progress,
-                )
-                .await;
-            }
-            half_close::copy(&mut source, write).await?;
+            half_close::copy(&mut source, &mut write).await?;
             write.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
         half_close::join(up, down, progress).await
-    }
-    if let Some(direct) = direct {
-        let (mut decoded, mut writer) = tokio::io::duplex(8192);
-        let (handoff, raw_input) = raw_reader.as_ref().map(|_| oneshot::channel()).unzip();
-        let decode = async move {
-            let raw = read_vision_prefix(&mut read, &mut writer, flow.id, Some(&direct)).await?;
-            let raw_reader = raw_reader.filter(|_| raw);
-            if let Some(reader) = &raw_reader {
-                drain_read_ahead(&mut read, &mut writer, reader).await?;
-            }
-            let raw_socket = raw_reader.and_then(SpliceReader::into_socket);
-            if let (Some(handoff), Some(socket)) = (handoff, raw_socket) {
-                // The consumer drains the decoded prefix before reading the socket.
-                let _ = handoff.send(socket);
-            } else {
-                half_close::copy(&mut read, &mut writer).await?;
-            }
-            writer.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(
-            decode,
-            relay(
-                &mut decoded,
-                &mut write,
-                backend,
-                target,
-                sniffing,
-                flow,
-                traffic,
-                true,
-                raw_input,
-                direct_write,
-            ),
-        )?;
-        Ok(())
-    } else {
-        relay(
-            &mut read, &mut write, backend, target, sniffing, flow, traffic, false, None, None,
-        )
-        .await
     }
 }
 
