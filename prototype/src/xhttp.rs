@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -38,6 +38,7 @@ pub struct Settings {
     config: Config,
     /// Shared by every connection: packet uploads may arrive on any of them.
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
 }
 
@@ -46,6 +47,7 @@ impl Settings {
         Self {
             config,
             sessions: Mutex::default(),
+            reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
         }
     }
@@ -77,6 +79,7 @@ struct Session {
     /// Taken by the download request.
     queue: Mutex<Option<mpsc::Receiver<Packet>>>,
     has_stream: AtomicBool,
+    created_at: tokio::time::Instant,
 }
 
 impl Settings {
@@ -93,20 +96,44 @@ impl Settings {
             packets,
             queue: Mutex::new(Some(queue)),
             has_stream: AtomicBool::new(false),
+            created_at: tokio::time::Instant::now(),
         });
         sessions.insert(id.to_owned(), session.clone());
-        let (settings, id, weak) = (Arc::downgrade(self), id.to_owned(), Arc::downgrade(&session));
+        drop(sessions);
+        self.ensure_reaper();
+        Some(session)
+    }
+
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self
+            .reaper_running
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(SESSION_TTL).await;
-            let (Some(settings), Some(session)) = (settings.upgrade(), weak.upgrade()) else {
-                return;
-            };
-            // Dropping the queue fails the uploads waiting on it.
-            if session.queue.lock().unwrap().take().is_some() {
-                settings.forget(&id, &session);
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(settings) = weak.upgrade() else {
+                    break;
+                };
+                let now = tokio::time::Instant::now();
+                let mut sessions = settings.sessions.lock().unwrap();
+                sessions.retain(|_, session| {
+                    !(now.duration_since(session.created_at) >= SESSION_TTL
+                        && session.queue.lock().unwrap().take().is_some())
+                });
+                if sessions.is_empty() {
+                    settings.reaper_running.store(false, Release);
+                    break;
+                }
             }
         });
-        Some(session)
     }
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
@@ -582,7 +609,8 @@ pub fn server_builder() -> h2::server::Builder {
         .initial_connection_window_size(WINDOW)
         // Go's default; a client holding one connection puts every flow on it.
         .max_concurrent_streams(250)
-        .max_header_list_size(16 * 1024);
+        .max_header_list_size(16 * 1024)
+        .max_send_buffer_size(64 * 1024);
     builder
 }
 
@@ -986,13 +1014,15 @@ where
         .await?;
     let mut requests = JoinSet::new();
     loop {
-        let resolver = match http.accept().await {
-            Ok(Some(resolver)) => resolver,
-            Ok(None) => return Ok(()),
-            Err(error) if error.is_h3_no_error() => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let resolver = tokio::select! {
+            _ = requests.join_next(), if !requests.is_empty() => continue,
+            accepted = http.accept() => match accepted {
+                Ok(Some(resolver)) => resolver,
+                Ok(None) => return Ok(()),
+                Err(error) if error.is_h3_no_error() => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
         };
-        while requests.try_join_next().is_some() {}
         let (settings, trusted, handle) = (settings.clone(), trusted.to_vec(), handle.clone());
         requests.spawn(async move {
             let served = async {

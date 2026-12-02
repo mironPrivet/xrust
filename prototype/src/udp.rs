@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,8 +9,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, timeout};
 use uuid::Uuid;
+
+thread_local! {
+    static UDP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type RouteEntry = (Sender, Meter, Arc<AtomicBool>, tokio::task::AbortHandle);
 
 use crate::backend::{Backend, Flow, Tunnel, vision_cascade};
 use crate::egress::{Egress, VlessStream, put_socks_target, read_socks_target};
@@ -142,45 +149,63 @@ pub(crate) async fn relay_packets(
     sender: mpsc::Sender<Packet>,
     ctx: &ContextInfo<'_>,
 ) -> Result<()> {
-    let mut sockets = HashMap::<Target, (Sender, Meter)>::new();
-    let mut torrent_sockets = HashMap::<Target, (Sender, Meter)>::new();
+    let mut sockets = HashMap::<Target, RouteEntry>::new();
+    let mut torrent_sockets = HashMap::<Target, RouteEntry>::new();
     let mut pending = HashMap::<Target, PendingQuic>::new();
     let mut receivers = JoinSet::new();
+    let mut cleanup = tokio::time::interval(Duration::from_secs(60));
+    cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    cleanup.tick().await;
     loop {
         let route_count = sockets.len() + torrent_sockets.len();
         let deadline = pending
             .iter()
             .min_by_key(|(_, entry)| entry.deadline)
             .map(|(target, entry)| (target.clone(), entry.deadline));
-        let (target, frames, detected) = match deadline {
-            Some((target, deadline)) => match timeout_at(deadline, packets.recv()).await {
-                Ok(packet) => match packet {
-                    Some(packet) => {
-                        classify(packet, ctx, &mut sockets, &mut pending, route_count).await?
-                    }
-                    None => return Ok::<_, anyhow::Error>(()),
-                },
-                Err(_) => {
-                    let frames = pending
-                        .remove(&target)
-                        .expect("pending QUIC target")
-                        .packets;
-                    (
-                        target,
-                        frames,
-                        Detected {
-                            protocol: "quic",
-                            domain: None,
-                        },
-                    )
+        let (target, frames, detected) = tokio::select! {
+            _ = receivers.join_next(), if !receivers.is_empty() => continue,
+            _ = cleanup.tick(), if !sockets.is_empty() || !torrent_sockets.is_empty() => {
+                let sweep = |routes: &mut HashMap<Target, RouteEntry>| {
+                    routes.retain(|_, (_, _, active, abort)| {
+                        if active.swap(false, Relaxed) {
+                            true
+                        } else {
+                            abort.abort();
+                            false
+                        }
+                    });
+                };
+                sweep(&mut sockets);
+                sweep(&mut torrent_sockets);
+                continue;
+            }
+            _ = async {
+                if let Some((_, deadline)) = deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
-            },
-            None => match packets.recv().await {
+            }, if deadline.is_some() => {
+                let (target, _) = deadline.expect("pending QUIC deadline");
+                let frames = pending
+                    .remove(&target)
+                    .expect("pending QUIC target")
+                    .packets;
+                (
+                    target,
+                    frames,
+                    Detected {
+                        protocol: "quic",
+                        domain: None,
+                    },
+                )
+            }
+            packet = packets.recv() => match packet {
                 Some(packet) => {
                     classify(packet, ctx, &mut sockets, &mut pending, route_count).await?
                 }
                 None => return Ok(()),
-            },
+            }
         };
         if frames.is_empty() {
             continue;
@@ -202,7 +227,8 @@ pub(crate) async fn relay_packets(
             .await??;
             routes.insert(target.clone(), route);
         }
-        let (socket, meter) = routes.get_mut(&target).expect("UDP route exists");
+        let (socket, meter, active, _) = routes.get_mut(&target).expect("UDP route exists");
+        active.store(true, Relaxed);
         for data in frames {
             meter.add(socket.send(&data).await?, true);
         }
@@ -212,7 +238,7 @@ pub(crate) async fn relay_packets(
 async fn classify(
     packet: Packet,
     ctx: &ContextInfo<'_>,
-    sockets: &mut HashMap<Target, (Sender, Meter)>,
+    sockets: &mut HashMap<Target, RouteEntry>,
     pending: &mut HashMap<Target, PendingQuic>,
     route_count: usize,
 ) -> Result<(Target, Vec<Vec<u8>>, Detected)> {
@@ -229,7 +255,8 @@ async fn classify(
             },
         ));
     }
-    if let Some((socket, meter)) = sockets.get_mut(&target) {
+    if let Some((socket, meter, active, _)) = sockets.get_mut(&target) {
+        active.store(true, Relaxed);
         meter.add(socket.send(&data).await?, true);
         return Ok((target, Vec::new(), Detected::default()));
     }
@@ -277,9 +304,10 @@ async fn open(
     detected: &Detected,
     tasks: &mut JoinSet<()>,
     replies: mpsc::Sender<Packet>,
-) -> Result<(Sender, Meter)> {
+) -> Result<RouteEntry> {
     let flow = ctx.flow;
     let target = target.clone();
+    let active = Arc::new(AtomicBool::new(true));
     match ctx.backend {
         Backend::Native(router) => {
             let route = router
@@ -292,18 +320,19 @@ async fn open(
                 flow.email,
                 flow.peer.ip(),
             );
-            let sender = match route.egress {
+            let (sender, abort) = match route.egress {
                 Egress::Direct(ref direct) => {
                     let addr = *route.addresses.first().context("no UDP destination")?;
                     let socket = Arc::new(direct.udp_socket(addr).await?);
-                    tasks.spawn(receive_udp(
+                    let abort = tasks.spawn(receive_udp(
                         socket.clone(),
                         None,
                         target,
                         meter.clone(),
+                        active.clone(),
                         replies,
                     ));
-                    Sender::Datagram(socket)
+                    (Sender::Datagram(socket), abort)
                 }
                 Egress::Socks(proxy) => {
                     let any = Target {
@@ -317,14 +346,15 @@ async fn open(
                         .first()
                         .context("no SOCKS UDP relay")?;
                     let socket = udp_socket(addr).await?;
-                    tasks.spawn(receive_udp(
+                    let abort = tasks.spawn(receive_udp(
                         socket.clone(),
                         Some(control),
                         target,
                         meter.clone(),
+                        active.clone(),
                         replies,
                     ));
-                    Sender::Socks(socket, route.target)
+                    (Sender::Socks(socket, route.target), abort)
                 }
                 Egress::Vless(proxy) => {
                     let (stream, header) = proxy
@@ -339,39 +369,50 @@ async fn open(
                         VlessStream::Tls(stream) => Box::new(stream),
                     };
                     let (reader, writer) = tokio::io::split(stream);
-                    tasks.spawn(receive_stream(
+                    let abort = tasks.spawn(receive_stream(
                         reader,
                         !proxy.vision,
                         proxy.vision,
                         target,
                         meter.clone(),
+                        active.clone(),
                         replies,
                     ));
-                    Sender::Stream(
-                        Box::new(writer),
-                        proxy.vision.then_some((route.target, true)),
+                    (
+                        Sender::Stream(
+                            Box::new(writer),
+                            proxy.vision.then_some((route.target, true)),
+                        ),
+                        abort,
                     )
                 }
                 Egress::Shadowsocks(remote) => {
                     let remote = remote.flow();
                     let socket = Arc::new(remote.udp_socket(router).await?);
-                    tasks.spawn(receive_shadowsocks(
+                    let abort = tasks.spawn(receive_shadowsocks(
                         socket.clone(),
                         remote.clone(),
                         target,
                         meter.clone(),
+                        active.clone(),
                         replies,
                     ));
-                    Sender::Shadowsocks(socket, remote, route.target)
+                    (Sender::Shadowsocks(socket, remote, route.target), abort)
                 }
                 Egress::Hysteria(server) => {
                     let (session, packets) = server.udp(router).await?;
-                    tasks.spawn(receive_hysteria(packets, target, meter.clone(), replies));
-                    Sender::Hysteria(session, route.target)
+                    let abort = tasks.spawn(receive_hysteria(
+                        packets,
+                        target,
+                        meter.clone(),
+                        active.clone(),
+                        replies,
+                    ));
+                    (Sender::Hysteria(session, route.target), abort)
                 }
                 _ => bail!("outbound does not support UDP"),
             };
-            Ok((sender, meter))
+            Ok((sender, meter, active, abort))
         }
         Backend::Go(router) => {
             let stream = router
@@ -385,15 +426,16 @@ async fn open(
                 flow.email,
                 flow.peer.ip(),
             );
-            tasks.spawn(receive_stream(
+            let abort = tasks.spawn(receive_stream(
                 reader,
                 true,
                 false,
                 target,
                 meter.clone(),
+                active.clone(),
                 replies,
             ));
-            Ok((Sender::Stream(Box::new(writer), None), meter))
+            Ok((Sender::Stream(Box::new(writer), None), meter, active, abort))
         }
     }
 }
@@ -409,27 +451,46 @@ async fn udp_socket(address: std::net::SocketAddr) -> Result<Arc<UdpSocket>> {
     Ok(Arc::new(socket))
 }
 
+fn try_recv_scratch(socket: &UdpSocket) -> std::io::Result<Option<Vec<u8>>> {
+    UDP_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < MAX_DATAGRAM {
+            buf.resize(MAX_DATAGRAM, 0);
+        }
+        match socket.try_recv(&mut buf) {
+            Ok(size) => Ok(Some(buf[..size].to_vec())),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    })
+}
+
 async fn receive_udp(
     socket: Arc<UdpSocket>,
     mut control: Option<tokio::net::TcpStream>,
     target: Target,
     meter: Meter,
+    active: Arc<AtomicBool>,
     replies: mpsc::Sender<Packet>,
 ) {
-    let mut bytes = vec![0; MAX_DATAGRAM];
     loop {
-        let received = if let Some(control) = &mut control {
+        let ready = if let Some(control) = &mut control {
             tokio::select! {
-                result = socket.recv(&mut bytes) => result,
+                result = socket.readable() => result,
                 _ = control.read_u8() => return,
             }
         } else {
-            socket.recv(&mut bytes).await
+            socket.readable().await
         };
-        let Ok(size) = received else {
+        if ready.is_err() {
             break;
+        }
+        let bytes = match try_recv_scratch(&socket) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => break,
         };
-        let mut payload = &bytes[..size];
+        let mut payload = bytes.as_slice();
         if control.is_some() {
             let Some(rest) = payload.strip_prefix(&[0, 0, 0]) else {
                 continue;
@@ -439,6 +500,7 @@ async fn receive_udp(
                 continue;
             }
         }
+        active.store(true, Relaxed);
         meter.add(payload.len(), false);
         if replies
             .send(Packet {
@@ -457,9 +519,11 @@ async fn receive_hysteria(
     mut packets: mpsc::Receiver<(String, Vec<u8>)>,
     target: Target,
     meter: Meter,
+    active: Arc<AtomicBool>,
     replies: mpsc::Sender<Packet>,
 ) {
     while let Some((_, data)) = packets.recv().await {
+        active.store(true, Relaxed);
         meter.add(data.len(), false);
         let packet = Packet {
             target: target.clone(),
@@ -476,14 +540,23 @@ async fn receive_shadowsocks(
     remote: crate::shadowsocks::Remote,
     target: Target,
     meter: Meter,
+    active: Arc<AtomicBool>,
     replies: mpsc::Sender<Packet>,
 ) {
-    let mut bytes = vec![0; MAX_DATAGRAM];
-    while let Ok(size) = socket.recv(&mut bytes).await {
+    loop {
+        if socket.readable().await.is_err() {
+            break;
+        }
+        let mut bytes = match try_recv_scratch(&socket) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
         // A datagram that does not authenticate is noise, not the end.
-        let Ok(data) = remote.open_datagram(&mut bytes[..size]).await else {
+        let Ok(data) = remote.open_datagram(&mut bytes).await else {
             continue;
         };
+        active.store(true, Relaxed);
         meter.add(data.len(), false);
         let packet = Packet {
             target: target.clone(),
@@ -501,6 +574,7 @@ async fn receive_stream(
     xudp: bool,
     target: Target,
     meter: Meter,
+    active: Arc<AtomicBool>,
     replies: mpsc::Sender<Packet>,
 ) {
     if header && read_response(&mut reader).await.is_err() {
@@ -508,6 +582,7 @@ async fn receive_stream(
     }
     let mut default = Some(target.clone());
     while let Ok(Some(packet)) = read_packet(&mut reader, xudp, &mut default).await {
+        active.store(true, Relaxed);
         meter.add(packet.data.len(), false);
         if replies
             .send(Packet {

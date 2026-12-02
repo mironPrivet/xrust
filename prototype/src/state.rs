@@ -90,13 +90,27 @@ impl Traffic {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut sweep = 0u64;
             loop {
                 ticker.tick().await;
                 let Some(stats) = stats.upgrade() else {
                     break;
                 };
-                stats.clock.store(now(), Relaxed);
+                let current = now();
+                stats.clock.store(current, Relaxed);
+                sweep += 1;
+                if sweep.is_multiple_of(60) {
+                    stats.prune_online(current);
+                }
             }
+        });
+    }
+
+    fn prune_online(&self, time: i64) {
+        let mut online = self.online.lock().unwrap();
+        online.retain(|_, ips| {
+            ips.retain(|_, seen| time - *seen < 300);
+            !ips.is_empty()
         });
     }
 
@@ -111,6 +125,11 @@ impl Traffic {
 
     pub fn remove_online(&self, email: &str) {
         self.online.lock().unwrap().remove(email);
+        if !email.is_empty() {
+            let mut counters = self.counters.lock().unwrap();
+            counters.remove(&format!("user>>>{email}>>>traffic>>>uplink"));
+            counters.remove(&format!("user>>>{email}>>>traffic>>>downlink"));
+        }
     }
 
     pub fn online(&self) -> HashMap<String, HashMap<String, i64>> {
@@ -343,5 +362,29 @@ mod tests {
         collected += read_counter(&counter, true);
         assert_eq!(collected, SHARDS as i64 * 10_000 * 17);
         assert_eq!(read_counter(&counter, false), 0);
+    }
+
+    #[test]
+    fn remove_online_clears_online_map_and_user_counters() {
+        let stats = Arc::new(Traffic::default());
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let meter = Meter::new(stats.clone(), "in", Some("out"), "user@test", ip);
+        meter.add(512, true);
+        meter.add(1024, false);
+        stats.touch("user@test", ip, now());
+        assert!(stats.online().contains_key("user@test"));
+        assert!(
+            stats
+                .counters
+                .lock()
+                .unwrap()
+                .contains_key("user>>>user@test>>>traffic>>>uplink")
+        );
+
+        stats.remove_online("user@test");
+        assert!(!stats.online().contains_key("user@test"));
+        let counters = stats.counters.lock().unwrap();
+        assert!(!counters.contains_key("user>>>user@test>>>traffic>>>uplink"));
+        assert!(!counters.contains_key("user>>>user@test>>>traffic>>>downlink"));
     }
 }

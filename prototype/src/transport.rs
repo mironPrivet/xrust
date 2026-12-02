@@ -156,10 +156,21 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.entry.tunnels.fetch_sub(1, Relaxed) != 1 || self.pool.0.connections != 0 {
+        if self.entry.tunnels.fetch_sub(1, Relaxed) != 1 {
             return;
         }
+        let now = Instant::now();
+        let usable = self.entry.uses_left.load(Relaxed) != 0
+            && self.entry.requests_left.load(Relaxed) > 0
+            && self.entry.until.is_none_or(|until| now < until);
         let mut entries = self.pool.0.entries.lock().unwrap();
+        if !usable {
+            entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+            return;
+        }
+        if self.pool.0.connections != 0 {
+            return;
+        }
         let idle = entries
             .iter()
             .filter(|entry| entry.tunnels.load(Relaxed) == 0)
@@ -703,5 +714,17 @@ mod tests {
         let grpc = serde_json::from_value(serde_json::json!({"serviceName": "s"})).unwrap();
         assert!(Transport::compile("tcp", "h", None, Some(grpc), None, None).is_err());
         assert!(Transport::compile("kcp", "h", None, None, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn spent_pool_entry_is_evicted_on_lease_drop_even_with_max_connections() {
+        let pool = pool(serde_json::json!({"maxConnections": 2, "hMaxRequestTimes": 1}));
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, lease) = pool.get(|| h2_link(&peers)).await.unwrap();
+        assert_eq!(pool.len(), 1);
+        lease.requested();
+        assert!(lease.spent());
+        drop(lease);
+        assert_eq!(pool.len(), 0);
     }
 }

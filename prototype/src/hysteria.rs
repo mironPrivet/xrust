@@ -322,6 +322,14 @@ type H3 = h3::server::Connection<h3_quinn::Connection, Bytes>;
 
 type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Shows a visitor the masquerade.
 async fn visit(
     request: http::Request<()>,
@@ -331,7 +339,7 @@ async fn visit(
 ) -> Result<()> {
     let (mut send, receive) = stream.split();
     let (queue, body) = mpsc::channel(1);
-    let upload = tokio::spawn(crate::masquerade::collect(receive, queue));
+    let _upload = AbortOnDrop(tokio::spawn(crate::masquerade::collect(receive, queue)));
     let response = masquerade.serve(request, body, peer).await?;
     let (head, mut body) = response.into_parts();
     send.send_response(http::Response::from_parts(head, ())).await?;
@@ -339,7 +347,6 @@ async fn visit(
         send.send_data(data).await?;
     }
     send.finish().await?;
-    upload.abort();
     Ok(())
 }
 
@@ -503,7 +510,7 @@ fn parse_target(address: &str) -> Result<Target> {
     let port: u16 = port.parse().context("invalid destination port")?;
     ensure!(port != 0, "destination without a port");
     Ok(Target {
-        host: Host::Name(crate::routing::validate_domain(host)?.to_owned()),
+        host: Host::Name(crate::routing::validate_domain(host)?.to_ascii_lowercase()),
         port,
     })
 }
