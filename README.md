@@ -78,6 +78,25 @@ VMess и Trojan не поддерживаются. Перед включение
 }
 ```
 
+### 3. Патч панели Remnawave (`deploy/patch-remnawave-xrust.sh`)
+
+Стандартный редактор конфигов Remnawave (Monaco + WASM-валидатор Xray) не знает о доп. полях XRUST и не позволяет сохранить правила с `tblocker` (особенно без `outboundTag`), `log.inbounds[]` и `version`. Бэкенд панели эти поля уже пропускает без изменений, поэтому достаточно пропатчить ассеты редактора.
+
+Скрипт [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) автоматически:
+- добавляет `action`, `ipBanDuration`, `userBanDuration`, `log.inbounds[]`, `log.loglevel`, `log.maskAddress: "none"` и `version` в JSON-схемы редактора (`xray.schema.json`, `xray.schema.cn.json`) с автодополнением и подсказками;
+- оборачивает WASM-валидатор `XrayParseConfig` в `wasm_exec.js` (валидирует синтаксис полей XRUST и разрешает `blockTraffic` без `outboundTag`);
+- предлагает интерактивное меню (Русский / English, автопоиск директории панели или ручной ввод пути):
+  - **live-патч** работающего контейнера без даунтайма (с graceful `pm2 reload remnawave-api`);
+  - **автопатчинг при каждом запуске и `docker compose pull`** через отдельный `docker-compose.override.yml` (оригинальный `docker-compose.yml` не трогается, режим **fail-open**: при breaking change в новом образе панель автоматически откатывает ассеты к стоковым и продолжает работу).
+
+Запуск на сервере с панелью Remnawave прямо с GitHub:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch-remnawave-xrust.sh -o /tmp/patch-remnawave-xrust.sh && sh /tmp/patch-remnawave-xrust.sh; rm -f /tmp/patch-remnawave-xrust.sh
+```
+
+Для отката автопатчинга достаточно удалить `docker-compose.override.yml` в папке панели и выполнить `docker compose up -d` (для отката live-патча: `sh patch-remnawave-xrust.sh --restore`).
+
 ---
 
 ## Сборка

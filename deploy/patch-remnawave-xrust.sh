@@ -1,0 +1,1399 @@
+#!/bin/sh
+# ==============================================================================
+# patch-remnawave-xrust.sh
+#
+# Interactive & CLI patcher for Remnawave Panel (v3.x / docs.rw) that adds
+# XRUST v30+ core support to the Monaco config editor and WASM validator:
+#   1. Built-in tblocker in routing.rules[]:
+#        - action ("blockTraffic", "banIP", "banUser" — string or array)
+#        - ipBanDuration  (e.g. "30m", "1h30m", "1d12h"; units s/m/h/d)
+#        - userBanDuration (e.g. "2h"; units s/m/h/d)
+#        - Allows omitting outboundTag/balancerTag when action has blockTraffic
+#   2. Per-inbound logging overrides in log.inbounds[]:
+#        - inboundTag (string or string[])
+#        - access, error, loglevel/logLevel, maskAddress ("none"|"quarter"|"half"|"full")
+#        - log.loglevel alias & log.maskAddress = "none" / ""
+#   3. Root version constraint block:
+#        - version: { min, max }
+#
+# Interactive mode (default when run with no mode flags):
+#   sh patch-remnawave-xrust.sh
+#
+# Non-interactive / CLI modes:
+#   sh patch-remnawave-xrust.sh --live                    # Live-patch running container (zero downtime)
+#   sh patch-remnawave-xrust.sh --override [DIR]          # Create docker-compose.override.yml (auto-patch on pull)
+#   sh patch-remnawave-xrust.sh --entrypoint [CMD...]     # Container entrypoint wrapper (fail-open)
+#   sh patch-remnawave-xrust.sh --build [BASE] [TAG]      # Build a patched Docker image
+#   sh patch-remnawave-xrust.sh --dir <ASSETS_DIR>        # Patch a local frontend/assets directory
+#   sh patch-remnawave-xrust.sh --restore                 # Restore original unpatched files
+#   sh patch-remnawave-xrust.sh --status                  # Check patch status
+#
+# Options:
+#   -c, --container <NAME>   Target Remnawave container (default: auto-detect)
+#   -l, --lang <ru|en>       Preselect language for interactive mode
+#   -h, --help               Show this help
+# ==============================================================================
+set -eu
+
+ASSETS_IN_CONTAINER="${XRUST_ASSETS_DIR:-/opt/app/frontend/assets}"
+ORIG_ENTRYPOINT="${XRUST_ORIG_ENTRYPOINT:-/opt/app/docker-entrypoint.sh}"
+CONTAINER=""
+MODE="interactive"
+LANG_CODE=""
+ARG1=""
+ARG2=""
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+info()  { printf "${CYAN}[xrust-patch]${NC} %s\n" "$*"; }
+ok()    { printf "${GREEN}[xrust-patch]${NC} %s\n" "$*"; }
+warn()  { printf "${YELLOW}[xrust-patch]${NC} %s\n" "$*"; }
+err()   { printf "${RED}[xrust-patch] ERROR:${NC} %s\n" "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# ==============================================================================
+# CLI argument parsing (handle --entrypoint first to preserve trailing CMD)
+# ==============================================================================
+if [ "${1:-}" = "--entrypoint" ]; then
+    MODE="entrypoint"
+    shift
+else
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -c|--container)
+                [ $# -ge 2 ] || err "Missing argument for $1"
+                CONTAINER="$2"
+                shift 2
+                ;;
+            -l|--lang)
+                [ $# -ge 2 ] || err "Missing argument for $1"
+                LANG_CODE="$2"
+                shift 2
+                ;;
+            --live)
+                MODE="live"
+                shift
+                ;;
+            --persist|--override|--mount)
+                MODE="override"
+                if [ $# -ge 2 ]; then
+                    case "$2" in
+                        -*) shift ;;
+                        *)  ARG1="$2"; shift 2 ;;
+                    esac
+                else
+                    shift
+                fi
+                ;;
+            --build)
+                MODE="build"
+                shift
+                if [ $# -ge 1 ]; then
+                    case "$1" in
+                        -*) ;;
+                        *)  ARG1="$1"; shift ;;
+                    esac
+                fi
+                if [ $# -ge 1 ]; then
+                    case "$1" in
+                        -*) ;;
+                        *)  ARG2="$1"; shift ;;
+                    esac
+                fi
+                ;;
+            --dir)
+                [ $# -ge 2 ] || err "Missing argument for $1"
+                MODE="dir"
+                ARG1="$2"
+                shift 2
+                ;;
+            --restore|--unpatch)
+                MODE="restore"
+                shift
+                ;;
+            --status)
+                MODE="status"
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                err "Unknown argument: $1 (use --help)"
+                ;;
+        esac
+    done
+fi
+
+# ==============================================================================
+# Localization helper (RU / EN)
+# ==============================================================================
+t() {
+    key="$1"
+    if [ "$LANG_CODE" = "ru" ]; then
+        case "$key" in
+            banner_title)      printf 'XRUST v30 — Патчер панели Remnawave' ;;
+            banner_sub)        printf 'Поддержка tblocker, log.inbounds[] и version в редакторе и валидаторе' ;;
+            select_dir_title)  printf 'Выберите директорию с Remnawave Panel (docker-compose.yml):' ;;
+            hint_arrows)       printf '(↑/↓ — выбор, Enter — подтвердить)' ;;
+            manual_dir_opt)    printf 'Ввести путь вручную...' ;;
+            enter_dir_prompt)  printf 'Введите путь к директории панели (например, /opt/remnawave): ' ;;
+            dir_not_found)     printf 'Директория не найдена:' ;;
+            no_compose_warn)   printf 'В этой директории не найден docker-compose.yml / compose.yml.' ;;
+            use_dir_anyway)    printf 'Всё равно использовать эту директорию?' ;;
+            selected_dir)      printf 'Директория панели:' ;;
+            detected_ctr)      printf 'Найден контейнер:' ;;
+            no_ctr_warn)       printf 'Работающий контейнер Remnawave не найден автоматически.' ;;
+            enter_ctr_prompt)  printf 'Введите имя контейнера (Enter — пропустить live-патч): ' ;;
+            q_live)            printf 'Пропатчить работающий контейнер в этой сессии (без перезапуска)?' ;;
+            q_override)        printf 'Включить автопатчинг при каждом запуске/pull (через docker-compose.override.yml)?' ;;
+            nothing_selected)  printf 'Ничего не выбрано. Выход без изменений.' ;;
+            existing_ovr_warn) printf 'Файл docker-compose.override.yml уже существует и не был создан этим скриптом.' ;;
+            overwrite_ovr_q)   printf 'Создать бэкап (.bak) и перезаписать docker-compose.override.yml?' ;;
+            ovr_backed_up)     printf 'Старый override сохранён в:' ;;
+            ovr_skipped)       printf 'Создание docker-compose.override.yml пропущено.' ;;
+            live_applying)     printf 'Применяю live-патч к контейнеру' ;;
+            live_done)         printf 'Live-патч успешно применён (без перезапуска). Обновите панель в браузере (Ctrl+Shift+R).' ;;
+            ovr_creating)      printf 'Настраиваю автопатчинг через docker-compose.override.yml...' ;;
+            ovr_script_ok)     printf 'Скрипт скопирован:' ;;
+            ovr_file_ok)       printf 'Создан override-файл:' ;;
+            ovr_orig_untouch)  printf 'Оригинальный docker-compose.yml не изменялся.' ;;
+            q_apply_compose)   printf 'Пересоздать контейнер сейчас (docker compose up -d), чтобы сразу активировать override?' ;;
+            running_compose)   printf 'Запускаю docker compose up -d...' ;;
+            compose_done)      printf 'Контейнер пересоздан с автопатчингом! Обновите браузер (Ctrl+Shift+R).' ;;
+            activate_hint)     printf 'Чтобы активировать автопатчинг сейчас или после pull, выполните:' ;;
+            rollback_hint)     printf 'Откат в любой момент (если выйдет breaking change):' ;;
+            cancelled)         printf 'Отменено пользователем.' ;;
+            *)                 printf '%s' "$key" ;;
+        esac
+    else
+        case "$key" in
+            banner_title)      printf 'XRUST v30 — Remnawave Panel Patcher' ;;
+            banner_sub)        printf 'Adds tblocker, log.inbounds[] & version support to Monaco editor & WASM validator' ;;
+            select_dir_title)  printf 'Select Remnawave Panel directory (docker-compose.yml):' ;;
+            hint_arrows)       printf '(↑/↓ to move, Enter to confirm)' ;;
+            manual_dir_opt)    printf 'Enter path manually...' ;;
+            enter_dir_prompt)  printf 'Enter panel directory path (e.g. /opt/remnawave): ' ;;
+            dir_not_found)     printf 'Directory not found:' ;;
+            no_compose_warn)   printf 'No docker-compose.yml / compose.yml found in this directory.' ;;
+            use_dir_anyway)    printf 'Use this directory anyway?' ;;
+            selected_dir)      printf 'Panel directory:' ;;
+            detected_ctr)      printf 'Detected container:' ;;
+            no_ctr_warn)       printf 'Could not auto-detect a running Remnawave container.' ;;
+            enter_ctr_prompt)  printf 'Enter container name (press Enter to skip live patch): ' ;;
+            q_live)            printf 'Patch the running container in this session (zero downtime)?' ;;
+            q_override)        printf 'Enable auto-patching on every panel start/pull (via docker-compose.override.yml)?' ;;
+            nothing_selected)  printf 'Nothing selected. Exiting without changes.' ;;
+            existing_ovr_warn) printf 'docker-compose.override.yml already exists and was not created by this script.' ;;
+            overwrite_ovr_q)   printf 'Back it up (.bak) and overwrite docker-compose.override.yml?' ;;
+            ovr_backed_up)     printf 'Existing override backed up to:' ;;
+            ovr_skipped)       printf 'Skipped creating docker-compose.override.yml.' ;;
+            live_applying)     printf 'Applying live patch to container' ;;
+            live_done)         printf 'Live patch applied (zero downtime). Hard-refresh your browser (Ctrl+Shift+R).' ;;
+            ovr_creating)      printf 'Configuring auto-patch via docker-compose.override.yml...' ;;
+            ovr_script_ok)     printf 'Script installed:' ;;
+            ovr_file_ok)       printf 'Override created:' ;;
+            ovr_orig_untouch)  printf 'Your original docker-compose.yml was NOT modified.' ;;
+            q_apply_compose)   printf 'Recreate container now (docker compose up -d) to activate override immediately?' ;;
+            running_compose)   printf 'Running docker compose up -d...' ;;
+            compose_done)      printf 'Container recreated with auto-patching! Hard-refresh your browser (Ctrl+Shift+R).' ;;
+            activate_hint)     printf 'To activate auto-patching now (or after any pull), run:' ;;
+            rollback_hint)     printf 'Rollback anytime (in case of breaking changes):' ;;
+            cancelled)         printf 'Cancelled by user.' ;;
+            *)                 printf '%s' "$key" ;;
+        esac
+    fi
+}
+
+# ==============================================================================
+# Interactive TUI helpers (POSIX sh + /dev/tty arrow-key menu)
+# ==============================================================================
+read_key() {
+    rk_old="$(stty -g </dev/tty)"
+    trap 'stty "$rk_old" </dev/tty 2>/dev/null; printf "\033[?25h\n" >/dev/tty; exit 130' INT TERM
+    stty -echo -icanon min 1 time 0 </dev/tty
+    rk_c="$(dd bs=1 count=1 </dev/tty 2>/dev/null || true)"
+    rk_esc="$(printf '\033')"
+    if [ "$rk_c" = "$rk_esc" ]; then
+        stty -echo -icanon min 0 time 1 </dev/tty
+        rk_c2="$(dd bs=1 count=1 </dev/tty 2>/dev/null || true)"
+        rk_c3="$(dd bs=1 count=1 </dev/tty 2>/dev/null || true)"
+        stty "$rk_old" </dev/tty
+        case "${rk_c2}${rk_c3}" in
+            '[A'|'OA') printf 'UP' ;;
+            '[B'|'OB') printf 'DOWN' ;;
+            *)         printf 'ESC' ;;
+        esac
+    else
+        stty "$rk_old" </dev/tty
+        rk_cr="$(printf '\r')"
+        case "$rk_c" in
+            ''|"$rk_cr") printf 'ENTER' ;;
+            'k'|'K')     printf 'UP' ;;
+            'j'|'J')     printf 'DOWN' ;;
+            *)           printf '%s' "$rk_c" ;;
+        esac
+    fi
+}
+
+# select_menu <title> <hint> <opt1> <opt2> ...
+# Sets MENU_IDX (0-based)
+select_menu() {
+    sm_title="$1"
+    sm_hint="$2"
+    shift 2
+    sm_count=$#
+    sm_sel=0
+
+    printf "\n${BOLD}%s${NC} ${DIM}%s${NC}\n" "$sm_title" "$sm_hint" >/dev/tty
+    printf "\033[?25l" >/dev/tty
+    trap 'printf "\033[?25h\n" >/dev/tty; exit 130' INT TERM
+
+    sm_first=1
+    while true; do
+        if [ "$sm_first" -eq 0 ]; then
+            printf "\033[%dA" "$sm_count" >/dev/tty
+        fi
+        sm_first=0
+
+        sm_i=0
+        for sm_opt in "$@"; do
+            printf "\033[2K\r" >/dev/tty
+            if [ "$sm_i" -eq "$sm_sel" ]; then
+                printf "  ${CYAN}${BOLD}❯ %s${NC}\n" "$sm_opt" >/dev/tty
+            else
+                printf "    %s\n" "$sm_opt" >/dev/tty
+            fi
+            sm_i=$((sm_i + 1))
+        done
+
+        sm_key="$(read_key)"
+        case "$sm_key" in
+            UP)
+                if [ "$sm_sel" -gt 0 ]; then
+                    sm_sel=$((sm_sel - 1))
+                else
+                    sm_sel=$((sm_count - 1))
+                fi
+                ;;
+            DOWN)
+                if [ "$sm_sel" -lt $((sm_count - 1)) ]; then
+                    sm_sel=$((sm_sel + 1))
+                else
+                    sm_sel=0
+                fi
+                ;;
+            ENTER)
+                break
+                ;;
+        esac
+    done
+
+    printf "\033[?25h" >/dev/tty
+    trap - INT TERM
+    MENU_IDX="$sm_sel"
+}
+
+# ask_yn <question> <default: y|n>  -> returns 0 for yes, 1 for no
+ask_yn() {
+    ay_q="$1"
+    ay_def="${2:-y}"
+    if [ "$ay_def" = "y" ]; then
+        ay_hint="[Y/n]"
+    else
+        ay_hint="[y/N]"
+    fi
+    while true; do
+        printf "${BOLD}%s${NC} ${DIM}%s${NC} " "$ay_q" "$ay_hint" >/dev/tty
+        IFS= read -r ay_ans </dev/tty || ay_ans=""
+        case "$ay_ans" in
+            '')
+                [ "$ay_def" = "y" ] && return 0 || return 1
+                ;;
+            y|Y|yes|YES|д|Д|да|ДА)
+                return 0
+                ;;
+            n|N|no|NO|н|Н|нет|НЕТ)
+                return 1
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# Auto-detection of Remnawave container & panel directories
+# ==============================================================================
+has_compose_file() {
+    [ -f "$1/docker-compose.yml" ] || [ -f "$1/docker-compose.yaml" ] || \
+    [ -f "$1/compose.yml" ] || [ -f "$1/compose.yaml" ]
+}
+
+compose_mentions_remnawave() {
+    for f in "$1/docker-compose.yml" "$1/docker-compose.yaml" "$1/compose.yml" "$1/compose.yaml"; do
+        if [ -f "$f" ] && grep -qi 'remnawave' "$f" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+canon_dir() {
+    (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"
+}
+
+# Outputs lines of "PATH|LABEL" for candidate Remnawave directories
+discover_panel_dirs() {
+    seen="|"
+
+    # 1. Inspect existing Docker containers (running or stopped)
+    if command -v docker >/dev/null 2>&1; then
+        for cname in $(docker ps -a --format '{{.Names}}\t{{.Image}}' 2>/dev/null | awk '$1 == "remnawave" || $2 ~ /remnawave\/backend/ {print $1}'); do
+            wdir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$cname" 2>/dev/null || true)"
+            cstate="$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo "unknown")"
+            if [ -n "$wdir" ] && [ -d "$wdir" ]; then
+                cdir="$(canon_dir "$wdir")"
+                case "$seen" in
+                    *"|${cdir}|"*) ;;
+                    *)
+                        seen="${seen}${cdir}|"
+                        printf '%s|%s  [docker: %s, %s]\n' "$cdir" "$cdir" "$cname" "$cstate"
+                        ;;
+                esac
+            fi
+        done
+    fi
+
+    # 2. Common Remnawave installation paths
+    for cand in \
+        /opt/remnawave \
+        /root/remnawave \
+        /srv/remnawave \
+        /var/lib/remnawave \
+        /etc/remnawave \
+        /opt/remnawave-panel \
+        /root/remnawave-panel \
+        /opt/panel \
+        /root/panel \
+        /home/*/remnawave \
+        "$PWD"
+    do
+        [ -d "$cand" ] || continue
+        has_compose_file "$cand" || continue
+        # For generic paths, verify compose file mentions remnawave
+        case "$cand" in
+            /opt/panel|/root/panel|"$PWD")
+                compose_mentions_remnawave "$cand" || continue
+                ;;
+        esac
+        cdir="$(canon_dir "$cand")"
+        case "$seen" in
+            *"|${cdir}|"*) ;;
+            *)
+                seen="${seen}${cdir}|"
+                printf '%s|%s  [compose found]\n' "$cdir" "$cdir"
+                ;;
+        esac
+    done
+}
+
+detect_container_optional() {
+    if [ -n "$CONTAINER" ]; then
+        docker inspect "$CONTAINER" >/dev/null 2>&1 && return 0
+        return 1
+    fi
+    command -v docker >/dev/null 2>&1 || return 1
+
+    # Try container associated with PANEL_DIR first if set
+    if [ -n "${PANEL_DIR:-}" ]; then
+        pdir_c="$(canon_dir "$PANEL_DIR")"
+        for cname in $(docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null | awk '$1 == "remnawave" || $2 ~ /remnawave\/backend/ {print $1}'); do
+            wdir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$cname" 2>/dev/null || true)"
+            if [ -n "$wdir" ] && [ "$(canon_dir "$wdir")" = "$pdir_c" ]; then
+                CONTAINER="$cname"
+                return 0
+            fi
+        done
+    fi
+
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'remnawave'; then
+        CONTAINER="remnawave"
+        return 0
+    fi
+
+    found="$(docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null | awk '$2 ~ /remnawave\/backend/ {print $1; exit}')"
+    if [ -n "$found" ]; then
+        CONTAINER="$found"
+        return 0
+    fi
+
+    return 1
+}
+
+detect_container() {
+    detect_container_optional || err "Could not auto-detect running Remnawave container. Pass --container <name>."
+}
+
+detect_service_name() {
+    # 1. From container label if available
+    if [ -n "$CONTAINER" ] && command -v docker >/dev/null 2>&1; then
+        svc="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null || true)"
+        if [ -n "$svc" ]; then
+            printf '%s' "$svc"
+            return
+        fi
+    fi
+    # 2. Fallback: parse compose file for service using remnawave/backend
+    for f in "$1/docker-compose.yml" "$1/docker-compose.yaml" "$1/compose.yml" "$1/compose.yaml"; do
+        if [ -f "$f" ]; then
+            svc="$(awk '
+                /^services:/ { in_s=1; next }
+                in_s && /^[a-zA-Z0-9_-]+:/ { in_s=0 }
+                in_s && /^  [a-zA-Z0-9_-]+:/ { cur=$1; sub(/:$/, "", cur) }
+                in_s && /image:.*remnawave\/backend/ && cur != "" { print cur; exit }
+            ' "$f" 2>/dev/null || true)"
+            if [ -n "$svc" ]; then
+                printf '%s' "$svc"
+                return
+            fi
+        fi
+    done
+    printf 'remnawave'
+}
+
+# ==============================================================================
+# Embedded Node.js patcher (runs inside the Remnawave container via `node -`,
+# or locally for --dir / --entrypoint mode — zero extra host dependencies).
+# ==============================================================================
+emit_node_patcher() {
+    cat <<'NODE_EOF'
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const mode = process.argv[2];      // apply | restore | status
+const assetsDir = process.argv[3]; // e.g. /opt/app/frontend/assets
+
+if (!mode || !assetsDir) {
+    console.error('Usage: node - <apply|restore|status> <assetsDir>');
+    process.exit(1);
+}
+
+const PATCH_MARKER_START = '// === XRUST_PATCH_START v30 ===';
+const PATCH_MARKER_END   = '// === XRUST_PATCH_END v30 ===';
+const SCHEMA_MARKER_KEY  = 'x-xrust-patched';
+const SCHEMA_MARKER_VAL  = 'v30';
+
+const SCHEMA_FILES = ['xray.schema.json', 'xray.schema.cn.json'];
+const WASM_EXEC_FILE = 'wasm_exec.js';
+
+// -----------------------------------------------------------------------------
+// 1. JSON Schema additions for Monaco Editor (XRUST v30)
+// -----------------------------------------------------------------------------
+const XRUST_VERSION_SCHEMA = {
+    title: 'VersionObject (XRUST / Xray)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'Minimum and maximum core version constraints.',
+    markdownDescription: [
+        '**XRUST / Xray core version constraint.**',
+        '',
+        '```json',
+        '{',
+        '  "version": {',
+        '    "min": "26.1.0",',
+        '    "max": "27.0.0"',
+        '  }',
+        '}',
+        '```',
+    ].join('\n'),
+    properties: {
+        min: {
+            type: 'string',
+            pattern: '^[0-9]+(\\.[0-9]+)*$',
+            description: 'Minimum core version required to run this config.',
+            markdownDescription: 'Minimum core version required (dot-separated integers, e.g. `"26.1.0"`).',
+        },
+        max: {
+            type: 'string',
+            pattern: '^[0-9]+(\\.[0-9]+)*$',
+            description: 'Maximum core version allowed to run this config.',
+            markdownDescription: 'Maximum core version allowed (dot-separated integers, e.g. `"27.0.0"`).',
+        },
+    },
+};
+
+const XRUST_RULE_ACTION_SCHEMA = {
+    title: 'XRUST tblocker Action',
+    description: 'XRUST built-in tblocker action(s): blockTraffic, banIP, banUser (comma-separated string or array).',
+    markdownDescription: [
+        '**XRUST built-in `tblocker` action.**',
+        '',
+        'Comma-separated string or array of actions:',
+        '- `blockTraffic` — block the matched connection (`outboundTag` may be omitted);',
+        '- `banIP` — temporarily ban client IP right at `accept()` (before TLS/REALITY handshake);',
+        '- `banUser` — temporarily ban user by `email`/UUID and immediately drop all active sessions.',
+        '',
+        '```json',
+        '{',
+        '  "type": "field",',
+        '  "protocol": ["bittorrent"],',
+        '  "action": "blockTraffic,banIP,banUser",',
+        '  "ipBanDuration": "30m",',
+        '  "userBanDuration": "2h"',
+        '}',
+        '```',
+    ].join('\n'),
+    anyOf: [
+        {
+            type: 'string',
+            pattern: '^\\s*(blockTraffic|banIP|banUser)(\\s*,\\s*(blockTraffic|banIP|banUser))*\\s*$',
+            patternErrorMessage: 'Expected comma-separated values from: blockTraffic, banIP, banUser',
+            examples: [
+                'blockTraffic',
+                'blockTraffic,banIP',
+                'blockTraffic,banIP,banUser',
+                'banIP,banUser',
+            ],
+        },
+        {
+            type: 'array',
+            minItems: 1,
+            uniqueItems: true,
+            items: {
+                type: 'string',
+                enum: ['blockTraffic', 'banIP', 'banUser'],
+            },
+        },
+    ],
+};
+
+const XRUST_IP_BAN_DURATION_SCHEMA = {
+    title: 'XRUST IP Ban Duration',
+    type: 'string',
+    default: '30m',
+    pattern: '^([0-9]+[smhdSMHD])+$',
+    patternErrorMessage: 'Use positive duration with s, m, h, d units (e.g. "30m", "1h30m", "1d12h")',
+    description: 'Duration to ban client IP when action includes banIP (default: "30m").',
+    markdownDescription: [
+        '**XRUST `tblocker` IP ban duration.** Requires `action`.',
+        '',
+        'Supports `s`, `m`, `h`, `d` and compound forms like `"1h30m"`, `"1d12h"`. Default: `"30m"`.',
+    ].join('\n'),
+    examples: ['15m', '30m', '1h', '1h30m', '1d'],
+};
+
+const XRUST_USER_BAN_DURATION_SCHEMA = {
+    title: 'XRUST User Ban Duration',
+    type: 'string',
+    default: '30m',
+    pattern: '^([0-9]+[smhdSMHD])+$',
+    patternErrorMessage: 'Use positive duration with s, m, h, d units (e.g. "30m", "2h", "1d12h")',
+    description: 'Duration to ban user when action includes banUser (default: "30m").',
+    markdownDescription: [
+        '**XRUST `tblocker` user ban duration.** Requires `action`.',
+        '',
+        'Supports `s`, `m`, `h`, `d` and compound forms like `"2h"`, `"1d12h"`. Default: `"30m"`.',
+    ].join('\n'),
+    examples: ['30m', '1h', '2h', '12h', '1d'],
+};
+
+const XRUST_LOG_LEVEL_SCHEMA = {
+    type: 'string',
+    enum: ['debug', 'info', 'warning', 'error', 'none'],
+    description: 'Log verbosity level: debug, info, warning, error, none.',
+    markdownDescription: 'Log verbosity level (`"debug"`, `"info"`, `"warning"`, `"error"`, `"none"`).',
+};
+
+const XRUST_MASK_ADDRESS_SCHEMA = {
+    type: 'string',
+    enum: ['', 'none', 'quarter', 'half', 'full'],
+    description: 'IP address masking in logs: "", "none", "quarter", "half", "full".',
+    markdownDescription: 'IP address masking in logs (`""`, `"none"`, `"quarter"`, `"half"`, `"full"`).',
+};
+
+const XRUST_INBOUND_LOG_OBJECT_SCHEMA = {
+    title: 'InboundLogObject (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    required: ['inboundTag'],
+    description: 'XRUST per-inbound log override. Unspecified fields inherit from global log.',
+    markdownDescription: [
+        '**XRUST per-inbound log override.**',
+        '',
+        'Unspecified fields inherit from the global `log` section.',
+        '',
+        '```json',
+        '{',
+        '  "inboundTag": ["1", "2"],',
+        '  "access": "/var/log/remnanode/access-12.log",',
+        '  "maskAddress": "none"',
+        '}',
+        '```',
+    ].join('\n'),
+    properties: {
+        inboundTag: {
+            title: 'Inbound Tag(s)',
+            description: 'Array of inbound tags or comma-separated string.',
+            markdownDescription: 'Array of inbound tags (`["1", "2"]`) or comma-separated string (`"1,2"`).',
+            anyOf: [
+                { type: 'string', minLength: 1 },
+                { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+            ],
+        },
+        access: {
+            type: 'string',
+            description: 'Access log target: "none", "stdout", "stderr", or file path.',
+            markdownDescription: 'Access log destination: `"none"`, `"stdout"`, `"stderr"`, or a file path.',
+        },
+        error: {
+            type: 'string',
+            description: 'Error log target: "none", "stdout", "stderr", or file path.',
+            markdownDescription: 'Error log destination: `"none"`, `"stdout"`, `"stderr"`, or a file path.',
+        },
+        loglevel: XRUST_LOG_LEVEL_SCHEMA,
+        logLevel: XRUST_LOG_LEVEL_SCHEMA,
+        maskAddress: XRUST_MASK_ADDRESS_SCHEMA,
+    },
+};
+
+const XRUST_LOG_INBOUNDS_SCHEMA = {
+    title: 'Per-Inbound Log Overrides (XRUST)',
+    type: 'array',
+    description: 'XRUST per-inbound logging overrides.',
+    markdownDescription: [
+        '**XRUST per-inbound log overrides (`log.inbounds[]`).**',
+        '',
+        'Override `access`, `error`, `loglevel`, or `maskAddress` for specific inbound tags. Unmatched inbounds inherit global `log` settings.',
+    ].join('\n'),
+    items: XRUST_INBOUND_LOG_OBJECT_SCHEMA,
+};
+
+function patchXraySchema(schema) {
+    const defs = schema.definitions || {};
+
+    // 1. Root definition: add `version`
+    if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#/definitions/')) {
+        const rootName = schema.$ref.slice('#/definitions/'.length);
+        const rootDef = defs[rootName];
+        if (rootDef && rootDef.properties) {
+            if (!rootDef.properties.version) {
+                rootDef.properties.version = XRUST_VERSION_SCHEMA;
+            }
+        }
+    }
+
+    // 2. RuleObject (routing rule branch): add tblocker fields + optional `type`
+    const ruleObj = defs.RuleObject;
+    if (ruleObj) {
+        let routingBranch = null;
+        if (Array.isArray(ruleObj.anyOf)) {
+            routingBranch = ruleObj.anyOf.find(
+                (b) => b && b.properties && ('outboundTag' in b.properties || 'balancerTag' in b.properties),
+            );
+        } else if (ruleObj.properties) {
+            routingBranch = ruleObj;
+        }
+
+        if (routingBranch && routingBranch.properties) {
+            if (!routingBranch.properties.type) {
+                routingBranch.properties.type = {
+                    type: 'string',
+                    enum: ['field'],
+                    default: 'field',
+                    description: 'Routing rule type (optional, "field").',
+                };
+            }
+            routingBranch.properties.action = XRUST_RULE_ACTION_SCHEMA;
+            routingBranch.properties.ipBanDuration = XRUST_IP_BAN_DURATION_SCHEMA;
+            routingBranch.properties.userBanDuration = XRUST_USER_BAN_DURATION_SCHEMA;
+        }
+    }
+
+    // 3. LogObject: add `inbounds`, `loglevel` alias, and allow "none"/"" in `maskAddress`
+    const logObj = defs.LogObject;
+    if (logObj && logObj.properties) {
+        logObj.properties.inbounds = XRUST_LOG_INBOUNDS_SCHEMA;
+
+        if (!logObj.properties.loglevel) {
+            logObj.properties.loglevel = logObj.properties.logLevel
+                ? JSON.parse(JSON.stringify(logObj.properties.logLevel))
+                : XRUST_LOG_LEVEL_SCHEMA;
+        }
+
+        if (logObj.properties.maskAddress && Array.isArray(logObj.properties.maskAddress.anyOf)) {
+            const existing = new Set(logObj.properties.maskAddress.anyOf.map((x) => x && x.const));
+            if (!existing.has('none')) {
+                logObj.properties.maskAddress.anyOf.unshift({ const: 'none' });
+            }
+            if (!existing.has('')) {
+                logObj.properties.maskAddress.anyOf.unshift({ const: '' });
+            }
+        }
+    }
+
+    schema[SCHEMA_MARKER_KEY] = SCHEMA_MARKER_VAL;
+    return schema;
+}
+
+// -----------------------------------------------------------------------------
+// 2. Runtime WASM validator wrapper appended to wasm_exec.js
+// -----------------------------------------------------------------------------
+const WASM_SHIM = `
+${PATCH_MARKER_START}
+(() => {
+    if (globalThis.__XRUST_PATCH_INSTALLED__) return;
+    globalThis.__XRUST_PATCH_INSTALLED__ = true;
+
+    const VALID_ACTIONS = new Set(['blocktraffic', 'banip', 'banuser']);
+    const VALID_LOG_LEVELS = new Set(['', 'none', 'error', 'warning', 'info', 'debug']);
+    const VALID_MASK_ADDR = new Set(['', 'none', 'quarter', 'half', 'full']);
+    const VALID_INBOUND_LOG_KEYS = new Set(['inboundTag', 'access', 'error', 'loglevel', 'logLevel', 'maskAddress']);
+    const VALID_VERSION_KEYS = new Set(['min', 'max']);
+
+    function isPlainObject(v) {
+        return v !== null && typeof v === 'object' && !Array.isArray(v);
+    }
+
+    function parseStringList(val, fieldName) {
+        if (val === undefined || val === null) return { ok: true, items: [] };
+        if (typeof val === 'string') {
+            if (!val.trim()) return { ok: true, items: [] };
+            return { ok: true, items: val.split(',').map((s) => s.trim()).filter(Boolean) };
+        }
+        if (Array.isArray(val)) {
+            for (const item of val) {
+                if (typeof item !== 'string') {
+                    return { ok: false, error: fieldName + ' must be a string or array of strings' };
+                }
+            }
+            return { ok: true, items: val.map((s) => s.trim()).filter(Boolean) };
+        }
+        return { ok: false, error: fieldName + ' must be a string or array of strings' };
+    }
+
+    function parseBanDuration(text, fieldName) {
+        if (typeof text !== 'string') {
+            return fieldName + ' must be a string (e.g. "30m", "1h30m", "1d")';
+        }
+        const trimmed = text.trim();
+        if (!trimmed) return null;
+        let rest = trimmed;
+        let totalSecs = 0;
+        const mult = { s: 1, m: 60, h: 3600, d: 86400 };
+        while (rest.length > 0) {
+            const m = /^([0-9]+)([a-zA-Z]+)/.exec(rest);
+            if (!m) {
+                return 'invalid ' + fieldName + ': ' + JSON.stringify(text) + ' (use s, m, h, or d)';
+            }
+            const val = Number(m[1]);
+            const unit = m[2].toLowerCase();
+            if (!Object.prototype.hasOwnProperty.call(mult, unit)) {
+                return 'unsupported unit ' + JSON.stringify(m[2]) + ' in ' + fieldName + '; use s, m, h, or d';
+            }
+            totalSecs += val * mult[unit];
+            rest = rest.slice(m[0].length);
+        }
+        if (!(totalSecs > 0)) {
+            return fieldName + ' must be positive';
+        }
+        return null;
+    }
+
+    function validateVersion(ver) {
+        if (ver === undefined || ver === null) return null;
+        if (!isPlainObject(ver)) return 'version must be an object { "min", "max" }';
+        for (const k of Object.keys(ver)) {
+            if (!VALID_VERSION_KEYS.has(k)) {
+                return 'unknown field "version.' + k + '"';
+            }
+            if (typeof ver[k] !== 'string') {
+                return 'version.' + k + ' must be a string';
+            }
+            if (ver[k] !== '' && !/^[0-9]+(\\.[0-9]+)*$/.test(ver[k])) {
+                return 'invalid version.' + k + ': ' + JSON.stringify(ver[k]);
+            }
+        }
+        return null;
+    }
+
+    function validateAndSanitizeXrust(cfg) {
+        if (!isPlainObject(cfg)) return null;
+
+        // 1. version
+        const verErr = validateVersion(cfg.version);
+        if (verErr) return 'xrust: ' + verErr;
+
+        // 2. log.inbounds[] and log.maskAddress = "none"
+        if (isPlainObject(cfg.log)) {
+            if (cfg.log.inbounds !== undefined) {
+                if (!Array.isArray(cfg.log.inbounds)) {
+                    return 'xrust: log.inbounds must be an array';
+                }
+                for (let i = 0; i < cfg.log.inbounds.length; i++) {
+                    const entry = cfg.log.inbounds[i];
+                    const prefix = 'xrust: log.inbounds[' + i + ']';
+                    if (!isPlainObject(entry)) {
+                        return prefix + ' must be an object';
+                    }
+                    for (const k of Object.keys(entry)) {
+                        if (!VALID_INBOUND_LOG_KEYS.has(k)) {
+                            return prefix + ': unknown field ' + JSON.stringify(k);
+                        }
+                    }
+                    const tags = parseStringList(entry.inboundTag, prefix + '.inboundTag');
+                    if (!tags.ok) return tags.error;
+                    if (tags.items.length === 0) {
+                        return prefix + '.inboundTag is required and must be non-empty';
+                    }
+                    if (entry.access !== undefined && typeof entry.access !== 'string') {
+                        return prefix + '.access must be a string';
+                    }
+                    if (entry.error !== undefined && typeof entry.error !== 'string') {
+                        return prefix + '.error must be a string';
+                    }
+                    const lvl = entry.loglevel !== undefined ? entry.loglevel : entry.logLevel;
+                    if (lvl !== undefined) {
+                        if (typeof lvl !== 'string' || !VALID_LOG_LEVELS.has(lvl.toLowerCase())) {
+                            return prefix + '.loglevel invalid: ' + JSON.stringify(lvl);
+                        }
+                    }
+                    if (entry.maskAddress !== undefined) {
+                        if (typeof entry.maskAddress !== 'string' || !VALID_MASK_ADDR.has(entry.maskAddress.toLowerCase())) {
+                            return prefix + '.maskAddress invalid: ' + JSON.stringify(entry.maskAddress);
+                        }
+                    }
+                }
+                delete cfg.log.inbounds;
+            }
+            if (typeof cfg.log.maskAddress === 'string' && cfg.log.maskAddress.toLowerCase() === 'none') {
+                cfg.log.maskAddress = '';
+            }
+        }
+
+        // 3. routing.rules[] tblocker extensions
+        if (isPlainObject(cfg.routing) && Array.isArray(cfg.routing.rules)) {
+            let fallbackOutboundTag = 'direct';
+            if (Array.isArray(cfg.outbounds)) {
+                const firstTagged = cfg.outbounds.find((o) => isPlainObject(o) && typeof o.tag === 'string' && o.tag.length > 0);
+                if (firstTagged) fallbackOutboundTag = firstTagged.tag;
+            }
+
+            for (let i = 0; i < cfg.routing.rules.length; i++) {
+                const rule = cfg.routing.rules[i];
+                if (!isPlainObject(rule)) continue;
+                const prefix = 'xrust: routing.rules[' + i + ']';
+
+                const hasAction = rule.action !== undefined && rule.action !== null;
+                const hasIpDur = rule.ipBanDuration !== undefined && rule.ipBanDuration !== null && rule.ipBanDuration !== '';
+                const hasUserDur = rule.userBanDuration !== undefined && rule.userBanDuration !== null && rule.userBanDuration !== '';
+
+                if (!hasAction && !hasIpDur && !hasUserDur) continue;
+
+                const parsed = parseStringList(rule.action, prefix + '.action');
+                if (!parsed.ok) return parsed.error;
+
+                if (parsed.items.length === 0) {
+                    if (hasIpDur || hasUserDur) {
+                        return prefix + ': ipBanDuration/userBanDuration requires action';
+                    }
+                } else {
+                    let hasBlockTraffic = false;
+                    for (const act of parsed.items) {
+                        const lower = act.toLowerCase();
+                        if (!VALID_ACTIONS.has(lower)) {
+                            return prefix + ': unsupported rule action ' + JSON.stringify(act) + '; expected blockTraffic, banIP, or banUser';
+                        }
+                        if (lower === 'blocktraffic') hasBlockTraffic = true;
+                    }
+                    if (hasIpDur) {
+                        const durErr = parseBanDuration(rule.ipBanDuration, prefix + '.ipBanDuration');
+                        if (durErr) return durErr;
+                    }
+                    if (hasUserDur) {
+                        const durErr = parseBanDuration(rule.userBanDuration, prefix + '.userBanDuration');
+                        if (durErr) return durErr;
+                    }
+
+                    // XRUST allows omitting outboundTag/balancerTag when blockTraffic is set;
+                    // supply a temporary outboundTag on the clone so Xray-core WASM Build() passes.
+                    if (hasBlockTraffic && !rule.outboundTag && !rule.balancerTag) {
+                        rule.outboundTag = fallbackOutboundTag;
+                    }
+                }
+
+                delete rule.action;
+                delete rule.ipBanDuration;
+                delete rule.userBanDuration;
+            }
+        }
+
+        return null;
+    }
+
+    function wrapXrayParseConfig(origFn) {
+        if (typeof origFn !== 'function' || origFn.__xrustWrapped) return origFn;
+        const wrapped = function (rawJson) {
+            if (typeof rawJson !== 'string') {
+                return origFn.apply(this, arguments);
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(rawJson);
+            } catch (_) {
+                return origFn.call(this, rawJson);
+            }
+            const xrustErr = validateAndSanitizeXrust(parsed);
+            if (xrustErr) return xrustErr;
+            return origFn.call(this, JSON.stringify(parsed));
+        };
+        wrapped.__xrustWrapped = true;
+        return wrapped;
+    }
+
+    let currentParseFn = typeof globalThis.XrayParseConfig === 'function'
+        ? wrapXrayParseConfig(globalThis.XrayParseConfig)
+        : undefined;
+
+    Object.defineProperty(globalThis, 'XrayParseConfig', {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return currentParseFn;
+        },
+        set(fn) {
+            currentParseFn = wrapXrayParseConfig(fn);
+        },
+    });
+})();
+${PATCH_MARKER_END}
+`;
+
+// -----------------------------------------------------------------------------
+// 3. File operations (idempotent backup / apply / restore / status)
+// -----------------------------------------------------------------------------
+function origPath(filePath) {
+    return filePath + '.xrust.orig';
+}
+
+function ensureBackup(filePath) {
+    const bak = origPath(filePath);
+    if (!fs.existsSync(bak)) {
+        fs.copyFileSync(filePath, bak);
+    }
+    return bak;
+}
+
+function checkStatus() {
+    let allPatched = true;
+    for (const name of SCHEMA_FILES) {
+        const p = path.join(assetsDir, name);
+        if (!fs.existsSync(p)) {
+            console.log(`  ${name}: MISSING`);
+            allPatched = false;
+            continue;
+        }
+        const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const patched = data[SCHEMA_MARKER_KEY] === SCHEMA_MARKER_VAL;
+        console.log(`  ${name}: ${patched ? 'PATCHED (' + SCHEMA_MARKER_VAL + ')' : 'ORIGINAL'}`);
+        if (!patched) allPatched = false;
+    }
+    const wp = path.join(assetsDir, WASM_EXEC_FILE);
+    if (!fs.existsSync(wp)) {
+        console.log(`  ${WASM_EXEC_FILE}: MISSING`);
+        allPatched = false;
+    } else {
+        const text = fs.readFileSync(wp, 'utf8');
+        const patched = text.includes(PATCH_MARKER_START);
+        console.log(`  ${WASM_EXEC_FILE}: ${patched ? 'PATCHED (' + SCHEMA_MARKER_VAL + ')' : 'ORIGINAL'}`);
+        if (!patched) allPatched = false;
+    }
+    process.exit(allPatched ? 0 : 2);
+}
+
+function restoreFiles() {
+    let restored = 0;
+    for (const name of [...SCHEMA_FILES, WASM_EXEC_FILE]) {
+        const p = path.join(assetsDir, name);
+        const bak = origPath(p);
+        if (fs.existsSync(bak)) {
+            fs.copyFileSync(bak, p);
+            fs.unlinkSync(bak);
+            console.log(`  restored ${name}`);
+            restored++;
+        } else {
+            console.log(`  skip ${name} (no backup found)`);
+        }
+    }
+    console.log(`Restored ${restored} file(s).`);
+}
+
+function applyPatch() {
+    for (const name of SCHEMA_FILES) {
+        const p = path.join(assetsDir, name);
+        if (!fs.existsSync(p)) {
+            console.error(`WARN: ${p} not found, skipping`);
+            continue;
+        }
+        const bak = ensureBackup(p);
+        const raw = fs.readFileSync(bak, 'utf8');
+        const schema = JSON.parse(raw);
+        patchXraySchema(schema);
+        fs.writeFileSync(p, JSON.stringify(schema), 'utf8');
+        console.log(`  patched ${name}`);
+    }
+
+    const wp = path.join(assetsDir, WASM_EXEC_FILE);
+    if (!fs.existsSync(wp)) {
+        console.error(`ERROR: ${wp} not found`);
+        process.exit(1);
+    }
+    const bak = ensureBackup(wp);
+    let js = fs.readFileSync(bak, 'utf8');
+    const startIdx = js.indexOf(PATCH_MARKER_START);
+    if (startIdx !== -1) {
+        js = js.slice(0, startIdx).trimEnd();
+    }
+    fs.writeFileSync(wp, js.trimEnd() + '\n' + WASM_SHIM, 'utf8');
+    console.log(`  patched ${WASM_EXEC_FILE}`);
+}
+
+if (mode === 'status') {
+    checkStatus();
+} else if (mode === 'restore') {
+    restoreFiles();
+} else if (mode === 'apply') {
+    applyPatch();
+} else {
+    console.error('Unknown mode: ' + mode);
+    process.exit(1);
+}
+NODE_EOF
+}
+
+run_patcher_in_container() {
+    action="$1"
+    emit_node_patcher | docker exec -i "$CONTAINER" node - "$action" "$ASSETS_IN_CONTAINER"
+}
+
+reload_panel_api() {
+    # @fastify/static caches fs.stat (Content-Length / ETag) in memory;
+    # a graceful PM2 reload of remnawave-api refreshes it with zero downtime.
+    if docker exec "$CONTAINER" sh -c 'command -v pm2 >/dev/null 2>&1 && pm2 reload remnawave-api >/dev/null 2>&1'; then
+        return 0
+    fi
+    return 1
+}
+
+run_patcher_local() {
+    action="$1"
+    dir="$2"
+    command -v node >/dev/null 2>&1 || err "Local 'node' is required"
+    emit_node_patcher | node - "$action" "$dir"
+}
+
+install_override_in_dir() {
+    target_dir="$1"
+    interactive_guard="${2:-0}"
+
+    mkdir -p "$target_dir"
+    override_file="${target_dir}/docker-compose.override.yml"
+    override_marker="# Generated by patch-remnawave-xrust.sh"
+
+    if [ -f "$override_file" ] && ! grep -qF "$override_marker" "$override_file" 2>/dev/null; then
+        if [ "$interactive_guard" -eq 1 ]; then
+            warn "$(t existing_ovr_warn)"
+            if ! ask_yn "$(t overwrite_ovr_q)" n; then
+                warn "$(t ovr_skipped)"
+                return 1
+            fi
+        fi
+        bak="${override_file}.bak.$(date +%Y%m%d-%H%M%S)"
+        cp "$override_file" "$bak"
+        info "$(t ovr_backed_up) $bak"
+    fi
+
+    script_dest="${target_dir}/patch-remnawave-xrust.sh"
+    if [ -f "$0" ]; then
+        self_abs="$(canon_dir "$(dirname "$0")")/$(basename "$0")"
+        dest_abs="$(canon_dir "$target_dir")/patch-remnawave-xrust.sh"
+        if [ "$self_abs" != "$dest_abs" ]; then
+            cp "$0" "$script_dest"
+            chmod +x "$script_dest"
+        fi
+    else
+        err "Script was piped via stdin; save it to a file first (e.g. curl -fsSL <url> -o patch-remnawave-xrust.sh && sh patch-remnawave-xrust.sh)."
+    fi
+
+    service_name="$(detect_service_name "$target_dir")"
+
+    cat > "$override_file" <<EOF
+${override_marker}
+# Automatically patches fresh Remnawave Panel assets for XRUST v30 on every
+# container start and after every 'docker compose pull && docker compose up -d'.
+# Fail-open: if a future Remnawave update breaks patching, stock assets are restored automatically.
+# Rollback: rm -f docker-compose.override.yml && docker compose up -d
+services:
+  ${service_name}:
+    volumes:
+      - ./patch-remnawave-xrust.sh:/usr/local/bin/patch-remnawave-xrust.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/patch-remnawave-xrust.sh", "--entrypoint"]
+EOF
+
+    ok "$(t ovr_script_ok) $script_dest"
+    ok "$(t ovr_file_ok) $override_file"
+    info "$(t ovr_orig_untouch)"
+    return 0
+}
+
+# ==============================================================================
+# Interactive wizard
+# ==============================================================================
+run_interactive() {
+    # Ensure we have a TTY
+    if [ ! -r /dev/tty ]; then
+        err "Interactive mode requires a terminal (/dev/tty). Use --live, --override, or --help."
+    fi
+
+    # 1. Language selection (arrow keys)
+    if [ -z "$LANG_CODE" ]; then
+        select_menu "Select language / Выберите язык:" "(↑/↓, Enter)" "Русский" "English"
+        if [ "$MENU_IDX" -eq 0 ]; then
+            LANG_CODE="ru"
+        else
+            LANG_CODE="en"
+        fi
+    fi
+
+    printf "\n${CYAN}${BOLD}============================================================${NC}\n" >/dev/tty
+    printf "${CYAN}${BOLD}  %s${NC}\n" "$(t banner_title)" >/dev/tty
+    printf "${DIM}  %s${NC}\n" "$(t banner_sub)" >/dev/tty
+    printf "${CYAN}${BOLD}============================================================${NC}\n" >/dev/tty
+
+    # 2. Panel directory selection (auto-search + manual input)
+    PANEL_DIR=""
+    discovered="$(discover_panel_dirs || true)"
+
+    while [ -z "$PANEL_DIR" ]; do
+        if [ -n "$discovered" ]; then
+            # Build positional args for select_menu via temp file to preserve spaces
+            tmp_paths="$(mktemp)"
+            tmp_labels="$(mktemp)"
+            printf '%s\n' "$discovered" | while IFS='|' read -r p lbl; do
+                [ -n "$p" ] || continue
+                printf '%s\n' "$p" >> "$tmp_paths"
+                printf '%s\n' "$lbl" >> "$tmp_labels"
+            done
+
+            # Load labels into positional parameters
+            set --
+            while IFS= read -r lbl; do
+                set -- "$@" "$lbl"
+            done < "$tmp_labels"
+            manual_idx=$#
+            set -- "$@" "$(t manual_dir_opt)"
+
+            select_menu "$(t select_dir_title)" "$(t hint_arrows)" "$@"
+
+            if [ "$MENU_IDX" -lt "$manual_idx" ]; then
+                target_line=$((MENU_IDX + 1))
+                PANEL_DIR="$(sed -n "${target_line}p" "$tmp_paths")"
+            fi
+            rm -f "$tmp_paths" "$tmp_labels"
+        fi
+
+        if [ -z "$PANEL_DIR" ]; then
+            printf "\n${BOLD}%s${NC}" "$(t enter_dir_prompt)" >/dev/tty
+            IFS= read -r manual_path </dev/tty || manual_path=""
+            # Trim surrounding whitespace and trailing slash
+            manual_path="$(printf '%s' "$manual_path" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s#/$##')"
+            [ -n "$manual_path" ] || continue
+            if [ ! -d "$manual_path" ]; then
+                warn "$(t dir_not_found) $manual_path"
+                continue
+            fi
+            if ! has_compose_file "$manual_path"; then
+                warn "$(t no_compose_warn)"
+                if ! ask_yn "$(t use_dir_anyway)" n; then
+                    continue
+                fi
+            fi
+            PANEL_DIR="$(canon_dir "$manual_path")"
+        fi
+    done
+
+    info "$(t selected_dir) $PANEL_DIR"
+
+    # Detect container for live-patch
+    if detect_container_optional; then
+        info "$(t detected_ctr) $CONTAINER"
+    else
+        warn "$(t no_ctr_warn)"
+        printf "${BOLD}%s${NC}" "$(t enter_ctr_prompt)" >/dev/tty
+        IFS= read -r manual_ctr </dev/tty || manual_ctr=""
+        manual_ctr="$(printf '%s' "$manual_ctr" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        if [ -n "$manual_ctr" ]; then
+            CONTAINER="$manual_ctr"
+        fi
+    fi
+
+    printf "\n" >/dev/tty
+
+    # 3. Question 1: Patch running container in this session?
+    DO_LIVE=0
+    if [ -n "$CONTAINER" ]; then
+        if ask_yn "$(t q_live)" y; then
+            DO_LIVE=1
+        fi
+    fi
+
+    # 4. Question 2: Auto-patch on every start / pull via docker-compose.override.yml?
+    DO_OVERRIDE=0
+    if ask_yn "$(t q_override)" y; then
+        DO_OVERRIDE=1
+    fi
+
+    if [ "$DO_LIVE" -eq 0 ] && [ "$DO_OVERRIDE" -eq 0 ]; then
+        info "$(t nothing_selected)"
+        exit 0
+    fi
+
+    printf "\n" >/dev/tty
+
+    # 5. Execute chosen actions
+    if [ "$DO_LIVE" -eq 1 ]; then
+        info "$(t live_applying) '$CONTAINER'..."
+        run_patcher_in_container apply
+        reload_panel_api || warn "Could not reload remnawave-api via pm2; restart container to flush static cache."
+        ok "$(t live_done)"
+    fi
+
+    if [ "$DO_OVERRIDE" -eq 1 ]; then
+        printf "\n" >/dev/tty
+        info "$(t ovr_creating)"
+        if install_override_in_dir "$PANEL_DIR" 1; then
+            printf "\n" >/dev/tty
+            if ask_yn "$(t q_apply_compose)" n; then
+                info "$(t running_compose)"
+                (cd "$PANEL_DIR" && docker compose up -d)
+                ok "$(t compose_done)"
+            else
+                info "$(t activate_hint)"
+                printf "  cd %s && docker compose up -d\n" "$PANEL_DIR"
+            fi
+            info "$(t rollback_hint)"
+            printf "  cd %s && rm -f docker-compose.override.yml && docker compose up -d\n" "$PANEL_DIR"
+        fi
+    fi
+}
+
+# ==============================================================================
+# Mode dispatch
+# ==============================================================================
+case "$MODE" in
+    interactive)
+        run_interactive
+        ;;
+
+    entrypoint)
+        info "Auto-patching Remnawave Panel assets for XRUST v30 ($ASSETS_IN_CONTAINER)..."
+        if [ -d "$ASSETS_IN_CONTAINER" ]; then
+            if run_patcher_local apply "$ASSETS_IN_CONTAINER"; then
+                ok "XRUST v30 panel patch applied."
+            else
+                warn "XRUST patch failed (possible breaking change in Remnawave). Restoring stock assets and continuing..."
+                run_patcher_local restore "$ASSETS_IN_CONTAINER" >/dev/null 2>&1 || true
+            fi
+        else
+            warn "Assets dir '$ASSETS_IN_CONTAINER' not found; skipping patch."
+        fi
+        if [ $# -eq 0 ]; then
+            set -- pm2-runtime start ecosystem.config.js --env production
+        fi
+        exec /bin/sh "$ORIG_ENTRYPOINT" "$@"
+        ;;
+
+    dir)
+        [ -d "$ARG1" ] || err "Directory not found: $ARG1"
+        info "Patching local assets directory: $ARG1"
+        run_patcher_local apply "$ARG1"
+        ok "Done! Local assets patched for XRUST v30."
+        ;;
+
+    status)
+        detect_container
+        info "Checking patch status in container '$CONTAINER' ($ASSETS_IN_CONTAINER):"
+        if run_patcher_in_container status; then
+            ok "Panel is patched for XRUST v30."
+        else
+            warn "Panel is NOT fully patched."
+            exit 2
+        fi
+        ;;
+
+    restore)
+        detect_container
+        info "Restoring original unpatched assets in container '$CONTAINER'..."
+        run_patcher_in_container restore
+        reload_panel_api || warn "Could not reload remnawave-api via pm2; restart container to flush static cache."
+        ok "Restored! Hard-refresh your browser (Ctrl+Shift+R)."
+        ;;
+
+    live)
+        detect_container
+        info "Live-patching container '$CONTAINER' ($ASSETS_IN_CONTAINER)..."
+        run_patcher_in_container apply
+        reload_panel_api || warn "Could not reload remnawave-api via pm2; restart container to flush static cache."
+        ok "Done! Zero-downtime patch applied to '$CONTAINER'."
+        info "Hard-refresh the panel in your browser (Ctrl+Shift+R)."
+        ;;
+
+    override)
+        LANG_CODE="${LANG_CODE:-en}"
+        detect_container_optional || true
+        compose_dir=""
+        if [ -n "$CONTAINER" ]; then
+            compose_dir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$CONTAINER" 2>/dev/null || true)"
+        fi
+        target_dir="${ARG1:-${compose_dir:-/opt/remnawave}}"
+        install_override_in_dir "$target_dir" 0
+        if [ -n "$CONTAINER" ]; then
+            info "Applying live patch to running container '$CONTAINER'..."
+            run_patcher_in_container apply
+            reload_panel_api || warn "Could not reload remnawave-api via pm2; restart container to flush static cache."
+        fi
+        info "Activate auto-patch on every 'docker compose pull' by running:"
+        printf "  cd %s && docker compose up -d\n" "$target_dir"
+        info "Rollback anytime:"
+        printf "  cd %s && rm -f docker-compose.override.yml && docker compose up -d\n" "$target_dir"
+        ;;
+
+    build)
+        base_image="${ARG1:-remnawave/backend:3}"
+        target_tag="${ARG2:-remnawave-xrust:latest}"
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+
+        emit_node_patcher > "${tmp_dir}/xrust-patch.js"
+        cat > "${tmp_dir}/Dockerfile" <<EOF
+FROM ${base_image}
+COPY xrust-patch.js /tmp/xrust-patch.js
+RUN node /tmp/xrust-patch.js apply ${ASSETS_IN_CONTAINER} && rm -f /tmp/xrust-patch.js
+EOF
+
+        info "Building patched image '${target_tag}' from '${base_image}'..."
+        docker build -t "$target_tag" "$tmp_dir"
+        ok "Built image: ${target_tag}"
+        info "Set 'image: ${target_tag}' in your docker-compose.yml and run 'docker compose up -d'."
+        ;;
+esac
