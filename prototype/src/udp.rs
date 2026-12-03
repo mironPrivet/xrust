@@ -365,8 +365,12 @@ async fn open(
                         VlessStream::Tls(stream) if proxy.vision => {
                             Box::new(vision_cascade(stream, proxy.id, header))
                         }
+                        VlessStream::TlsBoxed(stream) if proxy.vision => {
+                            Box::new(vision_cascade(stream, proxy.id, header))
+                        }
                         VlessStream::Wrapped(stream) => stream,
                         VlessStream::Tls(stream) => Box::new(stream),
+                        VlessStream::TlsBoxed(stream) => Box::new(stream),
                     };
                     let (reader, writer) = tokio::io::split(stream);
                     let abort = tasks.spawn(receive_stream(

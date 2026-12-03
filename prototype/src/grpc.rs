@@ -66,6 +66,26 @@ pub struct Settings {
     service_name: String,
     #[serde(default, rename = "multiMode")]
     _multi_mode: bool,
+    #[serde(default, rename = "authority")]
+    _authority: String,
+    #[serde(default, rename = "idle_timeout", alias = "idleTimeout")]
+    _idle_timeout: i32,
+    #[serde(default, rename = "health_check_timeout", alias = "healthCheckTimeout")]
+    _health_check_timeout: i32,
+    #[serde(
+        default,
+        rename = "permit_without_stream",
+        alias = "permitWithoutStream"
+    )]
+    _permit_without_stream: bool,
+    #[serde(
+        default,
+        rename = "initial_windows_size",
+        alias = "initialWindowsSize"
+    )]
+    _initial_windows_size: i32,
+    #[serde(default, rename = "user_agent", alias = "userAgent")]
+    _user_agent: String,
 }
 
 impl Settings {

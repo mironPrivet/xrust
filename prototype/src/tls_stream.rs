@@ -299,6 +299,18 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ClientSide, Io> {
     }
 }
 
+impl<Side: SideData, Io> TlsStream<Side, Io> {
+    /// `None` unless the outer connection is TLS 1.3, as Vision requires.
+    pub fn direct_write_switch(&self) -> Option<DirectWrite> {
+        (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
+            DirectWrite {
+                switch: Arc::clone(&self.direct_write),
+                socket: None,
+            }
+        })
+    }
+}
+
 impl<Side: SideData> TlsStream<Side, TcpStream> {
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     pub fn direct_write(&self) -> Option<DirectWrite> {

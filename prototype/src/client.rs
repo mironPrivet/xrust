@@ -153,15 +153,17 @@ pub async fn serve(
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     loop {
         let (socket, peer) = accept_tcp(&listener).await?;
+        let peer = canonical_address(peer);
+        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+            continue;
+        }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(error) =
-                session(socket, canonical_address(peer), &inbound, &backend, traffic).await
-            {
+            if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {
                 eprintln!("local session closed: {error:#}");
             }
         });

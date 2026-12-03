@@ -157,11 +157,15 @@ pub struct Options {
     pub max_segment: u32,
     pub user_timeout_ms: u64,
     pub congestion: String,
+    pub bind: Option<std::net::IpAddr>,
 }
 
 impl Options {
     fn is_default(&self) -> bool {
-        self.max_segment == 0 && self.user_timeout_ms == 0 && self.congestion.is_empty()
+        self.max_segment == 0
+            && self.user_timeout_ms == 0
+            && self.congestion.is_empty()
+            && self.bind.is_none()
     }
 }
 
@@ -174,6 +178,9 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
     } else {
         TcpSocket::new_v6()?
     };
+    if let Some(source) = options.bind {
+        socket.bind(SocketAddr::new(source, 0))?;
+    }
     let raw = SockRef::from(&socket);
     #[cfg(unix)]
     if options.max_segment != 0 {

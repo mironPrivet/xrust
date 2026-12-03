@@ -555,7 +555,7 @@ async fn tcp_stream(
 
     let mut tunnel = tokio::io::join(receive, send);
     let sniffing = &session.inbound.sniffing;
-    let mut origin = if sniffing.enabled {
+    let origin = if sniffing.enabled {
         crate::open_sniffed_tcp(
             &mut tunnel,
             &session.backend,

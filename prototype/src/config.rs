@@ -240,6 +240,22 @@ struct VlessClient {
     level: u32,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InboundTcpHeader {
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InboundTcpSettings {
+    #[serde(default)]
+    accept_proxy_protocol: bool,
+    #[serde(default)]
+    header: InboundTcpHeader,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StreamSettings {
@@ -248,6 +264,8 @@ struct StreamSettings {
     security: String,
     reality_settings: Option<RealitySettings>,
     tls_settings: Option<InboundTlsSettings>,
+    #[serde(alias = "rawSettings")]
+    tcp_settings: Option<InboundTcpSettings>,
     ws_settings: Option<crate::ws::Settings>,
     httpupgrade_settings: Option<crate::httpupgrade::Settings>,
     #[serde(alias = "splithttpSettings")]
@@ -1441,6 +1459,18 @@ impl StreamSettings {
     }
 
     fn transport(&mut self, address: SocketAddr) -> Result<Transport> {
+        if let Some(tcp) = self.tcp_settings.take() {
+            ensure!(
+                matches!(self.network.as_str(), "raw" | "tcp"),
+                "tcpSettings/rawSettings is only valid on raw/tcp transport"
+            );
+            ensure!(
+                tcp.header.kind.is_empty() || tcp.header.kind.eq_ignore_ascii_case("none"),
+                "unsupported tcpSettings header type: {}",
+                tcp.header.kind
+            );
+            self.sockopt.accept_proxy_protocol |= tcp.accept_proxy_protocol;
+        }
         let (network, security) = (self.network.clone(), self.security.clone());
         if network == "httpupgrade" {
             ensure!(
@@ -1484,7 +1514,7 @@ impl StreamSettings {
             "httpupgradeSettings on another transport"
         );
         match (network.as_str(), security.as_str()) {
-            ("ws", "" | "none") => {
+            ("ws" | "websocket", "" | "none") => {
                 ensure!(
                     self.reality_settings.is_none()
                         && self.tls_settings.is_none()
@@ -1506,7 +1536,7 @@ impl StreamSettings {
                 );
                 Ok(Transport::WebSocket(settings))
             }
-            ("ws", "tls") => {
+            ("ws" | "websocket", "tls") => {
                 ensure!(
                     self.reality_settings.is_none()
                         && self.grpc_settings.is_none()

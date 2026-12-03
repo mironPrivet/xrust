@@ -125,7 +125,11 @@ pub async fn dial(
             (VlessStream::Tls(stream), header) if proxy.vision => {
                 Box::new(vision_cascade(stream, proxy.id, header))
             }
+            (VlessStream::TlsBoxed(stream), header) if proxy.vision => {
+                Box::new(vision_cascade(stream, proxy.id, header))
+            }
             (VlessStream::Tls(stream), _) => Box::new(RelayTcp::new(stream)),
+            (VlessStream::TlsBoxed(stream), _) => Box::new(RelayTcp::new(stream)),
             (VlessStream::Wrapped(stream), _) => Box::new(RelayTcp::new(stream)),
         },
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
@@ -139,15 +143,18 @@ const FIRST_PAYLOAD: Duration = Duration::from_millis(500);
 
 /// The client side of Vision: pads the upload, unpads the download.
 /// `header` is the VLESS request, not yet sent.
-pub fn vision_cascade(
-    stream: crate::tls_stream::TlsStream<rustls::ClientSide>,
+pub fn vision_cascade<Io>(
+    stream: crate::tls_stream::TlsStream<rustls::ClientSide, Io>,
     id: Uuid,
     header: Vec<u8>,
-) -> tokio::io::DuplexStream {
+) -> tokio::io::DuplexStream
+where
+    Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (client, bridge) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let direct_read = stream.direct_read_control();
-        let direct_write = stream.direct_write();
+        let direct_write = stream.direct_write_switch();
         // Both directions feed one filter: the ServerHello comes with the download.
         let encoder = Mutex::new(vision::Encoder::new(id, direct_write.is_some()));
         let (mut remote_read, mut remote_write) = tokio::io::split(stream);

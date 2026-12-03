@@ -23,7 +23,7 @@ use rustls::{ClientConfig, ClientSide};
 use serde::Deserialize;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use uuid::Uuid;
 
 use crate::address::{self, HappyEyeballs, Strategy};
@@ -419,41 +419,24 @@ impl Direct {
     }
 
     pub async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream> {
-        let socket = if let Some(source) = self.send_through {
-            let mut last_error = None;
-            let mut connected = None;
-            for address in addresses
+        let mut options = self.sockopt.connect_options();
+        options.bind = self.send_through;
+        let filtered;
+        let targets = if let Some(source) = self.send_through {
+            filtered = addresses
                 .iter()
                 .copied()
                 .filter(|addr| addr.is_ipv4() == source.is_ipv4())
-            {
-                let tcp = if source.is_ipv4() {
-                    TcpSocket::new_v4()?
-                } else {
-                    TcpSocket::new_v6()?
-                };
-                tcp.bind(SocketAddr::new(source, 0))?;
-                match tcp.connect(address).await {
-                    Ok(stream) => {
-                        connected = Some(stream);
-                        break;
-                    }
-                    Err(error) => last_error = Some(error),
-                }
-            }
-            connected.ok_or_else(|| {
-                last_error.map(anyhow::Error::from).unwrap_or_else(|| {
-                    anyhow::anyhow!("no destination matching sendThrough address family")
-                })
-            })?
+                .collect::<Vec<_>>();
+            ensure!(
+                !filtered.is_empty(),
+                "no destination matching sendThrough address family"
+            );
+            filtered.as_slice()
         } else {
-            address::connect(
-                addresses,
-                self.sockopt.happy_eyeballs,
-                &self.sockopt.connect_options(),
-            )
-            .await?
+            addresses
         };
+        let socket = address::connect(targets, self.sockopt.happy_eyeballs, &options).await?;
         self.sockopt.apply_tcp(&socket)?;
         Ok(socket)
     }
@@ -1031,6 +1014,8 @@ enum VlessSecurity {
 pub enum VlessStream {
     Plain(TcpStream),
     Tls(TlsStream<ClientSide>),
+    /// TLS/REALITY over a chained `dialerProxy` stream.
+    TlsBoxed(TlsStream<ClientSide, Box<dyn Tunnel>>),
     /// A stream inside WebSocket, gRPC or XHTTP.
     Wrapped(Box<dyn Tunnel>),
 }
@@ -1196,6 +1181,7 @@ impl OutboundSockopt {
             max_segment: self.tcp_max_seg,
             user_timeout_ms: self.tcp_user_timeout,
             congestion: self.tcp_congestion.clone(),
+            bind: None,
         }
     }
 
@@ -1450,6 +1436,7 @@ impl VlessProxy {
         let writer: &mut dyn Tunnel = match &mut stream {
             VlessStream::Plain(socket) => socket,
             VlessStream::Tls(tls) => tls,
+            VlessStream::TlsBoxed(tls) => tls,
             VlessStream::Wrapped(tunnel) => tunnel,
         };
         writer.write_all(&request).await?;
@@ -1612,7 +1599,18 @@ impl VlessProxy {
                 if let Some(proxy_tag) = self.dialer_proxy() {
                     let target = self.endpoint.target();
                     let base = crate::backend::dial_tag(router, proxy_tag, &target).await?;
-                    VlessStream::Wrapped(self.secure(base).await?)
+                    match &self.security {
+                        VlessSecurity::Plain => VlessStream::Wrapped(base),
+                        VlessSecurity::Tls { config, name, .. } => VlessStream::TlsBoxed(
+                            TlsStream::connect_masked(
+                                base,
+                                config.clone(),
+                                name.clone(),
+                                self.fragment.as_deref(),
+                            )
+                            .await?,
+                        ),
+                    }
                 } else {
                     let socket = self.tcp(router).await?;
                     match &self.security {
