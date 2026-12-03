@@ -1,15 +1,12 @@
 # XRUST
 
-Прокси-ядро на Rust для узлов Remnawave — замена бинарника Xray в Remnanode с совместимостью по JSON-конфигурации.
+Прокси-ядро на Rust — переработка оригинального Xray-core (Go) с совместимостью по JSON-конфигурации и CLI. Работает как самостоятельный бинарник и может использоваться вместо `xray` в любой инфраструктуре (включая Remnanode).
 
 ## Возможности
 
-- **Протоколы**: VLESS (RAW/TCP, Vision, WebSocket, gRPC, XHTTP H1/H2/H3, HTTPUpgrade; REALITY и TLS), Shadowsocks / SS 2022, Hysteria 2, SOCKS / HTTP / Mixed.
-- **Маршрутизация и балансировка**: правила Xray, балансировщики (`random`, `roundRobin`, `leastPing`, `leastLoad`), каскады (`dialerProxy`), `fragment` и `noises`.
-- **DNS и Sniffing**: UDP, DoT, DoH; сниффинг TLS, HTTP, QUIC и BitTorrent.
-- **Дополнительно**: встроенный `tblocker` и настройка логов по инбаундам.
+Ядро поддерживает основной функционал оригинального Xray-core, а также ряд дополнительных возможностей, описанных ниже.
 
-VMess и Trojan не поддерживаются. Перед переводом пользователей проверьте профиль на тестовом узле.
+VMess и Trojan не поддерживаются. Перед переводом пользователей проверьте профиль на тестовом сервере.
 
 ---
 
@@ -50,7 +47,7 @@ VMess и Trojan не поддерживаются. Перед переводом
 - `inboundTag` — массив тегов (`["1", "2"]`) или строка через запятую (`"1,2"`);
 - `access`, `error`, `loglevel`, `maskAddress` — опциональные переопределения (`"none"`, `"stdout"`, `"stderr"` или путь к файлу). Неуказанные поля наследуются от глобального `log`.
 
-Инбаунды, не попавшие ни в одно правило, логируются по глобальным настройкам (пустые `access`/`error` пишут в `stdout`/`stderr` и видны в `docker exec remnanode xlogs`).
+Инбаунды, не попавшие ни в одно правило, логируются по глобальным настройкам (пустые `access`/`error` пишут в `stdout`/`stderr`).
 
 ```json
 {
@@ -62,7 +59,7 @@ VMess и Trojan не поддерживаются. Перед переводом
     "inbounds": [
       {
         "inboundTag": ["1", "2"],
-        "access": "/var/log/remnanode/access-12.log",
+        "access": "/var/log/xrust/access-12.log",
         "maskAddress": "none"
       },
       {
@@ -107,9 +104,16 @@ cd prototype && cargo build --locked --release
 
 Бинарник: `prototype/target/release/xrust`.
 
-## Установка в Remnanode
+## Запуск
 
-Смонтируйте бинарник вместо Xray и перезапустите контейнер:
+Как обычный бинарник:
+
+```sh
+./xrust run -c config.json
+./xrust -test -c config.json
+```
+
+Или как замена Xray в Remnanode (смонтируйте бинарник и перезапустите контейнер):
 
 ```yaml
 services:
