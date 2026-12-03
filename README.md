@@ -1,32 +1,29 @@
 # XRUST
 
-Прокси-ядро на Rust для узлов Remnawave: замена бинарника Xray в Remnanode, совместимая с JSON-конфигурацией Xray.
+Прокси-ядро на Rust для узлов Remnawave — замена бинарника Xray в Remnanode с совместимостью по JSON-конфигурации.
 
 ## Возможности
 
-- **VLESS**: RAW/TCP, Vision, WebSocket, gRPC, XHTTP (H1/H2/H3), HTTPUpgrade; REALITY (`minClientVer`/`maxClientVer`, `mldsa65Seed` и клиентский `mldsa65Verify`, пустой SNI) и TLS (`minVersion`/`maxVersion`, fallback с префиксным `path`).
-- **Shadowsocks / SS 2022, Hysteria 2, входы SOCKS / HTTP / Mixed**, исходящие каскады через `sockopt.dialerProxy`, `freedom.fragment` и `freedom.noises`.
-- **Маршрутизация и балансировщики**: `random`, `roundRobin`, `leastPing`, `leastLoad`, `observatory`, `burstObservatory`, gRPC `HandlerService` / `StatsService` / `RoutingService` (`RemoveRule`, `GetBalancerInfo`, `OverrideBalancerTarget`).
-- **DNS**: UDP, DoT, DoH (с пулом соединений), `hosts`, `expectIPs` / `unexpectedIPs`, `clientIp` (EDNS0 ECS), `serveStale` / `serveExpiredTTL`.
-- **Sniffing**: TLS, HTTP, QUIC, BitTorrent (TCP handshake, HTTP-трекеры `info_hash=`, UDP uTP/DHT/BEP-15 трекеры), `domainsExcluded`.
-- **Контроль версии конфига**: корневой блок `"version": { "min", "max" }` и Xray-совместимый CLI (`run`, `-c`/`-config`, `-test`, `version`/`-version`/`-v`).
-- **Встроенный `tblocker`** и **per-inbound переопределение логов** (см. ниже).
+- **Протоколы**: VLESS (RAW/TCP, Vision, WebSocket, gRPC, XHTTP H1/H2/H3, HTTPUpgrade; REALITY и TLS), Shadowsocks / SS 2022, Hysteria 2, SOCKS / HTTP / Mixed.
+- **Маршрутизация и балансировка**: правила Xray, балансировщики (`random`, `roundRobin`, `leastPing`, `leastLoad`), каскады (`dialerProxy`), `fragment` и `noises`.
+- **DNS и Sniffing**: UDP, DoT, DoH; сниффинг TLS, HTTP, QUIC и BitTorrent.
+- **Дополнительно**: встроенный `tblocker` и настройка логов по инбаундам.
 
-VMess и Trojan не поддерживаются. Перед включением клиентов проверьте свой профиль на тестовом узле.
+VMess и Trojan не поддерживаются. Перед переводом пользователей проверьте профиль на тестовом узле.
 
 ---
 
-## Дополнительный функционал XRUST
+## Дополнительный функционал
 
-### 1. Встроенный `tblocker` в правилах маршрутизации (`routing.rules[]`)
+### Встроенный `tblocker` (`routing.rules[]`)
 
-Любое правило маршрутизации (например, по `protocol: ["bittorrent"]` или доменам трекеров) поддерживает дополнительные поля в стиле Xray:
+Любое правило маршрутизации (например, по `protocol: ["bittorrent"]` или доменам трекеров) поддерживает дополнительные поля:
 
 - `action` — строка через запятую или массив действий:
-  - `blockTraffic` — заблокировать соединение (можно не указывать `outboundTag`);
-  - `banIP` — временно забанить IP клиента (новые TCP-подключения отбрасываются сразу на `accept()` до TLS/REALITY-хендшейка);
-  - `banUser` — временно забанить пользователя по `email`/UUID и мгновенно разорвать все его текущие активные соединения (включая уже открытые шифрованные MSE/PE потоки) без удаления аккаунта.
-- `ipBanDuration` — длительность бана IP (поддерживаются `s`, `m`, `h`, `d` и составные формы вроде `"1h30m"`, `"1d12h"`; по умолчанию `"30m"`).
+  - `blockTraffic` — заблокировать соединение (`outboundTag` можно не указывать);
+  - `banIP` — временно забанить IP клиента (новые подключения отбрасываются на этапе `accept()`);
+  - `banUser` — временно забанить пользователя и мгновенно разорвать все его активные соединения без удаления аккаунта.
+- `ipBanDuration` — длительность бана IP (`s`, `m`, `h`, `d` и составные формы вроде `"1h30m"`, `"1d12h"`; по умолчанию `"30m"`).
 - `userBanDuration` — длительность бана пользователя (`s`, `m`, `h`, `d`; по умолчанию `"30m"`).
 
 ```json
@@ -46,14 +43,14 @@ VMess и Trojan не поддерживаются. Перед включение
 }
 ```
 
-### 2. Логирование с переопределением по тегам инбаундов (`log.inbounds[]`)
+### Логирование по тегам инбаундов (`log.inbounds[]`)
 
-Помимо стандартных полей Xray (`access`, `error`, `loglevel` / `logLevel`, `dnsLog`, `maskAddress`), секция `log` поддерживает массив `inbounds` для индивидуальной настройки конкретных инбаундов:
+Помимо стандартных полей `log` (`access`, `error`, `loglevel`, `dnsLog`, `maskAddress`), поддерживается массив `inbounds` для индивидуальных настроек:
 
 - `inboundTag` — массив тегов (`["1", "2"]`) или строка через запятую (`"1,2"`);
 - `access`, `error`, `loglevel`, `maskAddress` — опциональные переопределения (`"none"`, `"stdout"`, `"stderr"` или путь к файлу). Неуказанные поля наследуются от глобального `log`.
 
-Инбаунды, не попавшие ни в одно правило `log.inbounds`, логируются по глобальным настройкам (пустые `access`/`error` внутри блока `log` пишут в `stdout`/`stderr`, как в Xray, и видны в `docker exec remnanode xlogs`).
+Инбаунды, не попавшие ни в одно правило, логируются по глобальным настройкам (пустые `access`/`error` пишут в `stdout`/`stderr` и видны в `docker exec remnanode xlogs`).
 
 ```json
 {
@@ -78,24 +75,22 @@ VMess и Trojan не поддерживаются. Перед включение
 }
 ```
 
-### 3. Патч панели Remnawave (`deploy/patch-remnawave-xrust.sh`)
+## Патч панели Remnawave
 
-> **Необязательный, но рекомендуемый шаг.** Бэкенд Remnawave уже пропускает все доп. поля XRUST без изменений, поэтому на чистой панели можно просто проигнорировать предупреждения редактора и нажать **«Всё равно сохранить»**. Однако с патчем редактор перестаёт ругаться на конфиг, появляются автодополнение/подсказки и полноценная проверка синтаксиса доп. полей до отправки на ноды.
+> **Необязательный, но рекомендуемый шаг.** Бэкенд Remnawave пропускает новые поля без изменений — на чистой панели можно проигнорировать ошибки редактора и нажать **«Всё равно сохранить»**. С патчем редактор начинает понимать поля XRUST, подсказывать их при вводе и проверять синтаксис до отправки конфига на ноды.
 
-Стандартный редактор конфигов Remnawave (Monaco + WASM-валидатор Xray) не знает о доп. полях XRUST (`tblocker`, особенно без `outboundTag`, `log.inbounds[]` и `version`). Скрипт [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) автоматически:
-- добавляет `action`, `ipBanDuration`, `userBanDuration`, `log.inbounds[]`, `log.loglevel`, `log.maskAddress: "none"` и `version` в JSON-схемы редактора (`xray.schema.json`, `xray.schema.cn.json`) с автодополнением и подсказками;
-- оборачивает WASM-валидатор `XrayParseConfig` в `wasm_exec.js` (валидирует синтаксис полей XRUST и разрешает `blockTraffic` без `outboundTag`);
-- предлагает интерактивное меню (Русский / English, автопоиск директории панели или ручной ввод пути):
-  - **live-патч** работающего контейнера без даунтайма (с graceful `pm2 reload remnawave-api`);
-  - **автопатчинг при каждом запуске и `docker compose pull`** через отдельный `docker-compose.override.yml` (оригинальный `docker-compose.yml` не трогается, режим **fail-open**: при breaking change в новом образе панель автоматически откатывает ассеты к стоковым и продолжает работу).
+Скрипт [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh):
+- добавляет поддержку `tblocker` (включая `blockTraffic` без `outboundTag`) и `log.inbounds[]` в редактор и валидатор панели;
+- применяет патч к работающему контейнеру без перезапуска;
+- при необходимости настраивает автопатчинг при каждом обновлении панели через `docker-compose.override.yml` (оригинальный `docker-compose.yml` не изменяется; при несовместимом обновлении панели ассеты автоматически откатываются к стоковым).
 
-Запуск на сервере с панелью Remnawave прямо с GitHub:
+Запуск на сервере с панелью:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch-remnawave-xrust.sh -o /tmp/patch-remnawave-xrust.sh && sh /tmp/patch-remnawave-xrust.sh; rm -f /tmp/patch-remnawave-xrust.sh
 ```
 
-Для отката автопатчинга достаточно удалить `docker-compose.override.yml` в папке панели и выполнить `docker compose up -d` (для отката live-патча: `sh patch-remnawave-xrust.sh --restore`).
+Для отката автопатчинга удалите `docker-compose.override.yml` в папке панели и выполните `docker compose up -d`.
 
 ---
 
