@@ -760,6 +760,7 @@ impl ClientHelloVerifier for VerifyServerName {
     }
 }
 
+#[allow(dead_code)]
 pub async fn load(argument: &str) -> Result<Config> {
     load_many(&[argument.to_owned()]).await
 }
@@ -1175,6 +1176,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
             stream: serde_json::Value::Null,
             send_through: None,
             mux: None,
+            _target_strategy: None,
         }],
         Some(config.targets),
         None,

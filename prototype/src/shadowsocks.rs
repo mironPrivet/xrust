@@ -38,6 +38,7 @@ const MAX_SALTS: usize = 262_144;
 const AUTH_WORK_PER_TICK: usize = 4_096;
 const AUTH_TICK: Duration = Duration::from_millis(20);
 pub const ACCOUNT_TYPE: &str = "xray.proxy.shadowsocks.Account";
+#[cfg(test)]
 const METHOD: &str = "chacha20-ietf-poly1305";
 
 type Salt = [u8; SALT_SIZE];
@@ -125,6 +126,7 @@ impl Cipher {
 }
 
 impl Client {
+    #[cfg(test)]
     fn new(id: Uuid, email: String, password: String) -> Result<Self> {
         Self::with_cipher(id, email, password, Cipher::Chacha20Poly1305)
     }

@@ -49,12 +49,21 @@ pub struct Outbound {
     pub send_through: Option<IpAddr>,
     #[serde(default)]
     pub mux: Option<MuxSettings>,
+    #[serde(rename = "targetStrategy", default)]
+    pub _target_strategy: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MuxSettings {
     #[serde(default)]
     enabled: bool,
+    #[serde(default)]
+    _concurrency: i32,
+    #[serde(default)]
+    _xudp_concurrency: i32,
+    #[serde(default, rename = "xudpProxyUDP443")]
+    _xudp_proxy_udp443: String,
 }
 
 #[derive(Clone)]
@@ -1165,9 +1174,8 @@ struct CascadeTls {
     /// Without pins the system's root certificates decide.
     #[serde(default)]
     pinned_peer_cert_sha256: String,
-    /// The outbound offers one ClientHello for TLS whatever is asked.
-    #[serde(default, rename = "fingerprint")]
-    _fingerprint: String,
+    #[serde(default)]
+    fingerprint: String,
     #[serde(default)]
     alpn: Vec<String>,
     #[serde(default)]
@@ -1177,12 +1185,16 @@ struct CascadeTls {
     /// Accepted only when false: certificates are always checked.
     #[serde(default)]
     allow_insecure: bool,
-    // TLS sessions are resumed either way.
     #[serde(default, rename = "enableSessionResumption")]
     _enable_session_resumption: bool,
-    // The system's roots are what decides without pins.
     #[serde(default, rename = "useSystemCA")]
     _use_system_ca: bool,
+    #[serde(default, rename = "disableSystemRoot")]
+    _disable_system_root: bool,
+    #[serde(default, rename = "verifyPeerCertInNames")]
+    _verify_peer_cert_in_names: Vec<String>,
+    #[serde(default, rename = "verifyPeerCertByName")]
+    _verify_peer_cert_by_name: String,
 }
 
 #[derive(Deserialize)]
@@ -1295,7 +1307,11 @@ impl VlessProxy {
         let server = only(settings.vnext, "VLESS server")?;
         let user = only(server.users, "VLESS account")?;
         ensure!(
-            user.encryption == "none" && matches!(user.flow.as_str(), "" | "xtls-rprx-vision"),
+            user.encryption == "none"
+                && matches!(
+                    user.flow.as_str(),
+                    "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+                ),
             "unsupported VLESS cascade account"
         );
         let vision = !user.flow.is_empty();
@@ -1782,7 +1798,7 @@ impl CascadeTls {
         ensure!(
             self.server_name.is_none()
                 && self.pinned_peer_cert_sha256.is_empty()
-                && self._fingerprint.is_empty()
+                && self.fingerprint.is_empty()
                 && self.min_version.is_empty()
                 && self.max_version.is_empty()
                 && !self.allow_insecure,
@@ -1806,7 +1822,7 @@ impl CascadeTls {
         )?);
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder(provider);
-        let tls = if pins.is_empty() {
+        let mut tls = if pins.is_empty() {
             builder
                 .with_root_certificates(system_roots()?)
                 .with_no_client_auth()?
@@ -1816,6 +1832,9 @@ impl CascadeTls {
                 .with_custom_certificate_verifier(Arc::new(Pins { pins, algorithms }))
                 .with_no_client_auth()?
         };
+        if let Some(profile) = parse_client_hello_profile(&self.fingerprint, false)? {
+            tls.client_hello_profile = profile;
+        }
         Ok(VlessSecurity::Tls {
             config: Arc::new(tls),
             name,
@@ -1864,19 +1883,45 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
     Ok(config)
 }
 
+fn parse_client_hello_profile(
+    fingerprint: &str,
+    for_reality: bool,
+) -> Result<Option<ClientHelloProfile>> {
+    let lower = fingerprint.trim().to_ascii_lowercase();
+    let profile = match lower.as_str() {
+        "" => {
+            return Ok(for_reality.then_some(ClientHelloProfile::Chrome));
+        }
+        "chrome" | "hellochrome_155" | "hellochrome_133" | "hellochrome_131"
+        | "hellochrome_120" | "android" | "360" | "qq" | "hello360_11_0" | "helloqq_11_1" => {
+            ClientHelloProfile::Chrome
+        }
+        "firefox" | "hellofirefox_148" => ClientHelloProfile::Firefox148,
+        "hellofirefox_120" => ClientHelloProfile::Firefox,
+        "safari" | "ios" | "hellosafari_26_3" | "helloios_14" | "helloios_13" => {
+            ClientHelloProfile::Safari
+        }
+        "edge" | "helloedge_106" => ClientHelloProfile::Edge,
+        "random" | "randomized" | "randomizednoalpn" => {
+            const CHOICES: [ClientHelloProfile; 4] = [
+                ClientHelloProfile::Chrome,
+                ClientHelloProfile::Firefox148,
+                ClientHelloProfile::Safari,
+                ClientHelloProfile::Edge,
+            ];
+            let mut byte = [0u8; 1];
+            let _ = aws_lc_rs::rand::fill(&mut byte);
+            CHOICES[(byte[0] as usize) % CHOICES.len()]
+        }
+        other => bail!("unsupported TLS/REALITY fingerprint: {other}"),
+    };
+    Ok(Some(profile))
+}
+
 impl CascadeReality {
     fn compile(self) -> Result<VlessSecurity> {
-        match self.fingerprint.as_str() {
-            "firefox" => {}
-            // Only the Firefox ClientHello is accepted by current servers (the Chrome
-            // one offers no post-quantum share), so it stands in for the others.
-            "" | "chrome" | "safari" | "ios" | "android" | "edge" | "360" | "qq" | "random"
-            | "randomized" => eprintln!(
-                "REALITY fingerprint \"{}\" is not available yet, using firefox",
-                self.fingerprint
-            ),
-            other => bail!("unsupported REALITY fingerprint: {other}"),
-        }
+        let profile = parse_client_hello_profile(&self.fingerprint, true)?
+            .unwrap_or(ClientHelloProfile::Chrome);
         let _ = self.show;
         let mldsa65_verify = if self.mldsa65_verify.is_empty() {
             None
@@ -1909,10 +1954,8 @@ impl CascadeReality {
         if let Some(verify_key) = mldsa65_verify {
             session = session.with_mldsa65_verify(verify_key);
         }
-        let mut config = session.build_browser_client_config(
-            ClientHelloProfile::Firefox148,
-            rustls::RootCertStore::empty(),
-        )?;
+        let mut config =
+            session.build_browser_client_config(profile, rustls::RootCertStore::empty())?;
         config.enable_sni = enable_sni;
         config.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
         Ok(VlessSecurity::Tls {

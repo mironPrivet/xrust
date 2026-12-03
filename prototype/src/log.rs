@@ -134,6 +134,7 @@ struct TargetLog {
 struct Logger {
     global: TargetLog,
     inbounds: HashMap<String, TargetLog>,
+    #[allow(dead_code)]
     dns_log: bool,
 }
 
@@ -328,6 +329,7 @@ fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
     }
 }
 
+#[allow(dead_code)]
 pub fn dns_log_enabled() -> bool {
     LOGGER
         .read()
