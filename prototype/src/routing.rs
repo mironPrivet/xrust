@@ -19,6 +19,7 @@ use crate::egress::Egress;
 pub use crate::egress::Outbound;
 use crate::geodata::Geodata;
 use crate::sniff::{Detected, Sniffing};
+use crate::tblocker::RuleAction;
 use crate::webhook::{Webhook, WebhookConfig};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -156,6 +157,14 @@ struct RuleConfig {
     local_ip: StringList,
     #[serde(default)]
     vless_route: serde_json::Value,
+    #[serde(default, rename = "domainMatcher")]
+    _domain_matcher: String,
+    #[serde(default)]
+    action: StringList,
+    #[serde(default)]
+    ip_ban_duration: String,
+    #[serde(default)]
+    user_ban_duration: String,
 }
 
 #[derive(Default)]
@@ -387,6 +396,7 @@ fn in_ranges(ranges: &[(u16, u16)], port: u16) -> bool {
 }
 
 struct Rule {
+    rule_tag: String,
     sources: IpGroups,
     source_ports: Vec<(u16, u16)>,
     locals: IpGroups,
@@ -400,12 +410,14 @@ struct Rule {
     users: UsersMatcher,
     protocols: Vec<String>,
     webhook: Option<Webhook>,
+    action: Option<RuleAction>,
     tag: Destination,
 }
 
 enum Destination {
     Outbound(String),
     Balancer(String),
+    Block,
 }
 
 impl Rule {
@@ -433,14 +445,20 @@ impl Rule {
             networks.iter().all(|v| matches!(v.as_str(), "tcp" | "udp")),
             "invalid route network"
         );
-        let _ = config.rule_tag;
+        let action = RuleAction::compile(
+            &config.action,
+            &config.ip_ban_duration,
+            &config.user_ban_duration,
+        )?;
         // As Xray, a balancer is used only when no outbound is named.
         let tag = match (config.outbound_tag, config.balancer_tag) {
             (outbound, _) if !outbound.is_empty() => Destination::Outbound(outbound),
             (_, balancer) if !balancer.is_empty() => Destination::Balancer(balancer),
+            _ if action.as_ref().is_some_and(|a| a.block_traffic) => Destination::Block,
             _ => bail!("routing rule names no outbound"),
         };
         Ok(Self {
+            rule_tag: config.rule_tag,
             sources,
             source_ports,
             locals,
@@ -454,6 +472,7 @@ impl Rule {
             users: UsersMatcher::compile(config.user.into())?,
             protocols: config.protocol.into(),
             webhook: config.webhook.map(Webhook::compile).transpose()?,
+            action,
             tag,
         })
     }
@@ -565,9 +584,25 @@ impl Router {
             rules.iter().all(|rule| match &rule.tag {
                 Destination::Outbound(tag) => handlers.contains_key(tag),
                 Destination::Balancer(tag) => balancers.contains_key(tag),
+                Destination::Block => true,
             }),
             "rule references an unknown outbound or balancer"
         );
+        for tag in handlers.keys() {
+            let mut seen = HashSet::new();
+            let mut current = tag.as_str();
+            while let Some(next) = handlers.get(current).and_then(Egress::dialer_proxy) {
+                ensure!(
+                    handlers.contains_key(next),
+                    "dialerProxy references unknown outbound {next:?}"
+                );
+                ensure!(
+                    seen.insert(current),
+                    "dialerProxy chain contains a cycle at {next:?}"
+                );
+                current = next;
+            }
+        }
         let (resolve_before, resolve_on_miss) = match config.domain_strategy.as_str() {
             "" | "AsIs" => (false, false),
             "IPIfNonMatch" => (false, true),
@@ -659,19 +694,63 @@ impl Router {
             .iter()
             .find(|rule| rule.matches(&query, Some(address.ip())));
         let tag = self.destination(&policy, rule);
-        matches!(policy.outbounds.get(tag), Some(Egress::Direct(_)))
+        matches!(policy.outbounds.get(tag.as_ref()), Some(Egress::Direct(_)))
     }
 
     /// The outbound a matched rule names; the default one without a rule, or
     /// when a balancer has nothing to offer.
-    fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> &'a str {
+    fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> Cow<'a, str> {
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => tag,
+            Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_str()),
             Some(Destination::Balancer(tag)) => policy.balancers[tag]
                 .pick(self.observer.as_ref())
-                .unwrap_or(&self.default),
-            None => &self.default,
+                .map(Cow::Owned)
+                .unwrap_or_else(|| Cow::Borrowed(self.default.as_str())),
+            Some(Destination::Block) => Cow::Borrowed("block"),
+            None => Cow::Borrowed(self.default.as_str()),
         }
+    }
+
+    pub fn balancer_info(&self, tag: &str) -> Result<(Option<String>, Vec<String>)> {
+        let policy = self.policy.read().unwrap();
+        let balancer = policy
+            .balancers
+            .get(tag)
+            .with_context(|| format!("unknown balancer {tag:?}"))?;
+        Ok((
+            balancer.override_target(),
+            balancer.principle_targets(self.observer.as_ref()),
+        ))
+    }
+
+    pub fn override_balancer_target(&self, balancer_tag: &str, target: &str) -> Result<()> {
+        let policy = self.policy.read().unwrap();
+        let balancer = policy
+            .balancers
+            .get(balancer_tag)
+            .with_context(|| format!("unknown balancer {balancer_tag:?}"))?;
+        if !target.is_empty() {
+            ensure!(
+                policy.outbounds.contains_key(target),
+                "unknown outbound {target:?}"
+            );
+        }
+        balancer.set_override(if target.is_empty() {
+            None
+        } else {
+            Some(target.to_owned())
+        });
+        Ok(())
+    }
+
+    pub fn remove_rule(&self, rule_tag: &str) -> bool {
+        if rule_tag.is_empty() {
+            return false;
+        }
+        let mut policy = self.policy.write().unwrap();
+        let before = policy.rules.len();
+        policy.rules.retain(|rule| rule.rule_tag != rule_tag);
+        policy.rules.len() != before
     }
 
     pub fn observe(&mut self, config: ObservatoryConfig) {
@@ -709,6 +788,11 @@ impl Router {
         sniffing: &Sniffing,
         detected: &Detected,
     ) -> Result<Route> {
+        let bans = crate::tblocker::registry();
+        ensure!(
+            !bans.is_ip_banned(flow.peer.ip()) && !bans.is_user_banned(flow.email, flow.id),
+            "client is temporarily banned"
+        );
         let sniffed = sniffing.routing_domain(detected).map(|name| Target {
             host: Host::Name(name.into()),
             port: target.port,
@@ -793,26 +877,59 @@ impl Router {
                 None
             }
         };
-        let (tag, egress) = {
+        let (tag, egress, action) = {
             let policy = self.policy.read().unwrap();
             let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
             let tag = self.destination(&policy, rule);
+            let action = rule.and_then(|rule| rule.action.clone());
             if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
-                webhook.fire(flow, detected.protocol, network, target, route_target, tag);
+                webhook.fire(
+                    flow,
+                    detected.protocol,
+                    network,
+                    target,
+                    route_target,
+                    tag.as_ref(),
+                );
             }
-            let egress = policy
-                .outbounds
-                .get(tag)
-                .context("outbound unavailable")?
-                .clone();
-            (tag.to_owned(), egress)
+            let egress = if matches!(rule.map(|r| &r.tag), Some(Destination::Block)) {
+                Egress::Block
+            } else {
+                policy
+                    .outbounds
+                    .get(tag.as_ref())
+                    .context("outbound unavailable")?
+                    .clone()
+            };
+            (tag.into_owned(), egress, action)
         };
-        ensure!(
-            !matches!(egress, Egress::Block),
-            "routing blocked the destination"
+        let mut blocked = matches!(egress, Egress::Block);
+        if let Some(action) = action {
+            if action.ban_ip {
+                bans.ban_ip(flow.peer.ip(), action.ip_ban_duration);
+            }
+            if action.ban_user {
+                bans.ban_user(flow.email, flow.id, action.user_ban_duration);
+            }
+            if action.block_traffic {
+                blocked = true;
+            }
+        }
+        crate::log::access(
+            flow.peer.ip(),
+            flow.peer.port(),
+            network,
+            &connect_target.authority(),
+            flow.inbound,
+            &tag,
+            flow.email,
+            blocked,
         );
+        ensure!(!blocked, "routing blocked the destination");
         let mut addresses = Vec::new();
-        if let Egress::Direct(direct) = &egress {
+        if let Egress::Direct(direct) = &egress
+            && direct.dialer_proxy().is_none()
+        {
             // The private-network guard protects a server from its users, not a
             // client from the applications on its own host.
             let open = self.allow.is_some() || self.local.contains(flow.inbound);

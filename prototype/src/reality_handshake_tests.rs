@@ -193,6 +193,135 @@ async fn the_outbound_offers_ml_kem_on_every_connection() {
     handshake(Client::Outbound, &[kx_group::X25519]).await;
 }
 
+async fn check_client_version(
+    client_ver: [u8; 3],
+    min_ver: [u8; 3],
+    max_ver: [u8; 3],
+    expect_accepted: bool,
+) {
+    let mut names = vec![NAME.to_owned()];
+    names.extend((0..40).map(|index| format!("padding-{index:02}.{NAME}")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let certificate = certified.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let site_config = Arc::new(
+        rustls::ServerConfig::builder(provider(&[kx_group::X25519]))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap(),
+    );
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = RealityTarget::Address(site.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = site.accept().await {
+            let config = site_config.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = TlsStream::accept(socket, config, Vec::new()).await {
+                    let mut buf = [0; 4];
+                    if tls.read_exact(&mut buf).await.is_ok() {
+                        let _ = tls.write_all(b"site").await;
+                        let _ = tls.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let private = PrivateKey::generate(&X25519).unwrap();
+    let private_text = URL_SAFE_NO_PAD.encode(
+        AsBigEndian::<aws_lc_rs::encoding::Curve25519SeedBin>::as_be_bytes(&private)
+            .unwrap()
+            .as_ref(),
+    );
+    let public_text = URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap());
+    let (tls, verifier) = config::reality_tls(
+        &private_text,
+        &["01".to_owned()],
+        vec![NAME.to_owned()],
+        min_ver,
+        max_ver,
+        Duration::from_secs(60),
+        None,
+    )
+    .unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let client_provider = provider(&[kx_group::X25519]);
+    let fallback = rustls::client::WebPkiServerVerifier::new_without_revocation(
+        Arc::new(roots),
+        client_provider.signature_verification_algorithms,
+    );
+    let mut client = rustls::ClientConfig::builder(client_provider)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RealityServerVerifier::new(Arc::new(fallback))))
+        .with_no_client_auth()
+        .unwrap();
+    RealitySessionIdConfig::from_xray_fields(client_ver, "01", &public_text)
+        .unwrap()
+        .install_into(&mut client)
+        .unwrap();
+    let client = Arc::new(client);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = async {
+        let (socket, peer) = listener.accept().await.unwrap();
+        let site = RealitySite {
+            fragment: None,
+            target: &target,
+            proxy_version: 0,
+            limits: Default::default(),
+            peer,
+            listener: address,
+        };
+        let accepted = accept_reality(socket, &site, &tls, &verifier, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(accepted.is_some(), expect_accepted);
+        if let Some(mut stream) = accepted {
+            let mut ping = [0; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            stream.write_all(b"real").await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    };
+    let client_task = async {
+        let socket = TcpStream::connect(address).await.unwrap();
+        let name = ServerName::try_from(NAME).unwrap();
+        let mut stream = TlsStream::connect(socket, client, name).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = [0; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, if expect_accepted { b"real" } else { b"site" });
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::join!(server, client_task)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reality_min_and_max_client_ver_enforce_bounds_and_fallback() {
+    let min = [26, 3, 27];
+    let max = [26, 11, 9];
+    // Below minClientVer -> seamlessly falls back to cover site.
+    check_client_version([26, 3, 26], min, max, false).await;
+    // Exactly minClientVer -> accepted.
+    check_client_version([26, 3, 27], min, max, true).await;
+    // Exactly maxClientVer -> accepted.
+    check_client_version([26, 11, 9], min, max, true).await;
+    // Above maxClientVer -> seamlessly falls back to cover site.
+    check_client_version([26, 11, 10], min, max, false).await;
+}
+
 fn outbound_client(public_key: &str) -> Arc<rustls::ClientConfig> {
     let outbound = serde_json::from_value(serde_json::json!({
         "tag": "p", "protocol": "vless",

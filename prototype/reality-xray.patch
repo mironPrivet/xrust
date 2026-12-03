@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 80a3871a..14ba8c02 100644
+index 80a3871a..3d282b98 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -106,7 +106,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features =
@@ -12,14 +12,16 @@ index 80a3871a..14ba8c02 100644
  ], default-features = false }
  webpki-roots = "1.0.9"
 diff --git a/rustls-aws-lc-rs/src/reality.rs b/rustls-aws-lc-rs/src/reality.rs
-index 3a1f0f92..519ac8de 100644
+index 3a1f0f92..031839da 100644
 --- a/rustls-aws-lc-rs/src/reality.rs
 +++ b/rustls-aws-lc-rs/src/reality.rs
-@@ -13,20 +13,21 @@ use core::time::Duration;
+@@ -13,20 +13,23 @@ use core::time::Duration;
  use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
  use aws_lc_rs::agreement;
  use aws_lc_rs::hmac as aws_hmac;
-+use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
++use aws_lc_rs::signature::{
++    ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
++};
  use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
  use rustls::client::danger::{
      HandshakeSignatureValid, RealitySessionIdGenerator, RealitySessionIdSealer,
@@ -40,7 +42,7 @@ index 3a1f0f92..519ac8de 100644
  use rustls::server::{
      ClientHello, ClientHelloVerifier, RealityClientHello, RealityClientHelloProbe, ServerConfig,
      ServerCredentialResolver,
-@@ -35,7 +36,18 @@ use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
+@@ -35,7 +38,18 @@ use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
  use rustls::{ClientConfig, RootCertStore};
  use subtle::ConstantTimeEq;
  
@@ -60,7 +62,7 @@ index 3a1f0f92..519ac8de 100644
  const REALITY_X25519_PUBLIC_KEY_LEN: usize = 32;
  const REALITY_X25519_PRIVATE_KEY_LEN: usize = 32;
  const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
-@@ -45,6 +57,17 @@ const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
+@@ -45,57 +59,127 @@ const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
  pub struct RealityServerCredentialResolver {
      fallback: Arc<dyn ServerCredentialResolver>,
      provider: Arc<CryptoProvider>,
@@ -78,7 +80,12 @@ index 3a1f0f92..519ac8de 100644
  }
  
  /// A server verifier that recognizes REALITY's HMAC-authenticated Ed25519 certificates.
-@@ -56,46 +79,104 @@ pub struct RealityServerVerifier {
+ #[derive(Debug)]
+ pub struct RealityServerVerifier {
+     fallback: Arc<dyn ServerVerifier>,
++    mldsa65_verify: Option<Vec<u8>>,
+ }
+ 
  impl RealityServerCredentialResolver {
      /// Wraps the normal resolver. Connections without a verified AuthKey use it unchanged.
      pub fn new(fallback: Arc<dyn ServerCredentialResolver>, provider: Arc<CryptoProvider>) -> Self {
@@ -205,9 +212,41 @@ index 3a1f0f92..519ac8de 100644
              .ok_or(Error::NoSuitableCertificate)?;
          Ok(SelectedCredential::new(identity, signer))
      }
-@@ -129,7 +210,18 @@ impl ServerVerifier for RealityServerVerifier {
+@@ -104,7 +188,16 @@ impl ServerCredentialResolver for RealityServerCredentialResolver {
+ impl RealityServerVerifier {
+     /// Wraps the normal verifier. Non-REALITY or non-Ed25519 certificates use it unchanged.
+     pub fn new(fallback: Arc<dyn ServerVerifier>) -> Self {
+-        Self { fallback }
++        Self {
++            fallback,
++            mldsa65_verify: None,
++        }
++    }
++
++    /// Requires a valid ML-DSA-65 signature in the REALITY certificate extension.
++    pub fn with_mldsa65_verify(mut self, public_key: Vec<u8>) -> Self {
++        self.mldsa65_verify = Some(public_key);
++        self
+     }
+ }
+ 
+@@ -128,8 +221,32 @@ impl ServerVerifier for RealityServerVerifier {
+                 "REALITY certificate signature mismatch".into(),
              ));
          }
++        if let Some(mldsa65_key) = &self.mldsa65_verify {
++            let (client_hello, server_hello) = identity.reality_hellos.ok_or_else(|| {
++                Error::General("REALITY ML-DSA-65 verification missing handshake hellos".into())
++            })?;
++            verify_mldsa65(
++                mldsa65_key,
++                auth_key,
++                &public_key,
++                certificates.end_entity.as_ref(),
++                client_hello,
++                server_hello,
++            )?;
++        }
          let parsed = ParsedCertificate::try_from(&certificates.end_entity)?;
 -        verify_server_name(&parsed, identity.server_name)?;
 +        // Go REALITY's temporary certificate has no SAN. The pinned X25519 key
@@ -225,7 +264,17 @@ index 3a1f0f92..519ac8de 100644
          Ok(VerifiedIdentity::assertion(identity.identity.clone()))
      }
  
-@@ -283,6 +375,43 @@ fn reality_certificate_fields(
+@@ -158,6 +275,9 @@ impl ServerVerifier for RealityServerVerifier {
+     fn hash_config(&self, h: &mut dyn Hasher) {
+         self.fallback.hash_config(h);
+         h.write(b"reality-server-verifier");
++        if let Some(key) = &self.mldsa65_verify {
++            h.write(key);
++        }
+     }
+ }
+ 
+@@ -283,6 +403,73 @@ fn reality_certificate_fields(
      )))
  }
  
@@ -266,10 +315,47 @@ index 3a1f0f92..519ac8de 100644
 +    Ok(certificate)
 +}
 +
++fn verify_mldsa65(
++    verify_key: &[u8],
++    auth_key: &[u8; 32],
++    public_key: &[u8; 32],
++    certificate: &[u8],
++    client_hello: &[u8],
++    server_hello: &[u8],
++) -> Result<(), Error> {
++    let error = || Error::General("REALITY ML-DSA-65 certificate verification failed".into());
++    let header = [0x04, 0x82, 0x0c, 0xed];
++    let at = certificate
++        .windows(header.len())
++        .position(|window| window == header)
++        .ok_or_else(error)?
++        + header.len();
++    let signature = certificate
++        .get(at..at + MLDSA65_SIGNATURE_LEN)
++        .ok_or_else(error)?;
++    let mut context = aws_hmac::Context::with_key(&aws_hmac::Key::new(
++        aws_hmac::HMAC_SHA512,
++        auth_key,
++    ));
++    context.update(public_key);
++    context.update(client_hello);
++    context.update(server_hello);
++    UnparsedPublicKey::new(&ML_DSA_65, verify_key)
++        .verify(context.sign().as_ref(), signature)
++        .map_err(|_| error())
++}
++
  /// Derives the per-connection REALITY authentication key.
  ///
  /// This is deliberately stateless: callers must provide the ECDH result and the
-@@ -354,20 +483,37 @@ pub struct RealitySessionIdConfig {
+@@ -348,26 +535,44 @@ pub struct RealitySessionIdConfig {
+     short_id: Vec<u8>,
+     server_public_key: Vec<u8>,
+     time_provider: Arc<dyn TimeProvider>,
++    mldsa65_verify: Option<Vec<u8>>,
+ }
+ 
+ /// Business-level configuration for installing REALITY session ID verification on a server.
  #[derive(Debug, Clone)]
  pub struct RealityServerVerifierConfig {
      version: [u8; 3],
@@ -307,7 +393,24 @@ index 3a1f0f92..519ac8de 100644
  }
  
  impl fmt::Debug for AwsLcRsRealityClientHelloVerifier {
-@@ -500,7 +646,45 @@ impl RealitySessionIdConfig {
+@@ -417,9 +622,16 @@ impl RealitySessionIdConfig {
+             short_id: short_id.as_ref().to_vec(),
+             server_public_key,
+             time_provider: Arc::new(DefaultTimeProvider),
++            mldsa65_verify: None,
+         }
+     }
+ 
++    /// Requires a valid ML-DSA-65 signature on the server's REALITY certificate.
++    pub fn with_mldsa65_verify(mut self, public_key: Vec<u8>) -> Self {
++        self.mldsa65_verify = Some(public_key);
++        self
++    }
++
+     /// Creates a REALITY config from Xray-style text fields.
+     ///
+     /// `short_id_hex` is parsed as hexadecimal bytes and `server_public_key_base64`
+@@ -500,7 +712,45 @@ impl RealitySessionIdConfig {
          &self,
          root_store: impl Into<Arc<RootCertStore>>,
      ) -> Result<ClientConfig, Error> {
@@ -354,7 +457,22 @@ index 3a1f0f92..519ac8de 100644
          let root_store = root_store.into();
          let fallback = rustls::client::WebPkiServerVerifier::new_without_revocation(
              root_store.clone(),
-@@ -532,10 +716,12 @@ impl RealityServerVerifierConfig {
+@@ -509,9 +759,13 @@ impl RealitySessionIdConfig {
+         let mut config = ClientConfig::builder(provider)
+             .with_root_certificates(root_store)
+             .with_no_client_auth()?;
++        let mut verifier = RealityServerVerifier::new(Arc::new(fallback));
++        if let Some(key) = &self.mldsa65_verify {
++            verifier = verifier.with_mldsa65_verify(key.clone());
++        }
+         config
+             .dangerous()
+-            .set_certificate_verifier(Arc::new(RealityServerVerifier::new(Arc::new(fallback))));
++            .set_certificate_verifier(Arc::new(verifier));
+         self.install_into(&mut config)?;
+         Ok(config)
+     }
+@@ -532,10 +786,12 @@ impl RealityServerVerifierConfig {
      pub fn new(version: [u8; 3], short_id: impl AsRef<[u8]>, server_private_key: Vec<u8>) -> Self {
          Self {
              version,
@@ -367,7 +485,7 @@ index 3a1f0f92..519ac8de 100644
          }
      }
  
-@@ -570,12 +756,26 @@ impl RealityServerVerifierConfig {
+@@ -570,12 +826,26 @@ impl RealityServerVerifierConfig {
          self
      }
  
@@ -394,7 +512,7 @@ index 3a1f0f92..519ac8de 100644
      /// Replaces the accepted Short ID with the configured Xray `shortIds` list.
      pub fn with_short_ids<I, S>(mut self, short_ids: I) -> Self
      where
-@@ -632,21 +832,29 @@ impl RealityServerVerifierConfig {
+@@ -632,21 +902,29 @@ impl RealityServerVerifierConfig {
          }
          Ok(AwsLcRsRealityClientHelloVerifier {
              version: self.version,
@@ -428,7 +546,7 @@ index 3a1f0f92..519ac8de 100644
          config
              .dangerous()
              .set_reality_client_hello_verifier(Some(self.build_verifier()?));
-@@ -670,7 +878,7 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -670,7 +948,7 @@ impl AwsLcRsRealityClientHelloVerifier {
                  )
              })?;
          let client_key_share = client_hello
@@ -437,7 +555,7 @@ index 3a1f0f92..519ac8de 100644
              .ok_or_else(|| {
                  Error::General("REALITY server verifier requires an X25519 key_share".into())
              })?;
-@@ -711,6 +919,44 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -711,6 +989,44 @@ impl AwsLcRsRealityClientHelloVerifier {
          let session_id = <[u8; 32]>::try_from(session_id).map_err(|_| {
              Error::General("REALITY server verifier requires a 32-byte session_id".into())
          })?;
@@ -482,10 +600,16 @@ index 3a1f0f92..519ac8de 100644
  
          let reality_key = agreement::agree(
              &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
-@@ -751,11 +997,7 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -745,17 +1061,7 @@ impl AwsLcRsRealityClientHelloVerifier {
              ));
          }
  
+-        if plaintext[3] != 0 {
+-            return Err(Error::General(
+-                "REALITY server verifier rejected a non-zero reserved byte".into(),
+-            ));
+-        }
+-
 -        if plaintext[..3]
 -            .ct_eq(&self.version)
 -            .unwrap_u8()
@@ -495,7 +619,7 @@ index 3a1f0f92..519ac8de 100644
              return Err(Error::General(
                  "REALITY server verifier rejected an unexpected version tag".into(),
              ));
-@@ -787,17 +1029,48 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -787,17 +1093,48 @@ impl AwsLcRsRealityClientHelloVerifier {
              .current_time()
              .ok_or(Error::FailedToGetCurrentTime)?
              .as_secs();
@@ -545,7 +669,7 @@ index 3a1f0f92..519ac8de 100644
      fn verify_client_hello(&self, client_hello: &RealityClientHello<'_>) -> Result<(), Error> {
          self.verify_header(client_hello)
      }
-@@ -811,8 +1084,30 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
+@@ -811,8 +1148,30 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
          client_hello: &RealityClientHello<'_>,
      ) -> Result<Option<[u8; 32]>, Error> {
          let client_key_share = client_hello
@@ -577,7 +701,7 @@ index 3a1f0f92..519ac8de 100644
          let reality_key = agreement::agree(
              &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
                  .map_err(|_| Error::General("failed to parse REALITY X25519 private key".into()))?,
-@@ -829,6 +1124,7 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
+@@ -829,6 +1188,7 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
  
      fn hash_config(&self, h: &mut dyn Hasher) {
          h.write(&self.version);
@@ -585,7 +709,7 @@ index 3a1f0f92..519ac8de 100644
          h.write_usize(self.short_ids.len());
          for (short_id, short_id_len) in self
              .short_ids
-@@ -1053,7 +1349,6 @@ mod tests {
+@@ -1053,7 +1413,6 @@ mod tests {
      use core::time::Duration;
      use pki_types::pem::PemObject;
      use pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -593,7 +717,7 @@ index 3a1f0f92..519ac8de 100644
      use rustls::client::danger::{
          HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
          VerifiedIdentity,
-@@ -1285,6 +1580,93 @@ mod tests {
+@@ -1285,6 +1644,93 @@ mod tests {
              .collect()
      }
  
@@ -687,7 +811,7 @@ index 3a1f0f92..519ac8de 100644
      #[test]
      fn reality_client_hello_profile_wire_baseline() {
          for profile in [
-@@ -1333,7 +1715,11 @@ mod tests {
+@@ -1333,7 +1779,11 @@ mod tests {
                  );
              }
  
@@ -700,7 +824,7 @@ index 3a1f0f92..519ac8de 100644
              assert_eq!(hello.key_share_groups, [0x001d]);
              let expected_signatures = match profile {
                  ClientHelloProfile::Firefox => [0x0403, 0x0503, 0x0804, 0x0805, 0x0807],
-@@ -1481,6 +1867,43 @@ mod tests {
+@@ -1481,6 +1931,43 @@ mod tests {
          );
      }
  
@@ -745,7 +869,7 @@ index 3a1f0f92..519ac8de 100644
      fn install_helper_sets_a_sealed_client_hello_session_id() {
          let server_private_key = agreement::PrivateKey::generate(&agreement::X25519).unwrap();
 diff --git a/rustls/src/client/config.rs b/rustls/src/client/config.rs
-index 8b67f8ba..6d5780b0 100644
+index 8b67f8ba..020b9c41 100644
 --- a/rustls/src/client/config.rs
 +++ b/rustls/src/client/config.rs
 @@ -203,6 +203,10 @@ pub enum ClientHelloProfile {
@@ -903,7 +1027,7 @@ index 8b67f8ba..6d5780b0 100644
  }
  
 diff --git a/rustls/src/client/ech.rs b/rustls/src/client/ech.rs
-index 2fb313b2..07ff81c7 100644
+index 2fb313b2..18c489a7 100644
 --- a/rustls/src/client/ech.rs
 +++ b/rustls/src/client/ech.rs
 @@ -1309,6 +1309,7 @@ mod tests {
@@ -915,7 +1039,7 @@ index 2fb313b2..07ff81c7 100644
                      tls12: false,
                  }),
 diff --git a/rustls/src/client/hs.rs b/rustls/src/client/hs.rs
-index c4c27be3..cdc8c325 100644
+index c4c27be3..dcefdaf1 100644
 --- a/rustls/src/client/hs.rs
 +++ b/rustls/src/client/hs.rs
 @@ -10,17 +10,19 @@ use pki_types::ServerName;
@@ -981,7 +1105,23 @@ index c4c27be3..cdc8c325 100644
                  return Err(PeerMisbehaved::IllegalHelloRetryRequestWithOfferedGroup.into());
              }
          }
-@@ -583,6 +593,38 @@ fn grease_value(secure_random: &dyn crate::crypto::SecureRandom) -> Result<u16,
+@@ -457,6 +467,7 @@ pub(crate) struct ClientHelloInput {
+     pub(super) session_key: ClientSessionKey<'static>,
+     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
+     pub(super) reality_auth_key: Option<[u8; 32]>,
++    pub(super) reality_client_hello: Option<Vec<u8>>,
+ }
+ 
+ impl ClientHelloInput {
+@@ -525,6 +536,7 @@ impl ClientHelloInput {
+             session_key,
+             prev_ech_ext: None,
+             reality_auth_key: None,
++            reality_client_hello: None,
+         })
+     }
+ 
+@@ -583,6 +595,38 @@ fn grease_value(secure_random: &dyn crate::crypto::SecureRandom) -> Result<u16,
      Ok(nibble * 0x1010 + 0x0a0a)
  }
  
@@ -1020,7 +1160,7 @@ index c4c27be3..cdc8c325 100644
  fn emit_client_hello_for_retry(
      mut transcript_buffer: HandshakeHashBuffer,
      retryreq: Option<&HelloRetryRequest>,
-@@ -600,11 +642,33 @@ fn emit_client_hello_for_retry(
+@@ -600,11 +644,33 @@ fn emit_client_hello_for_retry(
          .uses_grease()
          .then(|| grease_value(config.provider().secure_random))
          .transpose()?;
@@ -1054,7 +1194,7 @@ index c4c27be3..cdc8c325 100644
          tls13: config.supports_version(ProtocolVersion::TLSv1_3, input.protocol),
          tls12: config.supports_version(ProtocolVersion::TLSv1_2, input.protocol) && !forbids_tls12,
      };
-@@ -613,13 +677,13 @@ fn emit_client_hello_for_retry(
+@@ -613,13 +679,13 @@ fn emit_client_hello_for_retry(
      assert!(supported_versions.any(|_| true));
  
      let mut exts = Box::new(ClientExtensions {
@@ -1073,7 +1213,7 @@ index c4c27be3..cdc8c325 100644
          // offer groups which are usable for any offered version
          named_groups: Some(
              match config
-@@ -637,21 +701,33 @@ fn emit_client_hello_for_retry(
+@@ -637,21 +703,33 @@ fn emit_client_hello_for_retry(
                              .then_some(named_group)
                      })
                      .collect(),
@@ -1122,7 +1262,7 @@ index c4c27be3..cdc8c325 100644
              },
          ),
          signature_schemes: Some(
-@@ -687,6 +763,13 @@ fn emit_client_hello_for_retry(
+@@ -687,6 +765,13 @@ fn emit_client_hello_for_retry(
          exts.grease_extension = Some(ExtensionType(grease.expect("GREASE value is present")));
      }
  
@@ -1136,7 +1276,7 @@ index c4c27be3..cdc8c325 100644
      if config
          .provider()
          .tls13_cipher_suites
-@@ -735,6 +818,7 @@ fn emit_client_hello_for_retry(
+@@ -735,6 +820,7 @@ fn emit_client_hello_for_retry(
          (None, false) => None,
      };
  
@@ -1144,7 +1284,7 @@ index c4c27be3..cdc8c325 100644
      if let Some(GroupAndKeyShare { share, .. }) = &key_share {
          debug_assert!(supported_versions.tls13);
          let mut shares = vec![KeyShareEntry::new(share.group(), share.pub_key())];
-@@ -755,6 +839,28 @@ fn emit_client_hello_for_retry(
+@@ -755,6 +841,28 @@ fn emit_client_hello_for_retry(
              }
          }
  
@@ -1173,7 +1313,7 @@ index c4c27be3..cdc8c325 100644
          exts.key_shares = Some(shares);
      }
  
-@@ -836,6 +942,61 @@ fn emit_client_hello_for_retry(
+@@ -836,6 +944,61 @@ fn emit_client_hello_for_retry(
          _ => (None, false),
      };
  
@@ -1235,7 +1375,7 @@ index c4c27be3..cdc8c325 100644
      exts.set_extension_order(
          config
              .client_hello_profile
-@@ -874,14 +1035,32 @@ fn emit_client_hello_for_retry(
+@@ -874,14 +1037,32 @@ fn emit_client_hello_for_retry(
          .client_hello_profile
          .uses_grease()
      {
@@ -1270,7 +1410,7 @@ index c4c27be3..cdc8c325 100644
      let mut chp_payload = ClientHelloPayload {
          client_version: ProtocolVersion::TLSv1_2,
          random: input.random,
-@@ -891,7 +1070,7 @@ fn emit_client_hello_for_retry(
+@@ -891,7 +1072,7 @@ fn emit_client_hello_for_retry(
          extensions: exts,
      };
  
@@ -1279,7 +1419,7 @@ index c4c27be3..cdc8c325 100644
          .ech_mode
          .as_ref()
          .and_then(|mode| match mode {
-@@ -903,6 +1082,10 @@ fn emit_client_hello_for_retry(
+@@ -903,6 +1084,10 @@ fn emit_client_hello_for_retry(
              _ => None,
          });
  
@@ -1290,7 +1430,20 @@ index c4c27be3..cdc8c325 100644
      match (ech_status, &mut ech_state) {
          // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
          // we need to replace the client hello payload with an ECH client hello payload.
-@@ -1080,6 +1263,7 @@ fn emit_client_hello_for_retry(
+@@ -1035,6 +1220,12 @@ fn emit_client_hello_for_retry(
+         tls13::emit_fake_ccs(&mut input.sent_tls13_fake_ccs, output)?;
+     }
+ 
++    if input.reality_auth_key.is_some()
++        && let MessagePayload::Handshake { encoded, .. } = &ch.payload
++    {
++        input.reality_client_hello = Some(encoded.bytes().to_vec());
++    }
++
+     trace!("Sending ClientHello {ch:#?}");
+ 
+     transcript_buffer.add_message(&ch);
+@@ -1080,6 +1271,7 @@ fn emit_client_hello_for_retry(
          transcript_buffer,
          early_data_key_schedule,
          offered_key_share: key_share,
@@ -1298,11 +1451,31 @@ index c4c27be3..cdc8c325 100644
          suite,
          ech_state,
          ech_status,
+diff --git a/rustls/src/client/tls12.rs b/rustls/src/client/tls12.rs
+index a43354db..2294b1ad 100644
+--- a/rustls/src/client/tls12.rs
++++ b/rustls/src/client/tls12.rs
+@@ -774,6 +774,7 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
+             ocsp_response: &self.ocsp_response,
+             now: self.hs.config.current_time()?,
+             reality_auth_key: None,
++            reality_hellos: None,
+         })
+     }
+ 
 diff --git a/rustls/src/client/tls13.rs b/rustls/src/client/tls13.rs
-index 0659961e..71ab5152 100644
+index 0659961e..61bbbd31 100644
 --- a/rustls/src/client/tls13.rs
 +++ b/rustls/src/client/tls13.rs
-@@ -127,7 +127,11 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
+@@ -114,6 +114,7 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
+             mut hello,
+             mut session_key,
+             reality_auth_key,
++            reality_client_hello,
+             protocol,
+             ..
+         } = st.input;
+@@ -127,7 +128,11 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
          };
  
          // We always send a key share when TLS 1.3 is enabled.
@@ -1315,8 +1488,70 @@ index 0659961e..71ab5152 100644
          let our_key_share = KeyExchangeChoice::new(&config, output, our_key_share, their_key_share)
              .map_err(|_| PeerMisbehaved::WrongGroupForKeyShare)?;
  
+@@ -269,11 +274,22 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
+             },
+         ));
+ 
++        let reality_server_hello = if reality_auth_key.is_some() {
++            match &input.message.payload {
++                MessagePayload::Handshake { encoded, .. } => Some(encoded.bytes().to_vec()),
++                _ => None,
++            }
++        } else {
++            None
++        };
++
+         Ok(Box::new(ExpectEncryptedExtensions {
+             hs: HandshakeState {
+                 config,
+                 session_key,
+                 reality_auth_key,
++                reality_client_hello,
++                reality_server_hello,
+                 randoms,
+                 transcript,
+                 key_schedule,
+@@ -1193,17 +1209,24 @@ struct AwaitServerIdentityVerification {
+ 
+ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
+     fn presented_identity(&self) -> Result<ServerIdentity<'static, '_>, Error> {
+-        let identity = ServerIdentity {
++        let mut identity = ServerIdentity {
+             identity: &self.peer_identity,
+             server_name: &self.hs.session_key.server_name,
+             ocsp_response: &self.ocsp_response,
+             now: self.hs.config.current_time()?,
+             reality_auth_key: None,
++            reality_hellos: None,
+         };
+-        Ok(match self.hs.reality_auth_key.as_ref() {
+-            Some(auth_key) => identity.with_reality_auth_key(auth_key),
+-            None => identity,
+-        })
++        if let Some(auth_key) = self.hs.reality_auth_key.as_ref() {
++            identity = identity.with_reality_auth_key(auth_key);
++        }
++        if let (Some(ch), Some(sh)) = (
++            self.hs.reality_client_hello.as_deref(),
++            self.hs.reality_server_hello.as_deref(),
++        ) {
++            identity = identity.with_reality_hellos(ch, sh);
++        }
++        Ok(identity)
+     }
+ 
+     fn verify_with_config(&self) -> Result<VerifiedIdentity<'static>, Error> {
+@@ -1539,6 +1562,8 @@ struct HandshakeState {
+     config: Arc<ClientConfig>,
+     session_key: ClientSessionKey<'static>,
+     reality_auth_key: Option<[u8; 32]>,
++    reality_client_hello: Option<Vec<u8>>,
++    reality_server_hello: Option<Vec<u8>>,
+     randoms: ConnectionRandoms,
+     transcript: HandshakeHash,
+     key_schedule: KeyScheduleHandshake,
 diff --git a/rustls/src/common_state.rs b/rustls/src/common_state.rs
-index 1a9ccae0..e02d73b9 100644
+index 1a9ccae0..8936e579 100644
 --- a/rustls/src/common_state.rs
 +++ b/rustls/src/common_state.rs
 @@ -5,6 +5,7 @@ use core::ops::{Deref, DerefMut, Range};
@@ -1381,7 +1616,7 @@ index 1a9ccae0..e02d73b9 100644
          let m = Message {
              version: EncodableVersion::Legacy(match TLS13 {
 diff --git a/rustls/src/conn/mod.rs b/rustls/src/conn/mod.rs
-index eba92a64..15e3f27e 100644
+index eba92a64..1cea9e0c 100644
 --- a/rustls/src/conn/mod.rs
 +++ b/rustls/src/conn/mod.rs
 @@ -126,7 +126,25 @@ impl<Side: SideData> Connection<Side, Tcp> {
@@ -1430,7 +1665,7 @@ index eba92a64..15e3f27e 100644
          match self.quic.as_mut() {
              Some(q) => Some(&mut **q),
 diff --git a/rustls/src/conn/receive.rs b/rustls/src/conn/receive.rs
-index 30129c27..95cd124f 100644
+index 30129c27..9be1ed67 100644
 --- a/rustls/src/conn/receive.rs
 +++ b/rustls/src/conn/receive.rs
 @@ -439,6 +439,12 @@ impl ReceivePath {
@@ -1465,7 +1700,7 @@ index 30129c27..95cd124f 100644
          match &mut self.other.quic {
              Some(quic) => Some(*quic),
 diff --git a/rustls/src/conn/send.rs b/rustls/src/conn/send.rs
-index 7690cc98..40330361 100644
+index 7690cc98..5a3c286a 100644
 --- a/rustls/src/conn/send.rs
 +++ b/rustls/src/conn/send.rs
 @@ -128,6 +128,41 @@ impl SendPath {
@@ -1527,7 +1762,7 @@ index 7690cc98..40330361 100644
  
      fn queue_requested_key_update(&mut self) -> Result<(), Error>;
 diff --git a/rustls/src/conn/split.rs b/rustls/src/conn/split.rs
-index ab1a3458..1186140e 100644
+index ab1a3458..959db7a0 100644
 --- a/rustls/src/conn/split.rs
 +++ b/rustls/src/conn/split.rs
 @@ -10,6 +10,7 @@ use super::{
@@ -1557,7 +1792,7 @@ index ab1a3458..1186140e 100644
          self.as_locked(false)
              .send
 diff --git a/rustls/src/crypto/kx/mod.rs b/rustls/src/crypto/kx/mod.rs
-index 1f640ff1..a9707fb7 100644
+index 1f640ff1..a2b06e8b 100644
 --- a/rustls/src/crypto/kx/mod.rs
 +++ b/rustls/src/crypto/kx/mod.rs
 @@ -129,6 +129,11 @@ impl ActiveKeyExchange for ActiveHybrid {
@@ -1573,7 +1808,7 @@ index 1f640ff1..a9707fb7 100644
          self.name
      }
 diff --git a/rustls/src/msgs/client_hello.rs b/rustls/src/msgs/client_hello.rs
-index 7837d0b4..71d84f13 100644
+index 7837d0b4..d540571b 100644
 --- a/rustls/src/msgs/client_hello.rs
 +++ b/rustls/src/msgs/client_hello.rs
 @@ -179,10 +179,22 @@ extension_struct! {
@@ -1672,7 +1907,7 @@ index 7837d0b4..71d84f13 100644
                  self.encode_one(item, body.buf);
              }
 diff --git a/rustls/src/msgs/enums.rs b/rustls/src/msgs/enums.rs
-index d2d41e55..1c76ef10 100644
+index d2d41e55..0eca8de4 100644
 --- a/rustls/src/msgs/enums.rs
 +++ b/rustls/src/msgs/enums.rs
 @@ -60,6 +60,8 @@ enum_builder! {
@@ -1693,7 +1928,7 @@ index d2d41e55..1c76ef10 100644
      pub(crate) fn is_grease(self) -> bool {
          u16::from(self) & 0x0f0f == 0x0a0a
 diff --git a/rustls/src/msgs/handshake.rs b/rustls/src/msgs/handshake.rs
-index 95791594..a8ac4056 100644
+index 95791594..d7ce4d32 100644
 --- a/rustls/src/msgs/handshake.rs
 +++ b/rustls/src/msgs/handshake.rs
 @@ -287,6 +287,7 @@ impl TlsListElement for KeyShareEntry {
@@ -1728,7 +1963,7 @@ index 95791594..a8ac4056 100644
  }
  
 diff --git a/rustls/src/msgs/handshake_test.rs b/rustls/src/msgs/handshake_test.rs
-index 88775502..a4ab967e 100644
+index 88775502..fc6a45d6 100644
 --- a/rustls/src/msgs/handshake_test.rs
 +++ b/rustls/src/msgs/handshake_test.rs
 @@ -1174,6 +1174,7 @@ fn sample_client_hello_payload() -> ClientHelloPayload {
@@ -1740,7 +1975,7 @@ index 88775502..a4ab967e 100644
                  ..Default::default()
              }),
 diff --git a/rustls/src/server/config.rs b/rustls/src/server/config.rs
-index 801ae383..96b530cd 100644
+index 801ae383..aba562bd 100644
 --- a/rustls/src/server/config.rs
 +++ b/rustls/src/server/config.rs
 @@ -345,6 +345,20 @@ pub trait ClientHelloVerifier: Debug + Send + Sync + Any {
@@ -1765,7 +2000,7 @@ index 801ae383..96b530cd 100644
      fn hash_config(&self, _h: &mut dyn core::hash::Hasher) {}
  }
 diff --git a/rustls/src/server/connection.rs b/rustls/src/server/connection.rs
-index 04f6faac..42b974c9 100644
+index 04f6faac..555277f4 100644
 --- a/rustls/src/server/connection.rs
 +++ b/rustls/src/server/connection.rs
 @@ -28,6 +28,24 @@ impl Connection<ServerSide, Tcp> {
@@ -1804,7 +2039,7 @@ index 04f6faac..42b974c9 100644
          Ok(Self {
              state: Ok(Box::new(ExpectClientHello::new(
 diff --git a/rustls/src/server/hs.rs b/rustls/src/server/hs.rs
-index fe10e09f..371c2f4f 100644
+index fe10e09f..6fabe777 100644
 --- a/rustls/src/server/hs.rs
 +++ b/rustls/src/server/hs.rs
 @@ -1,3 +1,4 @@
@@ -1914,7 +2149,7 @@ index fe10e09f..371c2f4f 100644
          // named in its HelloRetryRequest
          if let Some(PreviousClientHello {
 diff --git a/rustls/src/server/mod.rs b/rustls/src/server/mod.rs
-index ff4a399f..cd60cece 100644
+index ff4a399f..87d35c17 100644
 --- a/rustls/src/server/mod.rs
 +++ b/rustls/src/server/mod.rs
 @@ -46,7 +46,9 @@ use tls13::Tls13ServerSessionValue;
@@ -1929,7 +2164,7 @@ index ff4a399f..cd60cece 100644
  #[cfg(test)]
  mod test;
 diff --git a/rustls/src/server/reality.rs b/rustls/src/server/reality.rs
-index 30e51560..5bbeb377 100644
+index 30e51560..677e2d7d 100644
 --- a/rustls/src/server/reality.rs
 +++ b/rustls/src/server/reality.rs
 @@ -28,6 +28,17 @@ pub struct RealityClientHelloProbe {
@@ -2059,7 +2294,7 @@ index 30e51560..5bbeb377 100644
      pub fn key_share(&self, group: NamedGroup) -> Option<&[u8]> {
          self.input
 diff --git a/rustls/src/server/test.rs b/rustls/src/server/test.rs
-index 37c24a7d..84ece3d8 100644
+index 37c24a7d..e9b6ac83 100644
 --- a/rustls/src/server/test.rs
 +++ b/rustls/src/server/test.rs
 @@ -808,6 +808,7 @@ fn minimal_client_hello() -> ClientHelloPayload {
@@ -2071,7 +2306,7 @@ index 37c24a7d..84ece3d8 100644
                  tls13: true,
              }),
 diff --git a/rustls/src/server/tls13.rs b/rustls/src/server/tls13.rs
-index ec01d6c0..4f72b667 100644
+index ec01d6c0..92a7fd57 100644
 --- a/rustls/src/server/tls13.rs
 +++ b/rustls/src/server/tls13.rs
 @@ -12,6 +12,7 @@ use super::config::ServerConfig;
@@ -2253,8 +2488,42 @@ index ec01d6c0..4f72b667 100644
          if let (Some(quic), Some(update)) = (output.quic(), quic_secrets) {
              quic.traffic_secrets(update);
          }
+diff --git a/rustls/src/verify.rs b/rustls/src/verify.rs
+index d68b9761..8f9429a4 100644
+--- a/rustls/src/verify.rs
++++ b/rustls/src/verify.rs
+@@ -123,6 +123,8 @@ pub struct ServerIdentity<'a, 'b> {
+     pub now: UnixTime,
+     /// AuthKey for the current REALITY handshake, if one was generated.
+     pub reality_auth_key: Option<&'b [u8; 32]>,
++    /// Raw ClientHello and ServerHello handshake messages for REALITY ML-DSA-65 verification.
++    pub reality_hellos: Option<(&'b [u8], &'b [u8])>,
+ }
+ 
+ impl<'a, 'b> ServerIdentity<'a, 'b> {
+@@ -134,6 +136,7 @@ impl<'a, 'b> ServerIdentity<'a, 'b> {
+             ocsp_response: &[],
+             now,
+             reality_auth_key: None,
++            reality_hellos: None,
+         }
+     }
+ 
+@@ -142,6 +145,12 @@ impl<'a, 'b> ServerIdentity<'a, 'b> {
+         self.reality_auth_key = Some(auth_key);
+         self
+     }
++
++    /// Attach the ClientHello and ServerHello handshake bytes for REALITY verification.
++    pub fn with_reality_hellos(mut self, client_hello: &'b [u8], server_hello: &'b [u8]) -> Self {
++        self.reality_hellos = Some((client_hello, server_hello));
++        self
++    }
+ }
+ 
+ /// Something that can verify a client certificate chain
 diff --git a/rustls/src/webpki/client_verifier.rs b/rustls/src/webpki/client_verifier.rs
-index 1af822c7..0b2ca786 100644
+index 1af822c7..6a5ad612 100644
 --- a/rustls/src/webpki/client_verifier.rs
 +++ b/rustls/src/webpki/client_verifier.rs
 @@ -313,7 +313,7 @@ impl WebPkiClientVerifier {
@@ -2296,7 +2565,7 @@ index 1af822c7..0b2ca786 100644
  
      fn verify_tls12_signature(
 diff --git a/rustls/src/webpki/verify.rs b/rustls/src/webpki/verify.rs
-index 67eca519..b704fe8c 100644
+index 67eca519..4c3d554d 100644
 --- a/rustls/src/webpki/verify.rs
 +++ b/rustls/src/webpki/verify.rs
 @@ -186,15 +186,14 @@ pub(crate) fn verify_identity_signed_by_trust_anchor_impl(

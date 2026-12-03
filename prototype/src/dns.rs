@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_proto::rr::{Name, RData, RecordType};
+use ipnet::IpNet;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
@@ -21,9 +23,12 @@ use crate::tls_stream::TlsStream;
 const CACHE_LIMIT: usize = 4096;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1400);
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    hosts: HashMap<String, HostValue>,
+    #[serde(default)]
     servers: Vec<ServerConfig>,
     #[serde(default)]
     tag: String,
@@ -35,6 +40,33 @@ pub struct Config {
     disable_fallback_if_match: bool,
     #[serde(default)]
     query_strategy: Strategy,
+    #[serde(default)]
+    client_ip: String,
+    #[serde(default)]
+    serve_stale: bool,
+    #[serde(default, rename = "serveExpiredTTL")]
+    serve_expired_ttl: u64,
+    #[serde(default)]
+    enable_parallel_query: bool,
+    #[serde(default)]
+    use_system_hosts: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HostValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+enum HostTarget {
+    Ips(Vec<IpAddr>),
+    Alias(String),
+}
+
+struct HostRule {
+    matcher: Domains,
+    target: HostTarget,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +76,7 @@ enum ServerConfig {
     WithDomains(ServerObject),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ServerObject {
     address: String,
@@ -55,6 +87,20 @@ struct ServerObject {
     skip_fallback: bool,
     #[serde(default)]
     tag: String,
+    #[serde(default)]
+    query_strategy: Option<Strategy>,
+    #[serde(default)]
+    disable_cache: bool,
+    #[serde(default)]
+    timeout_ms: u64,
+    #[serde(default, rename = "expectIPs")]
+    expect_ips: Vec<String>,
+    #[serde(default, rename = "unexpectedIPs")]
+    unexpected_ips: Vec<String>,
+    #[serde(default)]
+    client_ip: String,
+    #[serde(default)]
+    final_query: bool,
 }
 
 #[derive(Default, Clone, Copy, Deserialize)]
@@ -219,6 +265,13 @@ struct Server {
     skip_fallback: bool,
     /// Routing sees this instead of the resolver's tag.
     tag: String,
+    query_strategy: Option<Strategy>,
+    disable_cache: bool,
+    timeout: Duration,
+    expect_ips: Vec<IpNet>,
+    unexpected_ips: Vec<IpNet>,
+    client_subnet: Option<ClientSubnet>,
+    final_query: bool,
 }
 
 struct CachedAnswer {
@@ -227,57 +280,148 @@ struct CachedAnswer {
 }
 
 pub struct Resolver {
+    hosts: Vec<HostRule>,
     servers: Vec<Server>,
     strategy: Strategy,
     /// Whether unmatched servers are asked at all, and after a domain match.
     fallback: (bool, bool),
     pub tag: String,
     cache: Option<Mutex<HashMap<(String, bool), CachedAnswer>>>,
+    serve_stale: bool,
+    serve_expired_ttl: Duration,
     tls: Option<Arc<ClientConfig>>,
     doh_tls: Option<Arc<ClientConfig>>,
 }
 
+fn parse_client_subnet(text: &str) -> Result<Option<ClientSubnet>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(net) = text.parse::<IpNet>() {
+        return Ok(Some(ClientSubnet::new(net.addr(), net.prefix_len(), 0)));
+    }
+    let ip: IpAddr = text
+        .parse()
+        .with_context(|| format!("invalid DNS clientIp: {text}"))?;
+    let prefix = if ip.is_ipv4() { 24 } else { 56 };
+    Ok(Some(ClientSubnet::new(ip, prefix, 0)))
+}
+
+fn compile_ip_nets(items: &[String], geodata: &mut Geodata) -> Result<Vec<IpNet>> {
+    let mut nets = Vec::new();
+    for item in items {
+        if let Some((group, _)) = geodata.cidrs(item)? {
+            nets.extend(group);
+        } else if let Ok(net) = item.parse::<IpNet>() {
+            nets.push(net);
+        } else if let Ok(ip) = item.parse::<IpAddr>() {
+            nets.push(IpNet::from(ip));
+        } else {
+            bail!("invalid DNS IP matcher: {item}");
+        }
+    }
+    Ok(nets)
+}
+
 impl Resolver {
     pub fn compile(config: Config, geodata: &mut Geodata) -> Result<Self> {
-        let servers = config
+        let mut hosts = Vec::with_capacity(config.hosts.len());
+        for (pattern, value) in config.hosts {
+            let spec = if pattern.contains(':') {
+                pattern
+            } else {
+                format!("full:{pattern}")
+            };
+            let matcher = Domains::compile(vec![spec], geodata)?;
+            let target = match value {
+                HostValue::One(text) => match text.parse::<IpAddr>() {
+                    Ok(ip) => HostTarget::Ips(vec![ip]),
+                    Err(_) => {
+                        ensure!(!text.is_empty(), "empty DNS host mapping");
+                        HostTarget::Alias(text.trim_end_matches('.').to_ascii_lowercase())
+                    }
+                },
+                HostValue::Many(list) => {
+                    ensure!(!list.is_empty(), "empty DNS host mapping list");
+                    let ips = list
+                        .iter()
+                        .map(|item| {
+                            item.parse::<IpAddr>()
+                                .with_context(|| format!("invalid DNS host IP: {item}"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    HostTarget::Ips(ips)
+                }
+            };
+            hosts.push(HostRule { matcher, target });
+        }
+        let _ = (config.enable_parallel_query, config.use_system_hosts);
+        let default_subnet = parse_client_subnet(&config.client_ip)?;
+        let mut servers = config
             .servers
             .into_iter()
             .map(|server| {
-                let (address, port, domains, skip_fallback, tag) = match server {
-                    ServerConfig::Address(address) => {
-                        (address, None, Vec::new(), false, String::new())
-                    }
-                    ServerConfig::WithDomains(ServerObject {
+                let obj = match server {
+                    ServerConfig::Address(address) => ServerObject {
                         address,
-                        port,
-                        domains,
-                        skip_fallback,
-                        tag,
-                    }) => (address, port, domains, skip_fallback, tag),
+                        ..Default::default()
+                    },
+                    ServerConfig::WithDomains(obj) => obj,
                 };
-                let address = if address == "localhost" {
+                let address = if obj.address == "localhost" {
                     ServerAddress::System
-                } else if let Some(authority) = address.strip_prefix("tls://") {
-                    ServerAddress::Tls(TlsUpstream::parse(authority, port)?)
-                } else if address.starts_with("https://") {
-                    ServerAddress::Https(HttpsUpstream::parse(&address, port)?)
+                } else if let Some(authority) = obj.address.strip_prefix("tls://") {
+                    ServerAddress::Tls(TlsUpstream::parse(authority, obj.port)?)
+                } else if obj.address.starts_with("https://") {
+                    ServerAddress::Https(HttpsUpstream::parse(&obj.address, obj.port)?)
                 } else {
-                    let ip = address
+                    let ip = obj
+                        .address
                         .parse()
                         .context("DNS upstream must be an IP, localhost or tls://")?;
-                    let port = port.unwrap_or(53);
+                    let port = obj.port.unwrap_or(53);
                     ensure!(port != 0, "invalid DNS upstream port");
                     ServerAddress::Udp(SocketAddr::new(ip, port))
                 };
+                let client_subnet = if obj.client_ip.is_empty() {
+                    default_subnet
+                } else {
+                    parse_client_subnet(&obj.client_ip)?
+                };
                 Ok(Server {
                     address,
-                    domains: Domains::compile(domains, geodata)?,
-                    skip_fallback,
-                    tag,
+                    domains: Domains::compile(obj.domains, geodata)?,
+                    skip_fallback: obj.skip_fallback,
+                    tag: obj.tag,
+                    query_strategy: obj.query_strategy,
+                    disable_cache: obj.disable_cache,
+                    timeout: if obj.timeout_ms > 0 {
+                        Duration::from_millis(obj.timeout_ms)
+                    } else {
+                        QUERY_TIMEOUT
+                    },
+                    expect_ips: compile_ip_nets(&obj.expect_ips, geodata)?,
+                    unexpected_ips: compile_ip_nets(&obj.unexpected_ips, geodata)?,
+                    client_subnet,
+                    final_query: obj.final_query,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        ensure!(!servers.is_empty(), "no DNS servers configured");
+        if servers.is_empty() {
+            servers.push(Server {
+                address: ServerAddress::System,
+                domains: Domains::default(),
+                skip_fallback: false,
+                tag: String::new(),
+                query_strategy: None,
+                disable_cache: false,
+                timeout: QUERY_TIMEOUT,
+                expect_ips: Vec::new(),
+                unexpected_ips: Vec::new(),
+                client_subnet: default_subnet,
+                final_query: false,
+            });
+        }
         let tls = servers
             .iter()
             .any(|server| matches!(server.address, ServerAddress::Tls(_)))
@@ -294,11 +438,14 @@ impl Resolver {
             None
         };
         Ok(Self {
+            hosts,
             servers,
             strategy: config.query_strategy,
             fallback: (!config.disable_fallback, !config.disable_fallback_if_match),
             tag: config.tag,
             cache: (!config.disable_cache).then(Mutex::default),
+            serve_stale: config.serve_stale,
+            serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
             tls,
             doh_tls,
         })
@@ -311,19 +458,49 @@ impl Resolver {
         allow_udp: impl Fn(&str, SocketAddr) -> bool,
         allow_tcp: impl Fn(&str, SocketAddr) -> bool,
     ) -> Result<Vec<IpAddr>> {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
-        let query = Name::from_ascii(format!("{name}."))?;
+        let mut name = name.trim_end_matches('.').to_ascii_lowercase();
         let (v4, v6) = match self.strategy {
             Strategy::UseIP => (true, !ipv4_only),
             Strategy::UseIPv4 => (true, false),
             Strategy::UseIPv6 if !ipv4_only => (false, true),
             Strategy::UseIPv6 => bail!("DNS strategy excludes IPv4"),
         };
+        for _ in 0..4 {
+            let Some(rule) = self.hosts.iter().find(|rule| rule.matcher.matches(&name)) else {
+                break;
+            };
+            match &rule.target {
+                HostTarget::Ips(ips) => {
+                    let matched: Vec<IpAddr> = ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
+                        .collect();
+                    ensure!(!matched.is_empty(), "DNS host mapping excluded by strategy");
+                    return Ok(matched);
+                }
+                HostTarget::Alias(alias) => {
+                    if *alias == name {
+                        break;
+                    }
+                    name = alias.clone();
+                }
+            }
+        }
+        let query = Name::from_ascii(format!("{name}."))?;
         let key = (name, ipv4_only);
+        let mut stale_ips = None;
         if let Some(cache) = &self.cache {
             if let Some(answer) = cache.lock().unwrap().get(&key) {
-                if answer.expires > Instant::now() {
+                let now = Instant::now();
+                if answer.expires > now {
                     return Ok(answer.ips.clone());
+                }
+                if self.serve_stale
+                    && (self.serve_expired_ttl.is_zero()
+                        || now.duration_since(answer.expires) <= self.serve_expired_ttl)
+                {
+                    stale_ips = Some(answer.ips.clone());
                 }
             }
         }
@@ -336,6 +513,15 @@ impl Resolver {
                         || key.0.ends_with(".home.arpa"))
         };
         for server in self.order(priority) {
+            let (sv4, sv6) = match server.query_strategy {
+                Some(Strategy::UseIP) => (v4, v6),
+                Some(Strategy::UseIPv4) => (v4, false),
+                Some(Strategy::UseIPv6) => (false, v6),
+                None => (v4, v6),
+            };
+            if !sv4 && !sv6 {
+                continue;
+            }
             let tag = if server.tag.is_empty() {
                 &self.tag
             } else {
@@ -346,13 +532,13 @@ impl Resolver {
             let (mut ips, ttl) = match &server.address {
                 ServerAddress::System => {
                     let Ok(Ok(addresses)) =
-                        timeout(QUERY_TIMEOUT, lookup_host((key.0.as_str(), 0))).await
+                        timeout(server.timeout, lookup_host((key.0.as_str(), 0))).await
                     else {
                         continue;
                     };
                     let ips = addresses
                         .map(|addr| addr.ip())
-                        .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
+                        .filter(|ip| (sv4 && ip.is_ipv4()) || (sv6 && ip.is_ipv6()))
                         .collect::<Vec<_>>();
                     (ips, 0)
                 }
@@ -375,14 +561,34 @@ impl Resolver {
                         ),
                         _ => continue,
                     };
-                    resolve_records(transport, &query, v4, v6, &allow_tcp).await
+                    resolve_records(
+                        transport,
+                        &query,
+                        sv4,
+                        sv6,
+                        server.timeout,
+                        server.client_subnet,
+                        &allow_tcp,
+                    )
+                    .await
                 }
             };
+            if !server.expect_ips.is_empty() {
+                ips.retain(|ip| server.expect_ips.iter().any(|net| net.contains(ip)));
+            }
+            if !server.unexpected_ips.is_empty() {
+                ips.retain(|ip| !server.unexpected_ips.iter().any(|net| net.contains(ip)));
+            }
             if ips.is_empty() {
+                if server.final_query {
+                    break;
+                }
                 continue;
             }
             ips.dedup();
-            if let Some(cache) = &self.cache {
+            if let Some(cache) = &self.cache
+                && !server.disable_cache
+            {
                 if ttl != 0 {
                     let mut cache = cache.lock().unwrap();
                     if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
@@ -404,6 +610,9 @@ impl Resolver {
                     );
                 }
             }
+            return Ok(ips);
+        }
+        if let Some(ips) = stale_ips {
             return Ok(ips);
         }
         bail!("no address from configured DNS servers")
@@ -442,13 +651,15 @@ async fn resolve_records(
     query: &Name,
     v4: bool,
     v6: bool,
+    query_timeout: Duration,
+    client_subnet: Option<ClientSubnet>,
     allow_tcp: &impl Fn(SocketAddr) -> bool,
 ) -> (Vec<IpAddr>, u32) {
     let find = |enabled, kind| async move {
         if enabled {
             timeout(
-                QUERY_TIMEOUT,
-                resolve(transport, query.clone(), kind, allow_tcp),
+                query_timeout,
+                resolve(transport, query.clone(), kind, client_subnet, allow_tcp),
             )
             .await
             .ok()
@@ -473,11 +684,18 @@ async fn resolve(
     transport: QueryTransport<'_>,
     mut name: Name,
     kind: RecordType,
+    client_subnet: Option<ClientSubnet>,
     allow_tcp: impl Fn(SocketAddr) -> bool,
 ) -> Result<(Vec<IpAddr>, u32)> {
     let mut ttl = u32::MAX;
     for _ in 0..8 {
-        let answer = exchange(transport, Query::query(name.clone(), kind), &allow_tcp).await?;
+        let answer = exchange(
+            transport,
+            Query::query(name.clone(), kind),
+            client_subnet,
+            &allow_tcp,
+        )
+        .await?;
         let mut found_alias = false;
         for _ in 0..8 {
             let mut ips = Vec::new();
@@ -544,6 +762,7 @@ async fn send_doh_request(
 async fn exchange(
     transport: QueryTransport<'_>,
     query: Query,
+    client_subnet: Option<ClientSubnet>,
     allow_tcp: impl Fn(SocketAddr) -> bool,
 ) -> Result<Message> {
     let mut random = [0u8; 2];
@@ -553,6 +772,12 @@ async fn exchange(
     let mut message = Message::new(id, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
     message.add_query(query.clone());
+    if let Some(subnet) = client_subnet {
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns.options_mut().insert(EdnsOption::Subnet(subnet));
+        message.set_edns(edns);
+    }
     let bytes = message.to_vec()?;
     let reply = match transport {
         QueryTransport::Udp(address) => {
@@ -789,8 +1014,7 @@ mod tests {
                 address: "127.0.0.1".into(),
                 port: Some(socket.local_addr()?.port()),
                 domains,
-                skip_fallback: false,
-                tag: String::new(),
+                ..Default::default()
             }))
         };
         let resolver = Resolver::compile(
@@ -800,10 +1024,8 @@ mod tests {
                     upstream(&matched, vec!["domain:ru".into()])?,
                 ],
                 tag: "dns_inbound".into(),
-                disable_cache: false,
-                disable_fallback: false,
-                disable_fallback_if_match: false,
                 query_strategy: Strategy::UseIPv4,
+                ..Default::default()
             },
             &mut Geodata::default(),
         )?;
@@ -947,9 +1169,8 @@ mod pool_tests {
             servers: vec![ServerConfig::Address(format!("tls://127.0.0.1:{port}"))],
             tag: "dns".into(),
             disable_cache: true,
-            disable_fallback: false,
-            disable_fallback_if_match: false,
             query_strategy: Strategy::UseIPv4,
+            ..Default::default()
         };
         let mut resolver = Resolver::compile(config, &mut Geodata::default())?;
         resolver.tls = Some(client_tls);
@@ -1008,9 +1229,8 @@ mod pool_tests {
             ))],
             tag: "dns".into(),
             disable_cache: true,
-            disable_fallback: false,
-            disable_fallback_if_match: false,
             query_strategy: Strategy::UseIPv4,
+            ..Default::default()
         };
         let mut resolver = Resolver::compile(config, &mut Geodata::default())?;
         resolver.doh_tls = Some(client_tls);
@@ -1065,9 +1285,8 @@ mod pool_tests {
                 servers: vec![ServerConfig::Address(format!("tls://127.0.0.1:{dot_port}"))],
                 tag: "dns".into(),
                 disable_cache: true,
-                disable_fallback: false,
-                disable_fallback_if_match: false,
                 query_strategy: Strategy::UseIPv4,
+                ..Default::default()
             },
             &mut Geodata::default(),
         )?;
@@ -1130,9 +1349,8 @@ mod pool_tests {
                 ))],
                 tag: "dns".into(),
                 disable_cache: true,
-                disable_fallback: false,
-                disable_fallback_if_match: false,
                 query_strategy: Strategy::UseIPv4,
+                ..Default::default()
             },
             &mut Geodata::default(),
         )?;
@@ -1152,6 +1370,46 @@ mod pool_tests {
         );
         assert_eq!(doh_accepts.load(Ordering::Relaxed), 2);
         doh_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn static_hosts_resolve_ips_and_aliases() -> Result<()> {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "hosts": {
+                "dns.google": ["8.8.8.8", "2001:4860:4860::8888"],
+                "domain:alias.test": "dns.google",
+                "single.test": "1.1.1.1"
+            }
+        }))?;
+        let resolver = Resolver::compile(config, &mut Geodata::default())?;
+        assert_eq!(
+            resolver
+                .lookup("dns.google", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![
+                "8.8.8.8".parse::<IpAddr>()?,
+                "2001:4860:4860::8888".parse::<IpAddr>()?,
+            ]
+        );
+        assert_eq!(
+            resolver
+                .lookup("dns.google", true, |_, _| true, |_, _| true)
+                .await?,
+            vec!["8.8.8.8".parse::<IpAddr>()?]
+        );
+        assert_eq!(
+            resolver
+                .lookup("sub.alias.test", true, |_, _| true, |_, _| true)
+                .await?,
+            vec!["8.8.8.8".parse::<IpAddr>()?]
+        );
+        assert_eq!(
+            resolver
+                .lookup("single.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec!["1.1.1.1".parse::<IpAddr>()?]
+        );
         Ok(())
     }
 }

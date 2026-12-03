@@ -89,8 +89,8 @@ pub fn select<'a>(
         .iter()
         .filter(|f| f.name.is_empty() || f.name == name)
         .filter(|f| f.alpn.is_empty() || f.alpn == alpn)
-        .filter(|f| f.path.is_empty() || f.path.as_bytes() == path)
-        .max_by_key(|f| (!f.name.is_empty(), !f.alpn.is_empty(), !f.path.is_empty()))
+        .filter(|f| f.path.is_empty() || path.starts_with(f.path.as_bytes()))
+        .max_by_key(|f| (!f.name.is_empty(), !f.alpn.is_empty(), f.path.len()))
 }
 
 #[cfg(test)]

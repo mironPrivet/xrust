@@ -13,7 +13,7 @@ pub struct Sniffing {
     pub enabled: bool,
     #[serde(default)]
     dest_override: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "excludedDomains")]
     domains_excluded: Vec<String>,
     #[serde(default)]
     pub route_only: bool,
@@ -36,7 +36,7 @@ impl Sniffing {
                 && !self
                     .domains_excluded
                     .iter()
-                    .any(|domain| name.eq_ignore_ascii_case(domain))
+                    .any(|pattern| domain_excluded(name, pattern))
         })
     }
 
@@ -66,7 +66,7 @@ impl Sniffing {
     }
 
     pub(crate) fn udp_bittorrent(&self, packet: &[u8]) -> bool {
-        self.enabled && !self.metadata_only && (utp(packet) || dht(packet))
+        self.enabled && !self.metadata_only && (utp(packet) || dht(packet) || udp_tracker(packet))
     }
 
     pub fn udp_quic(&self, packet: &[u8]) -> (Detected, Option<QuicProbe>) {
@@ -132,10 +132,13 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         if domain.is_none() && !saw_end {
             return None;
         }
-        return Some(Detected {
-            protocol: "http",
-            domain,
-        });
+        let first_line = text.split('\n').next().unwrap_or_default();
+        let protocol = if is_http_bittorrent_tracker(first_line) {
+            "bittorrent"
+        } else {
+            "http"
+        };
+        return Some(Detected { protocol, domain });
     }
     if b"\x13BitTorrent protocol".starts_with(bytes)
         || METHODS.iter().any(|method| method.starts_with(bytes))
@@ -154,6 +157,47 @@ fn normalize(domain: &str) -> Option<String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)))
     .then(|| name.to_ascii_lowercase())
+}
+
+fn domain_excluded(name: &str, pattern: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    match pattern.split_once(':') {
+        Some(("full", exact)) => name.eq_ignore_ascii_case(exact.trim_end_matches('.')),
+        Some(("domain", suffix)) => {
+            let suffix = suffix.trim_start_matches('.').trim_end_matches('.');
+            name.eq_ignore_ascii_case(suffix)
+                || (name.len() > suffix.len()
+                    && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+                    && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+        }
+        Some(("keyword" | "plain", kw)) => {
+            name.to_ascii_lowercase().contains(&kw.to_ascii_lowercase())
+        }
+        Some(_) => false,
+        None => {
+            let pattern = pattern.trim_start_matches('.').trim_end_matches('.');
+            name.eq_ignore_ascii_case(pattern)
+                || (name.len() > pattern.len()
+                    && name.as_bytes()[name.len() - pattern.len() - 1] == b'.'
+                    && name[name.len() - pattern.len()..].eq_ignore_ascii_case(pattern))
+        }
+    }
+}
+
+/// Detects HTTP BitTorrent tracker requests (BEP-3 announce / scrape with `info_hash=`).
+fn is_http_bittorrent_tracker(request_line: &str) -> bool {
+    let Some(target) = request_line.split_ascii_whitespace().nth(1) else {
+        return false;
+    };
+    let lower = target.to_ascii_lowercase();
+    (lower.contains("info_hash=") && (lower.contains("peer_id=") || lower.contains("announce")))
+        || (lower.contains("/scrape?") && lower.contains("info_hash="))
+}
+
+/// Detects BEP-15 UDP BitTorrent tracker connect packets (magic 0x0000041727101980, action 0).
+fn udp_tracker(packet: &[u8]) -> bool {
+    const MAGIC: [u8; 8] = [0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80];
+    packet.len() == 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0]
 }
 
 fn utp(data: &[u8]) -> bool {
