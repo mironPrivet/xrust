@@ -80,9 +80,9 @@ VMess и Trojan не поддерживаются. Перед включение
 
 ### 3. Патч панели Remnawave (`deploy/patch-remnawave-xrust.sh`)
 
-Стандартный редактор конфигов Remnawave (Monaco + WASM-валидатор Xray) не знает о доп. полях XRUST и не позволяет сохранить правила с `tblocker` (особенно без `outboundTag`), `log.inbounds[]` и `version`. Бэкенд панели эти поля уже пропускает без изменений, поэтому достаточно пропатчить ассеты редактора.
+> **Необязательный, но рекомендуемый шаг.** Бэкенд Remnawave уже пропускает все доп. поля XRUST без изменений, поэтому на чистой панели можно просто проигнорировать предупреждения редактора и нажать **«Всё равно сохранить»**. Однако с патчем редактор перестаёт ругаться на конфиг, появляются автодополнение/подсказки и полноценная проверка синтаксиса доп. полей до отправки на ноды.
 
-Скрипт [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) автоматически:
+Стандартный редактор конфигов Remnawave (Monaco + WASM-валидатор Xray) не знает о доп. полях XRUST (`tblocker`, особенно без `outboundTag`, `log.inbounds[]` и `version`). Скрипт [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) автоматически:
 - добавляет `action`, `ipBanDuration`, `userBanDuration`, `log.inbounds[]`, `log.loglevel`, `log.maskAddress: "none"` и `version` в JSON-схемы редактора (`xray.schema.json`, `xray.schema.cn.json`) с автодополнением и подсказками;
 - оборачивает WASM-валидатор `XrayParseConfig` в `wasm_exec.js` (валидирует синтаксис полей XRUST и разрешает `blockTraffic` без `outboundTag`);
 - предлагает интерактивное меню (Русский / English, автопоиск директории панели или ручной ввод пути):
