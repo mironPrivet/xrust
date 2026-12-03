@@ -200,8 +200,10 @@ async fn tcp(
         .await?
     };
     let (mut read, mut write) = tokio::io::split(origin);
+    let progress = crate::half_close::Progress::default();
     let upload = async {
-        crate::half_close::copy(&mut input, &mut write).await?;
+        let mut reader = progress.reader(&mut input);
+        crate::half_close::copy(&mut reader, &mut write).await?;
         write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -212,19 +214,13 @@ async fn tcp(
             if size == 0 {
                 return Ok(());
             }
+            progress.add(size);
             replies
                 .send(response(id, None, Some(&data[..size]), false))
                 .await?;
         }
     };
-    tokio::pin!(download);
-    tokio::select! {
-        result = &mut download => result,
-        result = upload => {
-            result?;
-            download.await
-        }
-    }
+    crate::half_close::join(upload, download, progress.clone()).await
 }
 
 async fn udp(
@@ -304,9 +300,12 @@ async fn dispatch(
 ) -> Result<()> {
     let mut sessions = HashMap::<u16, Session>::new();
     let mut workers = JoinSet::new();
+    const MUX_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
     loop {
         let read = Frame::read(&mut reader);
         tokio::pin!(read);
+        let idle = tokio::time::sleep(MUX_IDLE);
+        tokio::pin!(idle);
         let Frame {
             id,
             status,
@@ -325,6 +324,10 @@ async fn dispatch(
                             sessions.remove(&id);
                         }
                     }
+                    idle.as_mut().reset(tokio::time::Instant::now() + MUX_IDLE);
+                }
+                _ = &mut idle, if workers.is_empty() => {
+                    return Ok(());
                 }
             }
         };

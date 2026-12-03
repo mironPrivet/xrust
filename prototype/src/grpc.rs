@@ -248,6 +248,7 @@ pub struct GrpcRead {
 pub struct GrpcWrite {
     send: SendStream<Bytes>,
     pending_write: Bytes,
+    outgoing: BytesMut,
     is_server: bool,
     shutdown_sent: bool,
 }
@@ -274,6 +275,7 @@ impl Stream {
             write: GrpcWrite {
                 send,
                 pending_write: Bytes::new(),
+                outgoing: BytesMut::new(),
                 is_server: true,
                 shutdown_sent: false,
             },
@@ -298,6 +300,7 @@ impl Stream {
             write: GrpcWrite {
                 send,
                 pending_write: Bytes::new(),
+                outgoing: BytesMut::new(),
                 is_server: false,
                 shutdown_sent: false,
             },
@@ -700,9 +703,10 @@ impl AsyncWrite for GrpcWrite {
         } else {
             max_payload
         };
-        let mut frame = BytesMut::with_capacity(8 + payload_len);
-        put_hunk(&mut frame, &src[..payload_len]);
-        let mut frame = frame.freeze();
+        self.outgoing.clear();
+        self.outgoing.reserve(8 + payload_len);
+        put_hunk(&mut self.outgoing, &src[..payload_len]);
+        let mut frame = self.outgoing.split().freeze();
         if cap >= frame.len() {
             self.send
                 .send_data(frame, false)

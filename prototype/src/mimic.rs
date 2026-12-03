@@ -154,19 +154,26 @@ pub struct PostHandshake {
     cells: std::sync::Mutex<HashMap<(String, u8), Arc<OnceCell<Vec<usize>>>>>,
 }
 
+const MAX_POST_HANDSHAKE_ENTRIES: usize = 1024;
+
 impl PostHandshake {
     /// Waits for the probe of this key, starting it if nobody has yet.
     pub async fn lengths<F>(&self, name: &str, class: u8, probe: F) -> Vec<usize>
     where
         F: Future<Output = Vec<usize>>,
     {
-        let cell = self
-            .cells
-            .lock()
-            .unwrap()
-            .entry((name.to_ascii_lowercase(), class))
-            .or_default()
-            .clone();
+        let key = (name.to_ascii_lowercase(), class);
+        let cell = {
+            let mut cells = self.cells.lock().unwrap();
+            if let Some(cell) = cells.get(&key) {
+                cell.clone()
+            } else {
+                if cells.len() >= MAX_POST_HANDSHAKE_ENTRIES {
+                    cells.clear();
+                }
+                cells.entry(key).or_default().clone()
+            }
+        };
         cell.get_or_init(|| probe).await.clone()
     }
 }

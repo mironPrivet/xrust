@@ -490,8 +490,8 @@ async fn receive_udp(
             Ok(None) => continue,
             Err(_) => break,
         };
-        let mut payload = bytes.as_slice();
-        if control.is_some() {
+        let data = if control.is_some() {
+            let mut payload = bytes.as_slice();
             let Some(rest) = payload.strip_prefix(&[0, 0, 0]) else {
                 continue;
             };
@@ -499,13 +499,16 @@ async fn receive_udp(
             if read_socks_target(&mut payload).await.is_err() {
                 continue;
             }
-        }
+            payload.to_vec()
+        } else {
+            bytes
+        };
         active.store(true, Relaxed);
-        meter.add(payload.len(), false);
+        meter.add(data.len(), false);
         if replies
             .send(Packet {
                 target: target.clone(),
-                data: payload.to_vec(),
+                data,
             })
             .await
             .is_err()

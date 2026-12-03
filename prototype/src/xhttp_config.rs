@@ -377,7 +377,8 @@ impl Config {
             data_key,
             no_sse_header: raw.no_sse_header,
             download: raw.download_settings,
-            max_post: raw.sc_max_each_post_bytes.or(1_000_000, 1_000_000).to as usize,
+            max_post: (raw.sc_max_each_post_bytes.or(1_000_000, 1_000_000).to as usize)
+                .min(4 * 1024 * 1024),
             max_buffered: match raw.sc_max_buffered_posts {
                 0 => 30,
                 count => count.min(1024) as usize,

@@ -152,6 +152,7 @@ pub fn vision_cascade(
         let encoder = Mutex::new(vision::Encoder::new(id, direct_write.is_some()));
         let (mut remote_read, mut remote_write) = tokio::io::split(stream);
         let (mut from_client, mut to_client) = tokio::io::split(bridge);
+        let progress = crate::half_close::Progress::default();
         let uplink = async {
             let mut first = vec![0; 64 * 1024];
             let mut request = header;
@@ -161,6 +162,7 @@ pub fn vision_cascade(
                 Ok(size) => {
                     let size = size?;
                     if size != 0 {
+                        progress.add(size);
                         let output = encoder.lock().unwrap().encode(&first[..size]);
                         request.extend(output.bytes);
                         switch = output.switch_to_direct;
@@ -180,7 +182,6 @@ pub fn vision_cascade(
                 }
             }
             drop(first);
-            let progress = crate::half_close::Progress::default();
             crate::relay_vision_padded(
                 &mut from_client,
                 &mut remote_write,
@@ -193,13 +194,14 @@ pub fn vision_cascade(
         };
         let downlink = async {
             crate::go_router::read_response(&mut remote_read).await?;
+            let mut remote_tracked = progress.reader(&mut remote_read);
             let mut observed = Observed {
                 inner: &mut to_client,
                 encoder: &encoder,
             };
-            crate::strip_vision(&mut remote_read, &mut observed, id, Some(&direct_read)).await
+            crate::strip_vision(&mut remote_tracked, &mut observed, id, Some(&direct_read)).await
         };
-        let _ = tokio::try_join!(uplink, downlink);
+        let _ = crate::half_close::join(uplink, downlink, progress.clone()).await;
     });
     client
 }

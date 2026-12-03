@@ -7,7 +7,7 @@ use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{
-    AtomicBool,
+    AtomicBool, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,12 @@ const IDLE: Duration = Duration::from_secs(120);
 /// A session without a download request is forgotten after this.
 const SESSION_TTL: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 8192;
+/// Hard cap on total unconsumed `packet-up` bytes buffered across all sessions.
+const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+/// Hard cap on unconsumed `packet-up` bytes buffered for a single session.
+const MAX_SESSION_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum time allowed to read a single `packet-up` POST body.
+const PACKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 pub struct Settings {
@@ -43,6 +49,7 @@ pub struct Settings {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
+    buffered_bytes: Arc<AtomicUsize>,
 }
 
 impl Settings {
@@ -52,6 +59,7 @@ impl Settings {
             sessions: Mutex::default(),
             reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
+            buffered_bytes: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -71,8 +79,37 @@ impl<'de> serde::Deserialize<'de> for Settings {
     }
 }
 
+struct BudgetedBytes {
+    bytes: Bytes,
+    len: usize,
+    global: Arc<AtomicUsize>,
+    session: Arc<AtomicUsize>,
+}
+
+impl Drop for BudgetedBytes {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            self.session.fetch_sub(self.len, Relaxed);
+            self.global.fetch_sub(self.len, Relaxed);
+        }
+    }
+}
+
+fn try_reserve_budget(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    if amount == 0 {
+        return true;
+    }
+    counter
+        .try_update(Relaxed, Relaxed, |current| {
+            current
+                .checked_add(amount)
+                .filter(|&next| next <= limit)
+        })
+        .is_ok()
+}
+
 enum Packet {
-    Data(u64, Bytes),
+    Data(u64, BudgetedBytes),
     /// The body of a stream-up request.
     Stream(Upload),
 }
@@ -83,6 +120,8 @@ struct Session {
     queue: Mutex<Option<mpsc::Receiver<Packet>>>,
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
+    buffered_bytes: Arc<AtomicUsize>,
+    global_buffered_bytes: Arc<AtomicUsize>,
 }
 
 impl Settings {
@@ -100,6 +139,8 @@ impl Settings {
             queue: Mutex::new(Some(queue)),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
+            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            global_buffered_bytes: self.buffered_bytes.clone(),
         });
         sessions.insert(id.to_owned(), session.clone());
         drop(sessions);
@@ -353,7 +394,7 @@ struct Upload {
 /// Reassembles packet uploads in sequence order, or follows a stream-up body.
 struct Queue {
     packets: mpsc::Receiver<Packet>,
-    early: BTreeMap<u64, Bytes>,
+    early: BTreeMap<u64, BudgetedBytes>,
     next: u64,
     limit: usize,
     stream: Option<Upload>,
@@ -365,8 +406,10 @@ impl Queue {
             if let Some(stream) = &mut self.stream {
                 return stream.body.poll_data(cx);
             }
-            if let Some(data) = self.early.remove(&self.next) {
+            if let Some(budgeted) = self.early.remove(&self.next) {
                 self.next += 1;
+                let data = budgeted.bytes.clone();
+                drop(budgeted);
                 if data.is_empty() {
                     continue;
                 }
@@ -567,7 +610,11 @@ async fn receive_packet(
         if declared.is_some_and(|length| length > config.max_post as u64) {
             return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
         }
-        match body.collect(config.max_post, data).await? {
+        let Ok(collected) = timeout(PACKET_READ_TIMEOUT, body.collect(config.max_post, data)).await
+        else {
+            return Ok((StatusCode::REQUEST_TIMEOUT, false));
+        };
+        match collected? {
             Some(all) => data = all,
             None => return Ok((StatusCode::PAYLOAD_TOO_LARGE, false)),
         }
@@ -576,10 +623,24 @@ async fn receive_packet(
         return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
     }
     let empty_body = data.len() == before;
+    let len = data.len();
+    if !try_reserve_budget(&session.buffered_bytes, len, MAX_SESSION_BUFFERED_BYTES) {
+        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+    }
+    if !try_reserve_budget(&session.global_buffered_bytes, len, MAX_BUFFERED_BYTES) {
+        session.buffered_bytes.fetch_sub(len, Relaxed);
+        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+    }
+    let packet = BudgetedBytes {
+        bytes: data.into(),
+        len,
+        global: session.global_buffered_bytes.clone(),
+        session: session.buffered_bytes.clone(),
+    };
     if session.has_stream.load(Relaxed)
         || session
             .packets
-            .send(Packet::Data(seq, data.into()))
+            .send(Packet::Data(seq, packet))
             .await
             .is_err()
     {

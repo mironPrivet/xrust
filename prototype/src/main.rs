@@ -700,7 +700,22 @@ async fn raw_session(
                 listener,
             };
             let mut target = site.open(&[]).await?;
-            tokio::io::copy_bidirectional(&mut stream, target.io()).await?;
+            let (mut client_read, mut client_write) = tokio::io::split(stream);
+            let (mut target_read, mut target_write) = tokio::io::split(target.io());
+            let progress = half_close::Progress::default();
+            let up = async {
+                let mut reader = progress.reader(&mut client_read);
+                half_close::copy(&mut reader, &mut target_write).await?;
+                let _ = target_write.shutdown().await;
+                Ok::<_, anyhow::Error>(())
+            };
+            let down = async {
+                let mut reader = progress.reader(&mut target_read);
+                half_close::copy(&mut reader, &mut client_write).await?;
+                let _ = client_write.shutdown().await;
+                Ok::<_, anyhow::Error>(())
+            };
+            half_close::join(up, down, progress.clone()).await?;
             return Ok(());
         }
     }
@@ -1053,18 +1068,25 @@ async fn pass_through(
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
         let (mut client_read, mut client_write) = socket.split();
         let (mut site_read, mut site_write) = tokio::io::split(site.io());
+        let progress = half_close::Progress::default();
         let up = async {
-            tokio::io::copy(&mut client_read, &mut site_write).await?;
-            site_write.shutdown().await
+            let mut reader = progress.reader(&mut client_read);
+            half_close::copy(&mut reader, &mut site_write).await?;
+            let _ = site_write.shutdown().await;
+            Ok::<_, anyhow::Error>(())
         };
         let down = async {
             let mut first = vec![0; 16 * 1024];
             let length = site_read.read(&mut first).await?;
+            progress.add(length);
             fragment.write(&mut client_write, &first[..length]).await?;
-            tokio::io::copy(&mut site_read, &mut client_write).await?;
-            client_write.shutdown().await
+            drop(first);
+            let mut reader = progress.reader(&mut site_read);
+            half_close::copy(&mut reader, &mut client_write).await?;
+            let _ = client_write.shutdown().await;
+            Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(up, down)?;
+        half_close::join(up, down, progress.clone()).await?;
         return Ok(());
     }
     if limits.enabled() {
@@ -1080,10 +1102,18 @@ async fn pass_through(
                 (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
             }
         };
-        tokio::try_join!(
-            fallback_limit::copy(&mut client_read, &mut site_write, limits.upload),
-            fallback_limit::copy(&mut site_read, &mut client_write, limits.download),
-        )?;
+        let progress = half_close::Progress::default();
+        let up = async {
+            let mut reader = progress.reader(&mut client_read);
+            fallback_limit::copy(&mut reader, &mut site_write, limits.upload).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let down = async {
+            let mut reader = progress.reader(&mut site_read);
+            fallback_limit::copy(&mut reader, &mut client_write, limits.download).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        half_close::join(up, down, progress.clone()).await?;
         return Ok(());
     }
     match site {
@@ -1091,12 +1121,42 @@ async fn pass_through(
             if splice::enabled() {
                 splice::copy_tcp(&mut socket, &mut site).await?;
             } else {
-                tokio::io::copy_bidirectional(&mut socket, &mut site).await?;
+                let (mut cr, mut cw) = socket.split();
+                let (mut sr, mut sw) = site.split();
+                let progress = half_close::Progress::default();
+                let up = async {
+                    let mut reader = progress.reader(&mut cr);
+                    half_close::copy(&mut reader, &mut sw).await?;
+                    let _ = sw.shutdown().await;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let down = async {
+                    let mut reader = progress.reader(&mut sr);
+                    half_close::copy(&mut reader, &mut cw).await?;
+                    let _ = cw.shutdown().await;
+                    Ok::<_, anyhow::Error>(())
+                };
+                half_close::join(up, down, progress.clone()).await?;
             }
         }
         #[cfg(unix)]
         RealityConnection::Unix(mut site) => {
-            tokio::io::copy_bidirectional(&mut socket, &mut site).await?;
+            let (mut cr, mut cw) = socket.split();
+            let (mut sr, mut sw) = site.split();
+            let progress = half_close::Progress::default();
+            let up = async {
+                let mut reader = progress.reader(&mut cr);
+                half_close::copy(&mut reader, &mut sw).await?;
+                let _ = sw.shutdown().await;
+                Ok::<_, anyhow::Error>(())
+            };
+            let down = async {
+                let mut reader = progress.reader(&mut sr);
+                half_close::copy(&mut reader, &mut cw).await?;
+                let _ = cw.shutdown().await;
+                Ok::<_, anyhow::Error>(())
+            };
+            half_close::join(up, down, progress.clone()).await?;
         }
     }
     Ok(())
@@ -1284,13 +1344,21 @@ mod reality_unix_target_tests {
     }
 }
 
-/// Xray's read deadline does nothing on XHTTP and gRPC streams, so a request
-/// over them may arrive at any time while the client stays connected.
+/// Xray's handshake deadline does not fire early on XHTTP/gRPC streams (so late
+/// headers still work), but we still bound abandoned streams by `connIdle` (300 s)
+/// so unauthenticated idle streams cannot leak tasks forever.
 fn request_timeout(transport: &Transport) -> Option<Duration> {
+    const STREAM_IDLE_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
     match transport {
-        Transport::Xhttp(_) | Transport::Grpc(_) | Transport::Http3 { .. } => None,
-        Transport::Tls { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => None,
-        Transport::Reality { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => None,
+        Transport::Xhttp(_) | Transport::Grpc(_) | Transport::Http3 { .. } => {
+            Some(STREAM_IDLE_HEADER_TIMEOUT)
+        }
+        Transport::Tls { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => {
+            Some(STREAM_IDLE_HEADER_TIMEOUT)
+        }
+        Transport::Reality { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => {
+            Some(STREAM_IDLE_HEADER_TIMEOUT)
+        }
         _ => Some(HANDSHAKE_TIMEOUT),
     }
 }

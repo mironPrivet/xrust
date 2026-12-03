@@ -576,9 +576,22 @@ async fn tcp_stream(
         )
         .await?
     };
-    tokio::io::copy_bidirectional_with_sizes(&mut tunnel, &mut origin, 64 * 1024, 64 * 1024)
-        .await?;
-    tunnel.writer_mut().shutdown().await?;
+    let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
+    let (mut origin_read, mut origin_write) = tokio::io::split(origin);
+    let progress = crate::half_close::Progress::default();
+    let up = async {
+        let mut reader = progress.reader(&mut tunnel_read);
+        crate::half_close::copy(&mut reader, &mut origin_write).await?;
+        let _ = origin_write.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let down = async {
+        let mut reader = progress.reader(&mut origin_read);
+        crate::half_close::copy(&mut reader, &mut tunnel_write).await?;
+        let _ = tunnel_write.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    crate::half_close::join(up, down, progress.clone()).await?;
     Ok(())
 }
 

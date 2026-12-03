@@ -834,7 +834,7 @@ async fn exchange(
             if let Some((_, reply)) = pooled_reply {
                 reply
             } else {
-                let sender = {
+                let existing = {
                     let mut guard = upstream.pool.lock().await;
                     if let Some(conn) = guard.as_mut()
                         && let Some((tried_id, _)) = pooled.as_ref()
@@ -847,38 +847,45 @@ async fn exchange(
                         && allow_tcp(conn.peer)
                     {
                         conn.last_used = Instant::now();
-                        conn.sender.clone()
+                        Some(conn.sender.clone())
                     } else {
-                        let addresses: Vec<_> =
-                            lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
-                                .await?
-                                .filter(|address| allow_tcp(*address))
-                                .collect();
-                        ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
-                        let socket =
-                            crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
-                        let peer = socket.peer_addr()?;
-                        let stream = TlsStream::connect(
-                            socket,
-                            tls.clone(),
-                            upstream.tls.server_name.clone(),
-                        )
-                        .await
-                        .context("DoH TLS handshake failed")?;
-                        let mut builder = h2::client::Builder::new();
-                        builder.enable_push(false).max_send_buffer_size(64 * 1024);
-                        let (sender, connection) =
-                            builder.handshake::<_, bytes::Bytes>(stream).await?;
-                        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
-                        *guard = Some(PooledH2 {
-                            id: conn_id,
-                            peer,
-                            sender: sender.clone(),
-                            _driver: AbortOnDrop(tokio::spawn(connection)),
-                            last_used: Instant::now(),
-                        });
-                        sender
+                        None
                     }
+                };
+                let sender = if let Some(sender) = existing {
+                    sender
+                } else {
+                    // Dial outside the pool mutex so slow upstreams cannot stall concurrent queries.
+                    let addresses: Vec<_> =
+                        lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
+                            .await?
+                            .filter(|address| allow_tcp(*address))
+                            .collect();
+                    ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
+                    let socket =
+                        crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                    let peer = socket.peer_addr()?;
+                    let stream = TlsStream::connect(
+                        socket,
+                        tls.clone(),
+                        upstream.tls.server_name.clone(),
+                    )
+                    .await
+                    .context("DoH TLS handshake failed")?;
+                    let mut builder = h2::client::Builder::new();
+                    builder.enable_push(false).max_send_buffer_size(64 * 1024);
+                    let (sender, connection) =
+                        builder.handshake::<_, bytes::Bytes>(stream).await?;
+                    let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+                    let mut guard = upstream.pool.lock().await;
+                    *guard = Some(PooledH2 {
+                        id: conn_id,
+                        peer,
+                        sender: sender.clone(),
+                        _driver: AbortOnDrop(tokio::spawn(connection)),
+                        last_used: Instant::now(),
+                    });
+                    sender
                 };
                 let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
                 checked_reply(&answer, id, &query)?
