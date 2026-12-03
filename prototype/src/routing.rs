@@ -807,20 +807,23 @@ impl Router {
             Host::Ip(ip) => Some(ip),
             Host::Name(_) => None,
         };
-        let query = Query {
-            target: route_target,
-            source: Some(flow.peer.ip()),
-            source_port: flow.peer.port(),
-            local: Some(flow.listener.ip()),
-            local_port: flow.listener.port(),
-            route: flow.route,
-            network,
-            inbound: flow.inbound,
-            user: flow.email,
-            protocol: detected.protocol,
-        };
+        let mut current_inbound = flow.inbound.to_owned();
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
-        let matched_rule_idx: Option<usize> = if self.resolve_before && initial_ip.is_none() {
+        let mut loopback_hops = 0u8;
+        let (tag, egress, action) = loop {
+            let query = Query {
+                target: route_target,
+                source: Some(flow.peer.ip()),
+                source_port: flow.peer.port(),
+                local: Some(flow.listener.ip()),
+                local_port: flow.listener.port(),
+                route: flow.route,
+                network,
+                inbound: &current_inbound,
+                user: flow.email,
+                protocol: detected.protocol,
+            };
+            let matched_rule_idx: Option<usize> = if self.resolve_before && initial_ip.is_none() {
             let mut idx = 0;
             loop {
                 let action = {
@@ -903,7 +906,16 @@ impl Router {
             };
             (tag.into_owned(), egress, action)
         };
-        let mut blocked = matches!(egress, Egress::Block);
+            if let Egress::Loopback(next_inbound) = egress {
+                loopback_hops += 1;
+                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                current_inbound = next_inbound;
+                continue;
+            }
+            break (tag, egress, action);
+        };
+        let mut blocked = matches!(egress, Egress::Block)
+            || (matches!(egress, Egress::BlockHttp) && network != "tcp");
         if let Some(action) = action {
             if action.ban_ip {
                 bans.ban_ip(flow.peer.ip(), action.ip_ban_duration);

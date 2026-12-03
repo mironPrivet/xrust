@@ -134,8 +134,56 @@ pub async fn dial(
         },
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),
-        Egress::Block => anyhow::bail!("blocked outbound"),
+        Egress::BlockHttp => Box::new(Http403Stream::new()),
+        Egress::Block | Egress::Loopback(_) => anyhow::bail!("blocked outbound"),
     })
+}
+
+/// Xray `blackhole` with `response.type == "http"`: sends a 403 Forbidden and closes.
+struct Http403Stream {
+    pos: usize,
+}
+
+impl Http403Stream {
+    const BODY: &'static [u8] =
+        b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+    fn new() -> Self {
+        Self { pos: 0 }
+    }
+}
+
+impl AsyncRead for Http403Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let rest = &Self::BODY[self.pos..];
+        if rest.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let n = rest.len().min(buf.remaining());
+        buf.put_slice(&rest[..n]);
+        self.pos += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Http403Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Xray waits this long for the first bytes to send along with the request header.

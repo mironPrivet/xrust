@@ -4,11 +4,13 @@ mod backend;
 mod balancer;
 mod bbr;
 mod bdp;
+mod cli;
 mod client;
 #[cfg(test)]
 mod client_profile_tests;
 mod config;
 mod dns;
+mod dokodemo;
 mod egress;
 mod fallback;
 mod fallback_limit;
@@ -137,30 +139,53 @@ mod remnanode_api_socket_tests {
         assert_eq!(
             parse_cli(s(&["run", "-c", "a.json"])).unwrap(),
             CliAction::Run {
-                path: "a.json".into(),
+                paths: vec!["a.json".into()],
                 test_only: false
             }
         );
         assert_eq!(
             parse_cli(s(&["run", "-c", "a.json", "-test"])).unwrap(),
             CliAction::Run {
-                path: "a.json".into(),
+                paths: vec!["a.json".into()],
                 test_only: true
             }
         );
         assert_eq!(
             parse_cli(s(&["-test", "-config=a.json", "-format=json"])).unwrap(),
             CliAction::Run {
-                path: "a.json".into(),
+                paths: vec!["a.json".into()],
                 test_only: true
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-c", "a.json", "-c", "b.json"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.json".into(), "b.json".into()],
+                test_only: false
             }
         );
         assert_eq!(
             parse_cli(s(&["a.json"])).unwrap(),
             CliAction::Run {
-                path: "a.json".into(),
+                paths: vec!["a.json".into()],
                 test_only: false
             }
+        );
+        assert_eq!(parse_cli(s(&["help"])).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_cli(s(&["uuid", "-i", "example"])).unwrap(),
+            CliAction::Uuid(s(&["-i", "example"]))
+        );
+        assert_eq!(
+            parse_cli(s(&["x25519"])).unwrap(),
+            CliAction::X25519 {
+                args: vec![],
+                std_encoding: false
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["mldsa65"])).unwrap(),
+            CliAction::Mldsa65(vec![])
         );
         assert!(parse_cli(s(&["run", "-format", "yaml", "-c", "a.json"])).is_err());
         assert!(parse_cli(s(&[])).is_err());
@@ -181,7 +206,11 @@ pub static malloc_conf: &[u8] =
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Version,
-    Run { path: String, test_only: bool },
+    Help,
+    Uuid(Vec<String>),
+    X25519 { args: Vec<String>, std_encoding: bool },
+    Mldsa65(Vec<String>),
+    Run { paths: Vec<String>, test_only: bool },
 }
 
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
@@ -189,51 +218,93 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let Some(first) = args.peek() else {
         bail!("supply a config file");
     };
-    if matches!(first.as_str(), "version" | "-version" | "--version" | "-v") {
-        return Ok(CliAction::Version);
-    }
-    if first == "run" {
-        args.next();
+    match first.as_str() {
+        "version" | "-version" | "--version" | "-v" => return Ok(CliAction::Version),
+        "help" | "-h" | "--help" => return Ok(CliAction::Help),
+        "uuid" => {
+            args.next();
+            return Ok(CliAction::Uuid(args.collect()));
+        }
+        "x25519" => {
+            args.next();
+            return Ok(CliAction::X25519 {
+                args: args.collect(),
+                std_encoding: false,
+            });
+        }
+        "wg" => {
+            args.next();
+            return Ok(CliAction::X25519 {
+                args: args.collect(),
+                std_encoding: true,
+            });
+        }
+        "mldsa65" => {
+            args.next();
+            return Ok(CliAction::Mldsa65(args.collect()));
+        }
+        "run" => {
+            args.next();
+        }
+        _ => {}
     }
     let mut test_only = false;
-    let mut path: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-test" | "--test") {
             test_only = true;
         } else if matches!(arg.as_str(), "-c" | "-config" | "--config") {
             let value = args.next().context("missing config path")?;
-            ensure!(path.is_none(), "duplicate config path");
-            path = Some(value);
+            paths.push(value);
         } else if let Some(value) = arg
             .strip_prefix("-c=")
             .or_else(|| arg.strip_prefix("-config="))
             .or_else(|| arg.strip_prefix("--config="))
         {
             ensure!(!value.is_empty(), "missing config path");
-            ensure!(path.is_none(), "duplicate config path");
-            path = Some(value.to_owned());
+            paths.push(value.to_owned());
+        } else if matches!(arg.as_str(), "-confdir" | "--confdir" | "-d") {
+            let dir = args.next().context("missing confdir path")?;
+            for file in cli::confdir_files(std::path::Path::new(&dir))? {
+                paths.push(file.to_string_lossy().into_owned());
+            }
+        } else if let Some(dir) = arg
+            .strip_prefix("-confdir=")
+            .or_else(|| arg.strip_prefix("--confdir="))
+            .or_else(|| arg.strip_prefix("-d="))
+        {
+            ensure!(!dir.is_empty(), "missing confdir path");
+            for file in cli::confdir_files(std::path::Path::new(dir))? {
+                paths.push(file.to_string_lossy().into_owned());
+            }
         } else if matches!(arg.as_str(), "-format" | "--format") {
             let value = args.next().context("missing config format")?;
-            ensure!(value == "json", "unsupported config format: {value}");
+            ensure!(
+                matches!(value.as_str(), "json" | "auto"),
+                "unsupported config format: {value}"
+            );
         } else if let Some(value) = arg
             .strip_prefix("-format=")
             .or_else(|| arg.strip_prefix("--format="))
         {
-            ensure!(value == "json", "unsupported config format: {value}");
+            ensure!(
+                matches!(value, "json" | "auto"),
+                "unsupported config format: {value}"
+            );
         } else if arg.starts_with('-') {
             bail!("unsupported CLI argument: {arg}");
         } else {
-            ensure!(path.is_none(), "unsupported CLI arguments");
-            path = Some(arg);
+            ensure!(paths.is_empty(), "unsupported CLI arguments");
+            paths.push(arg);
         }
     }
-    let path = path.context("supply a config file")?;
-    Ok(CliAction::Run { path, test_only })
+    ensure!(!paths.is_empty(), "supply a config file");
+    Ok(CliAction::Run { paths, test_only })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (path, test_only) = match parse_cli(std::env::args().skip(1))? {
+    let (paths, test_only) = match parse_cli(std::env::args().skip(1))? {
         CliAction::Version => {
             println!(
                 "XRUST Core {} (Rust native core)",
@@ -242,9 +313,17 @@ async fn main() -> Result<()> {
             println!("A native Rust implementation of Xray-core.");
             return Ok(());
         }
-        CliAction::Run { path, test_only } => (path, test_only),
+        CliAction::Help => {
+            cli::print_help();
+            return Ok(());
+        }
+        CliAction::Uuid(args) => return cli::run_uuid(&args),
+        CliAction::X25519 { args, std_encoding } => return cli::run_x25519(&args, std_encoding),
+        CliAction::Mldsa65(args) => return cli::run_mldsa65(&args),
+        CliAction::Run { paths, test_only } => (paths, test_only),
     };
-    let mut config = config::load(&path).await?;
+    let mut config = config::load_many(&paths).await?;
+    let path = &paths[0];
     if test_only {
         println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -296,6 +375,13 @@ async fn main() -> Result<()> {
             config.backend.clone(),
             config.state.stats.clone(),
         ));
+    }
+    for inbound in config.dokodemo {
+        inbound.start(
+            &mut services,
+            config.backend.clone(),
+            config.state.stats.clone(),
+        )?;
     }
     for inbound in config.hysteria {
         inbound.start(

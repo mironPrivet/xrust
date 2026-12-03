@@ -121,6 +121,7 @@ pub struct Config {
     pub hysteria: Vec<crate::hysteria::Inbound>,
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
+    pub dokodemo: Vec<crate::dokodemo::Inbound>,
     pub api_socket: Option<String>,
     pub backend: Arc<Backend>,
     pub companion: Option<Child>,
@@ -760,12 +761,36 @@ impl ClientHelloVerifier for VerifyServerName {
 }
 
 pub async fn load(argument: &str) -> Result<Config> {
-    let bytes = if argument.starts_with('@') {
-        tokio::time::timeout(Duration::from_secs(10), fetch(argument)).await??
-    } else {
-        std::fs::read(PathBuf::from(argument)).context("read config file")?
-    };
-    let value: serde_json::Value = serde_json::from_slice(&bytes).context("decode config JSON")?;
+    load_many(&[argument.to_owned()]).await
+}
+
+pub async fn load_many(arguments: &[String]) -> Result<Config> {
+    ensure!(!arguments.is_empty(), "supply a config file");
+    let mut merged: Option<serde_json::Value> = None;
+    for argument in arguments {
+        let bytes = if argument.starts_with('@') {
+            tokio::time::timeout(Duration::from_secs(10), fetch(argument)).await??
+        } else {
+            std::fs::read(PathBuf::from(argument))
+                .with_context(|| format!("read config file {argument}"))?
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).context("decode config JSON")?;
+        if let Some(base) = merged.as_mut() {
+            crate::cli::merge_json(base, value);
+        } else {
+            merged = Some(value);
+        }
+    }
+    let value = merged.expect("non-empty arguments");
+    if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env_map {
+            if let Some(s) = v.as_str() {
+                // SAFETY: called during single-threaded config startup before worker tasks spawn.
+                unsafe { std::env::set_var(k, s) };
+            }
+        }
+    }
     refuse_retired(&value)?;
     if value.get("inbounds").is_some() {
         from_profile(value).await
@@ -1225,6 +1250,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
     let mut local = Vec::new();
+    let mut dokodemo = Vec::new();
     let mut api = None;
     for value in profile.inbounds {
         match value["protocol"].as_str() {
@@ -1348,6 +1374,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("dokodemo-door" | "tunnel") => {
+                dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -1359,7 +1388,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         !inbounds.is_empty()
             || !shadowsocks.is_empty()
             || !hysteria.is_empty()
-            || !local.is_empty(),
+            || !local.is_empty()
+            || !dokodemo.is_empty(),
         "no proxy inbounds"
     );
     let mut tags = std::collections::HashSet::new();
@@ -1368,6 +1398,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .map(|inbound| &inbound.tag)
         .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
         .chain(local.iter().map(|inbound| &inbound.tag))
+        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
         .chain(hysteria.iter().map(|inbound| &inbound.tag))
     {
         ensure!(tags.insert(tag), "duplicate inbound tag");
@@ -1378,6 +1409,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             "Shadowsocks requires native routing"
         );
         ensure!(local.is_empty(), "local proxies require native routing");
+        ensure!(dokodemo.is_empty(), "dokodemo-door requires native routing");
         ensure!(hysteria.is_empty(), "Hysteria requires native routing");
         let (backend, child) = GoRouter::start(&path, value).await?;
         Ok(assemble(
@@ -1409,9 +1441,14 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         } else if let Some(burst) = profile.burst_observatory {
             router.observe_burst(burst)?;
         }
-        router.local = local.iter().map(|inbound| inbound.tag.clone()).collect();
+        router.local = local
+            .iter()
+            .map(|inbound| inbound.tag.clone())
+            .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
+            .collect();
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.local = local;
+        config.dokodemo = dokodemo;
         // The API manages their accounts like any inbound's.
         let state = Arc::get_mut(&mut config.state).expect("state is not shared yet");
         state.hysteria = hysteria
@@ -1800,6 +1837,7 @@ fn assemble(
         shadowsocks,
         hysteria: Vec::new(),
         local: Vec::new(),
+        dokodemo: Vec::new(),
         api_socket,
         backend: Arc::new(backend),
         companion,

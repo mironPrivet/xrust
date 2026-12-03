@@ -61,6 +61,8 @@ pub struct MuxSettings {
 pub enum Egress {
     Direct(Direct),
     Block,
+    BlockHttp,
+    Loopback(String),
     Http(HttpProxy),
     Socks(SocksProxy),
     Vless(VlessProxy),
@@ -102,16 +104,28 @@ impl Egress {
             "sendThrough is supported only for freedom outbound"
         );
         Ok(match outbound.protocol.as_str() {
-            "freedom" => Self::Direct(Direct::compile(settings, stream, outbound.send_through)?),
-            // Xray can answer "403" before closing; closing is what blocks.
-            "blackhole"
-                if empty(&settings)
-                    || matches!(
-                        settings.pointer("/response/type").and_then(|v| v.as_str()),
-                        Some("none" | "http")
-                    ) =>
-            {
-                Self::Block
+            "freedom" | "direct" => Self::Direct(Direct::compile(settings, stream, outbound.send_through)?),
+            "blackhole" | "block" => {
+                if empty(&settings) {
+                    Self::Block
+                } else {
+                    match settings.pointer("/response/type").and_then(|v| v.as_str()) {
+                        None | Some("none") => Self::Block,
+                        Some("http") => Self::BlockHttp,
+                        Some(other) => bail!("unsupported blackhole response type: {other}"),
+                    }
+                }
+            }
+            "loopback" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct LoopbackSettings {
+                    inbound_tag: String,
+                }
+                let lb: LoopbackSettings =
+                    serde_json::from_value(settings).context("invalid loopback outbound settings")?;
+                ensure!(!lb.inbound_tag.is_empty(), "loopback inboundTag is empty");
+                Self::Loopback(lb.inbound_tag)
             }
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
@@ -147,6 +161,32 @@ fn nested_vless(mut settings: serde_json::Value) -> serde_json::Value {
     let port = flat.remove("port");
     let user = std::mem::take(flat);
     serde_json::json!({"vnext": [{"address": address, "port": port, "users": [user]}]})
+}
+
+fn parse_redirect(text: &str) -> Result<(Option<Host>, u16)> {
+    let text = text.trim();
+    let (host_str, port_str) = if let Some(rest) = text.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .context("invalid IPv6 redirect format; expected [addr]:port")?;
+        (h, p)
+    } else if let Some((h, p)) = text.rsplit_once(':') {
+        (h, p)
+    } else {
+        bail!("invalid freedom redirect {text:?}; expected host:port or :port");
+    };
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid redirect port in {text:?}"))?;
+    let host = if host_str.is_empty() {
+        None
+    } else if let Ok(ip) = host_str.parse::<IpAddr>() {
+        Some(Host::Ip(ip))
+    } else {
+        validate_domain(host_str)?;
+        Some(Host::Name(host_str.to_owned()))
+    };
+    Ok((host, port))
 }
 
 fn only<T>(mut items: Vec<T>, description: &str) -> Result<T> {
@@ -303,9 +343,17 @@ pub struct Direct {
     #[serde(default)]
     pub final_rules: Vec<FinalRule>,
     #[serde(default)]
+    redirect: String,
+    #[serde(default)]
+    user_level: u32,
+    #[serde(default)]
     fragment: Option<FreedomFragmentConfig>,
     #[serde(default)]
     noises: Vec<NoiseConfig>,
+    #[serde(skip)]
+    redirect_host: Option<Host>,
+    #[serde(skip)]
+    redirect_port: u16,
     #[serde(skip)]
     compiled_fragment: Option<FreedomFragment>,
     #[serde(skip)]
@@ -367,6 +415,12 @@ impl Direct {
             .collect::<Result<Vec<_>>>()?;
         stream.sockopt.validate()?;
         direct.sockopt = stream.sockopt;
+        let _ = direct.user_level;
+        if !direct.redirect.is_empty() {
+            let (host, port) = parse_redirect(&direct.redirect)?;
+            direct.redirect_host = host;
+            direct.redirect_port = port;
+        }
         ensure!(
             send_through.is_none_or(|ip| !ip.is_unspecified()),
             "sendThrough must name a specific source IP"
@@ -389,12 +443,29 @@ impl Direct {
         target: &Target,
         allow_private: bool,
     ) -> Result<Vec<SocketAddr>> {
+        let redirected;
+        let effective = if self.redirect_host.is_some() || self.redirect_port != 0 {
+            redirected = Target {
+                host: self
+                    .redirect_host
+                    .clone()
+                    .unwrap_or_else(|| target.host.clone()),
+                port: if self.redirect_port != 0 {
+                    self.redirect_port
+                } else {
+                    target.port
+                },
+            };
+            &redirected
+        } else {
+            target
+        };
         let strategy = if self.sockopt.domain_strategy.resolves() {
             self.sockopt.domain_strategy
         } else {
             self.target_strategy
         };
-        let mut addresses = router.resolve_as(target, strategy).await?;
+        let mut addresses = router.resolve_as(effective, strategy).await?;
         addresses.retain(|address| {
             let matched = self.final_rules.iter().find(|rule| {
                 rule.ip
