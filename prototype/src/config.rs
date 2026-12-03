@@ -139,7 +139,58 @@ struct LegacyConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionConfig {
+    #[serde(default)]
+    min: String,
+    #[serde(default)]
+    max: String,
+}
+
+impl VersionConfig {
+    fn check(&self, core_version: &str) -> Result<()> {
+        if !self.min.is_empty() && compare_versions(&self.min, core_version)? > 0 {
+            bail!("this config must be run on version {} or higher", self.min);
+        }
+        if !self.max.is_empty() && compare_versions(&self.max, core_version)? < 0 {
+            bail!("this config should be run on version {} or lower", self.max);
+        }
+        Ok(())
+    }
+}
+
+/// Xray's `app/version` comparison: dot-separated integers, zero-padded to equal length.
+fn compare_versions(a: &str, b: &str) -> Result<i8> {
+    let parse = |text: &str| -> Result<Vec<i64>> {
+        text.split('.')
+            .map(|part| {
+                part.parse::<i64>()
+                    .with_context(|| format!("invalid version component {part:?} in {text:?}"))
+            })
+            .collect()
+    };
+    let a = parse(a)?;
+    let b = parse(b)?;
+    let len = a.len().max(b.len());
+    for index in 0..len {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        if left < right {
+            return Ok(-1);
+        }
+        if left > right {
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+#[derive(Deserialize)]
 struct Profile {
+    #[serde(default)]
+    version: Option<VersionConfig>,
+    #[serde(default)]
+    log: Option<crate::log::LogConfig>,
     inbounds: Vec<serde_json::Value>,
     outbounds: serde_json::Value,
     #[serde(default)]
@@ -278,12 +329,7 @@ impl InboundTlsSettings {
 
     fn compile(mut self) -> Result<Arc<ServerConfig>> {
         let _ = &self.server_name;
-        let provider = match (self.min_version.as_str(), self.max_version.as_str()) {
-            ("" | "1.2", "" | "1.3") => DEFAULT_PROVIDER,
-            ("" | "1.2", "1.2") => DEFAULT_TLS12_PROVIDER,
-            ("1.3", "" | "1.3") => DEFAULT_TLS13_PROVIDER,
-            _ => bail!("unsupported inbound TLS version range"),
-        };
+        let provider = tls_provider(&self.min_version, &self.max_version)?;
         ensure!(
             self.certificates.len() == 1,
             "expected one inbound TLS certificate"
@@ -1151,6 +1197,12 @@ fn refuse_retired(profile: &serde_json::Value) -> Result<()> {
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
     let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
+    if let Some(version) = &profile.version {
+        version.check(env!("CARGO_PKG_VERSION"))?;
+    }
+    if let Some(log) = &profile.log {
+        crate::log::init(log)?;
+    }
     let mut inbounds = Vec::new();
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
@@ -1440,14 +1492,16 @@ impl StreamSettings {
                         && self.xhttp_settings.is_none(),
                     "unexpected security settings on a WebSocket inbound"
                 );
-                let settings = self.ws_settings.take().context("missing wsSettings")?;
+                let settings = self.ws_settings.take().unwrap_or_default();
                 ensure!(
                     settings.path.starts_with('/'),
                     "WebSocket path must start with '/'"
                 );
                 self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
                 ensure!(
-                    !self.sockopt.accept_proxy_protocol || address.ip().is_loopback(),
+                    !self.sockopt.accept_proxy_protocol
+                        || address.port() == 0
+                        || address.ip().is_loopback(),
                     "PROXY protocol requires a loopback WebSocket listener"
                 );
                 Ok(Transport::WebSocket(settings))
@@ -1460,7 +1514,7 @@ impl StreamSettings {
                         && !self.sockopt.accept_proxy_protocol,
                     "unexpected transport settings or PROXY protocol on TLS WebSocket inbound"
                 );
-                let settings = self.ws_settings.take().context("missing wsSettings")?;
+                let settings = self.ws_settings.take().unwrap_or_default();
                 ensure!(
                     settings.path.starts_with('/'),
                     "WebSocket path must start with '/'"
@@ -1528,9 +1582,10 @@ impl StreamSettings {
                     .reality_settings
                     .take()
                     .context("missing realitySettings")?;
+                let _ = reality.show;
                 ensure!(
-                    !reality.show && reality.xver <= 2,
-                    "unsupported REALITY show or proxy protocol version"
+                    reality.xver <= 2,
+                    "unsupported REALITY proxy protocol version"
                 );
                 ensure!(
                     !reality.target.points_to(address),
@@ -1591,20 +1646,30 @@ impl StreamSettings {
     }
 }
 
+pub(crate) fn tls_provider(
+    min_version: &str,
+    max_version: &str,
+) -> Result<rustls::crypto::CryptoProvider> {
+    match (min_version, max_version) {
+        ("" | "1.2", "" | "1.3") => Ok(DEFAULT_PROVIDER),
+        ("" | "1.2", "1.2") => Ok(DEFAULT_TLS12_PROVIDER),
+        ("1.3", "" | "1.3") => Ok(DEFAULT_TLS13_PROVIDER),
+        _ => bail!("unsupported TLS version range"),
+    }
+}
+
 fn version(value: &str, default: [u8; 3]) -> Result<[u8; 3]> {
     if value.is_empty() {
         return Ok(default);
     }
-    if value == "0" {
-        return Ok([0; 3]);
+    let mut out = [0u8; 3];
+    for (index, part) in value.split('.').enumerate() {
+        ensure!(index < 3, "invalid REALITY client version: {value}");
+        out[index] = part
+            .parse::<u8>()
+            .with_context(|| format!("invalid REALITY client version: {value}"))?;
     }
-    let bytes = value
-        .split('.')
-        .map(str::parse::<u8>)
-        .collect::<Result<Vec<_>, _>>()?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid REALITY client version"))
+    Ok(out)
 }
 
 /// Xray's checks: 32 bytes of unpadded URL-safe base64, distinct from the
@@ -1898,5 +1963,94 @@ mod client_profile_tests {
             *broken.pointer_mut(&path).unwrap() = value;
             assert!(super::from_profile(broken).await.is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn reality_client_version_matches_xray_parsing() {
+        assert_eq!(super::version("", [0; 3]).unwrap(), [0, 0, 0]);
+        assert_eq!(super::version("", [255; 3]).unwrap(), [255, 255, 255]);
+        assert_eq!(super::version("0", [255; 3]).unwrap(), [0, 0, 0]);
+        assert_eq!(super::version("26", [0; 3]).unwrap(), [26, 0, 0]);
+        assert_eq!(super::version("1.8", [0; 3]).unwrap(), [1, 8, 0]);
+        assert_eq!(super::version("26.3.27", [0; 3]).unwrap(), [26, 3, 27]);
+        assert_eq!(
+            super::version("255.255.255", [0; 3]).unwrap(),
+            [255, 255, 255]
+        );
+        for bad in [
+            "1.2.3.4", "256", "1.256.0", "1.", ".1", "1..2", "v1.8.0", "-1",
+        ] {
+            assert!(super::version(bad, [0; 3]).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn top_level_version_bounds_are_enforced() {
+        let base = |version_obj: serde_json::Value| {
+            json!({
+                "version": version_obj,
+                "inbounds": [{"tag": "socks", "port": 1080, "protocol": "socks"}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            })
+        };
+        assert!(
+            super::from_profile(base(json!({"min": "1.8", "max": "99"})))
+                .await
+                .is_ok()
+        );
+        assert!(
+            super::from_profile(base(json!({
+                "min": env!("CARGO_PKG_VERSION"),
+                "max": env!("CARGO_PKG_VERSION")
+            })))
+            .await
+            .is_ok()
+        );
+        assert!(
+            super::from_profile(base(json!({"min": "99.0.0"})))
+                .await
+                .is_err()
+        );
+        assert!(
+            super::from_profile(base(json!({"max": "1.0.0"})))
+                .await
+                .is_err()
+        );
+        assert!(
+            super::from_profile(base(json!({"min": "bad"})))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_min_max_version_and_ws_default_settings() {
+        let value = json!({
+            "inbounds": [{
+                "tag": "ws-in",
+                "port": 10086,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {"network": "ws", "security": "none"}
+            }],
+            "outbounds": [{
+                "tag": "tls-out",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "example.com", "port": 443, "users": [{
+                    "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"
+                }]}]},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "example.com",
+                        "minVersion": "1.3",
+                        "maxVersion": "1.3",
+                        "pinnedPeerCertSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }
+                }
+            }]
+        });
+        assert!(super::from_profile(value).await.is_ok());
     }
 }

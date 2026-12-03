@@ -17,15 +17,17 @@ pub fn named(protocol: &str) -> Option<&'static str> {
     }
 }
 
-/// What is shown to whoever asked, in both languages of the product.
+/// What is shown when a retired protocol is configured or requested via API.
 pub fn message(name: &str) -> String {
     format!(
         "{name} is not supported by this core: it is outdated and less secure. \
-         Switch to a safer alternative: VLESS with REALITY (or XHTTP), Hysteria 2, \
-         or Shadowsocks 2022. / Протокол {name} не поддерживается: он устарел и менее \
-         безопасен. Перейдите на более безопасные альтернативы: VLESS + REALITY \
-         (или XHTTP), Hysteria 2, Shadowsocks 2022."
+         Please, switch to a safer alternative."
     )
+}
+
+/// Short message logged when a client connects using a retired protocol.
+pub fn short_message(name: &str) -> String {
+    format!("{name} isn't supported.")
 }
 
 /// Whether a stream opens as a Trojan client does: 56 hex digits and a CRLF.
@@ -46,7 +48,11 @@ mod tests {
         assert_eq!(named("xray.proxy.vmess.Account"), Some("VMess"));
         assert_eq!(named("vless"), None);
         assert_eq!(named("xray.proxy.vless.Account"), None);
-        assert!(message("Trojan").contains("safer alternative"));
+        assert_eq!(
+            message("Trojan"),
+            "Trojan is not supported by this core: it is outdated and less secure. Please, switch to a safer alternative."
+        );
+        assert_eq!(short_message("Trojan"), "Trojan isn't supported.");
     }
 
     #[test]

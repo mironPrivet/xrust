@@ -31,6 +31,9 @@ mod routing {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use handler::handler_service_server::HandlerServiceServer;
 use handler::{handler_service_server::HandlerService, *};
+use routing::routing_service_server::RoutingService;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use routing::routing_service_server::RoutingServiceServer;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use stats::stats_service_server::StatsServiceServer;
 use stats::{stats_service_server::StatsService, *};
@@ -218,6 +221,7 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
         });
     tonic::transport::Server::builder()
         .add_service(HandlerServiceServer::new(api.clone()))
+        .add_service(RoutingServiceServer::new(api.clone()))
         .add_service(StatsServiceServer::new(api))
         .serve_with_incoming(incoming)
         .await?;
@@ -227,6 +231,68 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub async fn serve(_name: String, _state: Arc<State>, _backend: Arc<Backend>) -> Result<()> {
     anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
+}
+
+#[tonic::async_trait]
+impl RoutingService for Api {
+    async fn remove_rule(
+        &self,
+        request: Request<routing::RemoveRuleRequest>,
+    ) -> Result<Response<routing::RemoveRuleResponse>, Status> {
+        let rule_tag = request.into_inner().rule_tag;
+        if let Backend::Native(router) = self.backend.as_ref() {
+            if router.remove_rule(&rule_tag) {
+                return Ok(Response::new(routing::RemoveRuleResponse {}));
+            }
+            return Err(Status::not_found("rule not found"));
+        }
+        let router = self.backend.go().expect("Go backend");
+        routing::routing_service_client::RoutingServiceClient::new(router.channel.clone())
+            .remove_rule(routing::RemoveRuleRequest { rule_tag })
+            .await
+            .map_err(|status| Status::new(status.code(), status.message()))
+    }
+
+    async fn get_balancer_info(
+        &self,
+        request: Request<routing::GetBalancerInfoRequest>,
+    ) -> Result<Response<routing::GetBalancerInfoResponse>, Status> {
+        let tag = request.into_inner().tag;
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented(
+                "balancer info requires native router",
+            ));
+        };
+        let (override_target, principle_tags) = router
+            .balancer_info(&tag)
+            .map_err(|err| Status::not_found(err.to_string()))?;
+        Ok(Response::new(routing::GetBalancerInfoResponse {
+            balancer: Some(routing::BalancerMsg {
+                r#override: Some(routing::OverrideInfo {
+                    target: override_target.unwrap_or_default(),
+                }),
+                principle_target: Some(routing::PrincipleTargetInfo {
+                    tag: principle_tags,
+                }),
+            }),
+        }))
+    }
+
+    async fn override_balancer_target(
+        &self,
+        request: Request<routing::OverrideBalancerTargetRequest>,
+    ) -> Result<Response<routing::OverrideBalancerTargetResponse>, Status> {
+        let req = request.into_inner();
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented(
+                "balancer override requires native router",
+            ));
+        };
+        router
+            .override_balancer_target(&req.balancer_tag, &req.target)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        Ok(Response::new(routing::OverrideBalancerTargetResponse {}))
+    }
 }
 
 #[tonic::async_trait]

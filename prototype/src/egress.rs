@@ -69,6 +69,14 @@ pub enum Egress {
 }
 
 impl Egress {
+    pub fn dialer_proxy(&self) -> Option<&str> {
+        match self {
+            Self::Direct(direct) => direct.dialer_proxy(),
+            Self::Vless(vless) => vless.dialer_proxy(),
+            _ => None,
+        }
+    }
+
     pub fn compile(outbound: Outbound) -> Result<Self> {
         if let Some(name) = crate::retired::named(&outbound.protocol) {
             bail!("{}", crate::retired::message(name));
@@ -148,11 +156,160 @@ fn only<T>(mut items: Vec<T>, description: &str) -> Result<T> {
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FreedomFragmentConfig {
+    #[serde(default)]
+    packets: String,
+    #[serde(default)]
+    length: crate::xhttp_config::Range,
+    #[serde(default, alias = "delay")]
+    interval: crate::xhttp_config::Range,
+    #[serde(default)]
+    max_split: crate::xhttp_config::Range,
+}
+
+#[derive(Clone, Debug)]
+pub struct FreedomFragment {
+    tls_hello: bool,
+    from_packet: usize,
+    to_packet: usize,
+    length: crate::xhttp_config::Range,
+    interval: crate::xhttp_config::Range,
+    max_split: crate::xhttp_config::Range,
+}
+
+impl FreedomFragment {
+    fn compile(cfg: FreedomFragmentConfig) -> Result<Self> {
+        let (tls_hello, from_packet, to_packet) =
+            if cfg.packets.eq_ignore_ascii_case("tlshello") || cfg.packets.is_empty() {
+                (true, 1, 1)
+            } else {
+                let (a, b) = cfg
+                    .packets
+                    .split_once('-')
+                    .unwrap_or((&cfg.packets, &cfg.packets));
+                let from: usize = a.parse().context("invalid freedom fragment packets")?;
+                let to: usize = b.parse().context("invalid freedom fragment packets")?;
+                ensure!(
+                    from >= 1 && from <= to,
+                    "invalid freedom fragment packet range"
+                );
+                (false, from, to)
+            };
+        ensure!(cfg.length.from > 0, "freedom fragment length cannot be 0");
+        Ok(Self {
+            tls_hello,
+            from_packet,
+            to_packet,
+            length: cfg.length,
+            interval: cfg.interval,
+            max_split: cfg.max_split,
+        })
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NoiseConfig {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    packet: String,
+    #[serde(default)]
+    delay: crate::xhttp_config::Range,
+    #[serde(default)]
+    apply_to: String,
+}
+
+#[derive(Clone)]
+enum NoisePayload {
+    Rand(crate::xhttp_config::Range),
+    Fixed(Vec<u8>),
+}
+
+#[derive(Clone)]
+pub struct Noise {
+    payload: NoisePayload,
+    delay: crate::xhttp_config::Range,
+    apply_to: String,
+}
+
+impl Noise {
+    fn compile(cfg: NoiseConfig) -> Result<Self> {
+        let payload = match cfg.kind.to_ascii_lowercase().as_str() {
+            "" | "rand" => {
+                let range: crate::xhttp_config::Range = if cfg.packet.is_empty() {
+                    serde_json::from_value(serde_json::json!("10-20"))?
+                } else {
+                    serde_json::from_value(serde_json::Value::String(cfg.packet))?
+                };
+                NoisePayload::Rand(range)
+            }
+            "str" => NoisePayload::Fixed(cfg.packet.into_bytes()),
+            "base64" => {
+                let bytes = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    cfg.packet.trim(),
+                )
+                .or_else(|_| {
+                    base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        cfg.packet.trim(),
+                    )
+                })
+                .context("invalid noise base64 packet")?;
+                NoisePayload::Fixed(bytes)
+            }
+            other => bail!("unsupported freedom noise type {other:?}"),
+        };
+        let apply_to = cfg.apply_to.to_ascii_lowercase();
+        ensure!(
+            matches!(apply_to.as_str(), "" | "ip" | "ipv4" | "ipv6"),
+            "unsupported noise applyTo {apply_to:?}"
+        );
+        Ok(Self {
+            payload,
+            delay: cfg.delay,
+            apply_to,
+        })
+    }
+
+    fn matches(&self, addr: SocketAddr) -> bool {
+        match self.apply_to.as_str() {
+            "" | "ip" => true,
+            "ipv4" => addr.is_ipv4(),
+            "ipv6" => addr.is_ipv6(),
+            _ => false,
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        match &self.payload {
+            NoisePayload::Fixed(data) => data.clone(),
+            NoisePayload::Rand(range) => {
+                let len = range.random().max(1);
+                let mut buf = vec![0u8; len];
+                let _ = aws_lc_rs::rand::fill(&mut buf);
+                buf
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Direct {
     #[serde(default, alias = "domainStrategy")]
     pub target_strategy: Strategy,
     #[serde(default)]
     pub final_rules: Vec<FinalRule>,
+    #[serde(default)]
+    fragment: Option<FreedomFragmentConfig>,
+    #[serde(default)]
+    noises: Vec<NoiseConfig>,
+    #[serde(skip)]
+    compiled_fragment: Option<FreedomFragment>,
+    #[serde(skip)]
+    compiled_noises: Vec<Noise>,
     #[serde(skip)]
     sockopt: OutboundSockopt,
     #[serde(skip)]
@@ -199,6 +356,15 @@ impl Direct {
                 && matches!(stream.security.as_str(), "" | "none"),
             "unsupported freedom transport"
         );
+        direct.compiled_fragment = direct
+            .fragment
+            .take()
+            .map(FreedomFragment::compile)
+            .transpose()?;
+        direct.compiled_noises = std::mem::take(&mut direct.noises)
+            .into_iter()
+            .map(Noise::compile)
+            .collect::<Result<Vec<_>>>()?;
         stream.sockopt.validate()?;
         direct.sockopt = stream.sockopt;
         ensure!(
@@ -207,6 +373,14 @@ impl Direct {
         );
         direct.send_through = send_through;
         Ok(direct)
+    }
+
+    pub fn fragment(&self) -> Option<&FreedomFragment> {
+        self.compiled_fragment.as_ref()
+    }
+
+    pub fn dialer_proxy(&self) -> Option<&str> {
+        (!self.sockopt.dialer_proxy.is_empty()).then_some(self.sockopt.dialer_proxy.as_str())
     }
 
     pub async fn addresses(
@@ -295,7 +469,200 @@ impl Direct {
         };
         let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
         socket.connect(address).await?;
+        for noise in &self.compiled_noises {
+            if noise.matches(address) {
+                let data = noise.bytes();
+                let _ = socket.send(&data).await;
+                let delay = noise.delay.random();
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                }
+            }
+        }
         Ok(socket)
+    }
+}
+
+/// Wraps a `TcpStream` to apply `freedom.settings.fragment` on outgoing writes.
+pub struct FragmentedStream {
+    stream: TcpStream,
+    fragment: FreedomFragment,
+    packet_index: usize,
+    pending_chunks: std::collections::VecDeque<(Vec<u8>, u64)>,
+    written: usize,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl FragmentedStream {
+    pub fn new(stream: TcpStream, fragment: FreedomFragment) -> Self {
+        Self {
+            stream,
+            fragment,
+            packet_index: 0,
+            pending_chunks: std::collections::VecDeque::new(),
+            written: 0,
+            sleep: None,
+        }
+    }
+
+    fn split_payload(&self, buf: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
+        if self.fragment.tls_hello {
+            if buf.len() <= 5 || buf[0] != 22 {
+                return None;
+            }
+            let end = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+            let data = buf.get(5..end)?;
+            let limit = self.fragment.max_split.random();
+            let mut out = Vec::new();
+            let mut from = 0;
+            while from < data.len() {
+                let mut to = from + self.fragment.length.random();
+                if to > data.len() || (limit > 0 && out.len() + 1 >= limit) {
+                    to = data.len();
+                }
+                let mut record = buf[..3].to_vec();
+                record.extend_from_slice(&((to - from) as u16).to_be_bytes());
+                record.extend_from_slice(&data[from..to]);
+                let delay = if to < data.len() {
+                    self.fragment.interval.random() as u64
+                } else {
+                    0
+                };
+                out.push((record, delay));
+                from = to;
+            }
+            if end < buf.len() {
+                out.push((buf[end..].to_vec(), 0));
+            }
+            Some(out)
+        } else {
+            let limit = self.fragment.max_split.random();
+            let mut out = Vec::new();
+            let mut from = 0;
+            while from < buf.len() {
+                let mut to = from + self.fragment.length.random();
+                if to > buf.len() || (limit > 0 && out.len() + 1 >= limit) {
+                    to = buf.len();
+                }
+                let delay = if to < buf.len() {
+                    self.fragment.interval.random() as u64
+                } else {
+                    0
+                };
+                out.push((buf[from..to].to_vec(), delay));
+                from = to;
+            }
+            Some(out)
+        }
+    }
+
+    fn poll_drain(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::AsyncWrite;
+        loop {
+            if let Some(sleep) = self.sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => self.sleep = None,
+                }
+            }
+            let Some((chunk, delay)) = self.pending_chunks.front() else {
+                return Poll::Ready(Ok(()));
+            };
+            let rest = &chunk[self.written..];
+            match Pin::new(&mut self.stream).poll_write(cx, rest) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "write zero on fragmented stream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.written += n;
+                    if self.written >= chunk.len() {
+                        let delay_ms = *delay;
+                        self.pending_chunks.pop_front();
+                        self.written = 0;
+                        if delay_ms > 0 {
+                            self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
+                                delay_ms,
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for FragmentedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for FragmentedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        if !self.pending_chunks.is_empty() || self.sleep.is_some() {
+            match self.poll_drain(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        self.packet_index += 1;
+        if self.packet_index >= self.fragment.from_packet
+            && self.packet_index <= self.fragment.to_packet
+            && let Some(chunks) = self.split_payload(buf)
+        {
+            self.pending_chunks.extend(chunks);
+            let _ = self.poll_drain(cx);
+            return Poll::Ready(Ok(buf.len()));
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        match self.poll_drain(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => Pin::new(&mut self.stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        match self.poll_drain(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => Pin::new(&mut self.stream).poll_shutdown(cx),
+        }
     }
 }
 fn private_address(address: IpAddr) -> bool {
@@ -747,6 +1114,10 @@ struct CascadeTls {
     _fingerprint: String,
     #[serde(default)]
     alpn: Vec<String>,
+    #[serde(default)]
+    min_version: String,
+    #[serde(default)]
+    max_version: String,
     /// Accepted only when false: certificates are always checked.
     #[serde(default)]
     allow_insecure: bool,
@@ -817,7 +1188,6 @@ struct OutboundSockopt {
 
 impl OutboundSockopt {
     fn validate(&self) -> Result<()> {
-        ensure!(self.dialer_proxy.is_empty(), "dialerProxy is not supported");
         Ok(())
     }
 
@@ -1101,11 +1471,21 @@ impl VlessProxy {
 
     /// The TCP connection with its security layer, boxed for a transport.
     async fn secured(&self, router: &Router) -> Result<Box<dyn Tunnel>> {
-        let socket = self.tcp(router).await?;
-        self.secure(socket).await
+        if let Some(proxy_tag) = self.dialer_proxy() {
+            let target = self.endpoint.target();
+            let base = crate::backend::dial_tag(router, proxy_tag, &target).await?;
+            self.secure(base).await
+        } else {
+            let socket = self.tcp(router).await?;
+            self.secure(socket).await
+        }
     }
 
-    async fn secure(&self, socket: TcpStream) -> Result<Box<dyn Tunnel>> {
+    pub fn dialer_proxy(&self) -> Option<&str> {
+        (!self.sockopt.dialer_proxy.is_empty()).then_some(self.sockopt.dialer_proxy.as_str())
+    }
+
+    async fn secure<S: Tunnel + 'static>(&self, socket: S) -> Result<Box<dyn Tunnel>> {
         Ok(match &self.security {
             VlessSecurity::Plain => Box::new(socket),
             VlessSecurity::Tls { config, name, .. } => {
@@ -1229,18 +1609,24 @@ impl VlessProxy {
         let scheme = if secure { "https" } else { "http" };
         Ok(match &self.transport {
             Transport::Raw => {
-                let socket = self.tcp(router).await?;
-                match &self.security {
-                    VlessSecurity::Plain => VlessStream::Plain(socket),
-                    VlessSecurity::Tls { config, name, .. } => VlessStream::Tls(
-                        TlsStream::connect_masked(
-                            socket,
-                            config.clone(),
-                            name.clone(),
-                            self.fragment.as_deref(),
-                        )
-                        .await?,
-                    ),
+                if let Some(proxy_tag) = self.dialer_proxy() {
+                    let target = self.endpoint.target();
+                    let base = crate::backend::dial_tag(router, proxy_tag, &target).await?;
+                    VlessStream::Wrapped(self.secure(base).await?)
+                } else {
+                    let socket = self.tcp(router).await?;
+                    match &self.security {
+                        VlessSecurity::Plain => VlessStream::Plain(socket),
+                        VlessSecurity::Tls { config, name, .. } => VlessStream::Tls(
+                            TlsStream::connect_masked(
+                                socket,
+                                config.clone(),
+                                name.clone(),
+                                self.fragment.as_deref(),
+                            )
+                            .await?,
+                        ),
+                    }
                 }
             }
             Transport::WebSocket { path, host } => {
@@ -1328,6 +1714,8 @@ impl CascadeTls {
             self.server_name.is_none()
                 && self.pinned_peer_cert_sha256.is_empty()
                 && self._fingerprint.is_empty()
+                && self.min_version.is_empty()
+                && self.max_version.is_empty()
                 && !self.allow_insecure,
             "security settings on a plain VLESS cascade"
         );
@@ -1343,7 +1731,10 @@ impl CascadeTls {
         ensure!(!self.allow_insecure, "allowInsecure is not supported");
         let name = ServerName::try_from(self.server_name.unwrap_or_else(|| address.to_owned()))?;
         let pins = parse_pins(&self.pinned_peer_cert_sha256)?;
-        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let provider = Arc::new(crate::config::tls_provider(
+            &self.min_version,
+            &self.max_version,
+        )?);
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder(provider);
         let tls = if pins.is_empty() {
@@ -1417,11 +1808,18 @@ impl CascadeReality {
             ),
             other => bail!("unsupported REALITY fingerprint: {other}"),
         }
-        ensure!(!self.show, "unsupported REALITY debug setting");
-        ensure!(
-            self.mldsa65_verify.is_empty(),
-            "mldsa65Verify is not supported by this client yet"
-        );
+        let _ = self.show;
+        let mldsa65_verify = if self.mldsa65_verify.is_empty() {
+            None
+        } else {
+            let decoded = base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                &self.mldsa65_verify,
+            )
+            .context("invalid mldsa65Verify")?;
+            ensure!(decoded.len() == 1952, "invalid mldsa65Verify length");
+            Some(decoded)
+        };
         let enable_sni = !self.server_name.is_empty();
         let name = if enable_sni {
             validate_domain(&self.server_name)?;
@@ -1434,12 +1832,15 @@ impl CascadeReality {
             env!("CARGO_PKG_VERSION_MINOR").parse()?,
             env!("CARGO_PKG_VERSION_PATCH").parse()?,
         ];
-        let mut config = rustls_aws_lc_rs::reality::RealitySessionIdConfig::from_xray_fields(
+        let mut session = rustls_aws_lc_rs::reality::RealitySessionIdConfig::from_xray_fields(
             version,
             &self.short_id,
             &self.public_key,
-        )?
-        .build_browser_client_config(
+        )?;
+        if let Some(verify_key) = mldsa65_verify {
+            session = session.with_mldsa65_verify(verify_key);
+        }
+        let mut config = session.build_browser_client_config(
             ClientHelloProfile::Firefox148,
             rustls::RootCertStore::empty(),
         )?;

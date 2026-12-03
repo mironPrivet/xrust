@@ -137,6 +137,7 @@ pub struct Balancer {
     strategy: Strategy,
     fallback: Option<String>,
     next: AtomicUsize,
+    override_target: RwLock<Option<String>>,
 }
 
 fn selected<'a>(tags: impl Iterator<Item = &'a String>, selector: &[String]) -> Vec<String> {
@@ -380,12 +381,37 @@ impl Balancer {
                 strategy,
                 fallback,
                 next: AtomicUsize::new(0),
+                override_target: RwLock::new(None),
             },
         ))
     }
 
+    pub fn override_target(&self) -> Option<String> {
+        self.override_target.read().unwrap().clone()
+    }
+
+    pub fn set_override(&self, target: Option<String>) {
+        *self.override_target.write().unwrap() = target.filter(|t| !t.is_empty());
+    }
+
+    pub fn principle_targets(&self, observer: Option<&Observer>) -> Vec<String> {
+        if let Some(target) = self.override_target() {
+            return vec![target];
+        }
+        self.pick_inner(observer)
+            .map(|tag| vec![tag.to_owned()])
+            .unwrap_or_default()
+    }
+
     /// `None` leaves the choice to the default outbound.
-    pub fn pick(&self, observer: Option<&Observer>) -> Option<&str> {
+    pub fn pick(&self, observer: Option<&Observer>) -> Option<String> {
+        if let Some(target) = self.override_target() {
+            return Some(target);
+        }
+        self.pick_inner(observer).map(str::to_owned)
+    }
+
+    fn pick_inner(&self, observer: Option<&Observer>) -> Option<&str> {
         let status = |tag: &String| observer.and_then(|observer| observer.status(tag));
         let picked = match &self.strategy {
             Strategy::LeastPing => self
@@ -1030,12 +1056,16 @@ mod tests {
     fn least_ping_takes_the_fastest_live_outbound() {
         let observatory = observed(&[("x-1", Some(90)), ("x-2", Some(20))]);
         assert_eq!(
-            balancer("leastPing", "other").pick(Some(&observatory)),
+            balancer("leastPing", "other")
+                .pick(Some(&observatory))
+                .as_deref(),
             Some("x-2")
         );
         let observatory = observed(&[("x-1", None), ("x-2", None)]);
         assert_eq!(
-            balancer("leastPing", "other").pick(Some(&observatory)),
+            balancer("leastPing", "other")
+                .pick(Some(&observatory))
+                .as_deref(),
             Some("other")
         );
         assert_eq!(balancer("leastPing", "").pick(Some(&observatory)), None);
@@ -1045,11 +1075,11 @@ mod tests {
     fn round_robin_skips_the_dead_only_with_a_fallback() {
         let observatory = observed(&[("x-1", None)]);
         let with = balancer("roundRobin", "other");
-        assert_eq!(with.pick(Some(&observatory)), Some("x-2"));
-        assert_eq!(with.pick(Some(&observatory)), Some("x-2"));
+        assert_eq!(with.pick(Some(&observatory)).as_deref(), Some("x-2"));
+        assert_eq!(with.pick(Some(&observatory)).as_deref(), Some("x-2"));
         let without = balancer("roundRobin", "");
-        assert_eq!(without.pick(Some(&observatory)), Some("x-1"));
-        assert_eq!(without.pick(Some(&observatory)), Some("x-2"));
+        assert_eq!(without.pick(Some(&observatory)).as_deref(), Some("x-1"));
+        assert_eq!(without.pick(Some(&observatory)).as_deref(), Some("x-2"));
     }
 
     #[test]
@@ -1157,7 +1187,7 @@ mod tests {
                 },
             ),
         ]);
-        assert_eq!(ll.pick(Some(&obs)), Some("steady-1"));
+        assert_eq!(ll.pick(Some(&obs)).as_deref(), Some("steady-1"));
     }
 
     #[test]

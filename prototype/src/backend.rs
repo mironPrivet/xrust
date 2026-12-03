@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -75,6 +75,26 @@ impl Backend {
     }
 }
 
+/// Dials `target` through a named outbound tag (used for `sockopt.dialerProxy`).
+pub fn dial_tag<'a>(
+    router: &'a Router,
+    tag: &'a str,
+    target: &'a Target,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn Tunnel>>> + Send + 'a>> {
+    Box::pin(async move {
+        let egress = router
+            .egress(tag)
+            .with_context(|| format!("unknown dialerProxy outbound {tag:?}"))?;
+        let addresses = match &egress {
+            Egress::Direct(direct) if direct.dialer_proxy().is_none() => {
+                direct.addresses(router, target, true).await?
+            }
+            _ => Vec::new(),
+        };
+        dial(router, egress, target, &addresses).await
+    })
+}
+
 /// A TCP stream to `target` through one outbound; `addresses` are for freedom.
 pub async fn dial(
     router: &Router,
@@ -83,7 +103,21 @@ pub async fn dial(
     addresses: &[SocketAddr],
 ) -> Result<Box<dyn Tunnel>> {
     Ok(match egress {
-        Egress::Direct(direct) => Box::new(direct.connect(addresses).await?),
+        Egress::Direct(direct) => {
+            if let Some(proxy_tag) = direct.dialer_proxy() {
+                dial_tag(router, proxy_tag, target).await?
+            } else {
+                let stream = direct.connect(addresses).await?;
+                if let Some(fragment) = direct.fragment() {
+                    Box::new(crate::egress::FragmentedStream::new(
+                        stream,
+                        fragment.clone(),
+                    ))
+                } else {
+                    Box::new(stream)
+                }
+            }
+        }
         Egress::Http(proxy) => Box::new(proxy.connect(target).await?),
         Egress::Socks(proxy) => Box::new(proxy.socks_request(1, target).await?.0),
         Egress::Vless(proxy) => match proxy.open(router, target, 1).await? {

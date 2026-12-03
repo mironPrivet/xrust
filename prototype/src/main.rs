@@ -22,6 +22,7 @@ mod half_close;
 mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
+mod log;
 mod masquerade;
 mod mimic;
 mod mux;
@@ -38,6 +39,7 @@ mod sniff;
 mod splice;
 mod ss2022;
 mod state;
+mod tblocker;
 mod tls_stream;
 mod transport;
 mod udp;
@@ -123,6 +125,46 @@ mod remnanode_api_socket_tests {
     fn ignores_empty_environment_socket() {
         assert_eq!(remnanode_api_socket(None, Some("  ".into())), None);
     }
+
+    #[test]
+    fn parses_xray_compatible_cli_arguments() {
+        use super::{CliAction, parse_cli};
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_cli(s(&["version"])).unwrap(), CliAction::Version);
+        assert_eq!(parse_cli(s(&["-version"])).unwrap(), CliAction::Version);
+        assert_eq!(parse_cli(s(&["--version"])).unwrap(), CliAction::Version);
+        assert_eq!(parse_cli(s(&["-v"])).unwrap(), CliAction::Version);
+        assert_eq!(
+            parse_cli(s(&["run", "-c", "a.json"])).unwrap(),
+            CliAction::Run {
+                path: "a.json".into(),
+                test_only: false
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-c", "a.json", "-test"])).unwrap(),
+            CliAction::Run {
+                path: "a.json".into(),
+                test_only: true
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["-test", "-config=a.json", "-format=json"])).unwrap(),
+            CliAction::Run {
+                path: "a.json".into(),
+                test_only: true
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["a.json"])).unwrap(),
+            CliAction::Run {
+                path: "a.json".into(),
+                test_only: false
+            }
+        );
+        assert!(parse_cli(s(&["run", "-format", "yaml", "-c", "a.json"])).is_err());
+        assert!(parse_cli(s(&[])).is_err());
+    }
 }
 
 #[cfg(target_env = "musl")]
@@ -136,41 +178,83 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static malloc_conf: &[u8] =
     b"background_thread:true,narenas:4,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:32768\0";
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Version,
+    Run { path: String, test_only: bool },
+}
+
+fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
+    let mut args = args.into_iter().peekable();
+    let Some(first) = args.peek() else {
+        bail!("supply a config file");
+    };
+    if matches!(first.as_str(), "version" | "-version" | "--version" | "-v") {
+        return Ok(CliAction::Version);
+    }
+    if first == "run" {
+        args.next();
+    }
+    let mut test_only = false;
+    let mut path: Option<String> = None;
+    while let Some(arg) = args.next() {
+        if matches!(arg.as_str(), "-test" | "--test") {
+            test_only = true;
+        } else if matches!(arg.as_str(), "-c" | "-config" | "--config") {
+            let value = args.next().context("missing config path")?;
+            ensure!(path.is_none(), "duplicate config path");
+            path = Some(value);
+        } else if let Some(value) = arg
+            .strip_prefix("-c=")
+            .or_else(|| arg.strip_prefix("-config="))
+            .or_else(|| arg.strip_prefix("--config="))
+        {
+            ensure!(!value.is_empty(), "missing config path");
+            ensure!(path.is_none(), "duplicate config path");
+            path = Some(value.to_owned());
+        } else if matches!(arg.as_str(), "-format" | "--format") {
+            let value = args.next().context("missing config format")?;
+            ensure!(value == "json", "unsupported config format: {value}");
+        } else if let Some(value) = arg
+            .strip_prefix("-format=")
+            .or_else(|| arg.strip_prefix("--format="))
+        {
+            ensure!(value == "json", "unsupported config format: {value}");
+        } else if arg.starts_with('-') {
+            bail!("unsupported CLI argument: {arg}");
+        } else {
+            ensure!(path.is_none(), "unsupported CLI arguments");
+            path = Some(arg);
+        }
+    }
+    let path = path.context("supply a config file")?;
+    Ok(CliAction::Run { path, test_only })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1).collect::<Vec<_>>();
-    let first = args.first().context("supply a config file")?;
-    if first == "version" || first == "--version" {
-        println!("XRUST Core {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    let test_only = if args.first().is_some_and(|arg| arg == "-test") {
-        args.remove(0);
-        true
-    } else {
-        false
+    let (path, test_only) = match parse_cli(std::env::args().skip(1))? {
+        CliAction::Version => {
+            println!(
+                "XRUST Core {} (Rust native core)",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!("A native Rust implementation of Xray-core.");
+            return Ok(());
+        }
+        CliAction::Run { path, test_only } => (path, test_only),
     };
-    let path = if args
-        .first()
-        .is_some_and(|arg| arg == "-config" || arg == "-c")
-    {
-        args.remove(0);
-        ensure!(!args.is_empty(), "missing config path");
-        args.remove(0)
-    } else {
-        ensure!(!args.is_empty(), "supply a config file");
-        args.remove(0)
-    };
-    ensure!(
-        args.is_empty() || args.as_slice() == ["-format", "json"],
-        "unsupported CLI arguments"
-    );
     let mut config = config::load(&path).await?;
     if test_only {
-        println!("Configuration OK");
+        println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    println!(
+        "XRUST Core {} (Rust native core) started",
+        env!("CARGO_PKG_VERSION")
+    );
     config.state.stats.start_clock();
+    tblocker::registry().attach_state(&config.state);
     let mut services = JoinSet::new();
     if path.starts_with('@') {
         services.spawn(config::keep_users_synced(
@@ -389,7 +473,7 @@ async fn serve_http3(
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    println!("local proxy ready on {}", endpoint.local_addr()?);
+    println!("HTTP/3 listener ready on {}", endpoint.local_addr()?);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
     let listener = canonical_address(endpoint.local_addr()?);
     while let Some(incoming) = endpoint.accept().await {
@@ -597,7 +681,7 @@ async fn raw_session(
             });
         if retired::opens_as_trojan(&head) {
             // Logged only: the client is answered like any stranger.
-            eprintln!("client {peer}: {}", retired::message("Trojan"));
+            eprintln!("client {peer}: {}", retired::short_message("Trojan"));
         }
         if !ours {
             let fallback = fallback::select(
@@ -643,6 +727,10 @@ async fn serve(
     println!("VLESS listener ready on {}", listener.local_addr()?);
     loop {
         let (socket, peer) = accept_tcp(&listener).await?;
+        let peer = canonical_address(peer);
+        if tblocker::registry().is_ip_banned(peer.ip()) {
+            continue;
+        }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -651,9 +739,7 @@ async fn serve(
         let traffic = traffic.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(error) =
-                session(socket, canonical_address(peer), &inbound, &backend, traffic).await
-            {
+            if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {
                 eprintln!("Session rejected or closed: {error:#}");
             }
         });
@@ -1423,7 +1509,7 @@ async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<(Uuid, 
         // Possibly a Trojan client: say so in the log if the rest agrees.
         let mut head = [version; 58];
         if reader.read_exact(&mut head[1..]).await.is_ok() && retired::opens_as_trojan(&head) {
-            anyhow::bail!("{}", retired::message("Trojan"));
+            anyhow::bail!("{}", retired::short_message("Trojan"));
         }
     }
     ensure!(version == 0, "unsupported VLESS version");

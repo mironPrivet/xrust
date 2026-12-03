@@ -63,6 +63,16 @@ impl TryFrom<RawSettings> for Settings {
         })
     }
 }
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            path: default_path(),
+            host: String::new(),
+            accept_proxy_protocol: false,
+        }
+    }
+}
+
 fn default_path() -> String {
     "/".into()
 }

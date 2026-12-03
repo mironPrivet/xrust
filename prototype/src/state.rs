@@ -29,7 +29,8 @@ pub struct User {
     pub id: Uuid,
     pub email: String,
     pub vision: bool,
-    enabled: watch::Sender<bool>,
+    /// Generation counter: `u64::MAX` means permanently revoked, incrementing kicks active sessions.
+    generation: watch::Sender<u64>,
 }
 
 impl User {
@@ -40,7 +41,7 @@ impl User {
             id: Uuid::nil(),
             email,
             vision: flow == VISION,
-            enabled: watch::channel(true).0,
+            generation: watch::channel(0).0,
         })
     }
 
@@ -50,11 +51,22 @@ impl User {
     }
 
     pub fn cancel(&self) {
-        self.enabled.send_replace(false);
+        self.generation.send_replace(u64::MAX);
+    }
+
+    /// Terminates all currently-active sessions for this user without permanently revoking the account.
+    pub fn kick(&self) {
+        self.generation.send_modify(|epoch| {
+            if *epoch < u64::MAX - 1 {
+                *epoch += 1;
+            }
+        });
     }
 
     pub async fn revoked(&self) {
-        let _ = self.enabled.subscribe().wait_for(|enabled| !*enabled).await;
+        let mut rx = self.generation.subscribe();
+        let initial = *rx.borrow();
+        let _ = rx.wait_for(|val| *val == u64::MAX || *val != initial).await;
     }
 }
 
