@@ -114,6 +114,7 @@ enum Strategy {
 enum ServerAddress {
     System,
     Udp(SocketAddr),
+    Tcp(SocketAddr),
     Tls(TlsUpstream),
     Https(HttpsUpstream),
 }
@@ -293,6 +294,56 @@ pub struct Resolver {
     doh_tls: Option<Arc<ClientConfig>>,
 }
 
+fn parse_ip_endpoint(text: &str, explicit_port: Option<u16>, default_port: u16) -> Result<SocketAddr> {
+    let text = text.trim().trim_end_matches('/');
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        let port = explicit_port.unwrap_or(addr.port());
+        ensure!(port != 0, "invalid DNS upstream port");
+        return Ok(SocketAddr::new(addr.ip(), port));
+    }
+    let ip: IpAddr = text
+        .parse()
+        .with_context(|| format!("DNS upstream must be an IP, localhost, tcp://, tls://, or https:// (got {text:?})"))?;
+    let port = explicit_port.unwrap_or(default_port);
+    ensure!(port != 0, "invalid DNS upstream port");
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn load_system_hosts(hosts: &mut Vec<HostRule>, geodata: &mut Geodata) {
+    #[cfg(unix)]
+    let path = "/etc/hosts";
+    #[cfg(windows)]
+    let path = r"C:\Windows\System32\drivers\etc\hosts";
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut by_name: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let mut parts = line.split_whitespace();
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            continue;
+        };
+        for name in parts {
+            let entry = by_name.entry(name.to_ascii_lowercase()).or_default();
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
+    }
+    for (name, ips) in by_name {
+        if let Ok(matcher) = Domains::compile(vec![format!("full:{name}")], geodata) {
+            hosts.push(HostRule {
+                matcher,
+                target: HostTarget::Ips(ips),
+            });
+        }
+    }
+}
+
 fn parse_client_subnet(text: &str) -> Result<Option<ClientSubnet>> {
     if text.is_empty() {
         return Ok(None);
@@ -355,7 +406,10 @@ impl Resolver {
             };
             hosts.push(HostRule { matcher, target });
         }
-        let _ = (config.enable_parallel_query, config.use_system_hosts);
+        if config.use_system_hosts {
+            load_system_hosts(&mut hosts, geodata);
+        }
+        let _ = config.enable_parallel_query;
         let default_subnet = parse_client_subnet(&config.client_ip)?;
         let mut servers = config
             .servers
@@ -370,18 +424,24 @@ impl Resolver {
                 };
                 let address = if obj.address == "localhost" {
                     ServerAddress::System
-                } else if let Some(authority) = obj.address.strip_prefix("tls://") {
+                } else if let Some(authority) = obj
+                    .address
+                    .strip_prefix("tls+local://")
+                    .or_else(|| obj.address.strip_prefix("tls://"))
+                {
                     ServerAddress::Tls(TlsUpstream::parse(authority, obj.port)?)
+                } else if let Some(rest) = obj.address.strip_prefix("https+local://") {
+                    ServerAddress::Https(HttpsUpstream::parse(&format!("https://{rest}"), obj.port)?)
                 } else if obj.address.starts_with("https://") {
                     ServerAddress::Https(HttpsUpstream::parse(&obj.address, obj.port)?)
+                } else if let Some(authority) = obj
+                    .address
+                    .strip_prefix("tcp+local://")
+                    .or_else(|| obj.address.strip_prefix("tcp://"))
+                {
+                    ServerAddress::Tcp(parse_ip_endpoint(authority, obj.port, 53)?)
                 } else {
-                    let ip = obj
-                        .address
-                        .parse()
-                        .context("DNS upstream must be an IP, localhost or tls://")?;
-                    let port = obj.port.unwrap_or(53);
-                    ensure!(port != 0, "invalid DNS upstream port");
-                    ServerAddress::Udp(SocketAddr::new(ip, port))
+                    ServerAddress::Udp(parse_ip_endpoint(&obj.address, obj.port, 53)?)
                 };
                 let client_subnet = if obj.client_ip.is_empty() {
                     default_subnet
@@ -547,6 +607,9 @@ impl Resolver {
                         ServerAddress::Udp(address) if allow_udp(*address) => {
                             QueryTransport::Udp(*address)
                         }
+                        ServerAddress::Tcp(address) if allow_tcp(*address) => {
+                            QueryTransport::Tcp(*address)
+                        }
                         ServerAddress::Tls(upstream) => QueryTransport::Tls(
                             upstream,
                             self.tls
@@ -642,6 +705,7 @@ impl Resolver {
 #[derive(Clone, Copy)]
 enum QueryTransport<'a> {
     Udp(SocketAddr),
+    Tcp(SocketAddr),
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
 }
@@ -782,6 +846,11 @@ async fn exchange(
     let reply = match transport {
         QueryTransport::Udp(address) => {
             udp_exchange(address, &bytes, id, &query, allow_tcp).await?
+        }
+        QueryTransport::Tcp(address) => {
+            ensure!(allow_tcp(address), "TCP DNS upstream is blocked by routing");
+            let mut socket = crate::nodelay(TcpStream::connect(address).await?)?;
+            checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?
         }
         QueryTransport::Tls(upstream, tls) => {
             if let Some((peer, mut stream)) = upstream.take_pooled(&allow_tcp)
