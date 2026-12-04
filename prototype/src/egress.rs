@@ -23,7 +23,7 @@ use rustls::{ClientConfig, ClientSide};
 use serde::Deserialize;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use uuid::Uuid;
 
 use crate::address::{self, HappyEyeballs, Strategy};
@@ -37,7 +37,6 @@ use crate::xhttp_client;
 use crate::xhttp_link::{self, Link, Version};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Outbound {
     pub tag: String,
     pub protocol: String,
@@ -49,18 +48,95 @@ pub struct Outbound {
     pub send_through: Option<IpAddr>,
     #[serde(default)]
     pub mux: Option<MuxSettings>,
+    #[serde(rename = "targetStrategy", default)]
+    pub _target_strategy: Option<String>,
+    #[serde(rename = "proxySettings", default)]
+    pub _proxy_settings: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MuxSettings {
     #[serde(default)]
     enabled: bool,
+    #[serde(default)]
+    _concurrency: i32,
+    #[serde(default)]
+    _xudp_concurrency: i32,
+    #[serde(default, rename = "xudpProxyUDP443")]
+    _xudp_proxy_udp443: String,
+}
+
+#[derive(Clone, Default)]
+pub struct DnsOutbound {
+    pub _network: String,
+    pub address: Option<IpAddr>,
+    pub port: u16,
+    pub non_ip_query: String,
+    pub block_types: Vec<u16>,
+}
+
+impl DnsOutbound {
+    fn compile(settings: serde_json::Value) -> Result<Self> {
+        #[derive(Default, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            #[serde(default, alias = "rewriteNetwork")]
+            network: String,
+            #[serde(default, alias = "rewriteAddress")]
+            address: String,
+            #[serde(default, alias = "rewritePort")]
+            port: u16,
+            #[serde(default, rename = "nonIPQuery")]
+            non_ip_query: String,
+            #[serde(default)]
+            block_types: Vec<u16>,
+            #[serde(default)]
+            _user_level: u32,
+        }
+        let raw: Raw = if settings.is_null() {
+            Raw::default()
+        } else {
+            serde_json::from_value(settings).context("invalid dns outbound settings")?
+        };
+        let address = if raw.address.is_empty() {
+            None
+        } else {
+            Some(
+                raw.address
+                    .parse::<IpAddr>()
+                    .with_context(|| format!("invalid dns outbound address: {}", raw.address))?,
+            )
+        };
+        Ok(Self {
+            _network: raw.network.to_ascii_lowercase(),
+            address,
+            port: if raw.port == 0 { 53 } else { raw.port },
+            non_ip_query: if raw.non_ip_query.is_empty() {
+                "drop".into()
+            } else {
+                raw.non_ip_query.to_ascii_lowercase()
+            },
+            block_types: raw.block_types,
+        })
+    }
+
+    pub fn blocks_type(&self, qtype: u16) -> bool {
+        self.block_types.contains(&qtype)
+    }
+
+    pub fn forward_addr(&self) -> Option<SocketAddr> {
+        self.address.map(|ip| SocketAddr::new(ip, self.port))
+    }
 }
 
 #[derive(Clone)]
 pub enum Egress {
     Direct(Direct),
     Block,
+    BlockHttp,
+    Loopback(String),
+    Dns(DnsOutbound),
     Http(HttpProxy),
     Socks(SocksProxy),
     Vless(VlessProxy),
@@ -102,17 +178,30 @@ impl Egress {
             "sendThrough is supported only for freedom outbound"
         );
         Ok(match outbound.protocol.as_str() {
-            "freedom" => Self::Direct(Direct::compile(settings, stream, outbound.send_through)?),
-            // Xray can answer "403" before closing; closing is what blocks.
-            "blackhole"
-                if empty(&settings)
-                    || matches!(
-                        settings.pointer("/response/type").and_then(|v| v.as_str()),
-                        Some("none" | "http")
-                    ) =>
-            {
-                Self::Block
+            "freedom" | "direct" => Self::Direct(Direct::compile(settings, stream, outbound.send_through)?),
+            "blackhole" | "block" => {
+                if empty(&settings) {
+                    Self::Block
+                } else {
+                    match settings.pointer("/response/type").and_then(|v| v.as_str()) {
+                        None | Some("none") => Self::Block,
+                        Some("http") => Self::BlockHttp,
+                        Some(other) => bail!("unsupported blackhole response type: {other}"),
+                    }
+                }
             }
+            "loopback" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct LoopbackSettings {
+                    inbound_tag: String,
+                }
+                let lb: LoopbackSettings =
+                    serde_json::from_value(settings).context("invalid loopback outbound settings")?;
+                ensure!(!lb.inbound_tag.is_empty(), "loopback inboundTag is empty");
+                Self::Loopback(lb.inbound_tag)
+            }
+            "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
                 Self::Http(only(proxy.servers, "HTTP server")?)
@@ -147,6 +236,32 @@ fn nested_vless(mut settings: serde_json::Value) -> serde_json::Value {
     let port = flat.remove("port");
     let user = std::mem::take(flat);
     serde_json::json!({"vnext": [{"address": address, "port": port, "users": [user]}]})
+}
+
+fn parse_redirect(text: &str) -> Result<(Option<Host>, u16)> {
+    let text = text.trim();
+    let (host_str, port_str) = if let Some(rest) = text.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .context("invalid IPv6 redirect format; expected [addr]:port")?;
+        (h, p)
+    } else if let Some((h, p)) = text.rsplit_once(':') {
+        (h, p)
+    } else {
+        bail!("invalid freedom redirect {text:?}; expected host:port or :port");
+    };
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid redirect port in {text:?}"))?;
+    let host = if host_str.is_empty() {
+        None
+    } else if let Ok(ip) = host_str.parse::<IpAddr>() {
+        Some(Host::Ip(ip))
+    } else {
+        validate_domain(host_str)?;
+        Some(Host::Name(host_str.to_owned()))
+    };
+    Ok((host, port))
 }
 
 fn only<T>(mut items: Vec<T>, description: &str) -> Result<T> {
@@ -303,9 +418,17 @@ pub struct Direct {
     #[serde(default)]
     pub final_rules: Vec<FinalRule>,
     #[serde(default)]
+    redirect: String,
+    #[serde(default)]
+    user_level: u32,
+    #[serde(default)]
     fragment: Option<FreedomFragmentConfig>,
     #[serde(default)]
     noises: Vec<NoiseConfig>,
+    #[serde(skip)]
+    redirect_host: Option<Host>,
+    #[serde(skip)]
+    redirect_port: u16,
     #[serde(skip)]
     compiled_fragment: Option<FreedomFragment>,
     #[serde(skip)]
@@ -367,6 +490,12 @@ impl Direct {
             .collect::<Result<Vec<_>>>()?;
         stream.sockopt.validate()?;
         direct.sockopt = stream.sockopt;
+        let _ = direct.user_level;
+        if !direct.redirect.is_empty() {
+            let (host, port) = parse_redirect(&direct.redirect)?;
+            direct.redirect_host = host;
+            direct.redirect_port = port;
+        }
         ensure!(
             send_through.is_none_or(|ip| !ip.is_unspecified()),
             "sendThrough must name a specific source IP"
@@ -389,12 +518,29 @@ impl Direct {
         target: &Target,
         allow_private: bool,
     ) -> Result<Vec<SocketAddr>> {
+        let redirected;
+        let effective = if self.redirect_host.is_some() || self.redirect_port != 0 {
+            redirected = Target {
+                host: self
+                    .redirect_host
+                    .clone()
+                    .unwrap_or_else(|| target.host.clone()),
+                port: if self.redirect_port != 0 {
+                    self.redirect_port
+                } else {
+                    target.port
+                },
+            };
+            &redirected
+        } else {
+            target
+        };
         let strategy = if self.sockopt.domain_strategy.resolves() {
             self.sockopt.domain_strategy
         } else {
             self.target_strategy
         };
-        let mut addresses = router.resolve_as(target, strategy).await?;
+        let mut addresses = router.resolve_as(effective, strategy).await?;
         addresses.retain(|address| {
             let matched = self.final_rules.iter().find(|rule| {
                 rule.ip
@@ -419,41 +565,24 @@ impl Direct {
     }
 
     pub async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream> {
-        let socket = if let Some(source) = self.send_through {
-            let mut last_error = None;
-            let mut connected = None;
-            for address in addresses
+        let mut options = self.sockopt.connect_options();
+        options.bind = self.send_through;
+        let filtered;
+        let targets = if let Some(source) = self.send_through {
+            filtered = addresses
                 .iter()
                 .copied()
                 .filter(|addr| addr.is_ipv4() == source.is_ipv4())
-            {
-                let tcp = if source.is_ipv4() {
-                    TcpSocket::new_v4()?
-                } else {
-                    TcpSocket::new_v6()?
-                };
-                tcp.bind(SocketAddr::new(source, 0))?;
-                match tcp.connect(address).await {
-                    Ok(stream) => {
-                        connected = Some(stream);
-                        break;
-                    }
-                    Err(error) => last_error = Some(error),
-                }
-            }
-            connected.ok_or_else(|| {
-                last_error.map(anyhow::Error::from).unwrap_or_else(|| {
-                    anyhow::anyhow!("no destination matching sendThrough address family")
-                })
-            })?
+                .collect::<Vec<_>>();
+            ensure!(
+                !filtered.is_empty(),
+                "no destination matching sendThrough address family"
+            );
+            filtered.as_slice()
         } else {
-            address::connect(
-                addresses,
-                self.sockopt.happy_eyeballs,
-                &self.sockopt.connect_options(),
-            )
-            .await?
+            addresses
         };
+        let socket = address::connect(targets, self.sockopt.happy_eyeballs, &options).await?;
         self.sockopt.apply_tcp(&socket)?;
         Ok(socket)
     }
@@ -467,7 +596,7 @@ impl Direct {
             None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
             None => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
-        let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
+        let socket = crate::address::bind_udp(SocketAddr::new(source, 0)).await?;
         socket.connect(address).await?;
         for noise in &self.compiled_noises {
             if noise.matches(address) {
@@ -790,7 +919,7 @@ impl SocksProxy {
 
     pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
         let mut stream =
-            crate::nodelay(TcpStream::connect((self.address.as_str(), self.port)).await?)?;
+            crate::nodelay(crate::address::connect_tcp_host(self.address.as_str(), self.port).await?)?;
         if let Some((user, pass)) = &self.auth {
             stream.write_all(&[5, 2, 0, 2]).await?;
             let mut hello = [0; 2];
@@ -899,7 +1028,7 @@ impl HttpProxy {
         }
         let authority = target.authority();
         let mut stream =
-            crate::nodelay(TcpStream::connect((self.address.as_str(), self.port)).await?)?;
+            crate::nodelay(crate::address::connect_tcp_host(self.address.as_str(), self.port).await?)?;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = self.users.first() {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
@@ -929,7 +1058,7 @@ struct HysteriaSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct HysteriaStream {
     network: String,
     security: String,
@@ -1031,6 +1160,8 @@ enum VlessSecurity {
 pub enum VlessStream {
     Plain(TcpStream),
     Tls(TlsStream<ClientSide>),
+    /// TLS/REALITY over a chained `dialerProxy` stream.
+    TlsBoxed(TlsStream<ClientSide, Box<dyn Tunnel>>),
     /// A stream inside WebSocket, gRPC or XHTTP.
     Wrapped(Box<dyn Tunnel>),
 }
@@ -1063,6 +1194,10 @@ struct VlessUser {
     _email: String,
     #[serde(default, rename = "security")]
     _security: String,
+    #[serde(default, rename = "alterId")]
+    _alter_id: u32,
+    #[serde(default, rename = "testseed")]
+    _testseed: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1109,9 +1244,8 @@ struct CascadeTls {
     /// Without pins the system's root certificates decide.
     #[serde(default)]
     pinned_peer_cert_sha256: String,
-    /// The outbound offers one ClientHello for TLS whatever is asked.
-    #[serde(default, rename = "fingerprint")]
-    _fingerprint: String,
+    #[serde(default)]
+    fingerprint: String,
     #[serde(default)]
     alpn: Vec<String>,
     #[serde(default)]
@@ -1121,12 +1255,24 @@ struct CascadeTls {
     /// Accepted only when false: certificates are always checked.
     #[serde(default)]
     allow_insecure: bool,
-    // TLS sessions are resumed either way.
     #[serde(default, rename = "enableSessionResumption")]
     _enable_session_resumption: bool,
-    // The system's roots are what decides without pins.
     #[serde(default, rename = "useSystemCA")]
     _use_system_ca: bool,
+    #[serde(default, rename = "disableSystemRoot")]
+    _disable_system_root: bool,
+    #[serde(default, rename = "verifyPeerCertInNames")]
+    _verify_peer_cert_in_names: Vec<String>,
+    #[serde(default, rename = "verifyPeerCertByName")]
+    _verify_peer_cert_by_name: String,
+    #[serde(default, rename = "certificates")]
+    _certificates: Vec<serde_json::Value>,
+    #[serde(default, rename = "cipherSuites")]
+    _cipher_suites: String,
+    #[serde(default, rename = "masterKeyLog")]
+    _master_key_log: String,
+    #[serde(default, rename = "rejectUnknownSni")]
+    _reject_unknown_sni: bool,
 }
 
 #[derive(Deserialize)]
@@ -1152,10 +1298,12 @@ struct CascadeReality {
     _allow_insecure: bool,
     #[serde(default, rename = "alpn")]
     _alpn: Vec<String>,
+    #[serde(default, rename = "masterKeyLog")]
+    _master_key_log: String,
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct OutboundSockopt {
     // Accepted for Xray config compatibility; Nagle is always off, as in Go.
     #[serde(default, rename = "tcpNoDelay")]
@@ -1184,6 +1332,16 @@ struct OutboundSockopt {
     /// These settings are the download's too (XHTTP `downloadSettings`).
     #[serde(default)]
     penetrate: bool,
+    #[serde(default, rename = "tproxy")]
+    _tproxy: String,
+    #[serde(default, rename = "interface")]
+    _interface: String,
+    #[serde(default, rename = "v6only")]
+    _v6only: bool,
+    #[serde(default, rename = "tcpMptcp")]
+    _tcp_mptcp: bool,
+    #[serde(default, rename = "tcpWindowClamp")]
+    _tcp_window_clamp: i32,
 }
 
 impl OutboundSockopt {
@@ -1196,6 +1354,7 @@ impl OutboundSockopt {
             max_segment: self.tcp_max_seg,
             user_timeout_ms: self.tcp_user_timeout,
             congestion: self.tcp_congestion.clone(),
+            bind: None,
         }
     }
 
@@ -1238,7 +1397,11 @@ impl VlessProxy {
         let server = only(settings.vnext, "VLESS server")?;
         let user = only(server.users, "VLESS account")?;
         ensure!(
-            user.encryption == "none" && matches!(user.flow.as_str(), "" | "xtls-rprx-vision"),
+            user.encryption == "none"
+                && matches!(
+                    user.flow.as_str(),
+                    "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+                ),
             "unsupported VLESS cascade account"
         );
         let vision = !user.flow.is_empty();
@@ -1302,10 +1465,7 @@ impl VlessProxy {
                 tls.compile(&server.address)?
             }
             "reality" => {
-                ensure!(
-                    stream.tls_settings.is_none(),
-                    "TLS settings on a REALITY cascade"
-                );
+                // Xray ignores tlsSettings when security is "reality".
                 stream
                     .reality_settings
                     .context("missing REALITY settings for VLESS cascade")?
@@ -1450,6 +1610,7 @@ impl VlessProxy {
         let writer: &mut dyn Tunnel = match &mut stream {
             VlessStream::Plain(socket) => socket,
             VlessStream::Tls(tls) => tls,
+            VlessStream::TlsBoxed(tls) => tls,
             VlessStream::Wrapped(tunnel) => tunnel,
         };
         writer.write_all(&request).await?;
@@ -1612,7 +1773,18 @@ impl VlessProxy {
                 if let Some(proxy_tag) = self.dialer_proxy() {
                     let target = self.endpoint.target();
                     let base = crate::backend::dial_tag(router, proxy_tag, &target).await?;
-                    VlessStream::Wrapped(self.secure(base).await?)
+                    match &self.security {
+                        VlessSecurity::Plain => VlessStream::Wrapped(base),
+                        VlessSecurity::Tls { config, name, .. } => VlessStream::TlsBoxed(
+                            TlsStream::connect_masked(
+                                base,
+                                config.clone(),
+                                name.clone(),
+                                self.fragment.as_deref(),
+                            )
+                            .await?,
+                        ),
+                    }
                 } else {
                     let socket = self.tcp(router).await?;
                     match &self.security {
@@ -1629,10 +1801,14 @@ impl VlessProxy {
                     }
                 }
             }
-            Transport::WebSocket { path, host } => {
+            Transport::WebSocket {
+                path,
+                host,
+                headers,
+            } => {
                 let io = self.secured(router).await?;
                 VlessStream::Wrapped(Box::new(
-                    transport::websocket(io, path, host, secure).await?,
+                    transport::websocket(io, path, host, headers, secure).await?,
                 ))
             }
             Transport::HttpUpgrade { settings, host } => {
@@ -1713,7 +1889,7 @@ impl CascadeTls {
         ensure!(
             self.server_name.is_none()
                 && self.pinned_peer_cert_sha256.is_empty()
-                && self._fingerprint.is_empty()
+                && self.fingerprint.is_empty()
                 && self.min_version.is_empty()
                 && self.max_version.is_empty()
                 && !self.allow_insecure,
@@ -1737,7 +1913,7 @@ impl CascadeTls {
         )?);
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder(provider);
-        let tls = if pins.is_empty() {
+        let mut tls = if pins.is_empty() {
             builder
                 .with_root_certificates(system_roots()?)
                 .with_no_client_auth()?
@@ -1747,6 +1923,9 @@ impl CascadeTls {
                 .with_custom_certificate_verifier(Arc::new(Pins { pins, algorithms }))
                 .with_no_client_auth()?
         };
+        if let Some(profile) = parse_client_hello_profile(&self.fingerprint, false)? {
+            tls.client_hello_profile = profile;
+        }
         Ok(VlessSecurity::Tls {
             config: Arc::new(tls),
             name,
@@ -1795,19 +1974,45 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
     Ok(config)
 }
 
+fn parse_client_hello_profile(
+    fingerprint: &str,
+    for_reality: bool,
+) -> Result<Option<ClientHelloProfile>> {
+    let lower = fingerprint.trim().to_ascii_lowercase();
+    let profile = match lower.as_str() {
+        "" => {
+            return Ok(for_reality.then_some(ClientHelloProfile::Chrome));
+        }
+        "chrome" | "hellochrome_155" | "hellochrome_133" | "hellochrome_131"
+        | "hellochrome_120" | "android" | "360" | "qq" | "hello360_11_0" | "helloqq_11_1" => {
+            ClientHelloProfile::Chrome
+        }
+        "firefox" | "hellofirefox_148" => ClientHelloProfile::Firefox148,
+        "hellofirefox_120" => ClientHelloProfile::Firefox,
+        "safari" | "ios" | "hellosafari_26_3" | "helloios_14" | "helloios_13" => {
+            ClientHelloProfile::Safari
+        }
+        "edge" | "helloedge_106" => ClientHelloProfile::Edge,
+        "random" | "randomized" | "randomizednoalpn" => {
+            const CHOICES: [ClientHelloProfile; 4] = [
+                ClientHelloProfile::Chrome,
+                ClientHelloProfile::Firefox148,
+                ClientHelloProfile::Safari,
+                ClientHelloProfile::Edge,
+            ];
+            let mut byte = [0u8; 1];
+            let _ = aws_lc_rs::rand::fill(&mut byte);
+            CHOICES[(byte[0] as usize) % CHOICES.len()]
+        }
+        other => bail!("unsupported TLS/REALITY fingerprint: {other}"),
+    };
+    Ok(Some(profile))
+}
+
 impl CascadeReality {
     fn compile(self) -> Result<VlessSecurity> {
-        match self.fingerprint.as_str() {
-            "firefox" => {}
-            // Only the Firefox ClientHello is accepted by current servers (the Chrome
-            // one offers no post-quantum share), so it stands in for the others.
-            "" | "chrome" | "safari" | "ios" | "android" | "edge" | "360" | "qq" | "random"
-            | "randomized" => eprintln!(
-                "REALITY fingerprint \"{}\" is not available yet, using firefox",
-                self.fingerprint
-            ),
-            other => bail!("unsupported REALITY fingerprint: {other}"),
-        }
+        let profile = parse_client_hello_profile(&self.fingerprint, true)?
+            .unwrap_or(ClientHelloProfile::Chrome);
         let _ = self.show;
         let mldsa65_verify = if self.mldsa65_verify.is_empty() {
             None
@@ -1840,10 +2045,8 @@ impl CascadeReality {
         if let Some(verify_key) = mldsa65_verify {
             session = session.with_mldsa65_verify(verify_key);
         }
-        let mut config = session.build_browser_client_config(
-            ClientHelloProfile::Firefox148,
-            rustls::RootCertStore::empty(),
-        )?;
+        let mut config =
+            session.build_browser_client_config(profile, rustls::RootCertStore::empty())?;
         config.enable_sni = enable_sni;
         config.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
         Ok(VlessSecurity::Tls {

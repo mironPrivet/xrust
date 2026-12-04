@@ -121,7 +121,9 @@ pub struct Config {
     pub hysteria: Vec<crate::hysteria::Inbound>,
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
+    pub dokodemo: Vec<crate::dokodemo::Inbound>,
     pub api_socket: Option<String>,
+    pub api_tcp: Option<SocketAddr>,
     pub backend: Arc<Backend>,
     pub companion: Option<Child>,
     pub state: Arc<State>,
@@ -185,12 +187,27 @@ fn compare_versions(a: &str, b: &str) -> Result<i8> {
     Ok(0)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiConfig {
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    listen: String,
+    #[serde(default)]
+    _services: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct Profile {
     #[serde(default)]
     version: Option<VersionConfig>,
     #[serde(default)]
     log: Option<crate::log::LogConfig>,
+    #[serde(default)]
+    api: Option<ApiConfig>,
+    #[serde(default, alias = "fakeDns")]
+    fakedns: Option<crate::fakedns::FakeDnsConfig>,
     inbounds: Vec<serde_json::Value>,
     outbounds: serde_json::Value,
     #[serde(default)]
@@ -240,6 +257,22 @@ struct VlessClient {
     level: u32,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InboundTcpHeader {
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InboundTcpSettings {
+    #[serde(default)]
+    accept_proxy_protocol: bool,
+    #[serde(default)]
+    header: InboundTcpHeader,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StreamSettings {
@@ -248,6 +281,8 @@ struct StreamSettings {
     security: String,
     reality_settings: Option<RealitySettings>,
     tls_settings: Option<InboundTlsSettings>,
+    #[serde(alias = "rawSettings")]
+    tcp_settings: Option<InboundTcpSettings>,
     ws_settings: Option<crate::ws::Settings>,
     httpupgrade_settings: Option<crate::httpupgrade::Settings>,
     #[serde(alias = "splithttpSettings")]
@@ -741,13 +776,86 @@ impl ClientHelloVerifier for VerifyServerName {
     }
 }
 
+#[allow(dead_code)]
 pub async fn load(argument: &str) -> Result<Config> {
-    let bytes = if argument.starts_with('@') {
-        tokio::time::timeout(Duration::from_secs(10), fetch(argument)).await??
-    } else {
-        std::fs::read(PathBuf::from(argument)).context("read config file")?
-    };
-    let value: serde_json::Value = serde_json::from_slice(&bytes).context("decode config JSON")?;
+    load_many(&[argument.to_owned()]).await
+}
+
+pub async fn load_many(arguments: &[String]) -> Result<Config> {
+    load_many_inner(arguments, false).await
+}
+
+pub async fn dump_merged(arguments: &[String]) -> Result<String> {
+    let value = read_and_merge(arguments).await?;
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+async fn read_and_merge(arguments: &[String]) -> Result<serde_json::Value> {
+    ensure!(!arguments.is_empty(), "supply a config file");
+    let mut merged: Option<serde_json::Value> = None;
+    for argument in arguments {
+        let bytes = if argument == "stdin:" || argument == "-" {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut buf)
+                .context("read config from stdin")?;
+            buf
+        } else if argument.starts_with('@') {
+            tokio::time::timeout(Duration::from_secs(10), fetch(argument)).await??
+        } else {
+            std::fs::read(PathBuf::from(argument))
+                .with_context(|| format!("read config file {argument}"))?
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).context("decode config JSON")?;
+        if let Some(base) = merged.as_mut() {
+            crate::cli::merge_json(base, value);
+        } else {
+            merged = Some(value);
+        }
+    }
+    Ok(merged.expect("non-empty arguments"))
+}
+
+fn strip_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                strip_nulls(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items.iter_mut() {
+                strip_nulls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub async fn load_json(json: &str) -> Result<Config> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("decode config JSON")?;
+    load_value(value).await
+}
+
+async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config> {
+    let value = read_and_merge(arguments).await?;
+    load_value(value).await
+}
+
+async fn load_value(mut value: serde_json::Value) -> Result<Config> {
+    strip_nulls(&mut value);
+    if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env_map {
+            if let Some(s) = v.as_str() {
+                // SAFETY: called during single-threaded config startup before worker tasks spawn.
+                unsafe { std::env::set_var(k, s) };
+            }
+        }
+    }
     refuse_retired(&value)?;
     if value.get("inbounds").is_some() {
         from_profile(value).await
@@ -1132,6 +1240,8 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
             stream: serde_json::Value::Null,
             send_through: None,
             mux: None,
+            _target_strategy: None,
+            _proxy_settings: None,
         }],
         Some(config.targets),
         None,
@@ -1207,7 +1317,29 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
     let mut local = Vec::new();
+    let mut dokodemo = Vec::new();
     let mut api = None;
+    let mut api_tcp: Option<SocketAddr> = None;
+    let api_tag = profile
+        .api
+        .as_ref()
+        .map(|a| a.tag.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    if let Some(api_cfg) = &profile.api
+        && !api_cfg.listen.is_empty()
+    {
+        if api_cfg.listen.starts_with('@') {
+            api = Some(api_cfg.listen.clone());
+        } else {
+            api_tcp = Some(
+                api_cfg
+                    .listen
+                    .parse::<SocketAddr>()
+                    .with_context(|| format!("invalid api.listen address: {}", api_cfg.listen))?,
+            );
+        }
+    }
     for value in profile.inbounds {
         match value["protocol"].as_str() {
             Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {
@@ -1218,6 +1350,24 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                         .context("API socket missing")?
                         .to_owned(),
                 );
+            }
+            Some("dokodemo-door" | "tunnel")
+                if api_tag
+                    .as_deref()
+                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) =>
+            {
+                let listen_ip = value["listen"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("127.0.0.1")
+                    .parse::<IpAddr>()
+                    .context("invalid API inbound listen IP")?;
+                let port = value["port"]
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p != 0)
+                    .context("invalid API inbound port")?;
+                api_tcp = Some(SocketAddr::new(listen_ip, port));
             }
             Some("vless") => {
                 let config: VlessInbound =
@@ -1330,6 +1480,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("dokodemo-door" | "tunnel") => {
+                dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -1341,7 +1494,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         !inbounds.is_empty()
             || !shadowsocks.is_empty()
             || !hysteria.is_empty()
-            || !local.is_empty(),
+            || !local.is_empty()
+            || !dokodemo.is_empty(),
         "no proxy inbounds"
     );
     let mut tags = std::collections::HashSet::new();
@@ -1350,6 +1504,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .map(|inbound| &inbound.tag)
         .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
         .chain(local.iter().map(|inbound| &inbound.tag))
+        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
         .chain(hysteria.iter().map(|inbound| &inbound.tag))
     {
         ensure!(tags.insert(tag), "duplicate inbound tag");
@@ -1360,6 +1515,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             "Shadowsocks requires native routing"
         );
         ensure!(local.is_empty(), "local proxies require native routing");
+        ensure!(dokodemo.is_empty(), "dokodemo-door requires native routing");
         ensure!(hysteria.is_empty(), "Hysteria requires native routing");
         let (backend, child) = GoRouter::start(&path, value).await?;
         Ok(assemble(
@@ -1370,10 +1526,18 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some(child),
         ))
     } else {
-        let routing = if profile.routing.is_null() {
+        let mut routing_val = profile.routing;
+        // Drop GUI-client API routing rules (`outboundTag == api.tag`) since the gRPC
+        // API is served directly on `api_tcp` without going through the data router.
+        if let Some(tag) = api_tag.as_deref()
+            && let Some(rules) = routing_val.get_mut("rules").and_then(|v| v.as_array_mut())
+        {
+            rules.retain(|rule| rule.get("outboundTag").and_then(|v| v.as_str()) != Some(tag));
+        }
+        let routing = if routing_val.is_null() {
             RoutingConfig::default()
         } else {
-            serde_json::from_value(profile.routing).context("unsupported native routing rule")?
+            serde_json::from_value(routing_val).context("unsupported native routing rule")?
         };
         let outbounds = serde_json::from_value(profile.outbounds)?;
         let dns = profile
@@ -1382,6 +1546,10 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .transpose()
             .context("unsupported native DNS settings")?;
         let mut router = Router::new(routing, outbounds, None, dns)?;
+        if let Some(fakedns_cfg) = profile.fakedns {
+            let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
+            router.set_fakedns(fakedns);
+        }
         ensure!(
             profile.observatory.is_none() || profile.burst_observatory.is_none(),
             "observatory and burstObservatory cannot both be configured"
@@ -1391,9 +1559,15 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         } else if let Some(burst) = profile.burst_observatory {
             router.observe_burst(burst)?;
         }
-        router.local = local.iter().map(|inbound| inbound.tag.clone()).collect();
+        router.local = local
+            .iter()
+            .map(|inbound| inbound.tag.clone())
+            .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
+            .collect();
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
+        config.api_tcp = api_tcp;
         config.local = local;
+        config.dokodemo = dokodemo;
         // The API manages their accounts like any inbound's.
         let state = Arc::get_mut(&mut config.state).expect("state is not shared yet");
         state.hysteria = hysteria
@@ -1441,6 +1615,18 @@ impl StreamSettings {
     }
 
     fn transport(&mut self, address: SocketAddr) -> Result<Transport> {
+        if let Some(tcp) = self.tcp_settings.take() {
+            ensure!(
+                matches!(self.network.as_str(), "raw" | "tcp"),
+                "tcpSettings/rawSettings is only valid on raw/tcp transport"
+            );
+            ensure!(
+                tcp.header.kind.is_empty() || tcp.header.kind.eq_ignore_ascii_case("none"),
+                "unsupported tcpSettings header type: {}",
+                tcp.header.kind
+            );
+            self.sockopt.accept_proxy_protocol |= tcp.accept_proxy_protocol;
+        }
         let (network, security) = (self.network.clone(), self.security.clone());
         if network == "httpupgrade" {
             ensure!(
@@ -1484,7 +1670,7 @@ impl StreamSettings {
             "httpupgradeSettings on another transport"
         );
         match (network.as_str(), security.as_str()) {
-            ("ws", "" | "none") => {
+            ("ws" | "websocket", "" | "none") => {
                 ensure!(
                     self.reality_settings.is_none()
                         && self.tls_settings.is_none()
@@ -1506,7 +1692,7 @@ impl StreamSettings {
                 );
                 Ok(Transport::WebSocket(settings))
             }
-            ("ws", "tls") => {
+            ("ws" | "websocket", "tls") => {
                 ensure!(
                     self.reality_settings.is_none()
                         && self.grpc_settings.is_none()
@@ -1770,7 +1956,9 @@ fn assemble(
         shadowsocks,
         hysteria: Vec::new(),
         local: Vec::new(),
+        dokodemo: Vec::new(),
         api_socket,
+        api_tcp: None,
         backend: Arc::new(backend),
         companion,
         state: Arc::new(state),

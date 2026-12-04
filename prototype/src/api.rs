@@ -192,6 +192,22 @@ impl Api {
             .ok_or_else(|| Status::not_found("unknown inbound"))
     }
 }
+pub async fn serve_tcp(
+    address: std::net::SocketAddr,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+) -> Result<()> {
+    let api = Api { state, backend };
+    println!("gRPC API ready on {address}");
+    tonic::transport::Server::builder()
+        .add_service(HandlerServiceServer::new(api.clone()))
+        .add_service(RoutingServiceServer::new(api.clone()))
+        .add_service(StatsServiceServer::new(api))
+        .serve(address)
+        .await?;
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Result<()> {
     #[cfg(target_os = "android")]
@@ -598,8 +614,11 @@ impl StatsService for Api {
         _: Request<SysStatsRequest>,
     ) -> Result<Response<SysStatsResponse>, Status> {
         let uptime = self.state.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
+        let (alloc, sys) = process_memory_bytes();
         Ok(Response::new(SysStatsResponse {
             uptime,
+            alloc,
+            sys,
             ..Default::default()
         }))
     }
@@ -686,4 +705,21 @@ impl StatsService for Api {
             users: users.into_values().collect(),
         }))
     }
+}
+
+fn process_memory_bytes() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let mut fields = statm.split_whitespace();
+            let size_pages: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let rss_pages: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            return (
+                rss_pages.saturating_mul(page_size),
+                size_pages.saturating_mul(page_size),
+            );
+        }
+    }
+    (0, 0)
 }

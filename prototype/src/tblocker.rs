@@ -14,6 +14,7 @@ use crate::state::State;
 
 const DEFAULT_BAN_DURATION: Duration = Duration::from_secs(30 * 60);
 const MAX_BAN_ENTRIES: usize = 65_536;
+const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleAction {
@@ -113,13 +114,21 @@ struct BanTable {
     ips: HashMap<IpAddr, Instant>,
     emails: HashMap<String, Instant>,
     ids: HashMap<Uuid, Instant>,
+    last_sweep: Option<Instant>,
 }
 
 impl BanTable {
-    fn sweep(&mut self, now: Instant) {
+    fn maybe_sweep(&mut self, now: Instant) {
+        if self
+            .last_sweep
+            .is_some_and(|prev| now.saturating_duration_since(prev) < SWEEP_MIN_INTERVAL)
+        {
+            return;
+        }
         self.ips.retain(|_, until| *until > now);
         self.emails.retain(|_, until| *until > now);
         self.ids.retain(|_, until| *until > now);
+        self.last_sweep = Some(now);
     }
 }
 
@@ -163,8 +172,11 @@ impl BanRegistry {
         let now = Instant::now();
         let until = now + duration;
         let mut table = self.table.write().unwrap();
-        if table.ips.len() >= MAX_BAN_ENTRIES {
-            table.sweep(now);
+        if table.ips.len() >= MAX_BAN_ENTRIES && !table.ips.contains_key(&ip) {
+            table.maybe_sweep(now);
+            if table.ips.len() >= MAX_BAN_ENTRIES {
+                return;
+            }
         }
         let entry = table.ips.entry(ip).or_insert(until);
         if until > *entry {
@@ -182,15 +194,17 @@ impl BanRegistry {
         {
             let mut table = self.table.write().unwrap();
             if table.emails.len() >= MAX_BAN_ENTRIES || table.ids.len() >= MAX_BAN_ENTRIES {
-                table.sweep(now);
+                table.maybe_sweep(now);
             }
-            if !email.is_empty() {
+            if !email.is_empty()
+                && (table.emails.len() < MAX_BAN_ENTRIES || table.emails.contains_key(email))
+            {
                 let entry = table.emails.entry(email.to_owned()).or_insert(until);
                 if until > *entry {
                     *entry = until;
                 }
             }
-            if !id.is_nil() {
+            if !id.is_nil() && (table.ids.len() < MAX_BAN_ENTRIES || table.ids.contains_key(&id)) {
                 let entry = table.ids.entry(id).or_insert(until);
                 if until > *entry {
                     *entry = until;

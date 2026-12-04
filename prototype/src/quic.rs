@@ -356,6 +356,11 @@ pub fn socket(mut address: SocketAddr) -> Result<std::net::UdpSocket> {
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
+    #[cfg(unix)]
+    if address.port() == 0 && crate::address::has_fd_protector() {
+        use std::os::fd::AsRawFd;
+        crate::address::protect_raw_fd(socket.as_raw_fd())?;
+    }
     if address.is_ipv6() && address.ip().is_unspecified() {
         socket.set_only_v6(false)?;
     }

@@ -43,11 +43,18 @@ enum Sender {
     Shadowsocks(Arc<UdpSocket>, crate::shadowsocks::Remote, Target),
     Stream(Box<dyn AsyncWrite + Send + Unpin>, Option<(Target, bool)>),
     Hysteria(crate::hysteria_out::Session, Target),
+    Dns(mpsc::Sender<Vec<u8>>),
 }
 
 impl Sender {
     async fn send(&mut self, payload: &[u8]) -> Result<usize> {
         match self {
+            Self::Dns(tx) => {
+                tx.send(payload.to_vec())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("DNS outbound closed"))?;
+                Ok(payload.len())
+            }
             Self::Hysteria(session, target) => {
                 session.send(target, payload).await?;
                 Ok(payload.len())
@@ -365,8 +372,12 @@ async fn open(
                         VlessStream::Tls(stream) if proxy.vision => {
                             Box::new(vision_cascade(stream, proxy.id, header))
                         }
+                        VlessStream::TlsBoxed(stream) if proxy.vision => {
+                            Box::new(vision_cascade(stream, proxy.id, header))
+                        }
                         VlessStream::Wrapped(stream) => stream,
                         VlessStream::Tls(stream) => Box::new(stream),
+                        VlessStream::TlsBoxed(stream) => Box::new(stream),
                     };
                     let (reader, writer) = tokio::io::split(stream);
                     let abort = tasks.spawn(receive_stream(
@@ -398,6 +409,34 @@ async fn open(
                         replies,
                     ));
                     (Sender::Shadowsocks(socket, remote, route.target), abort)
+                }
+                Egress::Dns(dns_out) => {
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+                    let resolver = router.dns_resolver();
+                    let meter = meter.clone();
+                    let active = active.clone();
+                    let abort = tasks.spawn(async move {
+                        while let Some(raw) = rx.recv().await {
+                            if let Ok(Some(reply)) =
+                                crate::dns::handle_dns_packet(&raw, &dns_out, resolver.as_ref())
+                                    .await
+                            {
+                                active.store(true, Relaxed);
+                                meter.add(reply.len(), false);
+                                if replies
+                                    .send(Packet {
+                                        target: target.clone(),
+                                        data: reply,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    (Sender::Dns(tx), abort)
                 }
                 Egress::Hysteria(server) => {
                     let (session, packets) = server.udp(router).await?;
@@ -441,12 +480,12 @@ async fn open(
 }
 
 async fn udp_socket(address: std::net::SocketAddr) -> Result<Arc<UdpSocket>> {
-    let bind = if address.is_ipv4() {
-        "0.0.0.0:0"
+    let bind: std::net::SocketAddr = if address.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
-        "[::]:0"
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = crate::address::bind_udp(bind).await?;
     socket.connect(address).await?;
     Ok(Arc::new(socket))
 }
@@ -490,8 +529,8 @@ async fn receive_udp(
             Ok(None) => continue,
             Err(_) => break,
         };
-        let mut payload = bytes.as_slice();
-        if control.is_some() {
+        let data = if control.is_some() {
+            let mut payload = bytes.as_slice();
             let Some(rest) = payload.strip_prefix(&[0, 0, 0]) else {
                 continue;
             };
@@ -499,13 +538,16 @@ async fn receive_udp(
             if read_socks_target(&mut payload).await.is_err() {
                 continue;
             }
-        }
+            payload.to_vec()
+        } else {
+            bytes
+        };
         active.store(true, Relaxed);
-        meter.add(payload.len(), false);
+        meter.add(data.len(), false);
         if replies
             .send(Packet {
                 target: target.clone(),
-                data: payload.to_vec(),
+                data,
             })
             .await
             .is_err()

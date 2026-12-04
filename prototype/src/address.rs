@@ -2,13 +2,119 @@
 //! `domainStrategy` and `happyEyeballs`.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Deserializer};
-use socket2::SockRef;
-use tokio::net::{TcpSocket, TcpStream};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
+
+/// Optional callback invoked on newly created outbound sockets before `connect`/`bind`
+/// (e.g. Android `VpnService.protect(fd)` so core traffic bypasses the TUN device).
+pub type FdProtector = extern "C" fn(i32) -> bool;
+
+static FD_PROTECTOR: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Registers (or clears) the global outbound socket protector callback.
+pub fn set_fd_protector(protector: Option<FdProtector>) {
+    let ptr = protector.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    FD_PROTECTOR.store(ptr, Ordering::Release);
+}
+
+#[inline]
+pub fn has_fd_protector() -> bool {
+    !FD_PROTECTOR.load(Ordering::Acquire).is_null()
+}
+
+/// Calls the registered outbound socket protector on a Unix file descriptor.
+#[cfg(unix)]
+#[inline]
+pub fn protect_raw_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let ptr = FD_PROTECTOR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `ptr` was stored from a valid `FdProtector` function pointer in `set_fd_protector`.
+    let func: FdProtector = unsafe { std::mem::transmute(ptr) };
+    if func(fd as i32) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("fd protector rejected fd {fd}"),
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+#[inline]
+pub fn protect_raw_fd(_fd: i32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Connects a TCP stream to `address`, invoking the FD protector if registered.
+pub async fn connect_tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
+    if !has_fd_protector() {
+        return TcpStream::connect(address).await;
+    }
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        protect_raw_fd(socket.as_raw_fd())?;
+    }
+    socket.connect(address).await
+}
+
+/// Connects a TCP stream to the first reachable address in `addresses`, invoking
+/// the FD protector if registered.
+pub async fn connect_tcp_any(addresses: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    if !has_fd_protector() {
+        return TcpStream::connect(addresses).await;
+    }
+    let mut last_err = None;
+    for &addr in addresses {
+        match connect_tcp(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no addresses to connect")
+    }))
+}
+
+/// Connects a TCP stream to a host:port, resolving via the OS and invoking the FD
+/// protector if registered.
+pub async fn connect_tcp_host(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if !has_fd_protector() {
+        return TcpStream::connect((host, port)).await;
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_tcp_any(&addrs).await
+}
+
+/// Binds an outbound UDP socket, invoking the FD protector if registered.
+pub async fn bind_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
+    if !has_fd_protector() {
+        return UdpSocket::bind(bind).await;
+    }
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        protect_raw_fd(socket.as_raw_fd())?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&bind.into())?;
+    UdpSocket::from_std(socket.into())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Family {
@@ -157,16 +263,20 @@ pub struct Options {
     pub max_segment: u32,
     pub user_timeout_ms: u64,
     pub congestion: String,
+    pub bind: Option<std::net::IpAddr>,
 }
 
 impl Options {
     fn is_default(&self) -> bool {
-        self.max_segment == 0 && self.user_timeout_ms == 0 && self.congestion.is_empty()
+        self.max_segment == 0
+            && self.user_timeout_ms == 0
+            && self.congestion.is_empty()
+            && self.bind.is_none()
     }
 }
 
 async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStream> {
-    if options.is_default() {
+    if options.is_default() && !has_fd_protector() {
         return TcpStream::connect(address).await;
     }
     let socket = if address.is_ipv4() {
@@ -174,6 +284,14 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
     } else {
         TcpSocket::new_v6()?
     };
+    #[cfg(unix)]
+    if has_fd_protector() {
+        use std::os::fd::AsRawFd;
+        protect_raw_fd(socket.as_raw_fd())?;
+    }
+    if let Some(source) = options.bind {
+        socket.bind(SocketAddr::new(source, 0))?;
+    }
     let raw = SockRef::from(&socket);
     #[cfg(unix)]
     if options.max_segment != 0 {

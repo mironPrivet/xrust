@@ -66,6 +66,26 @@ pub struct Settings {
     service_name: String,
     #[serde(default, rename = "multiMode")]
     _multi_mode: bool,
+    #[serde(default, rename = "authority")]
+    _authority: String,
+    #[serde(default, rename = "idle_timeout", alias = "idleTimeout")]
+    _idle_timeout: i32,
+    #[serde(default, rename = "health_check_timeout", alias = "healthCheckTimeout")]
+    _health_check_timeout: i32,
+    #[serde(
+        default,
+        rename = "permit_without_stream",
+        alias = "permitWithoutStream"
+    )]
+    _permit_without_stream: bool,
+    #[serde(
+        default,
+        rename = "initial_windows_size",
+        alias = "initialWindowsSize"
+    )]
+    _initial_windows_size: i32,
+    #[serde(default, rename = "user_agent", alias = "userAgent")]
+    _user_agent: String,
 }
 
 impl Settings {
@@ -248,6 +268,7 @@ pub struct GrpcRead {
 pub struct GrpcWrite {
     send: SendStream<Bytes>,
     pending_write: Bytes,
+    outgoing: BytesMut,
     is_server: bool,
     shutdown_sent: bool,
 }
@@ -274,6 +295,7 @@ impl Stream {
             write: GrpcWrite {
                 send,
                 pending_write: Bytes::new(),
+                outgoing: BytesMut::new(),
                 is_server: true,
                 shutdown_sent: false,
             },
@@ -298,6 +320,7 @@ impl Stream {
             write: GrpcWrite {
                 send,
                 pending_write: Bytes::new(),
+                outgoing: BytesMut::new(),
                 is_server: false,
                 shutdown_sent: false,
             },
@@ -700,9 +723,10 @@ impl AsyncWrite for GrpcWrite {
         } else {
             max_payload
         };
-        let mut frame = BytesMut::with_capacity(8 + payload_len);
-        put_hunk(&mut frame, &src[..payload_len]);
-        let mut frame = frame.freeze();
+        self.outgoing.clear();
+        self.outgoing.reserve(8 + payload_len);
+        put_hunk(&mut self.outgoing, &src[..payload_len]);
+        let mut frame = self.outgoing.split().freeze();
         if cap >= frame.len() {
             self.send
                 .send_data(frame, false)

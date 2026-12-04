@@ -16,6 +16,8 @@ pub struct Sniffing {
     #[serde(default, alias = "excludedDomains")]
     domains_excluded: Vec<String>,
     #[serde(default)]
+    _ips_excluded: Vec<String>,
+    #[serde(default)]
     pub route_only: bool,
     #[serde(default)]
     metadata_only: bool,
@@ -28,6 +30,14 @@ pub struct Detected {
 }
 
 impl Sniffing {
+    pub fn wants_fakedns(&self) -> bool {
+        self.enabled
+            && self
+                .dest_override
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("fakedns") || p.eq_ignore_ascii_case("fakedns+others"))
+    }
+
     pub fn routing_domain<'a>(&self, result: &'a Detected) -> Option<&'a str> {
         result.domain.as_deref().filter(|name| {
             self.dest_override

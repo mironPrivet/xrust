@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::net::lookup_host;
 use tokio::time::timeout;
 
 use crate::geodata::Geodata;
@@ -113,7 +113,9 @@ enum Strategy {
 
 enum ServerAddress {
     System,
+    FakeDns,
     Udp(SocketAddr),
+    Tcp(SocketAddr),
     Tls(TlsUpstream),
     Https(HttpsUpstream),
 }
@@ -291,6 +293,57 @@ pub struct Resolver {
     serve_expired_ttl: Duration,
     tls: Option<Arc<ClientConfig>>,
     doh_tls: Option<Arc<ClientConfig>>,
+    fakedns: Option<Arc<crate::fakedns::FakeDns>>,
+}
+
+fn parse_ip_endpoint(text: &str, explicit_port: Option<u16>, default_port: u16) -> Result<SocketAddr> {
+    let text = text.trim().trim_end_matches('/');
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        let port = explicit_port.unwrap_or(addr.port());
+        ensure!(port != 0, "invalid DNS upstream port");
+        return Ok(SocketAddr::new(addr.ip(), port));
+    }
+    let ip: IpAddr = text
+        .parse()
+        .with_context(|| format!("DNS upstream must be an IP, localhost, tcp://, tls://, or https:// (got {text:?})"))?;
+    let port = explicit_port.unwrap_or(default_port);
+    ensure!(port != 0, "invalid DNS upstream port");
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn load_system_hosts(hosts: &mut Vec<HostRule>, geodata: &mut Geodata) {
+    #[cfg(unix)]
+    let path = "/etc/hosts";
+    #[cfg(windows)]
+    let path = r"C:\Windows\System32\drivers\etc\hosts";
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut by_name: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let mut parts = line.split_whitespace();
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            continue;
+        };
+        for name in parts {
+            let entry = by_name.entry(name.to_ascii_lowercase()).or_default();
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
+    }
+    for (name, ips) in by_name {
+        if let Ok(matcher) = Domains::compile(vec![format!("full:{name}")], geodata) {
+            hosts.push(HostRule {
+                matcher,
+                target: HostTarget::Ips(ips),
+            });
+        }
+    }
 }
 
 fn parse_client_subnet(text: &str) -> Result<Option<ClientSubnet>> {
@@ -355,7 +408,10 @@ impl Resolver {
             };
             hosts.push(HostRule { matcher, target });
         }
-        let _ = (config.enable_parallel_query, config.use_system_hosts);
+        if config.use_system_hosts {
+            load_system_hosts(&mut hosts, geodata);
+        }
+        let _ = config.enable_parallel_query;
         let default_subnet = parse_client_subnet(&config.client_ip)?;
         let mut servers = config
             .servers
@@ -370,18 +426,29 @@ impl Resolver {
                 };
                 let address = if obj.address == "localhost" {
                     ServerAddress::System
-                } else if let Some(authority) = obj.address.strip_prefix("tls://") {
+                } else if matches!(
+                    obj.address.to_ascii_lowercase().as_str(),
+                    "fakedns" | "fakedns+others"
+                ) {
+                    ServerAddress::FakeDns
+                } else if let Some(authority) = obj
+                    .address
+                    .strip_prefix("tls+local://")
+                    .or_else(|| obj.address.strip_prefix("tls://"))
+                {
                     ServerAddress::Tls(TlsUpstream::parse(authority, obj.port)?)
+                } else if let Some(rest) = obj.address.strip_prefix("https+local://") {
+                    ServerAddress::Https(HttpsUpstream::parse(&format!("https://{rest}"), obj.port)?)
                 } else if obj.address.starts_with("https://") {
                     ServerAddress::Https(HttpsUpstream::parse(&obj.address, obj.port)?)
+                } else if let Some(authority) = obj
+                    .address
+                    .strip_prefix("tcp+local://")
+                    .or_else(|| obj.address.strip_prefix("tcp://"))
+                {
+                    ServerAddress::Tcp(parse_ip_endpoint(authority, obj.port, 53)?)
                 } else {
-                    let ip = obj
-                        .address
-                        .parse()
-                        .context("DNS upstream must be an IP, localhost or tls://")?;
-                    let port = obj.port.unwrap_or(53);
-                    ensure!(port != 0, "invalid DNS upstream port");
-                    ServerAddress::Udp(SocketAddr::new(ip, port))
+                    ServerAddress::Udp(parse_ip_endpoint(&obj.address, obj.port, 53)?)
                 };
                 let client_subnet = if obj.client_ip.is_empty() {
                     default_subnet
@@ -437,6 +504,14 @@ impl Resolver {
         } else {
             None
         };
+        let fakedns = if servers
+            .iter()
+            .any(|server| matches!(server.address, ServerAddress::FakeDns))
+        {
+            Some(Arc::new(crate::fakedns::FakeDns::compile(Vec::new())?))
+        } else {
+            None
+        };
         Ok(Self {
             hosts,
             servers,
@@ -448,7 +523,16 @@ impl Resolver {
             serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
             tls,
             doh_tls,
+            fakedns,
         })
+    }
+
+    pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
+        self.fakedns = Some(fakedns);
+    }
+
+    pub fn fakedns(&self) -> Option<&Arc<crate::fakedns::FakeDns>> {
+        self.fakedns.as_ref()
     }
 
     pub async fn lookup(
@@ -530,6 +614,16 @@ impl Resolver {
             let allow_udp = |address| allow_udp(tag, address);
             let allow_tcp = |address| allow_tcp(tag, address);
             let (mut ips, ttl) = match &server.address {
+                ServerAddress::FakeDns => {
+                    let Some(fakedns) = &self.fakedns else {
+                        continue;
+                    };
+                    let ips = fakedns.resolve(&key.0, sv4, sv6);
+                    if !ips.is_empty() {
+                        return Ok(ips);
+                    }
+                    continue;
+                }
                 ServerAddress::System => {
                     let Ok(Ok(addresses)) =
                         timeout(server.timeout, lookup_host((key.0.as_str(), 0))).await
@@ -546,6 +640,9 @@ impl Resolver {
                     let transport = match address {
                         ServerAddress::Udp(address) if allow_udp(*address) => {
                             QueryTransport::Udp(*address)
+                        }
+                        ServerAddress::Tcp(address) if allow_tcp(*address) => {
+                            QueryTransport::Tcp(*address)
                         }
                         ServerAddress::Tls(upstream) => QueryTransport::Tls(
                             upstream,
@@ -642,6 +739,7 @@ impl Resolver {
 #[derive(Clone, Copy)]
 enum QueryTransport<'a> {
     Udp(SocketAddr),
+    Tcp(SocketAddr),
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
 }
@@ -783,6 +881,11 @@ async fn exchange(
         QueryTransport::Udp(address) => {
             udp_exchange(address, &bytes, id, &query, allow_tcp).await?
         }
+        QueryTransport::Tcp(address) => {
+            ensure!(allow_tcp(address), "TCP DNS upstream is blocked by routing");
+            let mut socket = crate::nodelay(crate::address::connect_tcp(address).await?)?;
+            checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?
+        }
         QueryTransport::Tls(upstream, tls) => {
             if let Some((peer, mut stream)) = upstream.take_pooled(&allow_tcp)
                 && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
@@ -797,7 +900,8 @@ async fn exchange(
                     .filter(|address| allow_tcp(*address))
                     .collect();
                 ensure!(!addresses.is_empty(), "DoT upstream is blocked by routing");
-                let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                let socket =
+                    crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
                 let peer = socket.peer_addr()?;
                 let mut stream =
                     TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
@@ -834,7 +938,7 @@ async fn exchange(
             if let Some((_, reply)) = pooled_reply {
                 reply
             } else {
-                let sender = {
+                let existing = {
                     let mut guard = upstream.pool.lock().await;
                     if let Some(conn) = guard.as_mut()
                         && let Some((tried_id, _)) = pooled.as_ref()
@@ -847,38 +951,46 @@ async fn exchange(
                         && allow_tcp(conn.peer)
                     {
                         conn.last_used = Instant::now();
-                        conn.sender.clone()
+                        Some(conn.sender.clone())
                     } else {
-                        let addresses: Vec<_> =
-                            lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
-                                .await?
-                                .filter(|address| allow_tcp(*address))
-                                .collect();
-                        ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
-                        let socket =
-                            crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
-                        let peer = socket.peer_addr()?;
-                        let stream = TlsStream::connect(
-                            socket,
-                            tls.clone(),
-                            upstream.tls.server_name.clone(),
-                        )
-                        .await
-                        .context("DoH TLS handshake failed")?;
-                        let mut builder = h2::client::Builder::new();
-                        builder.enable_push(false).max_send_buffer_size(64 * 1024);
-                        let (sender, connection) =
-                            builder.handshake::<_, bytes::Bytes>(stream).await?;
-                        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
-                        *guard = Some(PooledH2 {
-                            id: conn_id,
-                            peer,
-                            sender: sender.clone(),
-                            _driver: AbortOnDrop(tokio::spawn(connection)),
-                            last_used: Instant::now(),
-                        });
-                        sender
+                        None
                     }
+                };
+                let sender = if let Some(sender) = existing {
+                    sender
+                } else {
+                    // Dial outside the pool mutex so slow upstreams cannot stall concurrent queries.
+                    let addresses: Vec<_> =
+                        lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
+                            .await?
+                            .filter(|address| allow_tcp(*address))
+                            .collect();
+                    ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
+                    let socket = crate::nodelay(
+                        crate::address::connect_tcp_any(addresses.as_slice()).await?,
+                    )?;
+                    let peer = socket.peer_addr()?;
+                    let stream = TlsStream::connect(
+                        socket,
+                        tls.clone(),
+                        upstream.tls.server_name.clone(),
+                    )
+                    .await
+                    .context("DoH TLS handshake failed")?;
+                    let mut builder = h2::client::Builder::new();
+                    builder.enable_push(false).max_send_buffer_size(64 * 1024);
+                    let (sender, connection) =
+                        builder.handshake::<_, bytes::Bytes>(stream).await?;
+                    let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+                    let mut guard = upstream.pool.lock().await;
+                    *guard = Some(PooledH2 {
+                        id: conn_id,
+                        peer,
+                        sender: sender.clone(),
+                        _driver: AbortOnDrop(tokio::spawn(connection)),
+                        last_used: Instant::now(),
+                    });
+                    sender
                 };
                 let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
                 checked_reply(&answer, id, &query)?
@@ -899,12 +1011,12 @@ async fn udp_exchange(
     query: &Query,
     allow_tcp: impl Fn(SocketAddr) -> bool,
 ) -> Result<Message> {
-    let bind = if address.is_ipv4() {
-        "0.0.0.0:0"
+    let bind: SocketAddr = if address.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
-        "[::]:0"
+        (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = crate::address::bind_udp(bind).await?;
     socket.connect(address).await?;
     socket.send(bytes).await?;
     let mut buffer = [0u8; 4096];
@@ -914,7 +1026,7 @@ async fn udp_exchange(
         return Ok(reply);
     }
     ensure!(allow_tcp(address), "DNS TCP fallback is blocked by routing");
-    let mut stream = crate::nodelay(TcpStream::connect(address).await?)?;
+    let mut stream = crate::nodelay(crate::address::connect_tcp(address).await?)?;
     checked_reply(&tcp_exchange(&mut stream, bytes).await?, id, query)
 }
 
@@ -942,10 +1054,108 @@ fn checked_reply(bytes: &[u8], id: u16, query: &Query) -> Result<Message> {
     Ok(reply)
 }
 
+/// Handles a single raw DNS wire query for Xray's `dns` outbound (`protocol: "dns"`).
+pub async fn handle_dns_packet(
+    raw: &[u8],
+    outbound: &crate::egress::DnsOutbound,
+    resolver: Option<&Arc<Resolver>>,
+) -> Result<Option<Vec<u8>>> {
+    let request = Message::from_vec(raw)?;
+    let Some(query) = request.queries.first().cloned() else {
+        return Ok(None);
+    };
+    let qtype = query.query_type();
+    if outbound.blocks_type(u16::from(qtype)) {
+        let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+        resp.metadata.recursion_desired = request.metadata.recursion_desired;
+        resp.metadata.recursion_available = true;
+        resp.metadata.response_code = ResponseCode::Refused;
+        resp.add_query(query);
+        return Ok(Some(resp.to_vec()?));
+    }
+    let is_ip_query = matches!(qtype, RecordType::A | RecordType::AAAA);
+    if !is_ip_query {
+        match outbound.non_ip_query.as_str() {
+            "drop" => return Ok(None),
+            "reject" => {
+                let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = request.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = ResponseCode::Refused;
+                resp.add_query(query);
+                return Ok(Some(resp.to_vec()?));
+            }
+            _ => {
+                if let Some(addr) = outbound.forward_addr() {
+                    let bind: SocketAddr = if addr.is_ipv4() {
+                        (Ipv4Addr::UNSPECIFIED, 0).into()
+                    } else {
+                        (Ipv6Addr::UNSPECIFIED, 0).into()
+                    };
+                    let sock = crate::address::bind_udp(bind).await?;
+                    sock.connect(addr).await?;
+                    sock.send(raw).await?;
+                    let mut buf = vec![0u8; 4096];
+                    let n = timeout(Duration::from_secs(3), sock.recv(&mut buf)).await??;
+                    buf.truncate(n);
+                    return Ok(Some(buf));
+                }
+                let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = request.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.add_query(query);
+                return Ok(Some(resp.to_vec()?));
+            }
+        }
+    }
+    let domain = query.name().to_utf8();
+    let domain = domain.trim_end_matches('.');
+    let ipv4_only = qtype == RecordType::A;
+    let resolved: Vec<IpAddr> = if let Some(resolver) = resolver {
+        resolver
+            .lookup(domain, ipv4_only, |_, _| true, |_, _| true)
+            .await
+            .unwrap_or_default()
+    } else {
+        lookup_host((domain, 53))
+            .await
+            .map(|iter| iter.map(|addr| addr.ip()).collect())
+            .unwrap_or_default()
+    };
+    let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+    resp.metadata.recursion_desired = request.metadata.recursion_desired;
+    resp.metadata.recursion_available = true;
+    resp.metadata.response_code = ResponseCode::NoError;
+    resp.add_query(query.clone());
+    let name = query.name().clone();
+    for ip in resolved {
+        match (qtype, ip) {
+            (RecordType::A, IpAddr::V4(v4)) => {
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::A(hickory_proto::rr::rdata::A(v4)),
+                ));
+            }
+            (RecordType::AAAA, IpAddr::V6(v6)) => {
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(resp.to_vec()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hickory_proto::rr::{Record, rdata::A};
+    use tokio::net::UdpSocket;
 
     #[test]
     fn parses_remnawave_doh_object_server() -> Result<()> {

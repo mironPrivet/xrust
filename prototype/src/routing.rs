@@ -2,7 +2,7 @@ use crate::address::Strategy;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -159,6 +159,12 @@ struct RuleConfig {
     vless_route: serde_json::Value,
     #[serde(default, rename = "domainMatcher")]
     _domain_matcher: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    _attrs: Option<serde_json::Value>,
+    #[serde(default)]
+    _remarks: String,
     #[serde(default)]
     action: StringList,
     #[serde(default)]
@@ -527,7 +533,8 @@ pub struct Router {
     resolve_before: bool,
     resolve_on_miss: bool,
     allow: Option<Vec<SocketAddr>>,
-    dns: Option<Resolver>,
+    dns: Option<Arc<Resolver>>,
+    fakedns: Option<Arc<crate::fakedns::FakeDns>>,
     observer: Option<Observer>,
 }
 
@@ -563,13 +570,16 @@ impl Router {
             );
         }
         let mut geodata = Geodata::default();
-        let dns = dns
+        let mut dns = dns
             .map(|config| Resolver::compile(config, &mut geodata))
             .transpose()?;
+        let fakedns = dns.as_ref().and_then(|r| r.fakedns().cloned());
+        let dns = dns.take().map(Arc::new);
         let rules = config
             .rules
             .into_iter()
             .filter(|rule| rule.outbound_tag != "REMNAWAVE_API")
+            .filter(|rule| rule.enabled.unwrap_or(true))
             .map(|rule| Rule::compile(rule, &mut geodata))
             .collect::<Result<Vec<_>>>()?;
         let mut balancers = HashMap::new();
@@ -622,7 +632,23 @@ impl Router {
             resolve_on_miss,
             allow,
             dns,
+            fakedns,
         })
+    }
+
+    pub fn dns_resolver(&self) -> Option<Arc<Resolver>> {
+        self.dns.clone()
+    }
+
+    pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
+        if let Some(dns) = self.dns.as_mut().and_then(Arc::get_mut) {
+            dns.set_fakedns(fakedns.clone());
+        }
+        self.fakedns = Some(fakedns);
+    }
+
+    pub fn fakedns_lookup(&self, ip: IpAddr) -> Option<String> {
+        self.fakedns.as_ref()?.lookup(ip)
     }
 
     pub async fn resolve(
@@ -793,10 +819,24 @@ impl Router {
             !bans.is_ip_banned(flow.peer.ip()) && !bans.is_user_banned(flow.email, flow.id),
             "client is temporarily banned"
         );
-        let sniffed = sniffing.routing_domain(detected).map(|name| Target {
-            host: Host::Name(name.into()),
-            port: target.port,
-        });
+        let faked = if sniffing.wants_fakedns() {
+            match target.host {
+                Host::Ip(ip) => self.fakedns_lookup(ip).map(|name| Target {
+                    host: Host::Name(name),
+                    port: target.port,
+                }),
+                Host::Name(_) => None,
+            }
+        } else {
+            None
+        };
+        let sniffed = sniffing
+            .routing_domain(detected)
+            .map(|name| Target {
+                host: Host::Name(name.into()),
+                port: target.port,
+            })
+            .or(faked);
         let route_target = sniffed.as_ref().unwrap_or(target);
         let connect_target = if sniffing.route_only {
             target
@@ -807,20 +847,23 @@ impl Router {
             Host::Ip(ip) => Some(ip),
             Host::Name(_) => None,
         };
-        let query = Query {
-            target: route_target,
-            source: Some(flow.peer.ip()),
-            source_port: flow.peer.port(),
-            local: Some(flow.listener.ip()),
-            local_port: flow.listener.port(),
-            route: flow.route,
-            network,
-            inbound: flow.inbound,
-            user: flow.email,
-            protocol: detected.protocol,
-        };
+        let mut current_inbound = flow.inbound.to_owned();
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
-        let matched_rule_idx: Option<usize> = if self.resolve_before && initial_ip.is_none() {
+        let mut loopback_hops = 0u8;
+        let (tag, egress, action) = loop {
+            let query = Query {
+                target: route_target,
+                source: Some(flow.peer.ip()),
+                source_port: flow.peer.port(),
+                local: Some(flow.listener.ip()),
+                local_port: flow.listener.port(),
+                route: flow.route,
+                network,
+                inbound: &current_inbound,
+                user: flow.email,
+                protocol: detected.protocol,
+            };
+            let matched_rule_idx: Option<usize> = if self.resolve_before && initial_ip.is_none() {
             let mut idx = 0;
             loop {
                 let action = {
@@ -903,7 +946,16 @@ impl Router {
             };
             (tag.into_owned(), egress, action)
         };
-        let mut blocked = matches!(egress, Egress::Block);
+            if let Egress::Loopback(next_inbound) = egress {
+                loopback_hops += 1;
+                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                current_inbound = next_inbound;
+                continue;
+            }
+            break (tag, egress, action);
+        };
+        let mut blocked = matches!(egress, Egress::Block)
+            || (matches!(egress, Egress::BlockHttp) && network != "tcp");
         if let Some(action) = action {
             if action.ban_ip {
                 bans.ban_ip(flow.peer.ip(), action.ip_ban_duration);

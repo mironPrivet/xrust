@@ -1,0 +1,453 @@
+//! `dokodemo-door` / `tunnel` inbound: TCP/UDP port forwarding and Linux
+//! transparent proxy (`followRedirect` via `SO_ORIGINAL_DST` / TPROXY).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::backend::{Backend, Flow};
+use crate::routing::{Host, Target, validate_domain};
+use crate::sniff::{Detected, Sniffing};
+use crate::state::Traffic;
+use crate::udp::{self, ContextInfo, Packet};
+use crate::{MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+
+const MAX_DATAGRAM: usize = 65_535;
+const UDP_IDLE: Duration = Duration::from_secs(120);
+const MAX_UDP_SESSIONS: usize = 4096;
+
+pub struct Inbound {
+    pub tag: String,
+    pub address: SocketAddr,
+    target_host: Option<Host>,
+    target_port: u16,
+    tcp: bool,
+    udp: bool,
+    follow_redirect: bool,
+    sniffing: Sniffing,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Profile {
+    #[serde(default)]
+    tag: String,
+    port: u16,
+    #[serde(default)]
+    listen: Option<String>,
+    #[serde(default)]
+    settings: Option<Settings>,
+    sniffing: Option<Sniffing>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    #[serde(default, alias = "rewriteAddress")]
+    address: String,
+    #[serde(default, alias = "rewritePort")]
+    port: u16,
+    #[serde(default, alias = "allowedNetwork")]
+    network: String,
+    #[serde(default)]
+    follow_redirect: bool,
+    #[serde(default)]
+    user_level: u32,
+}
+
+impl Inbound {
+    pub fn parse(value: serde_json::Value) -> Result<Self> {
+        let profile: Profile =
+            serde_json::from_value(value).context("invalid dokodemo-door/tunnel inbound")?;
+        ensure!(profile.port != 0, "invalid dokodemo-door port");
+        let settings = profile.settings.unwrap_or_default();
+        let _ = settings.user_level;
+        let network = if settings.network.is_empty() {
+            "tcp"
+        } else {
+            settings.network.as_str()
+        };
+        let mut tcp = false;
+        let mut udp = false;
+        for part in network.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "tcp" => tcp = true,
+                "udp" => udp = true,
+                other => bail!("unsupported dokodemo-door network: {other}"),
+            }
+        }
+        ensure!(tcp || udp, "dokodemo-door requires tcp and/or udp network");
+        let target_host = if settings.address.is_empty() {
+            None
+        } else if let Ok(ip) = settings.address.parse::<IpAddr>() {
+            Some(Host::Ip(ip))
+        } else {
+            validate_domain(&settings.address)?;
+            Some(Host::Name(settings.address))
+        };
+        ensure!(
+            settings.follow_redirect || (target_host.is_some() && settings.port != 0),
+            "dokodemo-door requires address+port or followRedirect"
+        );
+        let listen = match profile.listen.as_deref() {
+            None | Some("") => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Some(text) => text
+                .parse::<IpAddr>()
+                .context("invalid dokodemo-door listen IP")?,
+        };
+        Ok(Self {
+            tag: profile.tag,
+            address: SocketAddr::new(listen, profile.port),
+            target_host,
+            target_port: settings.port,
+            tcp,
+            udp,
+            follow_redirect: settings.follow_redirect,
+            sniffing: profile.sniffing.unwrap_or_default(),
+        })
+    }
+
+    pub fn start(
+        self,
+        services: &mut tokio::task::JoinSet<Result<()>>,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+    ) -> Result<()> {
+        let inbound = Arc::new(self);
+        if inbound.tcp {
+            let std_listener = std::net::TcpListener::bind(inbound.address)
+                .with_context(|| format!("bind dokodemo-door TCP {}", inbound.address))?;
+            std_listener.set_nonblocking(true)?;
+            let listener = TcpListener::from_std(std_listener)?;
+            services.spawn(serve_tcp(
+                listener,
+                inbound.clone(),
+                backend.clone(),
+                traffic.clone(),
+            ));
+        }
+        if inbound.udp {
+            let std_sock = std::net::UdpSocket::bind(inbound.address)
+                .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
+            std_sock.set_nonblocking(true)?;
+            let socket = Arc::new(UdpSocket::from_std(std_sock)?);
+            services.spawn(serve_udp(socket, inbound, backend, traffic));
+        }
+        Ok(())
+    }
+
+    fn resolve_target(&self, socket: &TcpStream) -> Result<Target> {
+        if self.follow_redirect {
+            if let Some(orig) = original_dst(socket) {
+                let host = self
+                    .target_host
+                    .clone()
+                    .unwrap_or(Host::Ip(canonical_address(orig).ip()));
+                let port = if self.target_port != 0 {
+                    self.target_port
+                } else {
+                    orig.port()
+                };
+                return Ok(Target { host, port });
+            }
+            let local = canonical_address(socket.local_addr()?);
+            if local != self.address {
+                let host = self.target_host.clone().unwrap_or(Host::Ip(local.ip()));
+                let port = if self.target_port != 0 {
+                    self.target_port
+                } else {
+                    local.port()
+                };
+                return Ok(Target { host, port });
+            }
+        }
+        let host = self
+            .target_host
+            .clone()
+            .context("dokodemo-door has no target address")?;
+        ensure!(self.target_port != 0, "dokodemo-door has no target port");
+        Ok(Target {
+            host,
+            port: self.target_port,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn original_dst(socket: &TcpStream) -> Option<SocketAddr> {
+    use std::os::fd::AsRawFd;
+    const SO_ORIGINAL_DST: libc::c_int = 80;
+    const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
+    let fd = socket.as_raw_fd();
+    let local = socket.local_addr().ok()?;
+    if local.is_ipv4() {
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_IP,
+                SO_ORIGINAL_DST,
+                (&mut addr as *mut libc::sockaddr_in).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let port = u16::from_be(addr.sin_port);
+            if port != 0 {
+                return Some(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+    } else {
+        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_IPV6,
+                IP6T_SO_ORIGINAL_DST,
+                (&mut addr as *mut libc::sockaddr_in6).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            let ip = std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr);
+            let port = u16::from_be(addr.sin6_port);
+            if port != 0 {
+                return Some(SocketAddr::new(IpAddr::V6(ip), port));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn original_dst(_socket: &TcpStream) -> Option<SocketAddr> {
+    None
+}
+
+async fn serve_tcp(
+    listener: TcpListener,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    loop {
+        let (socket, peer) = accept_tcp(&listener).await?;
+        let peer = canonical_address(peer);
+        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+            continue;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Err(error) = handle_tcp(socket, peer, &inbound, &backend, traffic).await {
+                crate::log::emit(
+                    crate::log::Level::Debug,
+                    &format!("dokodemo-door tcp closed: {error:#}"),
+                );
+            }
+        });
+    }
+}
+
+async fn handle_tcp(
+    socket: TcpStream,
+    peer: SocketAddr,
+    inbound: &Inbound,
+    backend: &Backend,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let listener = canonical_address(socket.local_addr()?);
+    let target = inbound.resolve_target(&socket)?;
+    let flow = Flow {
+        inbound: &inbound.tag,
+        email: "",
+        id: Uuid::nil(),
+        route: 0,
+        peer,
+        listener,
+    };
+    if inbound.sniffing.enabled {
+        crate::relay_sniffed_tcp(
+            socket,
+            backend,
+            &target,
+            &inbound.sniffing,
+            flow,
+            traffic,
+            None,
+            None,
+            None,
+        )
+        .await
+    } else {
+        let origin = crate::open_metered_tcp(
+            backend,
+            &target,
+            &inbound.sniffing,
+            flow,
+            traffic,
+            &Detected::default(),
+        )
+        .await?;
+        crate::relay_plain_tcp(socket, origin).await
+    }
+}
+
+struct UdpSession {
+    tx: mpsc::Sender<Packet>,
+    last_active: Instant,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for UdpSession {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_udp(
+    socket: Arc<UdpSocket>,
+    inbound: Arc<Inbound>,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let Some(target_host) = inbound.target_host.clone() else {
+        return Ok(());
+    };
+    if inbound.target_port == 0 {
+        return Ok(());
+    }
+    let fixed_target = Target {
+        host: target_host,
+        port: inbound.target_port,
+    };
+    let listener = canonical_address(socket.local_addr()?);
+    let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut sweep = tokio::time::interval(Duration::from_secs(30));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = sweep.tick() => {
+                let now = Instant::now();
+                sessions.retain(|_, s| now.duration_since(s.last_active) < UDP_IDLE && !s.task.is_finished());
+            }
+            recv = socket.recv_from(&mut buf) => {
+                let (len, peer) = recv?;
+                let peer = canonical_address(peer);
+                if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                    continue;
+                }
+                let now = Instant::now();
+                if let Some(session) = sessions.get_mut(&peer)
+                    && !session.task.is_finished()
+                {
+                    session.last_active = now;
+                    let _ = session.tx.try_send(Packet {
+                        target: fixed_target.clone(),
+                        data: buf[..len].to_vec(),
+                    });
+                    continue;
+                }
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    sessions.retain(|_, s| now.duration_since(s.last_active) < UDP_IDLE && !s.task.is_finished());
+                    if sessions.len() >= MAX_UDP_SESSIONS {
+                        continue;
+                    }
+                }
+                let (up_tx, up_rx) = mpsc::channel::<Packet>(32);
+                let (down_tx, mut down_rx) = mpsc::channel::<Packet>(32);
+                let _ = up_tx.try_send(Packet {
+                    target: fixed_target.clone(),
+                    data: buf[..len].to_vec(),
+                });
+                let sock = socket.clone();
+                let inbound = inbound.clone();
+                let backend = backend.clone();
+                let traffic = traffic.clone();
+                let task = tokio::spawn(async move {
+                    let flow = Flow {
+                        inbound: &inbound.tag,
+                        email: "",
+                        id: Uuid::nil(),
+                        route: 0,
+                        peer,
+                        listener,
+                    };
+                    let info = ContextInfo {
+                        backend: &backend,
+                        traffic,
+                        flow,
+                        sniffing: &inbound.sniffing,
+                    };
+                    let send_back = async {
+                        while let Some(pkt) = down_rx.recv().await {
+                            let _ = sock.send_to(&pkt.data, peer).await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = udp::relay_packets(up_rx, down_tx, &info) => {}
+                        _ = send_back => {}
+                    }
+                });
+                sessions.insert(peer, UdpSession { tx: up_tx, last_active: now, task });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dokodemo_and_tunnel_configs() {
+        let cfg = serde_json::json!({
+            "tag": "tproxy-in",
+            "listen": "127.0.0.1",
+            "port": 12345,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp,udp",
+                "followRedirect": true
+            },
+            "sniffing": {
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"]
+            }
+        });
+        let inbound = Inbound::parse(cfg).unwrap();
+        assert_eq!(inbound.tag, "tproxy-in");
+        assert!(inbound.tcp && inbound.udp && inbound.follow_redirect);
+
+        let port_fwd = serde_json::json!({
+            "tag": "fwd",
+            "port": 8080,
+            "protocol": "tunnel",
+            "settings": {
+                "address": "1.1.1.1",
+                "port": 53,
+                "network": "udp"
+            }
+        });
+        let inbound2 = Inbound::parse(port_fwd).unwrap();
+        assert!(!inbound2.tcp && inbound2.udp);
+        assert_eq!(inbound2.target_port, 53);
+    }
+}

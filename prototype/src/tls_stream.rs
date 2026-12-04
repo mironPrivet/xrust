@@ -299,6 +299,18 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ClientSide, Io> {
     }
 }
 
+impl<Side: SideData, Io> TlsStream<Side, Io> {
+    /// `None` unless the outer connection is TLS 1.3, as Vision requires.
+    pub fn direct_write_switch(&self) -> Option<DirectWrite> {
+        (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
+            DirectWrite {
+                switch: Arc::clone(&self.direct_write),
+                socket: None,
+            }
+        })
+    }
+}
+
 impl<Side: SideData> TlsStream<Side, TcpStream> {
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     pub fn direct_write(&self) -> Option<DirectWrite> {
@@ -434,7 +446,13 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.direct_write.load(Ordering::Relaxed) {
             // The wire now carries the inner stream; an outer record would corrupt it.
-            self.outgoing.clear();
+            // Release now-dead TLS write buffers so Vision direct connections stay slim.
+            if self.outgoing.capacity() > 0 {
+                self.outgoing = Vec::new();
+            }
+            if self.joined.capacity() > 0 {
+                self.joined = Vec::new();
+            }
             self.write_offset = 0;
         }
         while self.write_offset < self.outgoing.len() {
@@ -464,6 +482,14 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
         while self.plaintext_offset == self.plaintext.len() {
             if self.direct_read.load(Ordering::Relaxed) {
                 if self.input.pending() == 0 {
+                    if self.input.bytes.capacity() > 0 {
+                        self.input.start = self.input.filled;
+                        self.input.release();
+                    }
+                    if self.plaintext.capacity() > 0 {
+                        self.plaintext = Vec::new();
+                        self.plaintext_offset = 0;
+                    }
                     return Pin::new(&mut self.socket).poll_read(cx, dst);
                 }
                 self.input.take(dst);

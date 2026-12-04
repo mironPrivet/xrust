@@ -125,13 +125,95 @@ pub async fn dial(
             (VlessStream::Tls(stream), header) if proxy.vision => {
                 Box::new(vision_cascade(stream, proxy.id, header))
             }
+            (VlessStream::TlsBoxed(stream), header) if proxy.vision => {
+                Box::new(vision_cascade(stream, proxy.id, header))
+            }
             (VlessStream::Tls(stream), _) => Box::new(RelayTcp::new(stream)),
+            (VlessStream::TlsBoxed(stream), _) => Box::new(RelayTcp::new(stream)),
             (VlessStream::Wrapped(stream), _) => Box::new(RelayTcp::new(stream)),
         },
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),
-        Egress::Block => anyhow::bail!("blocked outbound"),
+        Egress::Dns(dns_out) => {
+            let (client, mut bridge) = tokio::io::duplex(16 * 1024);
+            let resolver = router.dns_resolver();
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                while bridge.read_exact(&mut len_buf).await.is_ok() {
+                    let len = usize::from(u16::from_be_bytes(len_buf));
+                    if len == 0 || len > 4096 {
+                        break;
+                    }
+                    let mut req = vec![0u8; len];
+                    if bridge.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    if let Ok(Some(resp)) =
+                        crate::dns::handle_dns_packet(&req, &dns_out, resolver.as_ref()).await
+                    {
+                        if let Ok(rlen) = u16::try_from(resp.len()) {
+                            if bridge.write_all(&rlen.to_be_bytes()).await.is_err()
+                                || bridge.write_all(&resp).await.is_err()
+                                || bridge.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Box::new(client)
+        }
+        Egress::BlockHttp => Box::new(Http403Stream::new()),
+        Egress::Block | Egress::Loopback(_) => anyhow::bail!("blocked outbound"),
     })
+}
+
+/// Xray `blackhole` with `response.type == "http"`: sends a 403 Forbidden and closes.
+struct Http403Stream {
+    pos: usize,
+}
+
+impl Http403Stream {
+    const BODY: &'static [u8] =
+        b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+    fn new() -> Self {
+        Self { pos: 0 }
+    }
+}
+
+impl AsyncRead for Http403Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let rest = &Self::BODY[self.pos..];
+        if rest.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let n = rest.len().min(buf.remaining());
+        buf.put_slice(&rest[..n]);
+        self.pos += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Http403Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Xray waits this long for the first bytes to send along with the request header.
@@ -139,19 +221,23 @@ const FIRST_PAYLOAD: Duration = Duration::from_millis(500);
 
 /// The client side of Vision: pads the upload, unpads the download.
 /// `header` is the VLESS request, not yet sent.
-pub fn vision_cascade(
-    stream: crate::tls_stream::TlsStream<rustls::ClientSide>,
+pub fn vision_cascade<Io>(
+    stream: crate::tls_stream::TlsStream<rustls::ClientSide, Io>,
     id: Uuid,
     header: Vec<u8>,
-) -> tokio::io::DuplexStream {
+) -> tokio::io::DuplexStream
+where
+    Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (client, bridge) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let direct_read = stream.direct_read_control();
-        let direct_write = stream.direct_write();
+        let direct_write = stream.direct_write_switch();
         // Both directions feed one filter: the ServerHello comes with the download.
         let encoder = Mutex::new(vision::Encoder::new(id, direct_write.is_some()));
         let (mut remote_read, mut remote_write) = tokio::io::split(stream);
         let (mut from_client, mut to_client) = tokio::io::split(bridge);
+        let progress = crate::half_close::Progress::default();
         let uplink = async {
             let mut first = vec![0; 64 * 1024];
             let mut request = header;
@@ -161,6 +247,7 @@ pub fn vision_cascade(
                 Ok(size) => {
                     let size = size?;
                     if size != 0 {
+                        progress.add(size);
                         let output = encoder.lock().unwrap().encode(&first[..size]);
                         request.extend(output.bytes);
                         switch = output.switch_to_direct;
@@ -180,7 +267,6 @@ pub fn vision_cascade(
                 }
             }
             drop(first);
-            let progress = crate::half_close::Progress::default();
             crate::relay_vision_padded(
                 &mut from_client,
                 &mut remote_write,
@@ -193,13 +279,14 @@ pub fn vision_cascade(
         };
         let downlink = async {
             crate::go_router::read_response(&mut remote_read).await?;
+            let mut remote_tracked = progress.reader(&mut remote_read);
             let mut observed = Observed {
                 inner: &mut to_client,
                 encoder: &encoder,
             };
-            crate::strip_vision(&mut remote_read, &mut observed, id, Some(&direct_read)).await
+            crate::strip_vision(&mut remote_tracked, &mut observed, id, Some(&direct_read)).await
         };
-        let _ = tokio::try_join!(uplink, downlink);
+        let _ = crate::half_close::join(uplink, downlink, progress.clone()).await;
     });
     client
 }

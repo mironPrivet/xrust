@@ -129,9 +129,13 @@ impl Traffic {
     fn touch(&self, email: &str, ip: IpAddr, time: i64) {
         if !email.is_empty() {
             let mut online = self.online.lock().unwrap();
-            let ips = online.entry(email.to_owned()).or_default();
-            ips.retain(|_, seen| time - *seen < 300);
-            ips.insert(ip, time);
+            if let Some(ips) = online.get_mut(email) {
+                ips.insert(ip, time);
+            } else {
+                let mut ips = HashMap::new();
+                ips.insert(ip, time);
+                online.insert(email.to_owned(), ips);
+            }
         }
     }
 

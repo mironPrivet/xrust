@@ -38,6 +38,7 @@ const MAX_SALTS: usize = 262_144;
 const AUTH_WORK_PER_TICK: usize = 4_096;
 const AUTH_TICK: Duration = Duration::from_millis(20);
 pub const ACCOUNT_TYPE: &str = "xray.proxy.shadowsocks.Account";
+#[cfg(test)]
 const METHOD: &str = "chacha20-ietf-poly1305";
 
 type Salt = [u8; SALT_SIZE];
@@ -71,6 +72,7 @@ pub struct Client {
     id: Uuid,
     pub user: User,
     password: Arc<str>,
+    cipher: Cipher,
     master: [u8; 32],
     salt_scope: [u8; 16],
     /// A 2022 user's key and the hash identity headers refer to it by.
@@ -90,11 +92,46 @@ pub struct Account {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 enum Cipher {
+    Aes128Gcm = 5,
+    Aes256Gcm = 6,
     Chacha20Poly1305 = 7,
 }
 
+impl Cipher {
+    fn parse_method(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "aes-128-gcm" | "aead_aes_128_gcm" => Some(Self::Aes128Gcm),
+            "aes-256-gcm" | "aead_aes_256_gcm" => Some(Self::Aes256Gcm),
+            "chacha20-ietf-poly1305" | "chacha20-poly1305" | "aead_chacha20_poly1305" => {
+                Some(Self::Chacha20Poly1305)
+            }
+            _ => None,
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm => 16,
+            Self::Aes256Gcm | Self::Chacha20Poly1305 => 32,
+        }
+    }
+
+    fn algorithm(self) -> &'static aead::Algorithm {
+        match self {
+            Self::Aes128Gcm => &aead::AES_128_GCM,
+            Self::Aes256Gcm => &aead::AES_256_GCM,
+            Self::Chacha20Poly1305 => &aead::CHACHA20_POLY1305,
+        }
+    }
+}
+
 impl Client {
+    #[cfg(test)]
     fn new(id: Uuid, email: String, password: String) -> Result<Self> {
+        Self::with_cipher(id, email, password, Cipher::Chacha20Poly1305)
+    }
+
+    fn with_cipher(id: Uuid, email: String, password: String, cipher: Cipher) -> Result<Self> {
         ensure!(!password.is_empty(), "empty Shadowsocks password");
         let first = md5::compute(password.as_bytes());
         let mut second = md5::Context::new();
@@ -108,6 +145,7 @@ impl Client {
             id,
             user: User::new(email, "")?,
             password: password.into(),
+            cipher,
             master,
             salt_scope: hash.as_ref()[..16].try_into()?,
             psk: None,
@@ -127,6 +165,7 @@ impl Client {
             id: Self::id_of(&email)?,
             user: User::new(email, "")?,
             password: password.into(),
+            cipher: Cipher::Chacha20Poly1305,
             master: [0; 32],
             salt_scope: hash,
             psk: Some((key.into(), hash)),
@@ -150,17 +189,19 @@ impl Client {
 
     pub fn from_account(email: String, account: Account) -> Result<Self> {
         // Remnanode's batch API uses 0 to request the inbound cipher.
-        ensure!(
-            account.cipher_type == 0 || account.cipher_type == Cipher::Chacha20Poly1305 as i32,
-            "unsupported Shadowsocks cipher"
-        );
-        Self::new(Self::id_of(&email)?, email, account.password)
+        let cipher = match account.cipher_type {
+            0 | 7 => Cipher::Chacha20Poly1305,
+            6 => Cipher::Aes256Gcm,
+            5 => Cipher::Aes128Gcm,
+            _ => anyhow::bail!("unsupported Shadowsocks cipher"),
+        };
+        Self::with_cipher(Self::id_of(&email)?, email, account.password, cipher)
     }
 
     fn account(&self) -> Account {
         Account {
             password: self.password.to_string(),
-            cipher_type: Cipher::Chacha20Poly1305 as i32,
+            cipher_type: self.cipher as i32,
             iv_check: true,
         }
     }
@@ -260,7 +301,12 @@ impl Inbound {
         let clients = match settings.clients {
             Some(clients) => {
                 ensure!(
-                    method.is_some() || settings.method.is_empty() || settings.method == METHOD,
+                    method.is_some()
+                        || settings.method.is_empty()
+                        || matches!(
+                            Cipher::parse_method(&settings.method),
+                            Some(Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm)
+                        ),
                     "unsupported Shadowsocks cipher {}",
                     settings.method
                 );
@@ -286,15 +332,14 @@ impl Inbound {
                     Client::modern(method, config.email, config.password)?
                 }
                 None => {
-                    ensure!(
-                        config.method == METHOD,
-                        "unsupported Shadowsocks client settings"
-                    );
+                    let cipher = Cipher::parse_method(&config.method)
+                        .filter(|c| matches!(c, Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm))
+                        .context("unsupported Shadowsocks client cipher")?;
                     Client::from_account(
                         config.email,
                         Account {
                             password: config.password,
-                            cipher_type: Cipher::Chacha20Poly1305 as i32,
+                            cipher_type: cipher as i32,
                             iv_check: true,
                         },
                     )?
@@ -428,22 +473,25 @@ impl Salts {
     }
 }
 
-struct KeyLength;
+struct KeyLength(usize);
 impl hkdf::KeyType for KeyLength {
     fn len(&self) -> usize {
-        32
+        self.0
     }
 }
 
 fn session_key(client: &Client, salt: &Salt) -> aead::LessSafeKey {
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY, salt).extract(&client.master);
+    let key_len = client.cipher.key_len();
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY, &salt[..key_len])
+        .extract(&client.master[..key_len]);
     let mut key = [0; 32];
-    prk.expand(&[b"ss-subkey"], KeyLength)
+    prk.expand(&[b"ss-subkey"], KeyLength(key_len))
         .expect("valid Shadowsocks HKDF length")
-        .fill(&mut key)
+        .fill(&mut key[..key_len])
         .expect("fixed key length");
     aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).expect("fixed ChaCha20 key length"),
+        aead::UnboundKey::new(client.cipher.algorithm(), &key[..key_len])
+            .expect("fixed AEAD key length"),
     )
 }
 
@@ -535,12 +583,15 @@ async fn serve_tcp(
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     loop {
         let (socket, peer) = accept_tcp(&listener).await?;
+        let peer = canonical_address(peer);
+        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+            continue;
+        }
         if let Ok(permit) = slots.clone().try_acquire_owned() {
             let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ =
-                    tcp_session(socket, canonical_address(peer), &inbound, &backend, traffic).await;
+                let _ = tcp_session(socket, peer, &inbound, &backend, traffic).await;
             });
         }
     }
@@ -1577,6 +1628,10 @@ struct RemoteSettings {
     _network: String,
     #[serde(default)]
     uot: bool,
+    #[serde(default, rename = "UoTVersion")]
+    _uot_version: u32,
+    #[serde(default, rename = "ivCheck")]
+    _iv_check: bool,
 }
 
 /// How long the request header waits for the application's first bytes.
@@ -1591,15 +1646,16 @@ impl Remote {
         }
         let settings: RemoteSettings = serde_json::from_value(settings)?;
         ensure!(!settings.uot, "Shadowsocks UDP over TCP is not supported");
-        let modern = match Method::parse(&settings.method) {
-            Some(method) => Some(Arc::new(Keys::parse(method, &settings.password)?)),
+        let (modern, legacy_cipher) = match Method::parse(&settings.method) {
+            Some(method) => (
+                Some(Arc::new(Keys::parse(method, &settings.password)?)),
+                Cipher::Chacha20Poly1305,
+            ),
             None => {
-                ensure!(
-                    settings.method == METHOD,
-                    "unsupported Shadowsocks cipher {}",
-                    settings.method
-                );
-                None
+                let cipher = Cipher::parse_method(&settings.method)
+                    .filter(|c| matches!(c, Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm))
+                    .with_context(|| format!("unsupported Shadowsocks cipher {}", settings.method))?;
+                (None, cipher)
             }
         };
         let host = match settings.address.parse() {
@@ -1614,7 +1670,12 @@ impl Remote {
                 host,
                 port: settings.port,
             },
-            client: Client::new(Uuid::nil(), "outbound".into(), settings.password)?,
+            client: Client::with_cipher(
+                Uuid::nil(),
+                "outbound".into(),
+                settings.password,
+                legacy_cipher,
+            )?,
             modern,
             session: new_session(),
         })
@@ -1639,7 +1700,8 @@ impl Remote {
         target: &Target,
     ) -> Result<tokio::io::DuplexStream> {
         let addresses = self.addresses(router).await?;
-        let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+        let socket =
+            crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
         let mut header = Vec::new();
         put_socks_target(&mut header, target)?;
         let (local, remote) = tokio::io::duplex(2 * BATCH);
@@ -1703,7 +1765,7 @@ impl Remote {
         } else {
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let socket = UdpSocket::bind(bind).await?;
+        let socket = crate::address::bind_udp(bind).await?;
         socket.connect(address).await?;
         Ok(socket)
     }
@@ -1769,14 +1831,20 @@ async fn relay_client(
 mod remote_tests {
     use super::*;
 
-    #[test]
-    fn both_xray_forms_parse_and_other_ciphers_do_not() {
+    #[tokio::test]
+    async fn both_xray_forms_parse_and_other_ciphers_do_not() {
         let server = serde_json::json!({
             "address": "192.0.2.1", "port": 8388, "method": METHOD, "password": "p"});
         assert!(Remote::parse(serde_json::json!({"servers": [server.clone()]})).is_ok());
         assert!(Remote::parse(server.clone()).is_ok());
+        let mut aes = server.clone();
+        aes["method"] = "aes-256-gcm".into();
+        let aes_remote = Remote::parse(aes).unwrap();
+        let target = Target::socket("1.2.3.4:53".parse().unwrap());
+        let mut pkt = aes_remote.seal_datagram(&target, b"hello-aes").unwrap();
+        assert_eq!(aes_remote.open_datagram(&mut pkt).await.unwrap(), b"hello-aes");
         let mut other = server;
-        other["method"] = "aes-256-gcm".into();
+        other["method"] = "rc4-md5".into();
         assert!(Remote::parse(other).is_err());
     }
 
