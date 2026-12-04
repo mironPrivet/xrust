@@ -14,6 +14,7 @@ mod dokodemo;
 mod egress;
 mod fallback;
 mod fallback_limit;
+mod fakedns;
 mod finalmask;
 mod geodata;
 mod go_router;
@@ -140,35 +141,40 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["run", "-c", "a.json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
-                test_only: false
+                test_only: false,
+                dump: false,
             }
         );
         assert_eq!(
             parse_cli(s(&["run", "-c", "a.json", "-test"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
-                test_only: true
+                test_only: true,
+                dump: false,
             }
         );
         assert_eq!(
             parse_cli(s(&["-test", "-config=a.json", "-format=json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
-                test_only: true
+                test_only: true,
+                dump: false,
             }
         );
         assert_eq!(
             parse_cli(s(&["run", "-c", "a.json", "-c", "b.json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into(), "b.json".into()],
-                test_only: false
+                test_only: false,
+                dump: false,
             }
         );
         assert_eq!(
             parse_cli(s(&["a.json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
-                test_only: false
+                test_only: false,
+                dump: false,
             }
         );
         assert_eq!(parse_cli(s(&["help"])).unwrap(), CliAction::Help);
@@ -210,7 +216,11 @@ enum CliAction {
     Uuid(Vec<String>),
     X25519 { args: Vec<String>, std_encoding: bool },
     Mldsa65(Vec<String>),
-    Run { paths: Vec<String>, test_only: bool },
+    Run {
+        paths: Vec<String>,
+        test_only: bool,
+        dump: bool,
+    },
 }
 
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
@@ -249,10 +259,13 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         _ => {}
     }
     let mut test_only = false;
+    let mut dump = false;
     let mut paths: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-test" | "--test") {
             test_only = true;
+        } else if matches!(arg.as_str(), "-dump" | "--dump") {
+            dump = true;
         } else if matches!(arg.as_str(), "-c" | "-config" | "--config") {
             let value = args.next().context("missing config path")?;
             paths.push(value);
@@ -299,15 +312,19 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         }
     }
     ensure!(!paths.is_empty(), "supply a config file");
-    Ok(CliAction::Run { paths, test_only })
+    Ok(CliAction::Run {
+        paths,
+        test_only,
+        dump,
+    })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (paths, test_only) = match parse_cli(std::env::args().skip(1))? {
+    let (paths, test_only, dump) = match parse_cli(std::env::args().skip(1))? {
         CliAction::Version => {
             println!(
-                "XRUST Core {} (Rust native core)",
+                "XRUST Core {} (Xray-core compatible, Rust native core)",
                 env!("CARGO_PKG_VERSION")
             );
             println!("A native Rust implementation of Xray-core.");
@@ -320,8 +337,16 @@ async fn main() -> Result<()> {
         CliAction::Uuid(args) => return cli::run_uuid(&args),
         CliAction::X25519 { args, std_encoding } => return cli::run_x25519(&args, std_encoding),
         CliAction::Mldsa65(args) => return cli::run_mldsa65(&args),
-        CliAction::Run { paths, test_only } => (paths, test_only),
+        CliAction::Run {
+            paths,
+            test_only,
+            dump,
+        } => (paths, test_only, dump),
     };
+    if dump {
+        println!("{}", config::dump_merged(&paths).await?);
+        return Ok(());
+    }
     let mut config = config::load_many(&paths).await?;
     let path = &paths[0];
     if test_only {
@@ -405,7 +430,18 @@ async fn main() -> Result<()> {
         std::env::var("XTLS_API_SOCKET_PATH").ok(),
     );
     if let Some(name) = api_socket {
-        services.spawn(api::serve(name, config.state, config.backend.clone()));
+        services.spawn(api::serve(
+            name,
+            config.state.clone(),
+            config.backend.clone(),
+        ));
+    }
+    if let Some(address) = config.api_tcp {
+        services.spawn(api::serve_tcp(
+            address,
+            config.state.clone(),
+            config.backend.clone(),
+        ));
     }
     let monitor = async {
         match config.companion.as_mut() {

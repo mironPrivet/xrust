@@ -113,6 +113,7 @@ enum Strategy {
 
 enum ServerAddress {
     System,
+    FakeDns,
     Udp(SocketAddr),
     Tcp(SocketAddr),
     Tls(TlsUpstream),
@@ -292,6 +293,7 @@ pub struct Resolver {
     serve_expired_ttl: Duration,
     tls: Option<Arc<ClientConfig>>,
     doh_tls: Option<Arc<ClientConfig>>,
+    fakedns: Option<Arc<crate::fakedns::FakeDns>>,
 }
 
 fn parse_ip_endpoint(text: &str, explicit_port: Option<u16>, default_port: u16) -> Result<SocketAddr> {
@@ -424,6 +426,11 @@ impl Resolver {
                 };
                 let address = if obj.address == "localhost" {
                     ServerAddress::System
+                } else if matches!(
+                    obj.address.to_ascii_lowercase().as_str(),
+                    "fakedns" | "fakedns+others"
+                ) {
+                    ServerAddress::FakeDns
                 } else if let Some(authority) = obj
                     .address
                     .strip_prefix("tls+local://")
@@ -497,6 +504,14 @@ impl Resolver {
         } else {
             None
         };
+        let fakedns = if servers
+            .iter()
+            .any(|server| matches!(server.address, ServerAddress::FakeDns))
+        {
+            Some(Arc::new(crate::fakedns::FakeDns::compile(Vec::new())?))
+        } else {
+            None
+        };
         Ok(Self {
             hosts,
             servers,
@@ -508,7 +523,16 @@ impl Resolver {
             serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
             tls,
             doh_tls,
+            fakedns,
         })
+    }
+
+    pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
+        self.fakedns = Some(fakedns);
+    }
+
+    pub fn fakedns(&self) -> Option<&Arc<crate::fakedns::FakeDns>> {
+        self.fakedns.as_ref()
     }
 
     pub async fn lookup(
@@ -590,6 +614,16 @@ impl Resolver {
             let allow_udp = |address| allow_udp(tag, address);
             let allow_tcp = |address| allow_tcp(tag, address);
             let (mut ips, ttl) = match &server.address {
+                ServerAddress::FakeDns => {
+                    let Some(fakedns) = &self.fakedns else {
+                        continue;
+                    };
+                    let ips = fakedns.resolve(&key.0, sv4, sv6);
+                    if !ips.is_empty() {
+                        return Ok(ips);
+                    }
+                    continue;
+                }
                 ServerAddress::System => {
                     let Ok(Ok(addresses)) =
                         timeout(server.timeout, lookup_host((key.0.as_str(), 0))).await
@@ -1016,6 +1050,103 @@ fn checked_reply(bytes: &[u8], id: u16, query: &Query) -> Result<Message> {
         "DNS reply does not match the query"
     );
     Ok(reply)
+}
+
+/// Handles a single raw DNS wire query for Xray's `dns` outbound (`protocol: "dns"`).
+pub async fn handle_dns_packet(
+    raw: &[u8],
+    outbound: &crate::egress::DnsOutbound,
+    resolver: Option<&Arc<Resolver>>,
+) -> Result<Option<Vec<u8>>> {
+    let request = Message::from_vec(raw)?;
+    let Some(query) = request.queries.first().cloned() else {
+        return Ok(None);
+    };
+    let qtype = query.query_type();
+    if outbound.blocks_type(u16::from(qtype)) {
+        let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+        resp.metadata.recursion_desired = request.metadata.recursion_desired;
+        resp.metadata.recursion_available = true;
+        resp.metadata.response_code = ResponseCode::Refused;
+        resp.add_query(query);
+        return Ok(Some(resp.to_vec()?));
+    }
+    let is_ip_query = matches!(qtype, RecordType::A | RecordType::AAAA);
+    if !is_ip_query {
+        match outbound.non_ip_query.as_str() {
+            "drop" => return Ok(None),
+            "reject" => {
+                let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = request.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = ResponseCode::Refused;
+                resp.add_query(query);
+                return Ok(Some(resp.to_vec()?));
+            }
+            _ => {
+                if let Some(addr) = outbound.forward_addr() {
+                    let bind = if addr.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    };
+                    let sock = UdpSocket::bind(bind).await?;
+                    sock.connect(addr).await?;
+                    sock.send(raw).await?;
+                    let mut buf = vec![0u8; 4096];
+                    let n = timeout(Duration::from_secs(3), sock.recv(&mut buf)).await??;
+                    buf.truncate(n);
+                    return Ok(Some(buf));
+                }
+                let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = request.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.add_query(query);
+                return Ok(Some(resp.to_vec()?));
+            }
+        }
+    }
+    let domain = query.name().to_utf8();
+    let domain = domain.trim_end_matches('.');
+    let ipv4_only = qtype == RecordType::A;
+    let resolved: Vec<IpAddr> = if let Some(resolver) = resolver {
+        resolver
+            .lookup(domain, ipv4_only, |_, _| true, |_, _| true)
+            .await
+            .unwrap_or_default()
+    } else {
+        lookup_host((domain, 53))
+            .await
+            .map(|iter| iter.map(|addr| addr.ip()).collect())
+            .unwrap_or_default()
+    };
+    let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+    resp.metadata.recursion_desired = request.metadata.recursion_desired;
+    resp.metadata.recursion_available = true;
+    resp.metadata.response_code = ResponseCode::NoError;
+    resp.add_query(query.clone());
+    let name = query.name().clone();
+    for ip in resolved {
+        match (qtype, ip) {
+            (RecordType::A, IpAddr::V4(v4)) => {
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::A(hickory_proto::rr::rdata::A(v4)),
+                ));
+            }
+            (RecordType::AAAA, IpAddr::V6(v6)) => {
+                resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(resp.to_vec()?))
 }
 
 #[cfg(test)]

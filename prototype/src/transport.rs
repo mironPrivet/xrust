@@ -37,6 +37,10 @@ pub struct WsSettings {
     headers: std::collections::HashMap<String, String>,
     #[serde(default, rename = "heartbeatPeriod")]
     _heartbeat_period: u32,
+    #[serde(default, rename = "maxEarlyData")]
+    _max_early_data: u32,
+    #[serde(default, rename = "earlyDataHeaderName")]
+    _early_data_header_name: String,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -68,6 +72,7 @@ pub enum Transport {
     WebSocket {
         path: String,
         host: String,
+        headers: Vec<(String, String)>,
     },
     HttpUpgrade {
         settings: crate::httpupgrade::Settings,
@@ -307,7 +312,7 @@ impl Transport {
             }
         };
         ensure!(
-            ws.is_none() || network == "ws",
+            ws.is_none() || matches!(network, "ws" | "websocket"),
             "wsSettings on a non-WebSocket outbound"
         );
         ensure!(
@@ -335,13 +340,14 @@ impl Transport {
             "ws" | "websocket" => {
                 let settings = ws.unwrap_or_default();
                 let mut host = settings.host;
+                let mut extra_headers = Vec::new();
                 for (name, value) in settings.headers {
-                    ensure!(
-                        name.eq_ignore_ascii_case("host"),
-                        "unsupported WebSocket request header: {name}"
-                    );
-                    if host.is_empty() {
-                        host = value;
+                    if name.eq_ignore_ascii_case("host") {
+                        if host.is_empty() {
+                            host = value;
+                        }
+                    } else {
+                        extra_headers.push((name, value));
                     }
                 }
                 // "?ed=" asks for early data, which is not sent.
@@ -349,6 +355,7 @@ impl Transport {
                 Self::WebSocket {
                     path: format!("/{}", path.trim_start_matches('/')),
                     host: or_default(host),
+                    headers: extra_headers,
                 }
             }
             "grpc" => {
@@ -398,7 +405,13 @@ impl Transport {
     }
 }
 
-pub async fn websocket<S>(io: S, path: &str, host: &str, secure: bool) -> Result<ws::Ws<S>>
+pub async fn websocket<S>(
+    io: S,
+    path: &str,
+    host: &str,
+    headers: &[(String, String)],
+    secure: bool,
+) -> Result<ws::Ws<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -407,6 +420,11 @@ where
     let mut request = format!("{scheme}://localhost{path}").into_client_request()?;
     request.headers_mut().insert(HOST, host.parse()?);
     request.headers_mut().insert(USER_AGENT, BROWSER.parse()?);
+    for (name, value) in headers {
+        let header_name = http::header::HeaderName::from_bytes(name.as_bytes())?;
+        let header_val = http::header::HeaderValue::from_str(value)?;
+        request.headers_mut().insert(header_name, header_val);
+    }
     let config = WebSocketConfig::default()
         .read_buffer_size(8 * 1024)
         .write_buffer_size(0)
@@ -567,7 +585,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(ws, Transport::WebSocket { path, host }
+        assert!(matches!(ws, Transport::WebSocket { path, host, .. }
             if path == "/w" && host == "server.test"));
         let xhttp = Transport::compile(
             "xhttp",

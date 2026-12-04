@@ -37,7 +37,6 @@ use crate::xhttp_client;
 use crate::xhttp_link::{self, Link, Version};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Outbound {
     pub tag: String,
     pub protocol: String,
@@ -51,6 +50,8 @@ pub struct Outbound {
     pub mux: Option<MuxSettings>,
     #[serde(rename = "targetStrategy", default)]
     pub _target_strategy: Option<String>,
+    #[serde(rename = "proxySettings", default)]
+    pub _proxy_settings: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -66,12 +67,76 @@ pub struct MuxSettings {
     _xudp_proxy_udp443: String,
 }
 
+#[derive(Clone, Default)]
+pub struct DnsOutbound {
+    pub _network: String,
+    pub address: Option<IpAddr>,
+    pub port: u16,
+    pub non_ip_query: String,
+    pub block_types: Vec<u16>,
+}
+
+impl DnsOutbound {
+    fn compile(settings: serde_json::Value) -> Result<Self> {
+        #[derive(Default, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            #[serde(default, alias = "rewriteNetwork")]
+            network: String,
+            #[serde(default, alias = "rewriteAddress")]
+            address: String,
+            #[serde(default, alias = "rewritePort")]
+            port: u16,
+            #[serde(default, rename = "nonIPQuery")]
+            non_ip_query: String,
+            #[serde(default)]
+            block_types: Vec<u16>,
+            #[serde(default)]
+            _user_level: u32,
+        }
+        let raw: Raw = if settings.is_null() {
+            Raw::default()
+        } else {
+            serde_json::from_value(settings).context("invalid dns outbound settings")?
+        };
+        let address = if raw.address.is_empty() {
+            None
+        } else {
+            Some(
+                raw.address
+                    .parse::<IpAddr>()
+                    .with_context(|| format!("invalid dns outbound address: {}", raw.address))?,
+            )
+        };
+        Ok(Self {
+            _network: raw.network.to_ascii_lowercase(),
+            address,
+            port: if raw.port == 0 { 53 } else { raw.port },
+            non_ip_query: if raw.non_ip_query.is_empty() {
+                "drop".into()
+            } else {
+                raw.non_ip_query.to_ascii_lowercase()
+            },
+            block_types: raw.block_types,
+        })
+    }
+
+    pub fn blocks_type(&self, qtype: u16) -> bool {
+        self.block_types.contains(&qtype)
+    }
+
+    pub fn forward_addr(&self) -> Option<SocketAddr> {
+        self.address.map(|ip| SocketAddr::new(ip, self.port))
+    }
+}
+
 #[derive(Clone)]
 pub enum Egress {
     Direct(Direct),
     Block,
     BlockHttp,
     Loopback(String),
+    Dns(DnsOutbound),
     Http(HttpProxy),
     Socks(SocksProxy),
     Vless(VlessProxy),
@@ -136,6 +201,7 @@ impl Egress {
                 ensure!(!lb.inbound_tag.is_empty(), "loopback inboundTag is empty");
                 Self::Loopback(lb.inbound_tag)
             }
+            "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
                 Self::Http(only(proxy.servers, "HTTP server")?)
@@ -992,7 +1058,7 @@ struct HysteriaSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct HysteriaStream {
     network: String,
     security: String,
@@ -1128,6 +1194,10 @@ struct VlessUser {
     _email: String,
     #[serde(default, rename = "security")]
     _security: String,
+    #[serde(default, rename = "alterId")]
+    _alter_id: u32,
+    #[serde(default, rename = "testseed")]
+    _testseed: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1195,6 +1265,14 @@ struct CascadeTls {
     _verify_peer_cert_in_names: Vec<String>,
     #[serde(default, rename = "verifyPeerCertByName")]
     _verify_peer_cert_by_name: String,
+    #[serde(default, rename = "certificates")]
+    _certificates: Vec<serde_json::Value>,
+    #[serde(default, rename = "cipherSuites")]
+    _cipher_suites: String,
+    #[serde(default, rename = "masterKeyLog")]
+    _master_key_log: String,
+    #[serde(default, rename = "rejectUnknownSni")]
+    _reject_unknown_sni: bool,
 }
 
 #[derive(Deserialize)]
@@ -1220,10 +1298,12 @@ struct CascadeReality {
     _allow_insecure: bool,
     #[serde(default, rename = "alpn")]
     _alpn: Vec<String>,
+    #[serde(default, rename = "masterKeyLog")]
+    _master_key_log: String,
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct OutboundSockopt {
     // Accepted for Xray config compatibility; Nagle is always off, as in Go.
     #[serde(default, rename = "tcpNoDelay")]
@@ -1252,6 +1332,16 @@ struct OutboundSockopt {
     /// These settings are the download's too (XHTTP `downloadSettings`).
     #[serde(default)]
     penetrate: bool,
+    #[serde(default, rename = "tproxy")]
+    _tproxy: String,
+    #[serde(default, rename = "interface")]
+    _interface: String,
+    #[serde(default, rename = "v6only")]
+    _v6only: bool,
+    #[serde(default, rename = "tcpMptcp")]
+    _tcp_mptcp: bool,
+    #[serde(default, rename = "tcpWindowClamp")]
+    _tcp_window_clamp: i32,
 }
 
 impl OutboundSockopt {
@@ -1375,10 +1465,7 @@ impl VlessProxy {
                 tls.compile(&server.address)?
             }
             "reality" => {
-                ensure!(
-                    stream.tls_settings.is_none(),
-                    "TLS settings on a REALITY cascade"
-                );
+                // Xray ignores tlsSettings when security is "reality".
                 stream
                     .reality_settings
                     .context("missing REALITY settings for VLESS cascade")?
@@ -1714,10 +1801,14 @@ impl VlessProxy {
                     }
                 }
             }
-            Transport::WebSocket { path, host } => {
+            Transport::WebSocket {
+                path,
+                host,
+                headers,
+            } => {
                 let io = self.secured(router).await?;
                 VlessStream::Wrapped(Box::new(
-                    transport::websocket(io, path, host, secure).await?,
+                    transport::websocket(io, path, host, headers, secure).await?,
                 ))
             }
             Transport::HttpUpgrade { settings, host } => {

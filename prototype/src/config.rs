@@ -123,6 +123,7 @@ pub struct Config {
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
     pub api_socket: Option<String>,
+    pub api_tcp: Option<SocketAddr>,
     pub backend: Arc<Backend>,
     pub companion: Option<Child>,
     pub state: Arc<State>,
@@ -186,12 +187,27 @@ fn compare_versions(a: &str, b: &str) -> Result<i8> {
     Ok(0)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiConfig {
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    listen: String,
+    #[serde(default)]
+    _services: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct Profile {
     #[serde(default)]
     version: Option<VersionConfig>,
     #[serde(default)]
     log: Option<crate::log::LogConfig>,
+    #[serde(default)]
+    api: Option<ApiConfig>,
+    #[serde(default, alias = "fakeDns")]
+    fakedns: Option<crate::fakedns::FakeDnsConfig>,
     inbounds: Vec<serde_json::Value>,
     outbounds: serde_json::Value,
     #[serde(default)]
@@ -766,10 +782,26 @@ pub async fn load(argument: &str) -> Result<Config> {
 }
 
 pub async fn load_many(arguments: &[String]) -> Result<Config> {
+    load_many_inner(arguments, false).await
+}
+
+pub async fn dump_merged(arguments: &[String]) -> Result<String> {
+    let value = read_and_merge(arguments).await?;
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+async fn read_and_merge(arguments: &[String]) -> Result<serde_json::Value> {
     ensure!(!arguments.is_empty(), "supply a config file");
     let mut merged: Option<serde_json::Value> = None;
     for argument in arguments {
-        let bytes = if argument.starts_with('@') {
+        let bytes = if argument == "stdin:" || argument == "-" {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut buf)
+                .context("read config from stdin")?;
+            buf
+        } else if argument.starts_with('@') {
             tokio::time::timeout(Duration::from_secs(10), fetch(argument)).await??
         } else {
             std::fs::read(PathBuf::from(argument))
@@ -783,7 +815,29 @@ pub async fn load_many(arguments: &[String]) -> Result<Config> {
             merged = Some(value);
         }
     }
-    let value = merged.expect("non-empty arguments");
+    Ok(merged.expect("non-empty arguments"))
+}
+
+fn strip_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                strip_nulls(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items.iter_mut() {
+                strip_nulls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config> {
+    let mut value = read_and_merge(arguments).await?;
+    strip_nulls(&mut value);
     if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
         for (k, v) in env_map {
             if let Some(s) = v.as_str() {
@@ -1177,6 +1231,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
             send_through: None,
             mux: None,
             _target_strategy: None,
+            _proxy_settings: None,
         }],
         Some(config.targets),
         None,
@@ -1254,6 +1309,27 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut api = None;
+    let mut api_tcp: Option<SocketAddr> = None;
+    let api_tag = profile
+        .api
+        .as_ref()
+        .map(|a| a.tag.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    if let Some(api_cfg) = &profile.api
+        && !api_cfg.listen.is_empty()
+    {
+        if api_cfg.listen.starts_with('@') {
+            api = Some(api_cfg.listen.clone());
+        } else {
+            api_tcp = Some(
+                api_cfg
+                    .listen
+                    .parse::<SocketAddr>()
+                    .with_context(|| format!("invalid api.listen address: {}", api_cfg.listen))?,
+            );
+        }
+    }
     for value in profile.inbounds {
         match value["protocol"].as_str() {
             Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {
@@ -1264,6 +1340,24 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                         .context("API socket missing")?
                         .to_owned(),
                 );
+            }
+            Some("dokodemo-door" | "tunnel")
+                if api_tag
+                    .as_deref()
+                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) =>
+            {
+                let listen_ip = value["listen"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("127.0.0.1")
+                    .parse::<IpAddr>()
+                    .context("invalid API inbound listen IP")?;
+                let port = value["port"]
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p != 0)
+                    .context("invalid API inbound port")?;
+                api_tcp = Some(SocketAddr::new(listen_ip, port));
             }
             Some("vless") => {
                 let config: VlessInbound =
@@ -1422,10 +1516,18 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some(child),
         ))
     } else {
-        let routing = if profile.routing.is_null() {
+        let mut routing_val = profile.routing;
+        // Drop GUI-client API routing rules (`outboundTag == api.tag`) since the gRPC
+        // API is served directly on `api_tcp` without going through the data router.
+        if let Some(tag) = api_tag.as_deref()
+            && let Some(rules) = routing_val.get_mut("rules").and_then(|v| v.as_array_mut())
+        {
+            rules.retain(|rule| rule.get("outboundTag").and_then(|v| v.as_str()) != Some(tag));
+        }
+        let routing = if routing_val.is_null() {
             RoutingConfig::default()
         } else {
-            serde_json::from_value(profile.routing).context("unsupported native routing rule")?
+            serde_json::from_value(routing_val).context("unsupported native routing rule")?
         };
         let outbounds = serde_json::from_value(profile.outbounds)?;
         let dns = profile
@@ -1434,6 +1536,10 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .transpose()
             .context("unsupported native DNS settings")?;
         let mut router = Router::new(routing, outbounds, None, dns)?;
+        if let Some(fakedns_cfg) = profile.fakedns {
+            let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
+            router.set_fakedns(fakedns);
+        }
         ensure!(
             profile.observatory.is_none() || profile.burst_observatory.is_none(),
             "observatory and burstObservatory cannot both be configured"
@@ -1449,6 +1555,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
             .collect();
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
+        config.api_tcp = api_tcp;
         config.local = local;
         config.dokodemo = dokodemo;
         // The API manages their accounts like any inbound's.
@@ -1841,6 +1948,7 @@ fn assemble(
         local: Vec::new(),
         dokodemo: Vec::new(),
         api_socket,
+        api_tcp: None,
         backend: Arc::new(backend),
         companion,
         state: Arc::new(state),

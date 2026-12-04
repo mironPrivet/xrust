@@ -43,11 +43,18 @@ enum Sender {
     Shadowsocks(Arc<UdpSocket>, crate::shadowsocks::Remote, Target),
     Stream(Box<dyn AsyncWrite + Send + Unpin>, Option<(Target, bool)>),
     Hysteria(crate::hysteria_out::Session, Target),
+    Dns(mpsc::Sender<Vec<u8>>),
 }
 
 impl Sender {
     async fn send(&mut self, payload: &[u8]) -> Result<usize> {
         match self {
+            Self::Dns(tx) => {
+                tx.send(payload.to_vec())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("DNS outbound closed"))?;
+                Ok(payload.len())
+            }
             Self::Hysteria(session, target) => {
                 session.send(target, payload).await?;
                 Ok(payload.len())
@@ -402,6 +409,34 @@ async fn open(
                         replies,
                     ));
                     (Sender::Shadowsocks(socket, remote, route.target), abort)
+                }
+                Egress::Dns(dns_out) => {
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+                    let resolver = router.dns_resolver();
+                    let meter = meter.clone();
+                    let active = active.clone();
+                    let abort = tasks.spawn(async move {
+                        while let Some(raw) = rx.recv().await {
+                            if let Ok(Some(reply)) =
+                                crate::dns::handle_dns_packet(&raw, &dns_out, resolver.as_ref())
+                                    .await
+                            {
+                                active.store(true, Relaxed);
+                                meter.add(reply.len(), false);
+                                if replies
+                                    .send(Packet {
+                                        target: target.clone(),
+                                        data: reply,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    (Sender::Dns(tx), abort)
                 }
                 Egress::Hysteria(server) => {
                     let (session, packets) = server.udp(router).await?;

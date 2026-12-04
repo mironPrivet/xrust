@@ -192,6 +192,22 @@ impl Api {
             .ok_or_else(|| Status::not_found("unknown inbound"))
     }
 }
+pub async fn serve_tcp(
+    address: std::net::SocketAddr,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+) -> Result<()> {
+    let api = Api { state, backend };
+    println!("gRPC API ready on {address}");
+    tonic::transport::Server::builder()
+        .add_service(HandlerServiceServer::new(api.clone()))
+        .add_service(RoutingServiceServer::new(api.clone()))
+        .add_service(StatsServiceServer::new(api))
+        .serve(address)
+        .await?;
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Result<()> {
     #[cfg(target_os = "android")]

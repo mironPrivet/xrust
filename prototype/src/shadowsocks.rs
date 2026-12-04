@@ -1628,6 +1628,10 @@ struct RemoteSettings {
     _network: String,
     #[serde(default)]
     uot: bool,
+    #[serde(default, rename = "UoTVersion")]
+    _uot_version: u32,
+    #[serde(default, rename = "ivCheck")]
+    _iv_check: bool,
 }
 
 /// How long the request header waits for the application's first bytes.

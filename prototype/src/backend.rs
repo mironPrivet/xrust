@@ -134,6 +134,36 @@ pub async fn dial(
         },
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),
+        Egress::Dns(dns_out) => {
+            let (client, mut bridge) = tokio::io::duplex(16 * 1024);
+            let resolver = router.dns_resolver();
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                while bridge.read_exact(&mut len_buf).await.is_ok() {
+                    let len = usize::from(u16::from_be_bytes(len_buf));
+                    if len == 0 || len > 4096 {
+                        break;
+                    }
+                    let mut req = vec![0u8; len];
+                    if bridge.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    if let Ok(Some(resp)) =
+                        crate::dns::handle_dns_packet(&req, &dns_out, resolver.as_ref()).await
+                    {
+                        if let Ok(rlen) = u16::try_from(resp.len()) {
+                            if bridge.write_all(&rlen.to_be_bytes()).await.is_err()
+                                || bridge.write_all(&resp).await.is_err()
+                                || bridge.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Box::new(client)
+        }
         Egress::BlockHttp => Box::new(Http403Stream::new()),
         Egress::Block | Egress::Loopback(_) => anyhow::bail!("blocked outbound"),
     })

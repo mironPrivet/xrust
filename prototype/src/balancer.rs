@@ -367,13 +367,10 @@ impl Balancer {
             },
         };
         ensure!(!config.tag.is_empty(), "balancer without a tag");
-        let fallback = Some(config.fallback_tag).filter(|tag| !tag.is_empty());
-        if let Some(fallback) = &fallback {
-            ensure!(
-                outbounds.clone().any(|tag| tag == fallback),
-                "unknown balancer fallbackTag"
-            );
-        }
+        // Xray allows fallbackTag pointing to an absent outbound in shared template
+        // balancers; keep it only when the outbound actually exists in this config.
+        let fallback = Some(config.fallback_tag)
+            .filter(|tag| !tag.is_empty() && outbounds.clone().any(|out| out == tag));
         Ok((
             config.tag,
             Self {
