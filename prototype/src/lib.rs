@@ -348,7 +348,6 @@ pub async fn run_cli() -> Result<()> {
         return Ok(());
     }
     let mut config = config::load_many(&paths).await?;
-    let path = &paths[0];
     if test_only {
         println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -360,12 +359,6 @@ pub async fn run_cli() -> Result<()> {
     config.state.stats.start_clock();
     tblocker::registry().attach_state(&config.state);
     let mut services = JoinSet::new();
-    if path.starts_with('@') {
-        services.spawn(config::keep_users_synced(
-            path.clone(),
-            config.state.clone(),
-        ));
-    }
     for inbound in config.inbounds {
         let backend = config.backend.clone();
         let stats = config.state.stats.clone();
