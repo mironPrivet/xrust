@@ -596,7 +596,7 @@ impl Direct {
             None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
             None => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
-        let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
+        let socket = crate::address::bind_udp(SocketAddr::new(source, 0)).await?;
         socket.connect(address).await?;
         for noise in &self.compiled_noises {
             if noise.matches(address) {
@@ -919,7 +919,7 @@ impl SocksProxy {
 
     pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
         let mut stream =
-            crate::nodelay(TcpStream::connect((self.address.as_str(), self.port)).await?)?;
+            crate::nodelay(crate::address::connect_tcp_host(self.address.as_str(), self.port).await?)?;
         if let Some((user, pass)) = &self.auth {
             stream.write_all(&[5, 2, 0, 2]).await?;
             let mut hello = [0; 2];
@@ -1028,7 +1028,7 @@ impl HttpProxy {
         }
         let authority = target.authority();
         let mut stream =
-            crate::nodelay(TcpStream::connect((self.address.as_str(), self.port)).await?)?;
+            crate::nodelay(crate::address::connect_tcp_host(self.address.as_str(), self.port).await?)?;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = self.users.first() {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));

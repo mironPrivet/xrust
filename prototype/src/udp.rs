@@ -480,12 +480,12 @@ async fn open(
 }
 
 async fn udp_socket(address: std::net::SocketAddr) -> Result<Arc<UdpSocket>> {
-    let bind = if address.is_ipv4() {
-        "0.0.0.0:0"
+    let bind: std::net::SocketAddr = if address.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
-        "[::]:0"
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = crate::address::bind_udp(bind).await?;
     socket.connect(address).await?;
     Ok(Arc::new(socket))
 }

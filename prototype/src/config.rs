@@ -835,8 +835,18 @@ fn strip_nulls(value: &mut serde_json::Value) {
     }
 }
 
+pub async fn load_json(json: &str) -> Result<Config> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("decode config JSON")?;
+    load_value(value).await
+}
+
 async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config> {
-    let mut value = read_and_merge(arguments).await?;
+    let value = read_and_merge(arguments).await?;
+    load_value(value).await
+}
+
+async fn load_value(mut value: serde_json::Value) -> Result<Config> {
     strip_nulls(&mut value);
     if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
         for (k, v) in env_map {

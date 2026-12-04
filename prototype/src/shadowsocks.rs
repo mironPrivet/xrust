@@ -1700,7 +1700,8 @@ impl Remote {
         target: &Target,
     ) -> Result<tokio::io::DuplexStream> {
         let addresses = self.addresses(router).await?;
-        let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+        let socket =
+            crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
         let mut header = Vec::new();
         put_socks_target(&mut header, target)?;
         let (local, remote) = tokio::io::duplex(2 * BATCH);
@@ -1764,7 +1765,7 @@ impl Remote {
         } else {
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let socket = UdpSocket::bind(bind).await?;
+        let socket = crate::address::bind_udp(bind).await?;
         socket.connect(address).await?;
         Ok(socket)
     }

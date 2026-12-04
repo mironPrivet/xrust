@@ -1,0 +1,288 @@
+//! Embeddable XRUST runtime API for mobile/desktop host applications.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, Result, bail};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+
+use crate::{api, backend::Backend, balancer, client, config, quic, state, tblocker};
+
+/// Returns the core version string.
+pub fn version() -> &'static str {
+    concat!("XRUST Core ", env!("CARGO_PKG_VERSION"))
+}
+
+/// Registers (or clears) the global outbound socket protector callback
+/// (for example Android `VpnService.protect(fd)`).
+pub fn set_fd_protector(protector: Option<crate::address::FdProtector>) {
+    crate::address::set_fd_protector(protector);
+}
+
+/// A running embedded XRUST instance backed by its own Tokio runtime thread.
+pub struct Instance {
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    running: Arc<AtomicBool>,
+    stats: Arc<state::Traffic>,
+}
+
+impl Instance {
+    /// Parses `json` as an Xray/XRUST configuration and starts all configured
+    /// inbounds, outbounds, DNS, routing, observatory, and API services.
+    pub fn start_json(json: &str) -> Result<Self> {
+        let json = json.to_owned();
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<Result<(oneshot::Sender<()>, Arc<state::Traffic>)>>(1);
+        let running = Arc::new(AtomicBool::new(true));
+        let running_bg = running.clone();
+
+        let thread = std::thread::Builder::new()
+            .name("xrust-embed".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        running_bg.store(false, Ordering::Release);
+                        let _ = ready_tx.send(Err(err.into()));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let cfg = match config::load_json(&json).await {
+                        Ok(cfg) => cfg,
+                        Err(err) => {
+                            running_bg.store(false, Ordering::Release);
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    cfg.state.stats.start_clock();
+                    tblocker::registry().attach_state(&cfg.state);
+
+                    let mut services = JoinSet::new();
+                    let start_res: Result<()> = async {
+                        for inbound in cfg.inbounds {
+                            let backend = cfg.backend.clone();
+                            let stats = cfg.state.stats.clone();
+                            if let Some(unix) = &inbound.unix {
+                                #[cfg(unix)]
+                                {
+                                    let listener = crate::bind_unix(unix)?;
+                                    services.spawn(crate::serve_unix(
+                                        listener,
+                                        Arc::new(inbound),
+                                        backend,
+                                        stats,
+                                    ));
+                                    continue;
+                                }
+                                #[cfg(not(unix))]
+                                bail!(
+                                    "Unix socket inbound '{}' is not supported on this OS",
+                                    unix.path.display()
+                                );
+                            }
+                            if let config::Transport::Http3 { server, mask, .. } =
+                                &inbound.transport
+                            {
+                                let endpoint =
+                                    quic::listen(inbound.address, server.clone(), mask)?;
+                                services.spawn(crate::serve_http3(
+                                    endpoint,
+                                    Arc::new(inbound),
+                                    backend,
+                                    stats,
+                                ));
+                                continue;
+                            }
+                            let listener = crate::bind(&inbound)?;
+                            let inbound = Arc::new(inbound);
+                            crate::start_probes(&inbound);
+                            services.spawn(crate::serve(listener, inbound, backend, stats));
+                        }
+                        for inbound in cfg.local {
+                            let listener = TcpListener::bind(inbound.address)
+                                .await
+                                .with_context(|| {
+                                    format!("bind local inbound {}", inbound.address)
+                                })?;
+                            services.spawn(client::serve(
+                                listener,
+                                Arc::new(inbound),
+                                cfg.backend.clone(),
+                                cfg.state.stats.clone(),
+                            ));
+                        }
+                        for inbound in cfg.dokodemo {
+                            inbound.start(
+                                &mut services,
+                                cfg.backend.clone(),
+                                cfg.state.stats.clone(),
+                            )?;
+                        }
+                        for inbound in cfg.hysteria {
+                            inbound.start(
+                                &mut services,
+                                cfg.backend.clone(),
+                                cfg.state.stats.clone(),
+                            )?;
+                        }
+                        for inbound in cfg.shadowsocks {
+                            inbound.start(
+                                &mut services,
+                                cfg.backend.clone(),
+                                cfg.state.stats.clone(),
+                            )?;
+                        }
+                        if matches!(
+                            cfg.backend.as_ref(),
+                            Backend::Native(router) if router.observer().is_some()
+                        ) {
+                            services.spawn(balancer::observe(cfg.backend.clone()));
+                        }
+                        if let Some(address) = cfg.api_tcp {
+                            services.spawn(api::serve_tcp(
+                                address,
+                                cfg.state.clone(),
+                                cfg.backend.clone(),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    .await;
+
+                    if let Err(err) = start_res {
+                        services.abort_all();
+                        running_bg.store(false, Ordering::Release);
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+
+                    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+                    let stats = cfg.state.stats.clone();
+                    if ready_tx.send(Ok((shutdown_tx, stats))).is_err() {
+                        services.abort_all();
+                        running_bg.store(false, Ordering::Release);
+                        return;
+                    }
+
+                    tokio::select! {
+                        _ = shutdown_rx => {}
+                        _ = services.join_next() => {}
+                    }
+                    services.abort_all();
+                    running_bg.store(false, Ordering::Release);
+                });
+            })
+            .context("spawn xrust runtime thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok((shutdown, stats))) => Ok(Self {
+                shutdown: Some(shutdown),
+                thread: Some(thread),
+                running,
+                stats,
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                bail!("xrust runtime thread exited before reporting readiness")
+            }
+        }
+    }
+
+    /// Returns true while the embedded runtime is active.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Returns `(name, value)` traffic counters (e.g. `inbound>>>tag>>>traffic>>>uplink`).
+    pub fn query_stats(&self, reset: bool) -> Vec<(String, i64)> {
+        let guard = self.stats.counters.lock().unwrap();
+        guard
+            .iter()
+            .map(|(name, counter)| (name.clone(), state::read_counter(counter, reset)))
+            .collect()
+    }
+
+    /// Stops the embedded runtime and waits for its thread to exit.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.running.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static PROTECTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn test_protector(fd: i32) -> bool {
+        if fd >= 0 {
+            PROTECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    fn embedded_instance_starts_serves_and_stops() -> Result<()> {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = probe.local_addr()?.port();
+        drop(probe);
+
+        set_fd_protector(Some(test_protector));
+        let cfg = format!(
+            r#"{{
+                "inbounds": [{{
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "port": {port},
+                    "protocol": "socks",
+                    "settings": {{"udp": true}}
+                }}],
+                "outbounds": [{{
+                    "tag": "direct",
+                    "protocol": "freedom"
+                }}]
+            }}"#
+        );
+        let inst = Instance::start_json(&cfg)?;
+        assert!(inst.is_running());
+        assert!(version().starts_with("XRUST Core "));
+        // Verify local SOCKS5 port is actually listening.
+        let _conn = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        let _ = inst.query_stats(false);
+        inst.stop();
+        set_fd_protector(None);
+        Ok(())
+    }
+}

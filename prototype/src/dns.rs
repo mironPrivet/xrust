@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::net::lookup_host;
 use tokio::time::timeout;
 
 use crate::geodata::Geodata;
@@ -883,7 +883,7 @@ async fn exchange(
         }
         QueryTransport::Tcp(address) => {
             ensure!(allow_tcp(address), "TCP DNS upstream is blocked by routing");
-            let mut socket = crate::nodelay(TcpStream::connect(address).await?)?;
+            let mut socket = crate::nodelay(crate::address::connect_tcp(address).await?)?;
             checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?
         }
         QueryTransport::Tls(upstream, tls) => {
@@ -900,7 +900,8 @@ async fn exchange(
                     .filter(|address| allow_tcp(*address))
                     .collect();
                 ensure!(!addresses.is_empty(), "DoT upstream is blocked by routing");
-                let socket = crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                let socket =
+                    crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
                 let peer = socket.peer_addr()?;
                 let mut stream =
                     TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
@@ -965,8 +966,9 @@ async fn exchange(
                             .filter(|address| allow_tcp(*address))
                             .collect();
                     ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
-                    let socket =
-                        crate::nodelay(TcpStream::connect(addresses.as_slice()).await?)?;
+                    let socket = crate::nodelay(
+                        crate::address::connect_tcp_any(addresses.as_slice()).await?,
+                    )?;
                     let peer = socket.peer_addr()?;
                     let stream = TlsStream::connect(
                         socket,
@@ -1009,12 +1011,12 @@ async fn udp_exchange(
     query: &Query,
     allow_tcp: impl Fn(SocketAddr) -> bool,
 ) -> Result<Message> {
-    let bind = if address.is_ipv4() {
-        "0.0.0.0:0"
+    let bind: SocketAddr = if address.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
-        "[::]:0"
+        (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = crate::address::bind_udp(bind).await?;
     socket.connect(address).await?;
     socket.send(bytes).await?;
     let mut buffer = [0u8; 4096];
@@ -1024,7 +1026,7 @@ async fn udp_exchange(
         return Ok(reply);
     }
     ensure!(allow_tcp(address), "DNS TCP fallback is blocked by routing");
-    let mut stream = crate::nodelay(TcpStream::connect(address).await?)?;
+    let mut stream = crate::nodelay(crate::address::connect_tcp(address).await?)?;
     checked_reply(&tcp_exchange(&mut stream, bytes).await?, id, query)
 }
 
@@ -1085,12 +1087,12 @@ pub async fn handle_dns_packet(
             }
             _ => {
                 if let Some(addr) = outbound.forward_addr() {
-                    let bind = if addr.is_ipv4() {
-                        "0.0.0.0:0"
+                    let bind: SocketAddr = if addr.is_ipv4() {
+                        (Ipv4Addr::UNSPECIFIED, 0).into()
                     } else {
-                        "[::]:0"
+                        (Ipv6Addr::UNSPECIFIED, 0).into()
                     };
-                    let sock = UdpSocket::bind(bind).await?;
+                    let sock = crate::address::bind_udp(bind).await?;
                     sock.connect(addr).await?;
                     sock.send(raw).await?;
                     let mut buf = vec![0u8; 4096];
@@ -1153,6 +1155,7 @@ pub async fn handle_dns_packet(
 mod tests {
     use super::*;
     use hickory_proto::rr::{Record, rdata::A};
+    use tokio::net::UdpSocket;
 
     #[test]
     fn parses_remnawave_doh_object_server() -> Result<()> {
