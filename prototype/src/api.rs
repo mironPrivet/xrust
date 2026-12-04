@@ -723,3 +723,115 @@ fn process_memory_bytes() -> (u64, u64) {
     }
     (0, 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::{Outbound, Router, RoutingConfig};
+    use crate::state::Traffic;
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use std::time::{Duration, Instant};
+
+    fn test_api(users: HashMap<uuid::Uuid, Client>) -> Api {
+        let outbounds: Vec<Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "DIRECT", "protocol": "freedom"}]))
+                .unwrap();
+        let router = Router::new(RoutingConfig::default(), outbounds, None, None).unwrap();
+        let state = Arc::new(State {
+            inbounds: HashMap::from([("vless-in".to_owned(), Arc::new(RwLock::new(users)))]),
+            ss2022: HashMap::new(),
+            shadowsocks: HashMap::new(),
+            hysteria: HashMap::new(),
+            mutations: tokio::sync::Mutex::new(()),
+            stats: Arc::new(Traffic::default()),
+            started: Instant::now(),
+        });
+        Api {
+            state,
+            backend: Arc::new(Backend::Native(router)),
+        }
+    }
+
+    fn add_vless_req(tag: &str, email: &str, id: uuid::Uuid, flow: &str) -> AlterInboundRequest {
+        let op = AddUserOperation {
+            user: Some(User {
+                level: 0,
+                email: email.to_owned(),
+                account: Some(TypedMessage {
+                    r#type: "xray.proxy.vless.Account".into(),
+                    value: Account {
+                        id: id.to_string(),
+                        flow: flow.to_owned(),
+                        encryption: "none".into(),
+                        reverse: Vec::new(),
+                    }
+                    .encode_to_vec(),
+                }),
+            }),
+        };
+        AlterInboundRequest {
+            tag: tag.to_owned(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: op.encode_to_vec(),
+            }),
+        }
+    }
+
+    fn remove_user_req(tag: &str, email: &str) -> AlterInboundRequest {
+        AlterInboundRequest {
+            tag: tag.to_owned(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.RemoveUserOperation".into(),
+                value: RemoveUserOperation {
+                    email: email.to_owned(),
+                }
+                .encode_to_vec(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn alter_inbound_adds_new_user_and_rotates_uuid_on_revoke() {
+        let old_id = uuid::Uuid::new_v4();
+        let rotated_id = uuid::Uuid::new_v4();
+        let new_user_id = uuid::Uuid::new_v4();
+        let old_user = Client::new("alice".into(), VISION).unwrap().with_id(old_id);
+        let old_signal = old_user.clone();
+        let api = test_api(HashMap::from([(user_key(old_id), old_user)]));
+
+        api.alter_inbound(Request::new(add_vless_req(
+            "vless-in",
+            "bob",
+            new_user_id,
+            "",
+        )))
+        .await
+        .unwrap();
+        assert!(
+            api.state.inbounds["vless-in"]
+                .read()
+                .unwrap()
+                .contains_key(&user_key(new_user_id))
+        );
+
+        api.alter_inbound(Request::new(remove_user_req("vless-in", "alice")))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), old_signal.revoked())
+            .await
+            .unwrap();
+        api.alter_inbound(Request::new(add_vless_req(
+            "vless-in", "alice", rotated_id, VISION,
+        )))
+        .await
+        .unwrap();
+
+        let users = api.state.inbounds["vless-in"].read().unwrap();
+        assert!(!users.contains_key(&user_key(old_id)));
+        assert_eq!(users[&user_key(rotated_id)].email, "alice");
+        assert!(users[&user_key(rotated_id)].vision);
+        assert_eq!(users[&user_key(new_user_id)].email, "bob");
+    }
+}
