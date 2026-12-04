@@ -814,6 +814,14 @@ impl Observatory {
 
 /// Probes the observed outbounds for as long as the core runs.
 pub async fn observe(backend: Arc<Backend>) -> Result<()> {
+    observe_with_controls(backend, None, None).await
+}
+
+pub async fn observe_with_controls(
+    backend: Arc<Backend>,
+    traffic: Option<Arc<crate::state::Traffic>>,
+    refresh: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()> {
     let Backend::Native(router) = backend.as_ref() else {
         bail!("observatory needs native routing");
     };
@@ -822,6 +830,37 @@ pub async fn observe(backend: Arc<Backend>) -> Result<()> {
         eprintln!("observatory: no outbound matches subjectSelector");
         std::future::pending::<()>().await;
     }
+    let mut last_bytes = traffic.as_ref().map_or(0, |t| t.total_bytes());
+    let mut idle_rounds: u32 = 0;
+    const MAX_IDLE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+    let sleep_or_wake = |base: Duration, idle_rounds: &mut u32, last_bytes: &mut i64| {
+        let mut dur = base;
+        if let Some(t) = traffic.as_ref() {
+            let cur = t.total_bytes();
+            if cur == *last_bytes {
+                *idle_rounds = (*idle_rounds).saturating_add(1);
+                let factor = 1u32 << (*idle_rounds).min(4);
+                dur = base.saturating_mul(factor).min(MAX_IDLE_INTERVAL);
+            } else {
+                *last_bytes = cur;
+                *idle_rounds = 0;
+            }
+        }
+        let notify = refresh.clone();
+        async move {
+            if let Some(n) = notify {
+                tokio::select! {
+                    _ = tokio::time::sleep(dur) => false,
+                    _ = n.notified() => true,
+                }
+            } else {
+                tokio::time::sleep(dur).await;
+                false
+            }
+        }
+    };
+
     match observer {
         Observer::Observatory(observatory) => loop {
             if observatory.concurrent {
@@ -842,13 +881,18 @@ pub async fn observe(backend: Arc<Backend>) -> Result<()> {
                     let (tag, result) = done?;
                     observatory.record(tag, result);
                 }
-                tokio::time::sleep(observatory.interval).await;
+                if sleep_or_wake(observatory.interval, &mut idle_rounds, &mut last_bytes).await {
+                    idle_rounds = 0;
+                }
             } else {
                 for tag in &observatory.tags {
                     let result =
                         probe(router, Some(tag), &observatory.url, "GET", PROBE_TIMEOUT).await;
                     observatory.record(tag.clone(), result);
-                    tokio::time::sleep(observatory.interval).await;
+                    if sleep_or_wake(observatory.interval, &mut idle_rounds, &mut last_bytes).await {
+                        idle_rounds = 0;
+                        break;
+                    }
                 }
             }
         },
@@ -907,7 +951,9 @@ pub async fn observe(backend: Arc<Backend>) -> Result<()> {
                     );
                 }
             }
-            tokio::time::sleep(burst.interval).await;
+            if sleep_or_wake(burst.interval, &mut idle_rounds, &mut last_bytes).await {
+                idle_rounds = 0;
+            }
         },
     }
 }
@@ -918,7 +964,7 @@ fn probe_tls_config() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(config.clone());
     }
     let mut tls = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
-        .with_root_certificates(crate::dns::system_roots()?)
+        .with_root_certificates(crate::dns::system_roots_arc()?)
         .with_no_client_auth()?;
     tls.alpn_protocols = vec![b"http/1.1".as_slice().into()];
     let arc = Arc::new(tls);

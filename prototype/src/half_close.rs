@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::{Instant, interval};
+use tokio::time::Instant;
 
 pub const IDLE_AFTER_FIN: Duration = Duration::from_secs(120);
 
@@ -182,15 +182,20 @@ where
 {
     let mut observed = progress.load();
     let mut deadline = Instant::now() + IDLE_AFTER_FIN;
-    let mut check = interval(Duration::from_secs(1));
-    check.tick().await;
     loop {
         tokio::select! {
             result = &mut remaining => return result,
-            _ = check.tick() => {
+            _ = tokio::time::sleep_until(deadline) => {
                 let current = progress.load();
-                if current != observed { observed = current; deadline = Instant::now() + IDLE_AFTER_FIN; }
-                else if Instant::now() >= deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "remaining TCP direction was idle for 120 seconds after FIN").into()); }
+                if current != observed {
+                    observed = current;
+                    deadline = Instant::now() + IDLE_AFTER_FIN;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "remaining TCP direction was idle for 120 seconds after FIN",
+                    ).into());
+                }
             }
         }
     }

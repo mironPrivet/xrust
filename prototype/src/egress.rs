@@ -17,7 +17,6 @@ use rustls::crypto::{
     verify_tls13_signature,
 };
 use rustls::error::CertificateError;
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientSide};
 use serde::Deserialize;
@@ -145,6 +144,15 @@ pub enum Egress {
 }
 
 impl Egress {
+    pub fn reset_connections(&self) {
+        if let Self::Vless(vless) = self {
+            vless.transport.reset_connections();
+            if let Some(dl) = &vless.download {
+                dl.transport.reset_connections();
+            }
+        }
+    }
+
     pub fn dialer_proxy(&self) -> Option<&str> {
         match self {
             Self::Direct(direct) => direct.dialer_proxy(),
@@ -1915,7 +1923,7 @@ impl CascadeTls {
         let builder = ClientConfig::builder(provider);
         let mut tls = if pins.is_empty() {
             builder
-                .with_root_certificates(system_roots()?)
+                .with_root_certificates(crate::dns::system_roots_arc()?)
                 .with_no_client_auth()?
         } else {
             builder
@@ -1963,7 +1971,7 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
         stream_window: 6 << 20,
         connection_window: 15 << 20,
         idle: 300,
-        keep_alive: 10,
+        keep_alive: if cfg!(target_os = "android") { 0 } else { 10 },
         streams: 100,
     };
     let rate = Arc::new(AtomicU64::new(params.up()?));
@@ -2058,37 +2066,9 @@ impl CascadeReality {
     }
 }
 
-/// The roots Go reads on Linux; SSL_CERT_FILE overrides them there too.
+/// The roots Go reads on Linux/Android; SSL_CERT_FILE / SSL_CERT_DIR override them.
 fn system_certificates() -> Result<Vec<CertificateDer<'static>>> {
-    const FILES: [&str; 5] = [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-    ];
-    let path = std::env::var_os("SSL_CERT_FILE")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            FILES
-                .iter()
-                .map(std::path::PathBuf::from)
-                .find(|file| file.exists())
-        })
-        .context("no system root certificates; pin the server certificate instead")?;
-    CertificateDer::pem_file_iter(&path)?
-        .map(|certificate| Ok(certificate?))
-        .collect()
-}
-
-fn system_roots() -> Result<rustls::RootCertStore> {
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in system_certificates()? {
-        // One unreadable root among hundreds is no reason to refuse the rest.
-        let _ = roots.add(certificate);
-    }
-    ensure!(!roots.is_empty(), "no usable root certificates");
-    Ok(roots)
+    crate::dns::system_certificates()
 }
 
 #[derive(Debug)]

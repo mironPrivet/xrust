@@ -198,6 +198,10 @@ impl Domains {
         if !patterns.is_empty() {
             result.regexes = Some(RegexSet::new(&patterns)?);
         }
+        result.exact.shrink_to_fit();
+        result.suffix.shrink_to_fit();
+        result.keywords.shrink_to_fit();
+        result.dotless.shrink_to_fit();
         Ok(result)
     }
 
@@ -552,6 +556,16 @@ pub struct Route {
 }
 
 impl Router {
+    pub fn reset_connections(&self) {
+        let policy = self.policy.read().unwrap();
+        for egress in policy.outbounds.values() {
+            egress.reset_connections();
+        }
+        if let Some(dns) = &self.dns {
+            dns.reset_pools();
+        }
+    }
+
     pub fn new(
         config: RoutingConfig,
         outbounds: Vec<Outbound>,

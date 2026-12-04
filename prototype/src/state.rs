@@ -96,6 +96,18 @@ fn now() -> i64 {
 }
 
 impl Traffic {
+    pub fn init_clock(&self) {
+        self.clock.store(now(), Relaxed);
+    }
+
+    pub fn total_bytes(&self) -> i64 {
+        let guard = self.counters.lock().unwrap();
+        guard
+            .values()
+            .map(|c| read_counter(c, false))
+            .sum()
+    }
+
     pub fn start_clock(self: &Arc<Self>) {
         self.clock.store(now(), Relaxed);
         let stats = Arc::downgrade(self);

@@ -25,25 +25,37 @@ pub fn set_fd_protector(protector: Option<crate::address::FdProtector>) {
 pub struct Instance {
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    handle: tokio::runtime::Handle,
     running: Arc<AtomicBool>,
     stats: Arc<state::Traffic>,
+    backend: Arc<Backend>,
+    observatory_refresh: Arc<tokio::sync::Notify>,
 }
+
+type ReadyPayload = (
+    oneshot::Sender<()>,
+    tokio::runtime::Handle,
+    Arc<state::Traffic>,
+    Arc<Backend>,
+    Arc<tokio::sync::Notify>,
+);
 
 impl Instance {
     /// Parses `json` as an Xray/XRUST configuration and starts all configured
     /// inbounds, outbounds, DNS, routing, observatory, and API services.
     pub fn start_json(json: &str) -> Result<Self> {
         let json = json.to_owned();
-        let (ready_tx, ready_rx) =
-            std::sync::mpsc::sync_channel::<Result<(oneshot::Sender<()>, Arc<state::Traffic>)>>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<ReadyPayload>>(1);
         let running = Arc::new(AtomicBool::new(true));
         let running_bg = running.clone();
 
         let thread = std::thread::Builder::new()
             .name("xrust-embed".into())
+            .stack_size(1024 * 1024)
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
+                    .thread_stack_size(1024 * 1024)
                     .enable_all()
                     .build()
                 {
@@ -54,6 +66,7 @@ impl Instance {
                         return;
                     }
                 };
+                let handle = runtime.handle().clone();
                 runtime.block_on(async move {
                     let cfg = match config::load_json(&json).await {
                         Ok(cfg) => cfg,
@@ -63,8 +76,10 @@ impl Instance {
                             return;
                         }
                     };
-                    cfg.state.stats.start_clock();
+                    // Embedded client mode does not need the 1-second server online-IP clock ticker.
+                    cfg.state.stats.init_clock();
                     tblocker::registry().attach_state(&cfg.state);
+                    let observatory_refresh = Arc::new(tokio::sync::Notify::new());
 
                     let mut services = JoinSet::new();
                     let start_res: Result<()> = async {
@@ -145,7 +160,11 @@ impl Instance {
                             cfg.backend.as_ref(),
                             Backend::Native(router) if router.observer().is_some()
                         ) {
-                            services.spawn(balancer::observe(cfg.backend.clone()));
+                            services.spawn(balancer::observe_with_controls(
+                                cfg.backend.clone(),
+                                Some(cfg.state.stats.clone()),
+                                Some(observatory_refresh.clone()),
+                            ));
                         }
                         if let Some(address) = cfg.api_tcp {
                             services.spawn(api::serve_tcp(
@@ -167,7 +186,17 @@ impl Instance {
 
                     let (shutdown_tx, shutdown_rx) = oneshot::channel();
                     let stats = cfg.state.stats.clone();
-                    if ready_tx.send(Ok((shutdown_tx, stats))).is_err() {
+                    let backend = cfg.backend.clone();
+                    if ready_tx
+                        .send(Ok((
+                            shutdown_tx,
+                            handle,
+                            stats,
+                            backend,
+                            observatory_refresh,
+                        )))
+                        .is_err()
+                    {
                         services.abort_all();
                         running_bg.store(false, Ordering::Release);
                         return;
@@ -184,11 +213,14 @@ impl Instance {
             .context("spawn xrust runtime thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok((shutdown, stats))) => Ok(Self {
+            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh))) => Ok(Self {
                 shutdown: Some(shutdown),
                 thread: Some(thread),
+                handle,
                 running,
                 stats,
+                backend,
+                observatory_refresh,
             }),
             Ok(Err(err)) => {
                 let _ = thread.join();
@@ -198,6 +230,29 @@ impl Instance {
                 let _ = thread.join();
                 bail!("xrust runtime thread exited before reporting readiness")
             }
+        }
+    }
+
+    /// Returns a handle to this instance's Tokio runtime so host bridges (e.g. TUN)
+    /// can share the same worker threads instead of spawning a second runtime.
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.handle.clone()
+    }
+
+    /// Clears pooled outbound/DNS connections (e.g. on Wi-Fi <-> cellular handover).
+    pub fn reset_connections(&self) {
+        if let Backend::Native(router) = self.backend.as_ref() {
+            router.reset_connections();
+        }
+    }
+
+    /// Wakes the observatory/burstObservatory loop immediately for a fresh probe round.
+    pub fn refresh_observatory(&self) -> bool {
+        if matches!(self.backend.as_ref(), Backend::Native(r) if r.observer().is_some()) {
+            self.observatory_refresh.notify_one();
+            true
+        } else {
+            false
         }
     }
 

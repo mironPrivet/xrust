@@ -261,6 +261,10 @@ impl Pool {
             .retain(|entry| !Arc::ptr_eq(entry, gone));
     }
 
+    pub fn clear(&self) {
+        self.0.entries.lock().unwrap().clear();
+    }
+
     pub fn redial_with(&self, dial: xhttp_link::Dial) {
         *self.0.redial.lock().unwrap() = Some(dial);
     }
@@ -295,6 +299,12 @@ impl Pool {
 }
 
 impl Transport {
+    pub fn reset_connections(&self) {
+        if let Self::Xhttp { pool, .. } = self {
+            pool.clear();
+        }
+    }
+
     /// `default_host` names the server in requests that do not set a host.
     pub fn compile(
         network: &str,
