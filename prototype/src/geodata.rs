@@ -5,12 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use prost::Message;
-
-#[derive(Clone, Message)]
-struct Sites {
-    #[prost(message, repeated, tag = "1")]
-    groups: Vec<Site>,
-}
+use prost::encoding::{WireType, decode_key, decode_varint, skip_field};
 
 #[derive(Clone, Message)]
 struct Site {
@@ -37,12 +32,6 @@ struct Attribute {
 }
 
 #[derive(Clone, Message)]
-struct Ips {
-    #[prost(message, repeated, tag = "1")]
-    groups: Vec<IpGroup>,
-}
-
-#[derive(Clone, Message)]
 struct IpGroup {
     #[prost(string, tag = "1")]
     code: String,
@@ -60,13 +49,62 @@ struct Cidr {
     prefix: u32,
 }
 
+/// Scans a protobuf-encoded `GeoSiteList` or `GeoIPList` (repeated length-delimited
+/// message at tag 1 whose own tag 1 is `country_code: string`) without decoding
+/// non-matching entries. Avoids tens of MB of transient allocations on mobile.
+fn find_group_slice<'a>(mut buf: &'a [u8], wanted: &str) -> Result<Option<&'a [u8]>> {
+    while !buf.is_empty() {
+        let (tag, wire) = decode_key(&mut buf)?;
+        if tag == 1 && wire == WireType::LengthDelimited {
+            let len = usize::try_from(decode_varint(&mut buf)?)
+                .context("geodata entry length overflow")?;
+            ensure!(len <= buf.len(), "truncated geodata entry");
+            let entry = &buf[..len];
+            buf = &buf[len..];
+            if entry_code_matches(entry, wanted)? {
+                return Ok(Some(entry));
+            }
+        } else {
+            skip_field(wire, tag, &mut buf, prost::encoding::DecodeContext::default())?;
+        }
+    }
+    Ok(None)
+}
+
+fn entry_code_matches(mut entry: &[u8], wanted: &str) -> Result<bool> {
+    while !entry.is_empty() {
+        let (tag, wire) = decode_key(&mut entry)?;
+        if tag == 1 && wire == WireType::LengthDelimited {
+            let len = usize::try_from(decode_varint(&mut entry)?)
+                .context("geodata code length overflow")?;
+            ensure!(len <= entry.len(), "truncated geodata code");
+            let code = std::str::from_utf8(&entry[..len]).context("invalid UTF-8 geodata code")?;
+            return Ok(code.eq_ignore_ascii_case(wanted));
+        } else {
+            skip_field(
+                wire,
+                tag,
+                &mut entry,
+                prost::encoding::DecodeContext::default(),
+            )?;
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Default)]
 pub struct Geodata {
-    sites: HashMap<String, Sites>,
-    ips: HashMap<String, Ips>,
+    raw_files: HashMap<String, Vec<u8>>,
 }
 
 impl Geodata {
+    fn raw_asset(&mut self, file: &str) -> Result<&[u8]> {
+        if !self.raw_files.contains_key(file) {
+            self.raw_files.insert(file.into(), asset(file)?);
+        }
+        Ok(self.raw_files[file].as_slice())
+    }
+
     pub fn domains(&mut self, matcher: &str) -> Result<Option<Vec<String>>> {
         let Some((file, name)) = reference(
             matcher,
@@ -76,18 +114,13 @@ impl Geodata {
         else {
             return Ok(None);
         };
-        if !self.sites.contains_key(file) {
-            self.sites
-                .insert(file.into(), Sites::decode(asset(file)?.as_slice())?);
-        }
         let mut parts = name.split('@');
         let code = parts.next().context("missing GeoSite group")?;
         let attrs: Vec<_> = parts.collect();
-        let group = self.sites[file]
-            .groups
-            .iter()
-            .find(|group| group.code.eq_ignore_ascii_case(code))
+        let raw = self.raw_asset(file)?;
+        let slice = find_group_slice(raw, code)?
             .with_context(|| format!("GeoSite group missing: {code}"))?;
+        let group = Site::decode(slice)?;
         let domains = group
             .domains
             .iter()
@@ -124,16 +157,11 @@ impl Geodata {
         else {
             return Ok(None);
         };
-        if !self.ips.contains_key(file) {
-            self.ips
-                .insert(file.into(), Ips::decode(asset(file)?.as_slice())?);
-        }
         let (code, inner_invert) = strip_negation(name);
-        let group = self.ips[file]
-            .groups
-            .iter()
-            .find(|group| group.code.eq_ignore_ascii_case(code))
+        let raw = self.raw_asset(file)?;
+        let slice = find_group_slice(raw, code)?
             .with_context(|| format!("GeoIP group missing: {code}"))?;
+        let group = IpGroup::decode(slice)?;
         let cidrs = group
             .cidrs
             .iter()

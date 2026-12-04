@@ -163,14 +163,15 @@ async fn drain(answer: Answer) -> Result<()> {
 async fn relay(answer: Answer, mut upload: Upload, bridge: DuplexStream) -> Result<()> {
     let (mut input, mut output) = tokio::io::split(bridge);
     let transmit = async {
-        let mut data = vec![0; CHUNK];
-        let mut frames = BytesMut::new();
+        let mut frames = BytesMut::with_capacity(CHUNK);
         loop {
-            let size = input.read(&mut data).await?;
+            if frames.capacity() < CHUNK {
+                frames.reserve(CHUNK);
+            }
+            let size = input.read_buf(&mut frames).await?;
             if size == 0 {
                 return upload.finish().await;
             }
-            frames.extend_from_slice(&data[..size]);
             upload.send(frames.split().freeze()).await?;
         }
     };
@@ -292,6 +293,8 @@ async fn gather(
     size: usize,
     due: Instant,
 ) -> std::io::Result<bool> {
+    let timer = tokio::time::sleep_until(due);
+    tokio::pin!(timer);
     while data.len() < size {
         data.reserve((size - data.len()).min(CHUNK));
         let held = !data.is_empty();
@@ -300,14 +303,16 @@ async fn gather(
         let read = tokio::select! {
             biased;
             read = input.read_buf(&mut room) => read?,
-            () = tokio::time::sleep_until(due), if held => break,
+            () = &mut timer, if held => break,
         };
         if read == 0 {
             break;
         }
     }
     // Early because full: the request still waits its turn.
-    tokio::time::sleep_until(due).await;
+    if !timer.is_elapsed() {
+        timer.await;
+    }
     Ok(!data.is_empty())
 }
 

@@ -327,8 +327,8 @@ async fn open(
                 flow.email,
                 flow.peer.ip(),
             );
-            let (sender, abort) = match route.egress {
-                Egress::Direct(ref direct) => {
+            let (sender, abort) = match route.egress.as_ref() {
+                Egress::Direct(direct) => {
                     let addr = *route.addresses.first().context("no UDP destination")?;
                     let socket = Arc::new(direct.udp_socket(addr).await?);
                     let abort = tasks.spawn(receive_udp(
@@ -411,6 +411,7 @@ async fn open(
                     (Sender::Shadowsocks(socket, remote, route.target), abort)
                 }
                 Egress::Dns(dns_out) => {
+                    let dns_out = dns_out.clone();
                     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
                     let resolver = router.dns_resolver();
                     let meter = meter.clone();

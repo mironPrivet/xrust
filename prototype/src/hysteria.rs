@@ -553,11 +553,10 @@ async fn tcp_stream(
     response.put_slice(filler.as_bytes());
     send.write_all(&response).await?;
 
-    let mut tunnel = tokio::io::join(receive, send);
     let sniffing = &session.inbound.sniffing;
     let origin = if sniffing.enabled {
         crate::open_sniffed_tcp(
-            &mut tunnel,
+            &mut receive,
             &session.backend,
             &target,
             sniffing,
@@ -576,19 +575,18 @@ async fn tcp_stream(
         )
         .await?
     };
-    let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
-    let (mut origin_read, mut origin_write) = tokio::io::split(origin);
+    let (mut origin_read, mut origin_write) = origin.into_split();
     let progress = crate::half_close::Progress::default();
     let up = async {
-        let mut reader = progress.reader(&mut tunnel_read);
+        let mut reader = progress.reader(&mut receive);
         crate::half_close::copy(&mut reader, &mut origin_write).await?;
         let _ = origin_write.shutdown().await;
         Ok::<_, anyhow::Error>(())
     };
     let down = async {
         let mut reader = progress.reader(&mut origin_read);
-        crate::half_close::copy(&mut reader, &mut tunnel_write).await?;
-        let _ = tunnel_write.shutdown().await;
+        crate::half_close::copy(&mut reader, &mut send).await?;
+        let _ = send.shutdown().await;
         Ok::<_, anyhow::Error>(())
     };
     crate::half_close::join(up, down, progress.clone()).await?;

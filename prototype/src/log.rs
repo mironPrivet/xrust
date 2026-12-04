@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -139,6 +140,11 @@ struct Logger {
 }
 
 static LOGGER: RwLock<Option<Logger>> = RwLock::new(None);
+static ACCESS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn access_enabled() -> bool {
+    ACCESS_ENABLED.load(Ordering::Relaxed)
+}
 
 fn parse_level(text: &str) -> Result<Level> {
     match text.to_ascii_lowercase().as_str() {
@@ -221,11 +227,16 @@ pub fn init(config: &LogConfig) -> Result<()> {
         }
     }
 
+    let any_access = !matches!(*global.access, Sink::Disabled)
+        || inbounds
+            .values()
+            .any(|cfg| !matches!(*cfg.access, Sink::Disabled));
     *LOGGER.write().unwrap() = Some(Logger {
         global,
         inbounds,
         dns_log: config.dns_log,
     });
+    ACCESS_ENABLED.store(any_access, Ordering::Release);
     Ok(())
 }
 
@@ -272,6 +283,9 @@ pub fn access(
     email: &str,
     blocked: bool,
 ) {
+    if !access_enabled() {
+        return;
+    }
     let guard = LOGGER.read().unwrap();
     let Some(logger) = guard.as_ref() else {
         return;

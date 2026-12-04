@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::{Instant, interval};
+use tokio::time::Instant;
 
 pub const IDLE_AFTER_FIN: Duration = Duration::from_secs(120);
 
@@ -129,8 +129,12 @@ where
             }
             let cap = this.capacity;
             let buf = this.buf.get_or_insert_with(|| BytesMut::with_capacity(cap));
-            buf.resize(cap, 0);
-            let mut read_buf = ReadBuf::new(&mut buf[..]);
+            if buf.capacity() < cap {
+                buf.reserve(cap);
+            }
+            let spare = buf.spare_capacity_mut();
+            let to_read = spare.len().min(cap);
+            let mut read_buf = ReadBuf::uninit(&mut spare[..to_read]);
             match Pin::new(&mut *this.reader).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) => {
                     let filled = read_buf.filled().len();
@@ -138,7 +142,11 @@ where
                         this.read_done = true;
                         this.buf = None;
                     } else {
-                        buf.truncate(filled);
+                        // SAFETY: `poll_read` initialized `filled` bytes at the start of
+                        // `spare[..to_read]` and `buf` was empty before the read.
+                        unsafe {
+                            buf.set_len(filled);
+                        }
                         this.pos = 0;
                     }
                 }
@@ -182,15 +190,20 @@ where
 {
     let mut observed = progress.load();
     let mut deadline = Instant::now() + IDLE_AFTER_FIN;
-    let mut check = interval(Duration::from_secs(1));
-    check.tick().await;
     loop {
         tokio::select! {
             result = &mut remaining => return result,
-            _ = check.tick() => {
+            _ = tokio::time::sleep_until(deadline) => {
                 let current = progress.load();
-                if current != observed { observed = current; deadline = Instant::now() + IDLE_AFTER_FIN; }
-                else if Instant::now() >= deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "remaining TCP direction was idle for 120 seconds after FIN").into()); }
+                if current != observed {
+                    observed = current;
+                    deadline = Instant::now() + IDLE_AFTER_FIN;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "remaining TCP direction was idle for 120 seconds after FIN",
+                    ).into());
+                }
             }
         }
     }

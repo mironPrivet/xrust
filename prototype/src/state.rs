@@ -96,6 +96,18 @@ fn now() -> i64 {
 }
 
 impl Traffic {
+    pub fn init_clock(&self) {
+        self.clock.store(now(), Relaxed);
+    }
+
+    pub fn total_bytes(&self) -> i64 {
+        let guard = self.counters.lock().unwrap();
+        guard
+            .values()
+            .map(|c| read_counter(c, false))
+            .sum()
+    }
+
     pub fn start_clock(self: &Arc<Self>) {
         self.clock.store(now(), Relaxed);
         let stats = Arc::downgrade(self);
@@ -211,12 +223,7 @@ impl Counter {
             .shards
             .as_ref()
             .map_or(&self.value, |shards| &shards[shard].0);
-        let mut value = counter.load(Relaxed);
-        while let Err(current) =
-            counter.compare_exchange_weak(value, value.saturating_add(size), Relaxed, Relaxed)
-        {
-            value = current;
-        }
+        counter.fetch_add(size, Relaxed);
     }
 }
 
@@ -246,8 +253,11 @@ impl Meter {
         email: &str,
         ip: IpAddr,
     ) -> Self {
-        let time = now();
-        stats.touch(email, ip, time);
+        let cached = stats.clock.load(Relaxed);
+        let time = if cached > 0 { cached } else { now() };
+        if !email.is_empty() {
+            stats.touch(email, ip, time);
+        }
         Self(Arc::new(MeterInner {
             stats,
             email: email.to_owned(),

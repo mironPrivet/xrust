@@ -232,29 +232,118 @@ impl TlsUpstream {
         }
     }
 }
+fn load_system_certificates() -> Result<Vec<CertificateDer<'static>>> {
+    const FILES: [&str; 5] = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ];
+    const DIRS: [&str; 3] = [
+        "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+        "/data/misc/user/0/cacerts-added",
+    ];
+
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
+        let bundle = std::fs::read(path).context("read configured system CA bundle")?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bundle)
+            .filter_map(Result::ok)
+            .collect();
+        ensure!(!certs.is_empty(), "configured SSL_CERT_FILE has no usable certificates");
+        return Ok(certs);
+    }
+
+    if let Some(bundle) = FILES.into_iter().find_map(|path| std::fs::read(path).ok()) {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bundle)
+            .filter_map(Result::ok)
+            .collect();
+        if !certs.is_empty() {
+            return Ok(certs);
+        }
+    }
+
+    let mut certs = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(env_dirs) = std::env::var_os("SSL_CERT_DIR") {
+        dirs.extend(std::env::split_paths(&env_dirs));
+    }
+    for dir in DIRS {
+        dirs.push(std::path::PathBuf::from(dir));
+    }
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            for cert in CertificateDer::pem_slice_iter(&data).filter_map(Result::ok) {
+                certs.push(cert);
+            }
+        }
+        // On Android 14+, /apex/com.android.conscrypt/cacerts is the canonical store;
+        // if we loaded system roots there, still check user-added certs, skip legacy dupes.
+        if !certs.is_empty() && dir == std::path::Path::new("/apex/com.android.conscrypt/cacerts") {
+            if let Ok(entries) = std::fs::read_dir("/data/misc/user/0/cacerts-added") {
+                for entry in entries.flatten() {
+                    if let Ok(data) = std::fs::read(entry.path()) {
+                        for cert in CertificateDer::pem_slice_iter(&data).filter_map(Result::ok) {
+                            certs.push(cert);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    ensure!(
+        !certs.is_empty(),
+        "no system root certificates; pin the server certificate instead"
+    );
+    Ok(certs)
+}
+
+pub fn system_certificates() -> Result<Vec<CertificateDer<'static>>> {
+    if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+        return load_system_certificates();
+    }
+    static CACHE: std::sync::OnceLock<Vec<CertificateDer<'static>>> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return Ok(cached.clone());
+    }
+    let loaded = load_system_certificates()?;
+    let _ = CACHE.set(loaded.clone());
+    Ok(loaded)
+}
+
+pub fn system_roots_arc() -> Result<Arc<RootCertStore>> {
+    if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+        return Ok(Arc::new(system_roots()?));
+    }
+    static ROOTS_CACHE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+    if let Some(cached) = ROOTS_CACHE.get() {
+        return Ok(Arc::clone(cached));
+    }
+    let loaded = Arc::new(system_roots()?);
+    let _ = ROOTS_CACHE.set(Arc::clone(&loaded));
+    Ok(loaded)
+}
+
 pub fn system_roots() -> Result<RootCertStore> {
-    let bundle = if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
-        std::fs::read(path).context("read configured system CA bundle")?
-    } else {
-        [
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/cert.pem",
-            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-        ]
-        .into_iter()
-        .find_map(|path| std::fs::read(path).ok())
-        .context("system CA bundle is unavailable")?
-    };
     let mut roots = RootCertStore::empty();
-    let (loaded, _) = roots
-        .add_parsable_certificates(CertificateDer::pem_slice_iter(&bundle).filter_map(Result::ok));
+    let (loaded, _) = roots.add_parsable_certificates(load_system_certificates()?);
     ensure!(loaded != 0, "system CA bundle has no usable certificates");
     Ok(roots)
 }
 
 fn system_tls_config() -> Result<Arc<ClientConfig>> {
-    let roots = system_roots()?;
+    let roots = system_roots_arc()?;
     let config = ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
         .with_root_certificates(roots)
         .with_no_client_auth()?;
@@ -571,7 +660,6 @@ impl Resolver {
                 }
             }
         }
-        let query = Name::from_ascii(format!("{name}."))?;
         let key = (name, ipv4_only);
         let mut stale_ips = None;
         if let Some(cache) = &self.cache {
@@ -588,6 +676,7 @@ impl Resolver {
                 }
             }
         }
+        let query = Name::from_ascii(format!("{}.", key.0))?;
         let priority = |server: &&Server| {
             server.domains.matches(&key.0)
                 || matches!(server.address, ServerAddress::System)
@@ -717,6 +806,25 @@ impl Resolver {
 }
 
 impl Resolver {
+    pub fn reset_pools(&self) {
+        if let Some(cache) = &self.cache {
+            cache.lock().unwrap().clear();
+        }
+        for server in &self.servers {
+            match &server.address {
+                ServerAddress::Tls(upstream) => {
+                    upstream.pool.lock().unwrap().clear();
+                }
+                ServerAddress::Https(upstream) => {
+                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                        *guard = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Xray's order: the servers matching the domain, then the rest where
     /// falling back is allowed; the first server if that leaves none.
     fn order(&self, matches: impl Fn(&&Server) -> bool) -> Vec<&Server> {
@@ -983,14 +1091,21 @@ async fn exchange(
                         builder.handshake::<_, bytes::Bytes>(stream).await?;
                     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut guard = upstream.pool.lock().await;
-                    *guard = Some(PooledH2 {
-                        id: conn_id,
-                        peer,
-                        sender: sender.clone(),
-                        _driver: AbortOnDrop(tokio::spawn(connection)),
-                        last_used: Instant::now(),
-                    });
-                    sender
+                    if let Some(existing) = guard.as_mut()
+                        && allow_tcp(existing.peer)
+                    {
+                        existing.last_used = Instant::now();
+                        existing.sender.clone()
+                    } else {
+                        *guard = Some(PooledH2 {
+                            id: conn_id,
+                            peer,
+                            sender: sender.clone(),
+                            _driver: AbortOnDrop(tokio::spawn(connection)),
+                            last_used: Instant::now(),
+                        });
+                        sender
+                    }
                 };
                 let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
                 checked_reply(&answer, id, &query)?

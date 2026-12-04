@@ -1282,49 +1282,72 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
     static ROOTS: std::sync::LazyLock<Option<Arc<rustls::RootCertStore>>> =
         std::sync::LazyLock::new(|| dns::system_roots().ok().map(Arc::new));
     let probe = async {
-        let mut config = if name.is_empty() {
-            let mut config =
-                rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
-                    .with_root_certificates(rustls::RootCertStore::empty())
-                    .with_no_client_auth()?;
-            config
-                .dangerous()
-                .set_certificate_verifier(Arc::new(crate::masquerade::Unverified));
-            config.enable_sni = false;
-            config
-        } else {
-            rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
-                .with_root_certificates(ROOTS.clone().context("no system roots")?)
-                .with_no_client_auth()?
-        };
-        config.alpn_protocols = match class {
-            0 => Vec::new(),
-            1 => vec![b"http/1.1".as_slice().into()],
-            _ => vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()],
-        };
-        if class == 2 {
-            // The profile the cascade outbound already uses against real servers.
-            config.client_hello_profile = rustls::client::ClientHelloProfile::Firefox148;
-        }
-        let name = if name.is_empty() {
+        let build_probe_cfg =
+            |profile: Option<rustls::client::ClientHelloProfile>| -> Result<Arc<rustls::ClientConfig>> {
+                let mut config = if name.is_empty() {
+                    let mut config =
+                        rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                            .with_root_certificates(rustls::RootCertStore::empty())
+                            .with_no_client_auth()?;
+                    config
+                        .dangerous()
+                        .set_certificate_verifier(Arc::new(crate::masquerade::Unverified));
+                    config.enable_sni = false;
+                    config
+                } else {
+                    rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                        .with_root_certificates(ROOTS.clone().context("no system roots")?)
+                        .with_no_client_auth()?
+                };
+                config.alpn_protocols = match class {
+                    0 => Vec::new(),
+                    1 => vec![b"http/1.1".as_slice().into()],
+                    _ => vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()],
+                };
+                if let Some(p) = profile {
+                    config.client_hello_profile = p;
+                }
+                Ok(Arc::new(config))
+            };
+        let server_name = if name.is_empty() {
             rustls::pki_types::ServerName::IpAddress(
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
             )
         } else {
             rustls::pki_types::ServerName::try_from(name.to_owned())?
         };
-        let lengths = match site.open(&[]).await? {
-            RealityConnection::Tcp(socket) => {
-                let tls = TlsStream::connect(socket, Arc::new(config), name).await?;
-                let (ahead, socket) = tls.into_socket();
-                mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
+        let try_probe = |cfg: Arc<rustls::ClientConfig>| {
+            let server_name = server_name.clone();
+            async move {
+                let lengths = match site.open(&[]).await? {
+                    RealityConnection::Tcp(socket) => {
+                        let tls = TlsStream::connect(socket, cfg, server_name).await?;
+                        let (ahead, socket) = tls.into_socket();
+                        mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
+                    }
+                    #[cfg(unix)]
+                    RealityConnection::Unix(socket) => {
+                        let tls = TlsStream::connect(socket, cfg, server_name).await?;
+                        let (ahead, socket) = tls.into_socket();
+                        mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
+                    }
+                };
+                Ok::<_, anyhow::Error>(lengths)
             }
-            #[cfg(unix)]
-            RealityConnection::Unix(socket) => {
-                let tls = TlsStream::connect(socket, Arc::new(config), name).await?;
-                let (ahead, socket) = tls.into_socket();
-                mimic::read_record_lengths(&mut ahead.as_slice().chain(socket)).await
+        };
+        let lengths = if class == 2 {
+            // Try XRUST Fresh pack first; fall back to Xray-compat Firefox148 if the target rejects it.
+            let fresh = build_probe_cfg(Some(rustls::client::ClientHelloProfile::FirefoxFresh))?;
+            match try_probe(fresh).await {
+                Ok(lengths) => lengths,
+                Err(_) => {
+                    let xray =
+                        build_probe_cfg(Some(rustls::client::ClientHelloProfile::Firefox148))?;
+                    try_probe(xray).await?
+                }
             }
+        } else {
+            try_probe(build_probe_cfg(None)?).await?
         };
         Ok::<_, anyhow::Error>(lengths)
     };
@@ -1768,7 +1791,7 @@ async fn read_vision_prefix(
             direct
                 .context("direct Vision is only supported for TCP")?
                 .store(true, Ordering::Relaxed);
-            println!("Vision uplink switched to direct");
+            crate::log::emit(crate::log::Level::Debug, "Vision uplink switched to direct");
         }
         if command != 0 {
             if dirty {
@@ -2002,7 +2025,10 @@ async fn relay_vision_padded(
         write.flush().await?;
         if let Some(direct) = direct.as_ref().filter(|_| output.switch_to_direct) {
             direct.switch.store(true, Ordering::Relaxed);
-            println!("Vision padded stream switched to direct");
+            crate::log::emit(
+                crate::log::Level::Debug,
+                "Vision padded stream switched to direct",
+            );
             if output.raw_tail_start < length {
                 write
                     .write_all(&buffer[output.raw_tail_start..length])
@@ -2126,7 +2152,7 @@ impl<R> VisionStreamReader<R> {
     fn finish_frame(&mut self, cmd: u8) {
         if cmd == 2 {
             self.direct.store(true, Ordering::Relaxed);
-            println!("Vision uplink switched to direct");
+            crate::log::emit(crate::log::Level::Debug, "Vision uplink switched to direct");
             self.switched_direct = true;
             self.state = if self.stop_on_direct {
                 VisionReadState::Stopped
