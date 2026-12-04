@@ -88,7 +88,7 @@ impl Pool {
             capacity,
             is_v4,
             inner: Mutex::new(PoolInner {
-                slots: vec![None; capacity],
+                slots: Vec::new(),
                 by_domain: HashMap::new(),
                 cursor: 0,
             }),
@@ -124,11 +124,15 @@ impl Pool {
         }
         let slot = inner.cursor;
         inner.cursor = (inner.cursor + 1) % self.capacity;
-        if let Some(old_domain) = inner.slots[slot].take() {
-            inner.by_domain.remove(&old_domain);
-        }
         let owned = domain.to_owned();
-        inner.slots[slot] = Some(owned.clone());
+        if slot < inner.slots.len() {
+            if let Some(old_domain) = inner.slots[slot].take() {
+                inner.by_domain.remove(&old_domain);
+            }
+            inner.slots[slot] = Some(owned.clone());
+        } else {
+            inner.slots.push(Some(owned.clone()));
+        }
         inner.by_domain.insert(owned, slot);
         self.slot_to_ip(slot)
     }

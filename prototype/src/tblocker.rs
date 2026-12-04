@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -135,6 +136,8 @@ impl BanTable {
 pub struct BanRegistry {
     table: RwLock<BanTable>,
     state: RwLock<Weak<State>>,
+    has_ip_bans: AtomicBool,
+    has_user_bans: AtomicBool,
 }
 
 impl BanRegistry {
@@ -142,6 +145,8 @@ impl BanRegistry {
         Self {
             table: RwLock::new(BanTable::default()),
             state: RwLock::new(Weak::new()),
+            has_ip_bans: AtomicBool::new(false),
+            has_user_bans: AtomicBool::new(false),
         }
     }
 
@@ -150,6 +155,9 @@ impl BanRegistry {
     }
 
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        if !self.has_ip_bans.load(Ordering::Relaxed) {
+            return false;
+        }
         let now = Instant::now();
         self.table
             .read()
@@ -160,6 +168,9 @@ impl BanRegistry {
     }
 
     pub fn is_user_banned(&self, email: &str, id: Uuid) -> bool {
+        if !self.has_user_bans.load(Ordering::Relaxed) {
+            return false;
+        }
         let now = Instant::now();
         let table = self.table.read().unwrap();
         if !email.is_empty() && table.emails.get(email).is_some_and(|until| *until > now) {
@@ -182,6 +193,7 @@ impl BanRegistry {
         if until > *entry {
             *entry = until;
         }
+        self.has_ip_bans.store(true, Ordering::Release);
         crate::log::emit(
             crate::log::Level::Warning,
             &format!("tblocker: banned IP {ip} for {}s", duration.as_secs()),
@@ -210,6 +222,9 @@ impl BanRegistry {
                     *entry = until;
                 }
             }
+            if !table.emails.is_empty() || !table.ids.is_empty() {
+                self.has_user_bans.store(true, Ordering::Release);
+            }
         }
         // Immediately terminate active sessions belonging to the banned user.
         if let Some(state) = self.state.read().unwrap().upgrade() {
@@ -232,6 +247,8 @@ impl BanRegistry {
         table.ips.clear();
         table.emails.clear();
         table.ids.clear();
+        self.has_ip_bans.store(false, Ordering::Release);
+        self.has_user_bans.store(false, Ordering::Release);
     }
 }
 

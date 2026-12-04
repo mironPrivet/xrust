@@ -375,3 +375,185 @@ fn offered_shares(record: &[u8]) -> Vec<u16> {
     }
     Vec::new()
 }
+
+fn outbound_client_with_fp(public_key: &str, fingerprint: &str) -> Arc<rustls::ClientConfig> {
+    let outbound = serde_json::from_value(serde_json::json!({
+        "tag": "p", "protocol": "vless",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [{
+            "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"}]}]},
+        "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+            "serverName": NAME, "fingerprint": fingerprint, "shortId": "01",
+            "publicKey": public_key}}
+    }))
+    .unwrap();
+    let Ok(crate::egress::Egress::Vless(proxy)) = crate::egress::Egress::compile(outbound) else {
+        panic!("VLESS outbound expected");
+    };
+    proxy.tls_client().unwrap()
+}
+
+/// Parses cipher suites and extension types from a single-record TLS ClientHello.
+fn parse_hello_summary(record: &[u8]) -> (Vec<u16>, Vec<u16>) {
+    let u16_at = |at: usize| u16::from_be_bytes([record[at], record[at + 1]]);
+    let size_at = |at: usize| usize::from(u16_at(at));
+    let mut at = 5 + 4 + 2 + 32;
+    at += 1 + usize::from(record[at]); // session id
+    let cs_len = size_at(at);
+    at += 2;
+    let mut ciphers = Vec::with_capacity(cs_len / 2);
+    for i in (0..cs_len).step_by(2) {
+        ciphers.push(u16_at(at + i));
+    }
+    at += cs_len;
+    at += 1 + usize::from(record[at]); // compression
+    let ext_end = at + 2 + size_at(at);
+    at += 2;
+    let mut exts = Vec::new();
+    while at + 4 <= ext_end {
+        let etype = u16_at(at);
+        let elen = size_at(at + 2);
+        exts.push(etype);
+        at += 4 + elen;
+    }
+    (ciphers, exts)
+}
+
+#[tokio::test]
+async fn all_fresh_and_xray_fingerprints_complete_reality_e2e_and_match_live_wire() {
+    let mut names = vec![NAME.to_owned()];
+    names.extend((0..40).map(|index| format!("padding-{index:02}.{NAME}")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let certificate = certified.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let site_config = Arc::new(
+        rustls::ServerConfig::builder(provider(&[kx_group::X25519MLKEM768, kx_group::X25519]))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate]).unwrap()),
+                key,
+            )
+            .unwrap(),
+    );
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = RealityTarget::Address(site.local_addr().unwrap());
+    let site_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = site.accept().await {
+            let config = site_config.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = TlsStream::accept(socket, config, Vec::new()).await {
+                    let _ = tls.read(&mut [0; 64]).await;
+                }
+            });
+        }
+    });
+
+    let private = PrivateKey::generate(&X25519).unwrap();
+    let private_text = URL_SAFE_NO_PAD.encode(
+        AsBigEndian::<aws_lc_rs::encoding::Curve25519SeedBin>::as_be_bytes(&private)
+            .unwrap()
+            .as_ref(),
+    );
+    let public_b64 = URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap());
+    let (tls, verifier) = config::reality_tls(
+        &private_text,
+        &["01".to_owned()],
+        vec![NAME.to_owned()],
+        [0; 3],
+        [255; 3],
+        Duration::from_secs(60),
+        None,
+    )
+    .unwrap();
+    let post = Arc::new(mimic::PostHandshake::default());
+
+    for fp in [
+        "chrome",
+        "firefox",
+        "safari",
+        "edge",
+        "xray_chrome",
+        "xray_firefox",
+        "xray_safari",
+        "xray_edge",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_cfg = outbound_client_with_fp(&public_b64, fp);
+        let target_ref = &target;
+        let tls_ref = &tls;
+        let verifier_ref = &verifier;
+        let post_ref = &post;
+
+        let server_fut = async move {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let raw = peek_hello(&socket).await;
+            let (ciphers, exts) = parse_hello_summary(&raw);
+            match fp {
+                "chrome" => {
+                    assert_eq!(ciphers.len(), 16, "Chrome 156 must send 16 cipher suites");
+                    assert!(exts.contains(&0x44cd), "Chrome 156 must send ALPS 0x44cd");
+                    assert!(exts.contains(&0xfe0d), "Chrome 156 must send GREASE ECH");
+                    assert!(exts.contains(&0x001b), "Chrome 156 must send CompressCertificate");
+                }
+                "edge" => {
+                    assert_eq!(ciphers.len(), 16, "Chromium/Edge 156 must send 16 cipher suites");
+                    assert!(exts.contains(&0x44cd), "Chromium/Edge 156 must send ALPS 0x44cd");
+                    assert!(exts.contains(&0xfe0d), "Chromium/Edge 156 must send GREASE ECH");
+                }
+                "firefox" => {
+                    assert_eq!(ciphers.len(), 15, "Firefox 161 must send 15 cipher suites");
+                    assert!(exts.contains(&0x0023), "Firefox 161 must send session_ticket");
+                    assert!(exts.contains(&0x002d), "Firefox 161 must send psk_key_exchange_modes");
+                    assert!(exts.contains(&0xfe0d), "Firefox 161 must send GREASE ECH");
+                    assert_eq!(offered_shares(&raw), vec![0x11ec, 0x001d, 0x0017]);
+                }
+                "safari" => {
+                    assert_eq!(ciphers.len(), 21, "Safari 27.2 must send 21 cipher suites");
+                    assert_eq!(&ciphers[1..4], &[0x1302, 0x1303, 0x1301]);
+                    assert!(exts.contains(&0x001b), "Safari 27.2 must send CompressCertificate");
+                }
+                _ => {}
+            }
+            let site = RealitySite {
+                fragment: None,
+                target: target_ref,
+                proxy_version: 0,
+                limits: Default::default(),
+                peer,
+                listener: addr,
+            };
+            let Some(mut stream) = accept_reality(socket, &site, tls_ref, verifier_ref, post_ref)
+                .await
+                .unwrap()
+            else {
+                panic!("REALITY server rejected valid client with fingerprint {fp}");
+            };
+            let mut req = [0u8; 4];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"ping");
+            stream.write_all(b"real").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+
+        let client_fut = async move {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let name = ServerName::try_from(NAME).unwrap();
+            let mut stream = TlsStream::connect(socket, client_cfg, name).await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"real");
+        };
+
+        timeout(Duration::from_secs(15), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+
+    site_task.abort();
+}

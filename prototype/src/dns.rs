@@ -660,7 +660,6 @@ impl Resolver {
                 }
             }
         }
-        let query = Name::from_ascii(format!("{name}."))?;
         let key = (name, ipv4_only);
         let mut stale_ips = None;
         if let Some(cache) = &self.cache {
@@ -677,6 +676,7 @@ impl Resolver {
                 }
             }
         }
+        let query = Name::from_ascii(format!("{}.", key.0))?;
         let priority = |server: &&Server| {
             server.domains.matches(&key.0)
                 || matches!(server.address, ServerAddress::System)
@@ -809,6 +809,19 @@ impl Resolver {
     pub fn reset_pools(&self) {
         if let Some(cache) = &self.cache {
             cache.lock().unwrap().clear();
+        }
+        for server in &self.servers {
+            match &server.address {
+                ServerAddress::Tls(upstream) => {
+                    upstream.pool.lock().unwrap().clear();
+                }
+                ServerAddress::Https(upstream) => {
+                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                        *guard = None;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1078,14 +1091,21 @@ async fn exchange(
                         builder.handshake::<_, bytes::Bytes>(stream).await?;
                     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut guard = upstream.pool.lock().await;
-                    *guard = Some(PooledH2 {
-                        id: conn_id,
-                        peer,
-                        sender: sender.clone(),
-                        _driver: AbortOnDrop(tokio::spawn(connection)),
-                        last_used: Instant::now(),
-                    });
-                    sender
+                    if let Some(existing) = guard.as_mut()
+                        && allow_tcp(existing.peer)
+                    {
+                        existing.last_used = Instant::now();
+                        existing.sender.clone()
+                    } else {
+                        *guard = Some(PooledH2 {
+                            id: conn_id,
+                            peer,
+                            sender: sender.clone(),
+                            _driver: AbortOnDrop(tokio::spawn(connection)),
+                            last_used: Instant::now(),
+                        });
+                        sender
+                    }
                 };
                 let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
                 checked_reply(&answer, id, &query)?

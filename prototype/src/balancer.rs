@@ -995,15 +995,15 @@ async fn probe(
     timeout(probe_timeout, async {
         let egress = match tag {
             Some(tag) => router.egress(tag).context("outbound unavailable")?,
-            None => crate::egress::Egress::Direct(Default::default()),
+            None => Arc::new(crate::egress::Egress::Direct(Default::default())),
         };
-        let addresses = match &egress {
+        let addresses = match egress.as_ref() {
             crate::egress::Egress::Direct(direct) => {
                 direct.addresses(router, &target, false).await?
             }
             _ => Vec::new(),
         };
-        let stream = dial(router, egress, &target, &addresses).await?;
+        let stream = dial(router, &egress, &target, &addresses).await?;
         let mut stream: Box<dyn Tunnel> = if secure {
             let tls = probe_tls_config()?;
             let name = rustls::pki_types::ServerName::try_from(name.clone())?;

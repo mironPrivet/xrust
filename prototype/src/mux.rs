@@ -301,11 +301,12 @@ async fn dispatch(
     let mut sessions = HashMap::<u16, Session>::new();
     let mut workers = JoinSet::new();
     const MUX_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+    let idle = tokio::time::sleep(MUX_IDLE);
+    tokio::pin!(idle);
     loop {
         let read = Frame::read(&mut reader);
         tokio::pin!(read);
-        let idle = tokio::time::sleep(MUX_IDLE);
-        tokio::pin!(idle);
+        idle.as_mut().reset(tokio::time::Instant::now() + MUX_IDLE);
         let Frame {
             id,
             status,

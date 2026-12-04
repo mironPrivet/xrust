@@ -223,12 +223,7 @@ impl Counter {
             .shards
             .as_ref()
             .map_or(&self.value, |shards| &shards[shard].0);
-        let mut value = counter.load(Relaxed);
-        while let Err(current) =
-            counter.compare_exchange_weak(value, value.saturating_add(size), Relaxed, Relaxed)
-        {
-            value = current;
-        }
+        counter.fetch_add(size, Relaxed);
     }
 }
 
@@ -258,8 +253,11 @@ impl Meter {
         email: &str,
         ip: IpAddr,
     ) -> Self {
-        let time = now();
-        stats.touch(email, ip, time);
+        let cached = stats.clock.load(Relaxed);
+        let time = if cached > 0 { cached } else { now() };
+        if !email.is_empty() {
+            stats.touch(email, ip, time);
+        }
         Self(Arc::new(MeterInner {
             stats,
             email: email.to_owned(),

@@ -545,13 +545,13 @@ pub struct Router {
 struct Policy {
     balancers: HashMap<String, Balancer>,
     rules: Vec<Rule>,
-    outbounds: HashMap<String, Egress>,
+    outbounds: HashMap<String, Arc<Egress>>,
 }
 
 pub struct Route {
     pub tag: String,
     pub target: Target,
-    pub egress: Egress,
+    pub egress: Arc<Egress>,
     pub addresses: Vec<SocketAddr>,
 }
 
@@ -576,8 +576,9 @@ impl Router {
         let mut handlers = HashMap::new();
         for outbound in outbounds {
             let tag = outbound.tag.clone();
-            let egress =
-                Egress::compile(outbound).with_context(|| format!("configure outbound {tag}"))?;
+            let egress = Arc::new(
+                Egress::compile(outbound).with_context(|| format!("configure outbound {tag}"))?,
+            );
             ensure!(
                 handlers.insert(tag, egress).is_none(),
                 "duplicate outbound tag"
@@ -615,7 +616,7 @@ impl Router {
         for tag in handlers.keys() {
             let mut seen = HashSet::new();
             let mut current = tag.as_str();
-            while let Some(next) = handlers.get(current).and_then(Egress::dialer_proxy) {
+            while let Some(next) = handlers.get(current).and_then(|e| e.dialer_proxy()) {
                 ensure!(
                     handlers.contains_key(next),
                     "dialerProxy references unknown outbound {next:?}"
@@ -734,7 +735,10 @@ impl Router {
             .iter()
             .find(|rule| rule.matches(&query, Some(address.ip())));
         let tag = self.destination(&policy, rule);
-        matches!(policy.outbounds.get(tag.as_ref()), Some(Egress::Direct(_)))
+        matches!(
+            policy.outbounds.get(tag.as_ref()).map(Arc::as_ref),
+            Some(Egress::Direct(_))
+        )
     }
 
     /// The outbound a matched rule names; the default one without a rule, or
@@ -816,7 +820,7 @@ impl Router {
         self.observer.as_ref()
     }
 
-    pub fn egress(&self, tag: &str) -> Option<Egress> {
+    pub fn egress(&self, tag: &str) -> Option<Arc<Egress>> {
         self.policy.read().unwrap().outbounds.get(tag).cloned()
     }
 
@@ -861,7 +865,7 @@ impl Router {
             Host::Ip(ip) => Some(ip),
             Host::Name(_) => None,
         };
-        let mut current_inbound = flow.inbound.to_owned();
+        let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         let mut loopback_hops = 0u8;
         let (tag, egress, action) = loop {
@@ -877,99 +881,105 @@ impl Router {
                 user: flow.email,
                 protocol: detected.protocol,
             };
-            let matched_rule_idx: Option<usize> = if self.resolve_before && initial_ip.is_none() {
-            let mut idx = 0;
-            loop {
-                let action = {
-                    let policy = self.policy.read().unwrap();
-                    let Some(rule) = policy.rules.get(idx) else {
-                        break None;
-                    };
-                    if !rule.matches_metadata(&query) {
-                        None
-                    } else if rule.ips.is_empty() {
-                        break Some(idx);
-                    } else if let Some(ips) = &resolved_ips {
-                        if ips.iter().any(|&ip| rule.ips.matches(ip)) {
+            let resolve_matched = |policy: &Policy, matched_rule_idx: Option<usize>| -> Result<(String, Arc<Egress>, Option<crate::tblocker::RuleAction>)> {
+                let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
+                let tag = self.destination(policy, rule);
+                let action = rule.and_then(|rule| rule.action.clone());
+                if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
+                    webhook.fire(
+                        flow,
+                        detected.protocol,
+                        network,
+                        target,
+                        route_target,
+                        tag.as_ref(),
+                    );
+                }
+                let egress = if matches!(rule.map(|r| &r.tag), Some(Destination::Block)) {
+                    Arc::new(Egress::Block)
+                } else {
+                    policy
+                        .outbounds
+                        .get(tag.as_ref())
+                        .context("outbound unavailable")?
+                        .clone()
+                };
+                Ok((tag.into_owned(), egress, action))
+            };
+            let (tag, egress, action) = if self.resolve_before && initial_ip.is_none() {
+                let mut idx = 0;
+                let matched_rule_idx: Option<usize> = loop {
+                    let action = {
+                        let policy = self.policy.read().unwrap();
+                        let Some(rule) = policy.rules.get(idx) else {
+                            break None;
+                        };
+                        if !rule.matches_metadata(&query) {
+                            None
+                        } else if rule.ips.is_empty() {
                             break Some(idx);
+                        } else if let Some(ips) = &resolved_ips {
+                            if ips.iter().any(|&ip| rule.ips.matches(ip)) {
+                                break Some(idx);
+                            }
+                            None
+                        } else {
+                            Some(())
                         }
-                        None
+                    };
+                    if action.is_some() {
+                        let addrs = self
+                            .resolve(route_target, true, false)
+                            .await
+                            .unwrap_or_default();
+                        resolved_ips = Some(addrs.into_iter().map(|a| a.ip()).collect());
+                        // Re-check this same rule with the freshly resolved IPs before advancing.
+                        continue;
+                    }
+                    idx += 1;
+                };
+                let policy = self.policy.read().unwrap();
+                resolve_matched(&policy, matched_rule_idx)?
+            } else {
+                let fast = {
+                    let policy = self.policy.read().unwrap();
+                    let direct_hit = policy
+                        .rules
+                        .iter()
+                        .position(|rule| rule.matches(&query, initial_ip));
+                    if direct_hit.is_some() || !(self.resolve_on_miss && initial_ip.is_none()) {
+                        Some(resolve_matched(&policy, direct_hit)?)
                     } else {
-                        Some(())
+                        None
                     }
                 };
-                if action.is_some() {
-                    let addrs = self
-                        .resolve(route_target, true, false)
-                        .await
-                        .unwrap_or_default();
-                    resolved_ips = Some(addrs.into_iter().map(|a| a.ip()).collect());
-                    // Re-check this same rule with the freshly resolved IPs before advancing.
-                    continue;
+                match fast {
+                    Some(res) => res,
+                    None => {
+                        let addrs = self
+                            .resolve(route_target, true, false)
+                            .await
+                            .unwrap_or_default();
+                        let policy = self.policy.read().unwrap();
+                        let matched_rule_idx = policy.rules.iter().position(|rule| {
+                            rule.matches_metadata(&query)
+                                && (rule.ips.is_empty()
+                                    || addrs.iter().any(|addr| rule.ips.matches(addr.ip())))
+                        });
+                        resolve_matched(&policy, matched_rule_idx)?
+                    }
                 }
-                idx += 1;
-            }
-        } else {
-            let direct_hit = {
-                let policy = self.policy.read().unwrap();
-                policy
-                    .rules
-                    .iter()
-                    .position(|rule| rule.matches(&query, initial_ip))
             };
-            if direct_hit.is_some() {
-                direct_hit
-            } else if self.resolve_on_miss && initial_ip.is_none() {
-                let addrs = self
-                    .resolve(route_target, true, false)
-                    .await
-                    .unwrap_or_default();
-                let policy = self.policy.read().unwrap();
-                policy.rules.iter().position(|rule| {
-                    rule.matches_metadata(&query)
-                        && (rule.ips.is_empty()
-                            || addrs.iter().any(|addr| rule.ips.matches(addr.ip())))
-                })
-            } else {
-                None
-            }
-        };
-        let (tag, egress, action) = {
-            let policy = self.policy.read().unwrap();
-            let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
-            let tag = self.destination(&policy, rule);
-            let action = rule.and_then(|rule| rule.action.clone());
-            if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
-                webhook.fire(
-                    flow,
-                    detected.protocol,
-                    network,
-                    target,
-                    route_target,
-                    tag.as_ref(),
-                );
-            }
-            let egress = if matches!(rule.map(|r| &r.tag), Some(Destination::Block)) {
-                Egress::Block
-            } else {
-                policy
-                    .outbounds
-                    .get(tag.as_ref())
-                    .context("outbound unavailable")?
-                    .clone()
-            };
-            (tag.into_owned(), egress, action)
-        };
-            if let Egress::Loopback(next_inbound) = egress {
+            if let Egress::Loopback(next_inbound) = egress.as_ref() {
                 loopback_hops += 1;
                 ensure!(loopback_hops <= 4, "loopback routing cycle detected");
-                current_inbound = next_inbound;
+                current_inbound = Cow::Owned(next_inbound.clone());
                 continue;
             }
             break (tag, egress, action);
         };
-        let mut blocked = matches!(egress, Egress::Block)
-            || (matches!(egress, Egress::BlockHttp) && network != "tcp");
+        let mut blocked = matches!(egress.as_ref(), Egress::Block)
+            || (matches!(egress.as_ref(), Egress::BlockHttp) && network != "tcp");
         if let Some(action) = action {
             if action.ban_ip {
                 bans.ban_ip(flow.peer.ip(), action.ip_ban_duration);
@@ -981,19 +991,21 @@ impl Router {
                 blocked = true;
             }
         }
-        crate::log::access(
-            flow.peer.ip(),
-            flow.peer.port(),
-            network,
-            &connect_target.authority(),
-            flow.inbound,
-            &tag,
-            flow.email,
-            blocked,
-        );
+        if crate::log::access_enabled() {
+            crate::log::access(
+                flow.peer.ip(),
+                flow.peer.port(),
+                network,
+                &connect_target.authority(),
+                flow.inbound,
+                &tag,
+                flow.email,
+                blocked,
+            );
+        }
         ensure!(!blocked, "routing blocked the destination");
         let mut addresses = Vec::new();
-        if let Egress::Direct(direct) = &egress
+        if let Egress::Direct(direct) = egress.as_ref()
             && direct.dialer_proxy().is_none()
         {
             // The private-network guard protects a server from its users, not a

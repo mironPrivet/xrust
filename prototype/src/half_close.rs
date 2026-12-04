@@ -129,8 +129,12 @@ where
             }
             let cap = this.capacity;
             let buf = this.buf.get_or_insert_with(|| BytesMut::with_capacity(cap));
-            buf.resize(cap, 0);
-            let mut read_buf = ReadBuf::new(&mut buf[..]);
+            if buf.capacity() < cap {
+                buf.reserve(cap);
+            }
+            let spare = buf.spare_capacity_mut();
+            let to_read = spare.len().min(cap);
+            let mut read_buf = ReadBuf::uninit(&mut spare[..to_read]);
             match Pin::new(&mut *this.reader).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) => {
                     let filled = read_buf.filled().len();
@@ -138,7 +142,11 @@ where
                         this.read_done = true;
                         this.buf = None;
                     } else {
-                        buf.truncate(filled);
+                        // SAFETY: `poll_read` initialized `filled` bytes at the start of
+                        // `spare[..to_read]` and `buf` was empty before the read.
+                        unsafe {
+                            buf.set_len(filled);
+                        }
                         this.pos = 0;
                     }
                 }

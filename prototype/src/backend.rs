@@ -51,7 +51,7 @@ impl Backend {
                         .route(target, "tcp", flow, sniffing, detected)
                         .await?;
                     let stream =
-                        dial(router, route.egress, &route.target, &route.addresses).await?;
+                        dial(router, &route.egress, &route.target, &route.addresses).await?;
                     Ok((stream, Some(route.tag)))
                 }
                 Self::Go(router) => {
@@ -85,20 +85,20 @@ pub fn dial_tag<'a>(
         let egress = router
             .egress(tag)
             .with_context(|| format!("unknown dialerProxy outbound {tag:?}"))?;
-        let addresses = match &egress {
+        let addresses = match egress.as_ref() {
             Egress::Direct(direct) if direct.dialer_proxy().is_none() => {
                 direct.addresses(router, target, true).await?
             }
             _ => Vec::new(),
         };
-        dial(router, egress, target, &addresses).await
+        dial(router, &egress, target, &addresses).await
     })
 }
 
 /// A TCP stream to `target` through one outbound; `addresses` are for freedom.
 pub async fn dial(
     router: &Router,
-    egress: Egress,
+    egress: &Egress,
     target: &Target,
     addresses: &[SocketAddr],
 ) -> Result<Box<dyn Tunnel>> {
@@ -135,6 +135,7 @@ pub async fn dial(
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),
         Egress::Dns(dns_out) => {
+            let dns_out = dns_out.clone();
             let (client, mut bridge) = tokio::io::duplex(16 * 1024);
             let resolver = router.dns_resolver();
             tokio::spawn(async move {
