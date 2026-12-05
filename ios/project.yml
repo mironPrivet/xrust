@@ -1,0 +1,77 @@
+name: XRustVPN
+options:
+  bundleIdPrefix: icu.heavendev
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  XRustVPN:
+    type: application
+    platform: iOS
+    sources:
+      - path: XRustVPN
+      - path: Shared
+    info:
+      path: XRustVPN/Info.plist
+    entitlements:
+      path: XRustVPN/XRustVPN.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: icu.heavendev.xrustvpn
+        PRODUCT_NAME: XRustVPN
+        INFOPLIST_FILE: XRustVPN/Info.plist
+        CODE_SIGN_ENTITLEMENTS: XRustVPN/XRustVPN.entitlements
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+
+  PacketTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PacketTunnel
+      - path: Shared
+    info:
+      path: PacketTunnel/Info.plist
+    entitlements:
+      path: PacketTunnel/PacketTunnel.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: icu.heavendev.xrustvpn.tunnel
+        PRODUCT_NAME: PacketTunnel
+        INFOPLIST_FILE: PacketTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/xrust-ios/include"
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/xrust-ios/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/xrust-ios/target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lxrust_ios"
+          - "-lc++"
+          - "-lresolv"
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreFoundation.framework

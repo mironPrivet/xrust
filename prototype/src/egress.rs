@@ -2103,7 +2103,11 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
         stream_window: 6 << 20,
         connection_window: 15 << 20,
         idle: 300,
-        keep_alive: if cfg!(target_os = "android") { 0 } else { 10 },
+        keep_alive: if cfg!(any(target_os = "android", target_os = "ios")) {
+            0
+        } else {
+            10
+        },
         streams: 100,
     };
     let rate = Arc::new(AtomicU64::new(params.up()?));

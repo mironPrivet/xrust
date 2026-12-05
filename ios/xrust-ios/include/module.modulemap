@@ -1,0 +1,4 @@
+module XRustCore {
+    header "xrust_ios.h"
+    export *
+}

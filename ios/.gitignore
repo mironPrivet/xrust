@@ -1,0 +1,6 @@
+build/
+Payload/
+*.ipa
+*.xcodeproj/
+xrust-ios/target/
+PacketTunnel/Resources/cacert.pem

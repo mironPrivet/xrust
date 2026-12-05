@@ -1,0 +1,92 @@
+name: Build iOS IPA (XRustVPN)
+
+on:
+  push:
+    branches:
+      - feat/ios-client
+    paths:
+      - "ios/**"
+      - "prototype/**"
+      - ".github/workflows/ios-ipa.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Clone and patch reality-rs
+        run: |
+          git clone https://github.com/ssrlive/reality-rs.git reality-rs
+          git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
+          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
+
+      - name: Build libxrust_ios.a for aarch64-apple-ios
+        working-directory: ios/xrust-ios
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          SDKROOT: ""
+        run: |
+          cargo build --release --target aarch64-apple-ios
+          ls -lh target/aarch64-apple-ios/release/libxrust_ios.a
+
+      - name: Bundle CA certificates for iOS PacketTunnel
+        run: |
+          mkdir -p ios/PacketTunnel/Resources
+          cp /etc/ssl/cert.pem ios/PacketTunnel/Resources/cacert.pem
+          ls -lh ios/PacketTunnel/Resources/cacert.pem
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned XRustVPN.app (arm64 iphoneos)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project XRustVPN.xcodeproj \
+            -scheme XRustVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package unsigned .ipa
+        working-directory: ios
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/XRustVPN.app"
+          test -d "$APP_PATH"
+          test -d "$APP_PATH/PlugIns/PacketTunnel.appex"
+          rm -rf Payload XRustVPN-xrust-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry XRustVPN-xrust-unsigned.ipa Payload
+          ls -lh XRustVPN-xrust-unsigned.ipa
+          unzip -l XRustVPN-xrust-unsigned.ipa | head -n 40
+
+      - name: Upload XRustVPN-xrust-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XRustVPN-xrust-unsigned-ipa
+          path: ios/XRustVPN-xrust-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
