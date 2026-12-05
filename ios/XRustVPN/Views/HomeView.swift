@@ -249,6 +249,14 @@ struct HomeView: View {
                         Text(String(format: "%.1f / %.0f МБ", extMB, limitMB))
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
                             .foregroundColor(barColor)
+                    } else if vpn.status == .connected {
+                        Text("Ожидание IPC...")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(M3Color.warning)
+                    } else if vpn.status == .connecting || vpn.status == .reasserting {
+                        Text("Запуск...")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(M3Color.primary)
                     } else {
                         Text("Не запущено")
                             .font(.system(size: 12, weight: .medium))

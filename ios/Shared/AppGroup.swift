@@ -18,7 +18,15 @@ enum AppGroup {
     }
 
     static var tunnelBundleID: String {
-        "\(mainAppBundleID).tunnel"
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let contents = try? FileManager.default.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil) {
+            for url in contents where url.pathExtension == "appex" {
+                if let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier, !bid.isEmpty {
+                    return bid
+                }
+            }
+        }
+        return "\(mainAppBundleID).tunnel"
     }
 
     static var containerURL: URL {

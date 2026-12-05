@@ -27,6 +27,7 @@ final class VPNManager: ObservableObject {
     private var prevUplink: Int64 = 0
     private var prevDownlink: Int64 = 0
     private var prevPollTime: Date?
+    private var loggedIPCOnce: Bool = false
 
     var selectedProfile: ProxyProfile? {
         if let id = settings.selectedProfileId,
@@ -70,9 +71,7 @@ final class VPNManager: ObservableObject {
     func loadVPNManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            if let existing = managers.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroup.tunnelBundleID
-            }) {
+            if let existing = managers.first {
                 self.manager = existing
             } else {
                 self.manager = makeDefaultManager()
@@ -95,18 +94,41 @@ final class VPNManager: ObservableObject {
         return mgr
     }
 
+    private func statusName(_ s: NEVPNStatus) -> String {
+        switch s {
+        case .invalid: return "invalid"
+        case .disconnected: return "disconnected"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .reasserting: return "reasserting"
+        case .disconnecting: return "disconnecting"
+        @unknown default: return "unknown(\(s.rawValue))"
+        }
+    }
+
     private func syncStatus() {
         let newStatus = manager?.connection.status ?? .disconnected
+        let changed = newStatus != previousStatus
         let wasActive = previousStatus == .connecting || previousStatus == .connected || previousStatus == .reasserting
         previousStatus = newStatus
         status = newStatus
 
-        if newStatus == .disconnected {
+        if changed {
+            AppGroup.appendTunnelLog("info", "VPN status -> \(statusName(newStatus)) (ext=\(AppGroup.tunnelBundleID))")
+        }
+
+        if newStatus == .connected {
+            loggedIPCOnce = false
+            pollStats()
+            fetchExtensionLogs()
+        } else if newStatus == .disconnected {
             uploadSpeedBps = 0
             downloadSpeedBps = 0
             stats.isPaused = false
             stats.uptimeSeconds = 0
+            stats.memoryBytes = 0
             prevPollTime = nil
+            loggedIPCOnce = false
             if wasActive, let conn = manager?.connection {
                 conn.fetchLastDisconnectError { [weak self] err in
                     guard let err else { return }
@@ -232,11 +254,20 @@ final class VPNManager: ObservableObject {
 
         do {
             try session.sendProviderMessage(req) { [weak self] responseData in
-                guard let data = responseData,
-                      let snap = try? JSONDecoder().decode(TunnelStatsSnapshot.self, from: data)
-                else { return }
+                guard let self else { return }
+                guard let data = responseData else {
+                    Task { @MainActor in
+                        if !self.loggedIPCOnce {
+                            self.loggedIPCOnce = true
+                            AppGroup.appendTunnelLog("warn", "IPC stats returned nil from extension")
+                        }
+                    }
+                    return
+                }
+                guard let snap = try? JSONDecoder().decode(TunnelStatsSnapshot.self, from: data) else {
+                    return
+                }
                 Task { @MainActor in
-                    guard let self else { return }
                     let now = Date()
                     if let prev = self.prevPollTime {
                         let dt = max(0.2, now.timeIntervalSince(prev))
@@ -252,12 +283,15 @@ final class VPNManager: ObservableObject {
                 }
             }
         } catch {
-            // Extension may be transitioning; ignore transient IPC errors.
+            if !loggedIPCOnce {
+                loggedIPCOnce = true
+                AppGroup.appendTunnelLog("error", "IPC sendProviderMessage failed: \(error.localizedDescription)")
+            }
         }
     }
 
     func fetchExtensionLogs() {
-        guard status == .connected,
+        guard status == .connected || status == .connecting || status == .reasserting,
               let session = manager?.connection as? NETunnelProviderSession,
               let req = "logs".data(using: .utf8)
         else { return }
