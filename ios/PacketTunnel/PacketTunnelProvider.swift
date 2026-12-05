@@ -12,54 +12,82 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathMonitor: NWPathMonitor?
     private var lastPathStatus: Network.NWPath.Status?
 
+    private let logLock = NSLock()
+    private var memoryLogs: [String] = []
+    private var activeCoreLogURL: URL = AppGroup.coreLogURL
+
+    private func logTunnel(_ level: String, _ message: String) {
+        AppGroup.appendTunnelLog(level, message)
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] [\(level.uppercased())] [Tunnel] \(message)"
+        logLock.lock()
+        memoryLogs.append(line)
+        if memoryLogs.count > 400 {
+            memoryLogs.removeFirst(memoryLogs.count - 400)
+        }
+        logLock.unlock()
+    }
+
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
         configureCABundle()
 
-        let settings = AppSettings.load()
-        pauseOnScreenOff = settings.pauseOnScreenOff
-        let mtu = UInt16(clamping: max(1280, min(settings.mtu, 9000)))
-        activeMTU = mtu
+        let protoCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        let fileSettings = AppSettings.load()
 
-        guard let configJSON = try? String(contentsOf: AppGroup.activeConfigURL, encoding: .utf8),
-              !configJSON.isEmpty
-        else {
-            let err = makeError("Missing active_config.json in App Group")
-            AppGroup.appendTunnelLog("error", err.localizedDescription)
+        pauseOnScreenOff = (protoCfg?["pauseOnScreenOff"] as? Bool) ?? fileSettings.pauseOnScreenOff
+        let rawMTU = (protoCfg?["mtu"] as? Int) ?? fileSettings.mtu
+        let mtu = UInt16(clamping: max(1280, min(rawMTU, 9000)))
+        activeMTU = mtu
+        let dnsServer = (protoCfg?["dnsServer"] as? String) ?? fileSettings.dnsServer
+        let ipv6Enabled = (protoCfg?["ipv6Enabled"] as? Bool) ?? fileSettings.ipv6Enabled
+
+        // Prefer configJSON passed directly via NEVPN options / providerConfiguration
+        // so the tunnel works even when App Groups are unavailable after re-signing.
+        let rawConfigJSON: String? = (options?["configJSON"] as? String)
+            ?? (protoCfg?["configJSON"] as? String)
+            ?? (try? String(contentsOf: AppGroup.activeConfigURL, encoding: .utf8))
+
+        guard let rawConfigJSON, !rawConfigJSON.isEmpty else {
+            let err = makeError("Missing XRUST configJSON (neither providerConfiguration nor App Group file found)")
+            logTunnel("error", err.localizedDescription)
             completionHandler(err)
             return
         }
 
-        let networkSettings = buildNetworkSettings(settings: settings, mtu: mtu)
+        // Ensure core log file path is writable inside this extension sandbox.
+        let configJSON = rewriteCoreLogPath(in: rawConfigJSON)
+
+        let networkSettings = buildNetworkSettings(dnsServer: dnsServer, ipv6Enabled: ipv6Enabled, mtu: mtu)
         setTunnelNetworkSettings(networkSettings) { [weak self] error in
             guard let self else {
                 completionHandler(error)
                 return
             }
             if let error {
-                AppGroup.appendTunnelLog("error", "setTunnelNetworkSettings failed: \(error.localizedDescription)")
+                self.logTunnel("error", "setTunnelNetworkSettings failed: \(error.localizedDescription)")
                 completionHandler(error)
                 return
             }
 
             guard let tunFD = self.resolveTunnelFD() else {
                 let err = self.makeError("Could not obtain utun file descriptor from NEPacketTunnelFlow")
-                AppGroup.appendTunnelLog("error", err.localizedDescription)
+                self.logTunnel("error", err.localizedDescription)
                 completionHandler(err)
                 return
             }
             self.activeTunFD = tunFD
 
-            var errBuf = [CChar](repeating: 0, count: 512)
+            var errBuf = [CChar](repeating: 0, count: 1024)
             let rc = configJSON.withCString { cStr in
                 xrust_ios_start(cStr, tunFD, mtu, true, &errBuf, errBuf.count)
             }
             if rc != 0 {
                 let msg = String(cString: errBuf)
                 let err = self.makeError("xrust_ios_start failed (rc=\(rc)): \(msg)")
-                AppGroup.appendTunnelLog("error", err.localizedDescription)
+                self.logTunnel("error", err.localizedDescription)
                 completionHandler(err)
                 return
             }
@@ -68,7 +96,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.startPathMonitor()
             let ver = String(cString: xrust_ios_version())
             let memMB = Double(Self.currentMemoryFootprint()) / (1024.0 * 1024.0)
-            AppGroup.appendTunnelLog(
+            self.logTunnel(
                 "info",
                 String(format: "%@ started (utun fd=%d, mtu=%d, RAM=%.1f MB)", ver, tunFD, mtu, memMB)
             )
@@ -80,7 +108,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        AppGroup.appendTunnelLog("info", "Stopping tunnel (reason=\(reason.rawValue))")
+        logTunnel("info", "Stopping tunnel (reason=\(reason.rawValue))")
         pathMonitor?.cancel()
         pathMonitor = nil
         xrust_ios_stop()
@@ -90,11 +118,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        let settings = AppSettings.load()
-        pauseOnScreenOff = settings.pauseOnScreenOff
         if pauseOnScreenOff && xrust_ios_is_running() == 1 {
             xrust_ios_pause_tun()
-            AppGroup.appendTunnelLog("info", "Device sleeping — TUN forwarding paused to save battery")
+            logTunnel("info", "Device sleeping — TUN forwarding paused to save battery")
         }
         completionHandler()
     }
@@ -109,13 +135,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             var errBuf = [CChar](repeating: 0, count: 256)
             let rc = xrust_ios_resume_tun(fd, activeMTU, true, &errBuf, errBuf.count)
             if rc == 0 {
-                AppGroup.appendTunnelLog("info", "Device woke — TUN forwarding resumed (fd=\(fd))")
+                logTunnel("info", "Device woke — TUN forwarding resumed (fd=\(fd))")
             } else {
-                AppGroup.appendTunnelLog("error", "Failed to resume TUN on wake: \(String(cString: errBuf))")
+                logTunnel("error", "Failed to resume TUN on wake: \(String(cString: errBuf))")
             }
         } else {
             xrust_ios_reset_connections()
-            AppGroup.appendTunnelLog("info", "Device woke — reset pooled outbound connections")
+            logTunnel("info", "Device woke — reset pooled outbound connections")
         }
     }
 
@@ -141,6 +167,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let data = try? JSONEncoder().encode(snap)
             completionHandler?(data)
 
+        case "logs":
+            logLock.lock()
+            var combined = memoryLogs
+            logLock.unlock()
+            if let coreText = try? String(contentsOf: activeCoreLogURL, encoding: .utf8) {
+                let coreLines = coreText.split(separator: "\n", omittingEmptySubsequences: true).suffix(300).map(String.init)
+                combined.append(contentsOf: coreLines)
+            }
+            let payload = combined.suffix(500).joined(separator: "\n").data(using: .utf8)
+            completionHandler?(payload)
+
         case "reload_settings":
             let settings = AppSettings.load()
             pauseOnScreenOff = settings.pauseOnScreenOff
@@ -148,7 +185,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         case "reset_connections":
             xrust_ios_reset_connections()
-            AppGroup.appendTunnelLog("info", "Reset connections via app message")
+            logTunnel("info", "Reset connections via app message")
             completionHandler?(nil)
 
         default:
@@ -158,13 +195,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Helpers
 
+    private func rewriteCoreLogPath(in json: String) -> String {
+        let logURL: URL
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier) != nil {
+            logURL = AppGroup.coreLogURL
+        } else {
+            logURL = FileManager.default.temporaryDirectory.appendingPathComponent("xrust.log")
+        }
+        activeCoreLogURL = logURL
+        guard let data = json.data(using: .utf8),
+              var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return json }
+
+        var logObj = (obj["log"] as? [String: Any]) ?? [:]
+        let level = (logObj["loglevel"] as? String ?? "warning").lowercased()
+        if level != "none" {
+            logObj["access"] = logURL.path
+            logObj["error"] = logURL.path
+            obj["log"] = logObj
+        }
+        if let updated = try? JSONSerialization.data(withJSONObject: obj, options: []),
+           let str = String(data: updated, encoding: .utf8) {
+            return str
+        }
+        return json
+    }
+
     private func configureCABundle() {
         if let certPath = Bundle.main.path(forResource: "cacert", ofType: "pem") {
             setenv("SSL_CERT_FILE", certPath, 1)
         }
     }
 
-    private func buildNetworkSettings(settings: AppSettings, mtu: UInt16) -> NEPacketTunnelNetworkSettings {
+    private func buildNetworkSettings(dnsServer: String, ipv6Enabled: Bool, mtu: UInt16) -> NEPacketTunnelNetworkSettings {
         let tunnelSettings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "172.19.0.2")
         tunnelSettings.mtu = NSNumber(value: mtu)
 
@@ -172,14 +235,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv4.includedRoutes = [NEIPv4Route.default()]
         tunnelSettings.ipv4Settings = ipv4
 
-        if settings.ipv6Enabled {
+        if ipv6Enabled {
             let ipv6 = NEIPv6Settings(addresses: ["fd00::1"], networkPrefixLengths: [126])
             ipv6.includedRoutes = [NEIPv6Route.default()]
             tunnelSettings.ipv6Settings = ipv6
         }
 
-        let dnsServer = settings.dnsServer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dns = NEDNSSettings(servers: [dnsServer.isEmpty ? "1.1.1.1" : dnsServer])
+        let trimmedDNS = dnsServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dns = NEDNSSettings(servers: [trimmedDNS.isEmpty ? "1.1.1.1" : trimmedDNS])
         dns.matchDomains = [""]
         tunnelSettings.dnsSettings = dns
 
@@ -199,7 +262,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let fd = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, fd >= 0 {
             return fd
         }
-        // Fallback: scan open file descriptors for a Darwin utun control socket (AF_SYSTEM = 32).
         let afSystem: UInt8 = 32
         let sysprotoControl: Int32 = 2
         let utunOptIfname: Int32 = 2
@@ -231,7 +293,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self else { return }
             if let prev = self.lastPathStatus, prev != path.status, path.status == .satisfied {
                 xrust_ios_reset_connections()
-                AppGroup.appendTunnelLog("info", "Network path changed — reset outbound connections")
+                self.logTunnel("info", "Network path changed — reset outbound connections")
             }
             self.lastPathStatus = path.status
         }

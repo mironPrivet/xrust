@@ -150,33 +150,41 @@ enum XrayConfigBuilder {
                 ]
             ]
         case .hysteria2:
-            var settingsObj: [String: Any] = [
+            let settingsObj: [String: Any] = [
+                "version": 2,
                 "address": profile.server,
-                "port": profile.port,
-                "password": profile.password ?? ""
+                "port": profile.port
             ]
-            if let obfs = profile.obfs, !obfs.isEmpty {
-                settingsObj["obfs"] = [
-                    "type": obfs,
-                    "password": profile.obfsPassword ?? ""
-                ]
-            }
+            let hysteriaSettings: [String: Any] = [
+                "version": 2,
+                "auth": profile.password ?? ""
+            ]
             var tlsSettings: [String: Any] = [
                 "serverName": profile.sni ?? profile.server,
-                "allowInsecure": profile.allowInsecure ?? false
+                "allowInsecure": false
             ]
             if let alpn = profile.alpn, !alpn.isEmpty {
                 tlsSettings["alpn"] = alpn
+            }
+            var stream: [String: Any] = [
+                "network": "hysteria",
+                "security": "tls",
+                "hysteriaSettings": hysteriaSettings,
+                "tlsSettings": tlsSettings
+            ]
+            if let obfs = profile.obfs, !obfs.isEmpty, obfs.lowercased() == "salamander" {
+                stream["finalmask"] = [
+                    "udp": [[
+                        "type": "salamander",
+                        "settings": ["password": profile.obfsPassword ?? ""]
+                    ]]
+                ]
             }
             return [
                 "tag": "proxy",
                 "protocol": "hysteria",
                 "settings": settingsObj,
-                "streamSettings": [
-                    "network": "hysteria",
-                    "security": "tls",
-                    "tlsSettings": tlsSettings
-                ]
+                "streamSettings": stream
             ]
         case .rawJson:
             return ["tag": "proxy", "protocol": "freedom"]
@@ -274,6 +282,7 @@ enum XrayConfigBuilder {
     }
 
     private static func injectRequiredSections(into obj: inout [String: Any], settings: AppSettings) {
+        obj.removeValue(forKey: "remarks")
         obj["log"] = buildLogSection(settings: settings)
         if obj["stats"] == nil {
             obj["stats"] = [:]
@@ -288,11 +297,16 @@ enum XrayConfigBuilder {
                 ]
             ]
         }
+        // Replace any TUN/desktop inbounds with our iOS local SOCKS5 inbound for tun2proxy.
         var inbounds = (obj["inbounds"] as? [[String: Any]]) ?? []
+        inbounds.removeAll { ib in
+            let proto = (ib["protocol"] as? String ?? "").lowercased()
+            return proto == "tun" || proto == "dokodemo-door"
+        }
         let hasSocks = inbounds.contains { ($0["protocol"] as? String)?.lowercased() == "socks" }
         if !hasSocks {
             inbounds.insert(buildLocalSocksInbound(), at: 0)
-            obj["inbounds"] = inbounds
         }
+        obj["inbounds"] = inbounds
     }
 }

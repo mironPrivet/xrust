@@ -14,8 +14,10 @@ final class VPNManager: ObservableObject {
     @Published var uploadSpeedBps: Double = 0
     @Published var downloadSpeedBps: Double = 0
     @Published var lastError: String? = nil
+    @Published var extensionLogs: [String] = []
     @Published var isUpdatingSubscriptions: Bool = false
     @Published var isPingingAll: Bool = false
+    private var previousStatus: NEVPNStatus = .disconnected
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -83,22 +85,36 @@ final class VPNManager: ObservableObject {
         let mgr = NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = AppGroup.tunnelBundleID
-        proto.serverAddress = "XRust VPN"
+        proto.serverAddress = "XRust"
         proto.disconnectOnSleep = settings.disconnectOnSleep
         mgr.protocolConfiguration = proto
-        mgr.localizedDescription = "XRust VPN"
+        mgr.localizedDescription = "XRust"
         mgr.isEnabled = true
         return mgr
     }
 
     private func syncStatus() {
-        status = manager?.connection.status ?? .disconnected
-        if status == .disconnected {
+        let newStatus = manager?.connection.status ?? .disconnected
+        let wasActive = previousStatus == .connecting || previousStatus == .connected || previousStatus == .reasserting
+        previousStatus = newStatus
+        status = newStatus
+
+        if newStatus == .disconnected {
             uploadSpeedBps = 0
             downloadSpeedBps = 0
             stats.isPaused = false
             stats.uptimeSeconds = 0
             prevPollTime = nil
+            if wasActive, let conn = manager?.connection {
+                conn.fetchLastDisconnectError { [weak self] err in
+                    guard let err else { return }
+                    let msg = err.localizedDescription
+                    AppGroup.appendTunnelLog("error", "VPN disconnected: \(msg)")
+                    Task { @MainActor in
+                        self?.lastError = msg
+                    }
+                }
+            }
         }
     }
 
@@ -133,13 +149,14 @@ final class VPNManager: ObservableObject {
                 proto.disconnectOnSleep = settings.disconnectOnSleep
                 proto.providerConfiguration = [
                     "profileName": profile.name,
+                    "configJSON": configJSON,
                     "pauseOnScreenOff": settings.pauseOnScreenOff,
                     "mtu": settings.mtu,
                     "dnsServer": settings.dnsServer,
                     "ipv6Enabled": settings.ipv6Enabled
                 ]
                 mgr.protocolConfiguration = proto
-                mgr.localizedDescription = "XRust VPN"
+                mgr.localizedDescription = "XRust"
                 mgr.isEnabled = true
                 mgr.isOnDemandEnabled = settings.autoReconnect
                 if settings.autoReconnect {
@@ -157,7 +174,7 @@ final class VPNManager: ObservableObject {
                 prevUplink = 0
                 prevDownlink = 0
                 prevPollTime = Date()
-                try mgr.connection.startVPNTunnel()
+                try mgr.connection.startVPNTunnel(options: ["configJSON": configJSON as NSString])
                 syncStatus()
             } catch {
                 lastError = "Ошибка запуска туннеля: \(error.localizedDescription)"
@@ -236,6 +253,20 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    func fetchExtensionLogs() {
+        guard status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession,
+              let req = "logs".data(using: .utf8)
+        else { return }
+        try? session.sendProviderMessage(req) { [weak self] data in
+            guard let data, let text = String(data: data, encoding: .utf8) else { return }
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            Task { @MainActor in
+                self?.extensionLogs = lines
+            }
+        }
+    }
+
     private func sendSimpleMessage(_ msg: String) {
         guard let session = manager?.connection as? NETunnelProviderSession,
               let data = msg.data(using: .utf8)
@@ -306,7 +337,9 @@ final class VPNManager: ObservableObject {
         do {
             var req = URLRequest(url: url)
             req.timeoutInterval = 15
-            req.setValue("XRustVPN/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+            // Identify as Incy/Xray-JSON capable client so Remnawave returns full Xray JSON balancers
+            // instead of dummy auto.select URI placeholders.
+            req.setValue("Incy/4.0.4 (iOS)", forHTTPHeaderField: "User-Agent")
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let body = String(data: data, encoding: .utf8) else {
                 return "Пустой ответ подписки"

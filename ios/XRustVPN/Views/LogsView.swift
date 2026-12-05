@@ -12,6 +12,7 @@ enum LogFilter: String, CaseIterable, Identifiable {
 }
 
 struct LogsView: View {
+    @EnvironmentObject var vpn: VPNManager
     @State private var lines: [String] = []
     @State private var filter: LogFilter = .all
     @State private var searchText: String = ""
@@ -166,7 +167,15 @@ struct LogsView: View {
     }
 
     private func reloadLogs() {
-        lines = AppGroup.readCombinedLogs(maxLines: 600)
+        vpn.fetchExtensionLogs()
+        var merged = AppGroup.readCombinedLogs(maxLines: 600)
+        if !vpn.extensionLogs.isEmpty {
+            let existing = Set(merged)
+            for line in vpn.extensionLogs where !existing.contains(line) {
+                merged.append(line)
+            }
+        }
+        lines = Array(merged.suffix(600))
     }
 
     private func lineColor(_ line: String) -> Color {

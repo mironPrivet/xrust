@@ -30,7 +30,7 @@ struct HomeView: View {
     private var headerBar: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("XRust VPN")
+                Text("XRust")
                     .font(.system(size: 26, weight: .bold))
                     .foregroundColor(M3Color.onSurface)
                 Text(vpn.stats.coreVersion)

@@ -21,11 +21,21 @@ enum LinkParser {
         return nil
     }
 
-    /// Parses a subscription response body (plain newline-separated URIs or Base64-encoded).
+    /// Parses a subscription response body (Xray JSON array, single Xray JSON object,
+    /// plain newline-separated URIs, or Base64-encoded URIs/JSON).
     static func parseSubscriptionBody(_ body: String, subscriptionId: UUID? = nil) -> [ProxyProfile] {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
+        // 1. Xray JSON array (Remnawave / Happ / Incy / v2rayN format with balancers)
+        if trimmed.hasPrefix("[") {
+            let arrProfiles = parseJSONArray(trimmed, subscriptionId: subscriptionId)
+            if !arrProfiles.isEmpty {
+                return arrProfiles
+            }
+        }
+
+        // 2. Single Xray JSON object
         if trimmed.hasPrefix("{") {
             if let profile = parseRawJSON(trimmed, subscriptionId: subscriptionId) {
                 return [profile]
@@ -33,10 +43,20 @@ enum LinkParser {
             return []
         }
 
+        // 3. Plain URI list or Base64-encoded body (which itself may decode to JSON or URIs)
         let text: String
         if trimmed.contains("://") {
             text = trimmed
         } else if let decoded = decodeBase64Flexible(trimmed) {
+            let decTrimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+            if decTrimmed.hasPrefix("[") {
+                let arrProfiles = parseJSONArray(decTrimmed, subscriptionId: subscriptionId)
+                if !arrProfiles.isEmpty { return arrProfiles }
+            } else if decTrimmed.hasPrefix("{") {
+                if let profile = parseRawJSON(decTrimmed, subscriptionId: subscriptionId) {
+                    return [profile]
+                }
+            }
             text = decoded
         } else {
             text = trimmed
@@ -51,6 +71,22 @@ enum LinkParser {
             }
         }
         return profiles
+    }
+
+    private static func parseJSONArray(_ json: String, subscriptionId: UUID?) -> [ProxyProfile] {
+        guard let data = json.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else { return [] }
+
+        var results: [ProxyProfile] = []
+        for obj in array {
+            if let itemData = try? JSONSerialization.data(withJSONObject: obj, options: []),
+               let itemStr = String(data: itemData, encoding: .utf8),
+               let profile = parseRawJSON(itemStr, subscriptionId: subscriptionId) {
+                results.append(profile)
+            }
+        }
+        return results
     }
 
     /// Parses `Subscription-Userinfo: upload=123; download=456; total=789; expire=1700000000`
@@ -224,22 +260,59 @@ enum LinkParser {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
 
-        var server = "custom"
+        var server = "balancer"
         var port = 443
         var name = "Custom Xray JSON"
+        var badgeSecurity: String? = nil
+        var badgeNetwork: String? = nil
 
-        if let remarks = obj["remarks"] as? String, !remarks.isEmpty {
-            name = remarks
+        if let remarks = obj["remarks"] as? String, !remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            name = remarks.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let outbounds = obj["outbounds"] as? [[String: Any]], let first = outbounds.first {
-            if let tag = first["tag"] as? String, name == "Custom Xray JSON", !tag.isEmpty {
-                name = "JSON (\(tag))"
+
+        // Detect balancers
+        var balancerCount = 0
+        if let routing = obj["routing"] as? [String: Any],
+           let balancers = routing["balancers"] as? [[String: Any]] {
+            balancerCount = balancers.count
+        }
+
+        if let outbounds = obj["outbounds"] as? [[String: Any]] {
+            var proxyNodes = 0
+            for ob in outbounds {
+                let proto = (ob["protocol"] as? String ?? "").lowercased()
+                if proto == "freedom" || proto == "blackhole" || proto == "dns" || proto.isEmpty {
+                    continue
+                }
+                proxyNodes += 1
+                if server == "balancer" {
+                    if let settings = ob["settings"] as? [String: Any] {
+                        if let vnext = settings["vnext"] as? [[String: Any]], let node = vnext.first,
+                           let addr = node["address"] as? String, !addr.isEmpty, addr != "auto.select" {
+                            server = addr
+                            port = (node["port"] as? Int) ?? 443
+                        } else if let servers = settings["servers"] as? [[String: Any]], let node = servers.first,
+                                  let addr = node["address"] as? String, !addr.isEmpty, addr != "auto.select" {
+                            server = addr
+                            port = (node["port"] as? Int) ?? 443
+                        } else if let addr = settings["address"] as? String, !addr.isEmpty, addr != "auto.select" {
+                            server = addr
+                            port = (settings["port"] as? Int) ?? 443
+                        }
+                    }
+                    if let stream = ob["streamSettings"] as? [String: Any] {
+                        badgeSecurity = stream["security"] as? String
+                        badgeNetwork = stream["network"] as? String
+                    }
+                }
             }
-            if let settings = first["settings"] as? [String: Any],
-               let vnext = settings["vnext"] as? [[String: Any]],
-               let node = vnext.first {
-                server = (node["address"] as? String) ?? server
-                port = (node["port"] as? Int) ?? port
+            if balancerCount > 0 {
+                badgeSecurity = "BALANCER"
+                badgeNetwork = "\(proxyNodes) NODES"
+            }
+            if name == "Custom Xray JSON", let first = outbounds.first,
+               let tag = first["tag"] as? String, !tag.isEmpty {
+                name = "JSON (\(tag))"
             }
         }
 
@@ -250,7 +323,9 @@ enum LinkParser {
             server: server,
             port: port,
             rawURI: json,
-            rawJSON: json
+            rawJSON: json,
+            security: badgeSecurity,
+            network: badgeNetwork
         )
     }
 
