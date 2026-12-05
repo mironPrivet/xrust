@@ -4,3 +4,5 @@ Payload/
 *.xcodeproj/
 xrust-ios/target/
 PacketTunnel/Resources/cacert.pem
+PacketTunnel/Resources/geoip.dat
+PacketTunnel/Resources/geosite.dat

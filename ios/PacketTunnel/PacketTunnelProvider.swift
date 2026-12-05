@@ -74,35 +74,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Ensure core log file path is writable inside this extension sandbox.
         let configJSON = rewriteCoreLogPath(in: rawConfigJSON)
 
+        // 1. Start XRUST core FIRST (without TUN) so any config/geodata error fails
+        // cleanly BEFORE modifying iOS system routes or DNS.
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let startRC = configJSON.withCString { cStr in
+            xrust_ios_start(cStr, -1, mtu, true, &errBuf, errBuf.count)
+        }
+        if startRC != 0 {
+            let msg = String(cString: errBuf)
+            let err = makeError("xrust start failed (rc=\(startRC)): \(msg)")
+            logTunnel("error", err.localizedDescription)
+            completionHandler(err)
+            return
+        }
+
+        // 2. Apply iOS tunnel network settings only after XRUST is ready.
         let networkSettings = buildNetworkSettings(dnsServer: dnsServer, ipv6Enabled: ipv6Enabled, mtu: mtu)
         setTunnelNetworkSettings(networkSettings) { [weak self] error in
             guard let self else {
+                xrust_ios_stop()
                 completionHandler(error)
                 return
             }
             if let error {
                 self.logTunnel("error", "setTunnelNetworkSettings failed: \(error.localizedDescription)")
-                completionHandler(error)
+                xrust_ios_stop()
+                self.setTunnelNetworkSettings(nil) { _ in
+                    completionHandler(error)
+                }
                 return
             }
 
             guard let tunFD = self.resolveTunnelFD() else {
                 let err = self.makeError("Could not obtain utun file descriptor from NEPacketTunnelFlow")
                 self.logTunnel("error", err.localizedDescription)
-                completionHandler(err)
+                xrust_ios_stop()
+                self.setTunnelNetworkSettings(nil) { _ in
+                    completionHandler(err)
+                }
                 return
             }
             self.activeTunFD = tunFD
 
-            var errBuf = [CChar](repeating: 0, count: 1024)
-            let rc = configJSON.withCString { cStr in
-                xrust_ios_start(cStr, tunFD, mtu, true, &errBuf, errBuf.count)
-            }
-            if rc != 0 {
-                let msg = String(cString: errBuf)
-                let err = self.makeError("xrust_ios_start failed (rc=\(rc)): \(msg)")
+            // 3. Attach tun2proxy to the live utun fd on XRUST's shared Tokio runtime.
+            var tunErrBuf = [CChar](repeating: 0, count: 512)
+            let tunRC = xrust_ios_resume_tun(tunFD, mtu, true, &tunErrBuf, tunErrBuf.count)
+            if tunRC != 0 {
+                let msg = String(cString: tunErrBuf)
+                let err = self.makeError("tun2proxy attach failed (rc=\(tunRC)): \(msg)")
                 self.logTunnel("error", err.localizedDescription)
-                completionHandler(err)
+                xrust_ios_stop()
+                self.setTunnelNetworkSettings(nil) { _ in
+                    completionHandler(err)
+                }
                 return
             }
 
@@ -128,7 +152,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         xrust_ios_stop()
         activeTunFD = -1
         startedAt = nil
-        completionHandler()
+        // Explicitly clear tunnel network settings so iOS always restores default routes & DNS.
+        setTunnelNetworkSettings(nil) { _ in
+            completionHandler()
+        }
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
@@ -238,6 +265,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func configureCABundle() {
         if let certPath = Bundle.main.path(forResource: "cacert", ofType: "pem") {
             setenv("SSL_CERT_FILE", certPath, 1)
+        }
+        if let resPath = Bundle.main.resourcePath {
+            setenv("XRAY_LOCATION_ASSET", resPath, 1)
         }
     }
 
