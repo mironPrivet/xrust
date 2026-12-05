@@ -11,6 +11,58 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use xrust::embed;
 
+pub type LogCallback = extern "C" fn(*const c_char, *const c_char);
+
+static LOG_CB: OnceLock<Mutex<Option<LogCallback>>> = OnceLock::new();
+static LOGGER_INIT: OnceLock<()> = OnceLock::new();
+
+fn log_cb_lock() -> &'static Mutex<Option<LogCallback>> {
+    LOG_CB.get_or_init(|| Mutex::new(None))
+}
+
+fn emit_log(level: &str, msg: &str) {
+    let cb = {
+        let guard = log_cb_lock().lock().unwrap_or_else(|e| e.into_inner());
+        *guard
+    };
+    if let Some(f) = cb
+        && let (Ok(c_lvl), Ok(c_msg)) = (CString::new(level), CString::new(msg))
+    {
+        f(c_lvl.as_ptr(), c_msg.as_ptr());
+    }
+}
+
+struct BridgeLogger;
+
+impl log::Log for BridgeLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let lvl = match record.level() {
+                log::Level::Error => "error",
+                log::Level::Warn => "warn",
+                log::Level::Info => "info",
+                _ => "debug",
+            };
+            emit_log(lvl, &format!("[{}] {}", record.target(), record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static BRIDGE_LOGGER: BridgeLogger = BridgeLogger;
+
+fn ensure_logger() {
+    LOGGER_INIT.get_or_init(|| {
+        let _ = log::set_logger(&BRIDGE_LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+    });
+}
+
 struct ActiveTunnel {
     instance: embed::Instance,
     socks_url: String,
@@ -85,17 +137,29 @@ fn spawn_tun2proxy(
         .map_err(|e| format!("invalid socks URL {socks_url}: {e}"))?;
 
     let mut args = tun2proxy::Args::default();
+    // OverTcp converts UDP port-53 DNS queries into TCP port-53 over SOCKS5,
+    // ensuring DNS works reliably on XHTTP/gRPC/WS/REALITY/Hysteria2 without UDP loops.
     args.proxy(proxy)
         .tun_fd(Some(dup_fd))
         .ipv6_enabled(true)
-        .dns(tun2proxy::ArgDns::Direct);
+        .dns(tun2proxy::ArgDns::OverTcp);
 
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
     let effective_mtu = if mtu == 0 { 1500 } else { mtu };
+    let socks_copy = socks_url.to_owned();
 
     let task = handle.spawn(async move {
-        let _ = tun2proxy::general_run_async(args, effective_mtu, packet_info, cancel_bg).await;
+        emit_log(
+            "info",
+            &format!(
+                "tun2proxy starting (dup_fd={dup_fd}, mtu={effective_mtu}, pi={packet_info}, proxy={socks_copy}, dns=over-tcp)"
+            ),
+        );
+        match tun2proxy::general_run_async(args, effective_mtu, packet_info, cancel_bg).await {
+            Ok(sessions) => emit_log("info", &format!("tun2proxy exited cleanly (sessions={sessions})")),
+            Err(e) => emit_log("error", &format!("tun2proxy exited with error: {e}")),
+        }
     });
 
     Ok((cancel, task))
@@ -111,6 +175,13 @@ fn stop_tun_only(active: &mut ActiveTunnel) {
             let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
         });
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xrust_ios_set_log_callback(cb: Option<LogCallback>) {
+    ensure_logger();
+    let mut guard = log_cb_lock().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = cb;
 }
 
 #[unsafe(no_mangle)]
@@ -162,6 +233,7 @@ pub unsafe extern "C" fn xrust_ios_start(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
+    ensure_logger();
     if config_json.is_null() {
         unsafe { write_err(err_buf, err_buf_len, "config_json is null") };
         return -1;
@@ -181,7 +253,9 @@ pub unsafe extern "C" fn xrust_ios_start(
     let instance = match embed::Instance::start_json(json_str) {
         Ok(inst) => inst,
         Err(e) => {
-            unsafe { write_err(err_buf, err_buf_len, &format!("xrust start failed: {e:#}")) };
+            let msg = format!("xrust start failed: {e:#}");
+            emit_log("error", &msg);
+            unsafe { write_err(err_buf, err_buf_len, &msg) };
             return -2;
         }
     };
@@ -197,7 +271,9 @@ pub unsafe extern "C" fn xrust_ios_start(
             Ok((c, t)) => (Some(c), Some(t)),
             Err(e) => {
                 instance.stop();
-                unsafe { write_err(err_buf, err_buf_len, &format!("tun2proxy failed: {e}")) };
+                let msg = format!("tun2proxy failed: {e}");
+                emit_log("error", &msg);
+                unsafe { write_err(err_buf, err_buf_len, &msg) };
                 return -3;
             }
         }

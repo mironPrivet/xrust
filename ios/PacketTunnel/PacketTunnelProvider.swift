@@ -4,6 +4,14 @@ import Network
 import NetworkExtension
 import XRustCore
 
+private weak var activeTunnelInstance: PacketTunnelProvider?
+
+private let rustLogBridge: @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void = { lvlPtr, msgPtr in
+    let lvl = lvlPtr.map { String(cString: $0) } ?? "info"
+    let msg = msgPtr.map { String(cString: $0) } ?? ""
+    activeTunnelInstance?.logFromRust(lvl, msg)
+}
+
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var startedAt: Date?
     private var activeTunFD: Int32 = -1
@@ -15,6 +23,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logLock = NSLock()
     private var memoryLogs: [String] = []
     private var activeCoreLogURL: URL = AppGroup.coreLogURL
+
+    fileprivate func logFromRust(_ level: String, _ message: String) {
+        logTunnel(level, message)
+    }
 
     private func logTunnel(_ level: String, _ message: String) {
         AppGroup.appendTunnelLog(level, message)
@@ -32,6 +44,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        activeTunnelInstance = self
+        xrust_ios_set_log_callback(rustLogBridge)
         configureCABundle()
 
         let protoCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
@@ -233,6 +247,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
+        ipv4.excludedRoutes = [
+            NEIPv4Route(destinationAddress: "127.0.0.1", subnetMask: "255.255.255.255")
+        ]
         tunnelSettings.ipv4Settings = ipv4
 
         if ipv6Enabled {

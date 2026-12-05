@@ -16,6 +16,7 @@ struct HomeView: View {
                     }
                     activeServerCard
                     trafficStatsRow
+                    memoryCard
                     routingModeCard
                     quickBatteryCard
                 }
@@ -212,6 +213,51 @@ struct HomeView: View {
                         .font(.system(size: 11))
                         .foregroundColor(M3Color.onSurfaceVariant)
                 }
+            }
+        }
+    }
+
+    private var memoryCard: some View {
+        let extMB = Double(vpn.stats.memoryBytes) / (1024.0 * 1024.0)
+        let appMB = Double(vpn.appMemoryBytes) / (1024.0 * 1024.0)
+        let limitMB = 50.0
+        let ratio = min(1.0, extMB / limitMB)
+        let barColor: Color = extMB > 40 ? M3Color.error : (extMB > 30 ? M3Color.warning : M3Color.primary)
+
+        return M3Card(padding: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "memorychip")
+                            .foregroundColor(M3Color.primary)
+                        Text("Потребление ОЗУ")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(M3Color.onSurface)
+                    }
+                    Spacer()
+                    Text(String(format: "UI: %.1f МБ", appMB))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundColor(M3Color.onSurfaceVariant)
+                }
+
+                HStack {
+                    Text("Ядро (PacketTunnel)")
+                        .font(.system(size: 12))
+                        .foregroundColor(M3Color.onSurfaceVariant)
+                    Spacer()
+                    if vpn.status == .connected && vpn.stats.memoryBytes > 0 {
+                        Text(String(format: "%.1f / %.0f МБ", extMB, limitMB))
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(barColor)
+                    } else {
+                        Text("Не запущено")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(M3Color.onSurfaceVariant)
+                    }
+                }
+
+                ProgressView(value: vpn.status == .connected ? ratio : 0)
+                    .tint(barColor)
             }
         }
     }

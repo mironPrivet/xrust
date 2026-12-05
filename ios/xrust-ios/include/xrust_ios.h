@@ -9,6 +9,12 @@
 extern "C" {
 #endif
 
+/// Callback receiving NUL-terminated log messages from tun2proxy / xrust-ios.
+typedef void (*xrust_ios_log_cb)(const char *level, const char *message);
+
+/// Registers a global log callback (pass NULL to clear).
+void xrust_ios_set_log_callback(xrust_ios_log_cb cb);
+
 /// Returns a static NUL-terminated core version string (e.g. "XRUST Core 26.11.9").
 const char *xrust_ios_version(void);
 

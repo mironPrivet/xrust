@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import NetworkExtension
@@ -11,6 +12,7 @@ final class VPNManager: ObservableObject {
     @Published var subscriptions: [Subscription] = []
     @Published var settings: AppSettings = AppSettings.load()
     @Published var stats: TunnelStatsSnapshot = TunnelStatsSnapshot()
+    @Published var appMemoryBytes: UInt64 = 0
     @Published var uploadSpeedBps: Double = 0
     @Published var downloadSpeedBps: Double = 0
     @Published var lastError: String? = nil
@@ -222,6 +224,7 @@ final class VPNManager: ObservableObject {
     }
 
     private func pollStats() {
+        appMemoryBytes = Self.currentAppMemoryFootprint()
         guard status == .connected,
               let session = manager?.connection as? NETunnelProviderSession,
               let req = "stats".data(using: .utf8)
@@ -337,9 +340,14 @@ final class VPNManager: ObservableObject {
         do {
             var req = URLRequest(url: url)
             req.timeoutInterval = 15
-            // Identify as Incy/Xray-JSON capable client so Remnawave returns full Xray JSON balancers
-            // instead of dummy auto.select URI placeholders.
-            req.setValue("Incy/4.0.4 (iOS)", forHTTPHeaderField: "User-Agent")
+            // Remnawave subscription-page returns full Xray JSON array (with balancers)
+            // when requested with Happ iOS User-Agent + x-hwid / device headers.
+            let hwid = UIDevice.current.identifierForVendor?.uuidString ?? "xrust-ios-device"
+            req.setValue("Happ/4.12.0/ios/2606121423635", forHTTPHeaderField: "User-Agent")
+            req.setValue(hwid, forHTTPHeaderField: "x-hwid")
+            req.setValue("iOS", forHTTPHeaderField: "x-device-os")
+            req.setValue(UIDevice.current.systemVersion, forHTTPHeaderField: "x-ver-os")
+            req.setValue(UIDevice.current.model, forHTTPHeaderField: "x-device-model")
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let body = String(data: data, encoding: .utf8) else {
                 return "Пустой ответ подписки"
@@ -477,6 +485,17 @@ final class VPNManager: ObservableObject {
                 finish(-1)
             }
         }
+    }
+
+    private static func currentAppMemoryFootprint() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+        let kr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? info.phys_footprint : 0
     }
 
     // MARK: - Persistence
