@@ -1,8 +1,25 @@
 import Foundation
 
 enum AppGroup {
-    static let identifier = "group.icu.heavendev.xrustvpn"
-    static let tunnelBundleID = "icu.heavendev.xrustvpn.tunnel"
+    private static var mainAppBundleID: String {
+        let bid = Bundle.main.bundleIdentifier ?? "icu.heavendev.xrustvpn"
+        if bid.hasSuffix(".tunnel") {
+            return String(bid.dropLast(".tunnel".count))
+        }
+        return bid
+    }
+
+    static var identifier: String {
+        let dynamicGroup = "group.\(mainAppBundleID)"
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: dynamicGroup) != nil {
+            return dynamicGroup
+        }
+        return "group.icu.heavendev.xrustvpn"
+    }
+
+    static var tunnelBundleID: String {
+        "\(mainAppBundleID).tunnel"
+    }
 
     static var containerURL: URL {
         if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) {

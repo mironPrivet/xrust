@@ -77,6 +77,11 @@ jobs:
           APP_PATH="build/Build/Products/Release-iphoneos/XRustVPN.app"
           test -d "$APP_PATH"
           test -d "$APP_PATH/PlugIns/PacketTunnel.appex"
+          echo "=== Verify Info.plist ==="
+          plutil -p "$APP_PATH/Info.plist"
+          plutil -p "$APP_PATH/PlugIns/PacketTunnel.appex/Info.plist"
+          plutil -extract NSExtension.NSExtensionPointIdentifier raw "$APP_PATH/PlugIns/PacketTunnel.appex/Info.plist"
+          plutil -extract NSExtension.NSExtensionPrincipalClass raw "$APP_PATH/PlugIns/PacketTunnel.appex/Info.plist"
           rm -rf Payload XRustVPN-xrust-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
