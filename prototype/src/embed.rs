@@ -51,11 +51,11 @@ impl Instance {
 
         let thread = std::thread::Builder::new()
             .name("xrust-embed".into())
-            .stack_size(1024 * 1024)
+            .stack_size(if cfg!(target_os = "ios") { 512 * 1024 } else { 1024 * 1024 })
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_stack_size(1024 * 1024)
+                    .worker_threads(if cfg!(target_os = "ios") { 1 } else { 2 })
+                    .thread_stack_size(if cfg!(target_os = "ios") { 512 * 1024 } else { 1024 * 1024 })
                     .enable_all()
                     .build()
                 {

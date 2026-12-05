@@ -45,12 +45,12 @@ jobs:
           cargo build --release --target aarch64-apple-ios
           ls -lh target/aarch64-apple-ios/release/libxrust_ios.a
 
-      - name: Bundle CA certificates and GeoData (geoip.dat / geosite.dat)
+      - name: Bundle CA certificates and GeoData (compact geoip.dat + geosite.dat)
         run: |
           mkdir -p ios/PacketTunnel/Resources
           cp /etc/ssl/cert.pem ios/PacketTunnel/Resources/cacert.pem
           curl -fSL -o ios/PacketTunnel/Resources/geoip.dat \
-            https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
+            https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip-only-cn-private.dat
           curl -fSL -o ios/PacketTunnel/Resources/geosite.dat \
             https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat
           ls -lh ios/PacketTunnel/Resources/

@@ -297,6 +297,17 @@ enum XrayConfigBuilder {
                 ]
             ]
         }
+        // Avoid simultaneous 15-node TLS probe RAM spikes inside iOS 50 MB Network Extension limit.
+        if var bo = obj["burstObservatory"] as? [String: Any] {
+            var pingCfg = (bo["pingConfig"] as? [String: Any]) ?? [:]
+            pingCfg["enableConcurrency"] = false
+            bo["pingConfig"] = pingCfg
+            obj["burstObservatory"] = bo
+        }
+        if var obs = obj["observatory"] as? [String: Any] {
+            obs["enableConcurrency"] = false
+            obj["observatory"] = obs
+        }
         // Replace any TUN/desktop inbounds with our iOS local SOCKS5 inbound for tun2proxy.
         var inbounds = (obj["inbounds"] as? [[String: Any]]) ?? []
         inbounds.removeAll { ib in
