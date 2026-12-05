@@ -28,13 +28,10 @@ mod routing {
     tonic::include_proto!("xray.app.router.command");
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use handler::handler_service_server::HandlerServiceServer;
 use handler::{handler_service_server::HandlerService, *};
 use routing::routing_service_server::RoutingService;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use routing::routing_service_server::RoutingServiceServer;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use stats::stats_service_server::StatsServiceServer;
 use stats::{stats_service_server::StatsService, *};
 
