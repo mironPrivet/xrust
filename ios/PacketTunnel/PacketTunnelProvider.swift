@@ -10,7 +10,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeMTU: UInt16 = 1500
     private var pauseOnScreenOff: Bool = true
     private var pathMonitor: NWPathMonitor?
-    private var lastPathStatus: NWPath.Status?
+    private var lastPathStatus: Network.NWPath.Status?
 
     override func startTunnel(
         options: [String: NSObject]?,
