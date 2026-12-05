@@ -41,6 +41,7 @@ jobs:
           IPHONEOS_DEPLOYMENT_TARGET: "16.0"
           SDKROOT: ""
         run: |
+          rustup target add aarch64-apple-ios
           cargo build --release --target aarch64-apple-ios
           ls -lh target/aarch64-apple-ios/release/libxrust_ios.a
 
