@@ -21,9 +21,10 @@ use crate::{bdp, grpc, ws, xhttp_config, xhttp_link};
 /// Matches the only ClientHello the outbound offers.
 pub const BROWSER: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0";
-/// Download windows of Go's HTTP/2 transport, which Xray's XHTTP client runs on.
-const XHTTP_STREAM_WINDOW: u32 = 4 << 20;
-const XHTTP_CONNECTION_WINDOW: u32 = 16 << 20;
+/// Where an XHTTP download window starts. Go's transport opens at 4 MiB per stream and
+/// 16 MiB per connection, which a fast server fills in a burst and a phone then holds
+/// resident; here the windows follow the bandwidth-delay product from 1 MiB (`bdp`).
+const XHTTP_WINDOW: u32 = 1 << 20;
 const GRPC_WINDOW: u32 = 1 << 20;
 
 #[derive(Clone, Default, Deserialize)]
@@ -148,8 +149,8 @@ impl Lease {
             let dial = dial.clone();
             async move {
                 let io = dial().await?;
-                let sender = connect_h2(io, xhttp_builder(), keep_alive).await?;
-                Ok(xhttp_link::Link::H2(sender))
+                let (sender, received) = connect_h2(io, keep_alive).await?;
+                Ok(xhttp_link::Link::H2(sender, received))
             }
         });
         Some(next.await)
@@ -446,45 +447,24 @@ where
     Ok(ws::Ws::new(stream))
 }
 
-/// Runs the HTTP/2 handshake and drives the connection, pinging it every
-/// `keep_alive` so that a dead one does not go on collecting tunnels.
+/// Runs the HTTP/2 handshake of an XHTTP connection and drives it. Pings every
+/// `keep_alive` so that a dead connection does not go on collecting tunnels, and the
+/// download windows follow the bandwidth-delay product.
 pub async fn connect_h2<S>(
     io: S,
-    builder: h2::client::Builder,
     keep_alive: Option<Duration>,
-) -> Result<SendRequest<Bytes>>
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
-    let ping_pong = connection.ping_pong();
-    tokio::spawn(async move {
-        let unanswered = async {
-            let (Some(mut ping_pong), Some(period)) = (ping_pong, keep_alive) else {
-                return std::future::pending().await;
-            };
-            loop {
-                tokio::time::sleep(period).await;
-                let ping = ping_pong.ping(h2::Ping::opaque());
-                if !matches!(tokio::time::timeout(PING_TIMEOUT, ping).await, Ok(Ok(_))) {
-                    break;
-                }
-            }
-        };
-        tokio::select! {
-            result = connection => {
-                if let Err(error) = result {
-                    eprintln!("outbound HTTP/2 connection closed: {error}");
-                }
-            }
-            // Dropping the connection fails its streams; the next tunnel dials again.
-            () = unanswered => eprintln!("outbound HTTP/2 connection stopped answering"),
-        }
+    let keepalive = keep_alive.map(|idle| bdp::Keepalive {
+        idle,
+        timeout: PING_TIMEOUT,
     });
-    Ok(sender)
+    connect_adaptive(io, xhttp_builder(), XHTTP_WINDOW, keepalive).await
 }
 
-/// As `connect_h2`, with the download windows following the bandwidth-delay product.
+/// As `connect_adaptive`, for gRPC.
 pub async fn connect_grpc<S>(
     io: S,
     keepalive: Option<bdp::Keepalive>,
@@ -498,16 +478,30 @@ where
         .initial_connection_window_size(4 * GRPC_WINDOW)
         .max_send_buffer_size(64 * 1024)
         .enable_push(false);
+    connect_adaptive(io, builder, GRPC_WINDOW, keepalive).await
+}
+
+/// A client connection whose receive windows start at `base` and follow the
+/// bandwidth-delay product.
+async fn connect_adaptive<S>(
+    io: S,
+    builder: h2::client::Builder,
+    base: u32,
+    keepalive: Option<bdp::Keepalive>,
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(GRPC_WINDOW);
+    let (grown, mut window) = watch::channel(base);
     let ping_pong = connection.ping_pong();
     let measured = received.clone();
     tokio::spawn(async move {
         let estimate = async {
             match ping_pong {
                 Some(ping_pong) => {
-                    bdp::run(ping_pong, measured, GRPC_WINDOW, grown, keepalive).await
+                    bdp::run(ping_pong, measured, base, grown, keepalive).await
                 }
                 None => std::future::pending().await,
             }
@@ -542,7 +536,7 @@ where
                         continue;
                     }
                     let size = *window.borrow_and_update();
-                    connection.set_target_window_size(size + 3 * GRPC_WINDOW);
+                    connection.set_target_window_size(size + 3 * base);
                     unsent = Some(size);
                 }
             }
@@ -574,8 +568,8 @@ pub async fn grpc_tunnel(
 pub fn xhttp_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(XHTTP_STREAM_WINDOW)
-        .initial_connection_window_size(XHTTP_CONNECTION_WINDOW)
+        .initial_window_size(XHTTP_WINDOW)
+        .initial_connection_window_size(4 * XHTTP_WINDOW)
         .enable_push(false);
     builder
 }
@@ -623,7 +617,7 @@ mod tests {
             .handshake::<_, Bytes>(client)
             .await?;
         tokio::spawn(connection);
-        Ok(xhttp_link::Link::H2(sender))
+        Ok(xhttp_link::Link::H2(sender, Default::default()))
     }
 
     fn pool(xmux: serde_json::Value) -> Pool {

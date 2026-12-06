@@ -1849,8 +1849,8 @@ impl VlessProxy {
                             let dial = self.dialer(router).await?;
                             let io = dial().await?;
                             pool.redial_with(dial);
-                            let builder = transport::xhttp_builder();
-                            Link::H2(transport::connect_h2(io, builder, keep_alive).await?)
+                            let (sender, received) = transport::connect_h2(io, keep_alive).await?;
+                            Link::H2(sender, received)
                         })
                     })
                     .await?;

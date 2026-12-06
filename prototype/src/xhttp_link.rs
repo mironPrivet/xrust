@@ -53,7 +53,7 @@ pub const H1_IN_FLIGHT: usize = 8;
 
 #[derive(Clone)]
 pub enum Link {
-    H2(SendRequest<Bytes>),
+    H2(SendRequest<Bytes>, Arc<crate::bdp::Received>),
     /// Every request takes a connection, as Go's transport does for Xray.
     H1 {
         dial: Dial,
@@ -147,7 +147,7 @@ impl Upload {
 
 /// A response body.
 pub enum Download {
-    H2(RecvStream),
+    H2(RecvStream, Arc<crate::bdp::Received>),
     H1(Incoming),
     H3(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
     /// Already read to its end.
@@ -158,7 +158,13 @@ impl Download {
     /// The next bytes; `consumed` tells the peer once they have gone on.
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
         match self {
-            Self::H2(body) => Ok(body.data().await.transpose()?),
+            Self::H2(body, received) => {
+                let data = body.data().await.transpose()?;
+                if let Some(data) = &data {
+                    received.add(data.len());
+                }
+                Ok(data)
+            }
             Self::H1(body) => {
                 while let Some(frame) =
                     std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
@@ -178,7 +184,7 @@ impl Download {
     }
 
     pub fn consumed(&mut self, length: usize) -> Result<()> {
-        if let Self::H2(body) = self {
+        if let Self::H2(body, _) = self {
             body.flow_control().release_capacity(length)?;
         }
         Ok(())
@@ -247,15 +253,17 @@ async fn h1_connect(dial: &Dial) -> Result<http1::SendRequest<Outgoing>> {
 
 async fn h2_open(
     sender: &SendRequest<Bytes>,
+    received: &Arc<crate::bdp::Received>,
     request: Request<()>,
     end: bool,
 ) -> Result<(Answer, SendStream<Bytes>)> {
     let mut sender = sender.clone().ready().await?;
     let (response, stream) = sender.send_request(request, end)?;
+    let received = received.clone();
     let answer = Box::pin(async move {
         let response = response.await?;
         accepted(response.status())?;
-        Ok(Download::H2(response.into_body()))
+        Ok(Download::H2(response.into_body(), received))
     });
     Ok((answer, stream))
 }
@@ -264,8 +272,8 @@ impl Link {
     /// A request answered while its body, if it has one, is still being written.
     pub async fn open(&self, request: Request<()>, body: bool) -> Result<(Answer, Option<Upload>)> {
         match self {
-            Self::H2(sender) => {
-                let (answer, stream) = h2_open(sender, request, !body).await?;
+            Self::H2(sender, received) => {
+                let (answer, stream) = h2_open(sender, received, request, !body).await?;
                 Ok((answer, body.then_some(Upload::H2(stream))))
             }
             Self::H1 { dial, .. } => {
@@ -312,9 +320,9 @@ impl Link {
     /// A request whose body is known; `data` empty sends none.
     pub async fn post(&self, request: Request<()>, data: Bytes) -> Result<Answer> {
         match self {
-            Self::H2(sender) => {
+            Self::H2(sender, received) => {
                 let empty = data.is_empty();
-                let (answer, stream) = h2_open(sender, request, empty).await?;
+                let (answer, stream) = h2_open(sender, received, request, empty).await?;
                 if !empty {
                     let mut upload = Upload::H2(stream);
                     upload.send(data).await?;
@@ -392,7 +400,9 @@ impl Link {
     /// A pooled connection that can still take a request.
     pub async fn ready(self) -> Option<Self> {
         match self {
-            Self::H2(sender) => sender.ready().await.ok().map(Self::H2),
+            Self::H2(sender, received) => {
+                sender.ready().await.ok().map(|sender| Self::H2(sender, received))
+            }
             Self::H3 { ref connection, .. } => connection.close_reason().is_none().then_some(self),
             Self::H1 { .. } => Some(self),
         }
