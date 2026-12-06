@@ -1922,10 +1922,18 @@ impl CascadeTls {
         ensure!(!self.allow_insecure, "allowInsecure is not supported");
         let name = ServerName::try_from(self.server_name.unwrap_or_else(|| address.to_owned()))?;
         let pins = parse_pins(&self.pinned_peer_cert_sha256)?;
-        let provider = Arc::new(crate::config::tls_provider(
-            &self.min_version,
-            &self.max_version,
-        )?);
+        let profile = parse_client_hello_profile(&self.fingerprint, false)?;
+        let mut provider = crate::config::tls_provider(&self.min_version, &self.max_version)?;
+        if profile.is_some_and(|p| !p.offers_mlkem()) {
+            let filtered: Vec<_> = provider
+                .kx_groups
+                .iter()
+                .copied()
+                .filter(|g| g.name() != rustls::crypto::kx::NamedGroup::X25519MLKEM768)
+                .collect();
+            provider.kx_groups = std::borrow::Cow::Owned(filtered);
+        }
+        let provider = Arc::new(provider);
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder(provider);
         let mut tls = if pins.is_empty() {
@@ -1938,7 +1946,7 @@ impl CascadeTls {
                 .with_custom_certificate_verifier(Arc::new(Pins { pins, algorithms }))
                 .with_no_client_auth()?
         };
-        if let Some(profile) = parse_client_hello_profile(&self.fingerprint, false)? {
+        if let Some(profile) = profile {
             tls.client_hello_profile = profile;
         }
         Ok(VlessSecurity::Tls {
@@ -1994,6 +2002,10 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
 }
 
 /// Resolves a configured fingerprint name into a `ClientHelloProfile`.
+///
+/// Default/generic names always resolve to the latest browser profiles
+/// (`Chrome`, `Firefox`, `Safari`, `Edge`). Older Xray/uTLS fingerprints
+/// (including pre-ML-KEM profiles) are only selected when explicitly configured.
 fn parse_client_hello_profile(
     fingerprint: &str,
     for_reality: bool,
@@ -2001,16 +2013,10 @@ fn parse_client_hello_profile(
     let lower = fingerprint.trim().to_ascii_lowercase();
     let profile = match lower.as_str() {
         "" => return Ok(for_reality.then_some(ClientHelloProfile::Chrome)),
-        "chrome" | "android" | "360" | "qq" | "xrust" | "xray_chrome" | "hellochrome_155"
-        | "hellochrome_133" | "hellochrome_131" | "hellochrome_120" | "hello360_11_0"
-        | "helloqq_11_1" => ClientHelloProfile::Chrome,
-        "firefox" | "xray_firefox" | "hellofirefox_148" | "hellofirefox_120" => {
-            ClientHelloProfile::Firefox
-        }
-        "safari" | "ios" | "xray_safari" | "hellosafari_26_3" | "helloios_14" | "helloios_13" => {
-            ClientHelloProfile::Safari
-        }
-        "edge" | "xray_edge" | "helloedge_106" => ClientHelloProfile::Edge,
+        "chrome" | "android" | "xrust" => ClientHelloProfile::Chrome,
+        "firefox" => ClientHelloProfile::Firefox,
+        "safari" | "ios" | "hellosafari_26_3" => ClientHelloProfile::Safari,
+        "edge" => ClientHelloProfile::Edge,
         "random" | "randomized" | "randomizednoalpn" => {
             const CHOICES: [ClientHelloProfile; 4] = [
                 ClientHelloProfile::Chrome,
@@ -2022,6 +2028,22 @@ fn parse_client_hello_profile(
             let _ = aws_lc_rs::rand::fill(&mut byte);
             CHOICES[(byte[0] as usize) % CHOICES.len()]
         }
+        "xray_chrome" | "chrome133" | "hellochrome_133" | "chrome_133" | "chrome131"
+        | "hellochrome_131" | "chrome155" | "hellochrome_155" => ClientHelloProfile::XrayChrome,
+        "xray_firefox" | "firefox148" | "hellofirefox_148" | "firefox_148" => {
+            ClientHelloProfile::XrayFirefox
+        }
+        "chrome120" | "hellochrome_120" | "chrome_120" => ClientHelloProfile::Chrome120,
+        "firefox120" | "hellofirefox_120" | "firefox_120" => ClientHelloProfile::Firefox120,
+        "safari16" | "hellosafari_16_0" | "safari_16_0" | "safari16_0" | "xray_safari" => {
+            ClientHelloProfile::Safari16
+        }
+        "ios14" | "helloios_14" | "ios_14" | "ios13" | "helloios_13" | "xray_ios" => {
+            ClientHelloProfile::Ios14
+        }
+        "edge85" | "helloedge_85" | "edge_85" | "edge106" | "helloedge_106" | "edge_106"
+        | "xray_edge" | "360" | "360_11" | "hello360_11_0" | "xray_360" | "qq" | "qq11"
+        | "helloqq_11_1" | "xray_qq" => ClientHelloProfile::Edge85,
         other => bail!("unsupported TLS/REALITY fingerprint: {other}"),
     };
     Ok(Some(profile))
@@ -2379,6 +2401,7 @@ mod send_through_tests {
 
     #[test]
     fn fingerprint_names_map_to_browser_profiles() {
+        // Defaults always resolve to latest profiles with ML-KEM.
         assert_eq!(
             parse_client_hello_profile("chrome", true).unwrap(),
             Some(ClientHelloProfile::Chrome)
@@ -2392,6 +2415,10 @@ mod send_through_tests {
             Some(ClientHelloProfile::Safari)
         );
         assert_eq!(
+            parse_client_hello_profile("ios", true).unwrap(),
+            Some(ClientHelloProfile::Safari)
+        );
+        assert_eq!(
             parse_client_hello_profile("edge", true).unwrap(),
             Some(ClientHelloProfile::Edge)
         );
@@ -2399,13 +2426,64 @@ mod send_through_tests {
             parse_client_hello_profile("", true).unwrap(),
             Some(ClientHelloProfile::Chrome)
         );
+        assert!(ClientHelloProfile::Chrome.offers_mlkem());
+        assert!(ClientHelloProfile::Firefox.offers_mlkem());
+        assert!(ClientHelloProfile::Safari.offers_mlkem());
+        assert!(ClientHelloProfile::Edge.offers_mlkem());
+
+        // Explicit Xray PQ profiles keep ML-KEM.
         assert_eq!(
             parse_client_hello_profile("xray_chrome", true).unwrap(),
-            Some(ClientHelloProfile::Chrome)
+            Some(ClientHelloProfile::XrayChrome)
         );
         assert_eq!(
             parse_client_hello_profile("hellofirefox_148", true).unwrap(),
-            Some(ClientHelloProfile::Firefox)
+            Some(ClientHelloProfile::XrayFirefox)
         );
+        assert!(ClientHelloProfile::XrayChrome.offers_mlkem());
+        assert!(ClientHelloProfile::XrayFirefox.offers_mlkem());
+
+        // Explicit legacy Xray profiles omit ML-KEM.
+        assert_eq!(
+            parse_client_hello_profile("chrome120", true).unwrap(),
+            Some(ClientHelloProfile::Chrome120)
+        );
+        assert_eq!(
+            parse_client_hello_profile("hellochrome_120", true).unwrap(),
+            Some(ClientHelloProfile::Chrome120)
+        );
+        assert_eq!(
+            parse_client_hello_profile("firefox120", true).unwrap(),
+            Some(ClientHelloProfile::Firefox120)
+        );
+        assert_eq!(
+            parse_client_hello_profile("safari16", true).unwrap(),
+            Some(ClientHelloProfile::Safari16)
+        );
+        assert_eq!(
+            parse_client_hello_profile("ios14", true).unwrap(),
+            Some(ClientHelloProfile::Ios14)
+        );
+        assert_eq!(
+            parse_client_hello_profile("edge106", true).unwrap(),
+            Some(ClientHelloProfile::Edge85)
+        );
+        assert_eq!(
+            parse_client_hello_profile("360", true).unwrap(),
+            Some(ClientHelloProfile::Edge85)
+        );
+        assert_eq!(
+            parse_client_hello_profile("qq", true).unwrap(),
+            Some(ClientHelloProfile::Edge85)
+        );
+        for legacy in [
+            ClientHelloProfile::Chrome120,
+            ClientHelloProfile::Firefox120,
+            ClientHelloProfile::Safari16,
+            ClientHelloProfile::Ios14,
+            ClientHelloProfile::Edge85,
+        ] {
+            assert!(!legacy.offers_mlkem());
+        }
     }
 }

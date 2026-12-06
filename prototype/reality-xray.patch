@@ -12,7 +12,7 @@ index 80a3871a..3d282b98 100644
  ], default-features = false }
  webpki-roots = "1.0.9"
 diff --git a/rustls-aws-lc-rs/src/reality.rs b/rustls-aws-lc-rs/src/reality.rs
-index 3a1f0f92..9692a680 100644
+index 3a1f0f92..2f322df3 100644
 --- a/rustls-aws-lc-rs/src/reality.rs
 +++ b/rustls-aws-lc-rs/src/reality.rs
 @@ -13,20 +13,23 @@ use core::time::Duration;
@@ -42,7 +42,7 @@ index 3a1f0f92..9692a680 100644
  use rustls::server::{
      ClientHello, ClientHelloVerifier, RealityClientHello, RealityClientHelloProbe, ServerConfig,
      ServerCredentialResolver,
-@@ -35,7 +38,18 @@ use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
+@@ -35,7 +38,23 @@ use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
  use rustls::{ClientConfig, RootCertStore};
  use subtle::ConstantTimeEq;
  
@@ -59,10 +59,15 @@ index 3a1f0f92..9692a680 100644
 +    crate::kx_group::SECP256R1,
 +    crate::kx_group::SECP384R1,
 +];
++static CLASSIC_BROWSER_REALITY_CLIENT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
++    crate::kx_group::X25519,
++    crate::kx_group::SECP256R1,
++    crate::kx_group::SECP384R1,
++];
  const REALITY_X25519_PUBLIC_KEY_LEN: usize = 32;
  const REALITY_X25519_PRIVATE_KEY_LEN: usize = 32;
  const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
-@@ -45,57 +59,127 @@ const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
+@@ -45,57 +64,127 @@ const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
  pub struct RealityServerCredentialResolver {
      fallback: Arc<dyn ServerCredentialResolver>,
      provider: Arc<CryptoProvider>,
@@ -212,7 +217,7 @@ index 3a1f0f92..9692a680 100644
              .ok_or(Error::NoSuitableCertificate)?;
          Ok(SelectedCredential::new(identity, signer))
      }
-@@ -104,7 +188,16 @@ impl ServerCredentialResolver for RealityServerCredentialResolver {
+@@ -104,7 +193,16 @@ impl ServerCredentialResolver for RealityServerCredentialResolver {
  impl RealityServerVerifier {
      /// Wraps the normal verifier. Non-REALITY or non-Ed25519 certificates use it unchanged.
      pub fn new(fallback: Arc<dyn ServerVerifier>) -> Self {
@@ -230,7 +235,7 @@ index 3a1f0f92..9692a680 100644
      }
  }
  
-@@ -128,8 +221,32 @@ impl ServerVerifier for RealityServerVerifier {
+@@ -128,8 +226,32 @@ impl ServerVerifier for RealityServerVerifier {
                  "REALITY certificate signature mismatch".into(),
              ));
          }
@@ -264,7 +269,7 @@ index 3a1f0f92..9692a680 100644
          Ok(VerifiedIdentity::assertion(identity.identity.clone()))
      }
  
-@@ -158,6 +275,9 @@ impl ServerVerifier for RealityServerVerifier {
+@@ -158,6 +280,9 @@ impl ServerVerifier for RealityServerVerifier {
      fn hash_config(&self, h: &mut dyn Hasher) {
          self.fallback.hash_config(h);
          h.write(b"reality-server-verifier");
@@ -274,7 +279,7 @@ index 3a1f0f92..9692a680 100644
      }
  }
  
-@@ -283,6 +403,73 @@ fn reality_certificate_fields(
+@@ -283,6 +408,73 @@ fn reality_certificate_fields(
      )))
  }
  
@@ -348,7 +353,7 @@ index 3a1f0f92..9692a680 100644
  /// Derives the per-connection REALITY authentication key.
  ///
  /// This is deliberately stateless: callers must provide the ECDH result and the
-@@ -348,26 +535,44 @@ pub struct RealitySessionIdConfig {
+@@ -348,26 +540,44 @@ pub struct RealitySessionIdConfig {
      short_id: Vec<u8>,
      server_public_key: Vec<u8>,
      time_provider: Arc<dyn TimeProvider>,
@@ -393,7 +398,7 @@ index 3a1f0f92..9692a680 100644
  }
  
  impl fmt::Debug for AwsLcRsRealityClientHelloVerifier {
-@@ -417,9 +622,16 @@ impl RealitySessionIdConfig {
+@@ -417,9 +627,16 @@ impl RealitySessionIdConfig {
              short_id: short_id.as_ref().to_vec(),
              server_public_key,
              time_provider: Arc::new(DefaultTimeProvider),
@@ -410,7 +415,7 @@ index 3a1f0f92..9692a680 100644
      /// Creates a REALITY config from Xray-style text fields.
      ///
      /// `short_id_hex` is parsed as hexadecimal bytes and `server_public_key_base64`
-@@ -500,7 +712,46 @@ impl RealitySessionIdConfig {
+@@ -500,7 +717,42 @@ impl RealitySessionIdConfig {
          &self,
          root_store: impl Into<Arc<RootCertStore>>,
      ) -> Result<ClientConfig, Error> {
@@ -436,13 +441,9 @@ index 3a1f0f92..9692a680 100644
 +    ) -> Result<ClientConfig, Error> {
 +        let mut provider = crate::DEFAULT_TLS13_PROVIDER.clone();
 +        provider.kx_groups = Cow::Borrowed(match profile {
-+            // Go REALITY requires the hybrid share before the optional X25519 share,
-+            // including when the original browser profile only offers X25519.
-+            ClientHelloProfile::Chrome
-+            | ClientHelloProfile::Firefox
-+            | ClientHelloProfile::Safari
-+            | ClientHelloProfile::Edge => BROWSER_REALITY_CLIENT_KX_GROUPS,
-+            _ => REALITY_CLIENT_KX_GROUPS,
++            ClientHelloProfile::Default => REALITY_CLIENT_KX_GROUPS,
++            p if p.offers_mlkem() => BROWSER_REALITY_CLIENT_KX_GROUPS,
++            _ => CLASSIC_BROWSER_REALITY_CLIENT_KX_GROUPS,
 +        });
 +        let mut config = self.build_client_config_with_provider(provider, root_store)?;
 +        config.client_hello_profile = profile;
@@ -458,7 +459,7 @@ index 3a1f0f92..9692a680 100644
          let root_store = root_store.into();
          let fallback = rustls::client::WebPkiServerVerifier::new_without_revocation(
              root_store.clone(),
-@@ -509,9 +760,13 @@ impl RealitySessionIdConfig {
+@@ -509,9 +761,13 @@ impl RealitySessionIdConfig {
          let mut config = ClientConfig::builder(provider)
              .with_root_certificates(root_store)
              .with_no_client_auth()?;
@@ -473,7 +474,7 @@ index 3a1f0f92..9692a680 100644
          self.install_into(&mut config)?;
          Ok(config)
      }
-@@ -532,10 +787,12 @@ impl RealityServerVerifierConfig {
+@@ -532,10 +788,12 @@ impl RealityServerVerifierConfig {
      pub fn new(version: [u8; 3], short_id: impl AsRef<[u8]>, server_private_key: Vec<u8>) -> Self {
          Self {
              version,
@@ -486,7 +487,7 @@ index 3a1f0f92..9692a680 100644
          }
      }
  
-@@ -570,12 +827,26 @@ impl RealityServerVerifierConfig {
+@@ -570,12 +828,26 @@ impl RealityServerVerifierConfig {
          self
      }
  
@@ -513,7 +514,7 @@ index 3a1f0f92..9692a680 100644
      /// Replaces the accepted Short ID with the configured Xray `shortIds` list.
      pub fn with_short_ids<I, S>(mut self, short_ids: I) -> Self
      where
-@@ -632,21 +903,29 @@ impl RealityServerVerifierConfig {
+@@ -632,21 +904,29 @@ impl RealityServerVerifierConfig {
          }
          Ok(AwsLcRsRealityClientHelloVerifier {
              version: self.version,
@@ -547,7 +548,7 @@ index 3a1f0f92..9692a680 100644
          config
              .dangerous()
              .set_reality_client_hello_verifier(Some(self.build_verifier()?));
-@@ -670,7 +949,7 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -670,7 +950,7 @@ impl AwsLcRsRealityClientHelloVerifier {
                  )
              })?;
          let client_key_share = client_hello
@@ -556,7 +557,7 @@ index 3a1f0f92..9692a680 100644
              .ok_or_else(|| {
                  Error::General("REALITY server verifier requires an X25519 key_share".into())
              })?;
-@@ -711,6 +990,44 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -711,6 +991,44 @@ impl AwsLcRsRealityClientHelloVerifier {
          let session_id = <[u8; 32]>::try_from(session_id).map_err(|_| {
              Error::General("REALITY server verifier requires a 32-byte session_id".into())
          })?;
@@ -601,7 +602,7 @@ index 3a1f0f92..9692a680 100644
  
          let reality_key = agreement::agree(
              &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
-@@ -745,17 +1062,7 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -745,17 +1063,7 @@ impl AwsLcRsRealityClientHelloVerifier {
              ));
          }
  
@@ -620,7 +621,7 @@ index 3a1f0f92..9692a680 100644
              return Err(Error::General(
                  "REALITY server verifier rejected an unexpected version tag".into(),
              ));
-@@ -787,17 +1094,48 @@ impl AwsLcRsRealityClientHelloVerifier {
+@@ -787,17 +1095,48 @@ impl AwsLcRsRealityClientHelloVerifier {
              .current_time()
              .ok_or(Error::FailedToGetCurrentTime)?
              .as_secs();
@@ -670,7 +671,7 @@ index 3a1f0f92..9692a680 100644
      fn verify_client_hello(&self, client_hello: &RealityClientHello<'_>) -> Result<(), Error> {
          self.verify_header(client_hello)
      }
-@@ -811,8 +1149,30 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
+@@ -811,8 +1150,30 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
          client_hello: &RealityClientHello<'_>,
      ) -> Result<Option<[u8; 32]>, Error> {
          let client_key_share = client_hello
@@ -702,7 +703,7 @@ index 3a1f0f92..9692a680 100644
          let reality_key = agreement::agree(
              &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
                  .map_err(|_| Error::General("failed to parse REALITY X25519 private key".into()))?,
-@@ -829,6 +1189,7 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
+@@ -829,6 +1190,7 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
  
      fn hash_config(&self, h: &mut dyn Hasher) {
          h.write(&self.version);
@@ -710,7 +711,7 @@ index 3a1f0f92..9692a680 100644
          h.write_usize(self.short_ids.len());
          for (short_id, short_id_len) in self
              .short_ids
-@@ -1053,7 +1414,6 @@ mod tests {
+@@ -1053,7 +1415,6 @@ mod tests {
      use core::time::Duration;
      use pki_types::pem::PemObject;
      use pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -718,7 +719,7 @@ index 3a1f0f92..9692a680 100644
      use rustls::client::danger::{
          HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
          VerifiedIdentity,
-@@ -1285,12 +1645,102 @@ mod tests {
+@@ -1285,12 +1646,102 @@ mod tests {
              .collect()
      }
  
@@ -821,7 +822,7 @@ index 3a1f0f92..9692a680 100644
          ] {
              let mut config =
                  ClientConfig::builder(Arc::new(default_x25519_tls13_reality_provider()))
-@@ -1301,48 +1751,15 @@ mod tests {
+@@ -1301,48 +1752,15 @@ mod tests {
              config.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
  
              let hello = parse_client_hello(&first_client_hello_bytes(config));
@@ -875,7 +876,7 @@ index 3a1f0f92..9692a680 100644
              assert_eq!(hello.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
          }
      }
-@@ -1481,6 +1898,43 @@ mod tests {
+@@ -1481,6 +1899,43 @@ mod tests {
          );
      }
  
@@ -920,15 +921,19 @@ index 3a1f0f92..9692a680 100644
      fn install_helper_sets_a_sealed_client_hello_session_id() {
          let server_private_key = agreement::PrivateKey::generate(&agreement::X25519).unwrap();
 diff --git a/rustls/src/client/config.rs b/rustls/src/client/config.rs
-index 8b67f8ba..0022227a 100644
+index 8b67f8ba..0011a425 100644
 --- a/rustls/src/client/config.rs
 +++ b/rustls/src/client/config.rs
-@@ -192,26 +192,28 @@ pub struct ClientConfig {
+@@ -192,26 +192,61 @@ pub struct ClientConfig {
      pub(super) ech_mode: Option<EchMode>,
  }
  
 -/// A conservative browser ClientHello profile.
 +/// A browser ClientHello profile.
++///
++/// Default profiles (`Chrome`, `Firefox`, `Safari`, `Edge`) represent the latest
++/// browser captures with `X25519MLKEM768`. Older Xray/uTLS profiles (including
++/// pre-ML-KEM profiles) are only selected when explicitly configured.
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
  #[non_exhaustive]
  pub enum ClientHelloProfile {
@@ -946,40 +951,81 @@ index 8b67f8ba..0022227a 100644
      Safari,
 +    /// Chromium/Edge 156 (distinct GREASE, permuted extensions, ALPS 0x44cd, ML-DSA sig_algs, GREASE ECH 176B).
 +    Edge,
++    /// Xray uTLS Chrome 133 (ML-KEM, ML-DSA sig_algs without GREASE, ALPS 0x44cd, permuted extensions).
++    XrayChrome,
++    /// Xray uTLS Firefox 148 (ML-KEM, 9 suites, no session_ticket, ffdhe2048/3072, GREASE ECH 239B).
++    XrayFirefox,
++    /// Legacy Xray uTLS Chrome 120 (no ML-KEM, classic sig_algs, permuted extensions).
++    Chrome120,
++    /// Legacy Xray uTLS Firefox 120 (no ML-KEM, 17 suites, session_ticket, ffdhe2048/3072, GREASE ECH 239B).
++    Firefox120,
++    /// Legacy Xray uTLS Safari 16.0 (no ML-KEM, Apple 0x1301/0x1302/0x1303 order, Zlib).
++    Safari16,
++    /// Legacy Xray uTLS iOS 14 (no ML-KEM, Apple 0x1301/0x1302/0x1303 order, no compress_certificate).
++    Ios14,
++    /// Legacy Xray uTLS Edge 85 / 106 / 360 / QQ (no ML-KEM, unshuffled extensions, no ALPS / ECH).
++    Edge85,
  }
  
  impl ClientHelloProfile {
++    /// Whether this profile offers post-quantum `X25519MLKEM768`.
++    /// Legacy pre-PQ Xray profiles return `false` and use classical X25519 only.
++    pub const fn offers_mlkem(self) -> bool {
++        matches!(
++            self,
++            Self::Default
++                | Self::Chrome
++                | Self::Firefox
++                | Self::Safari
++                | Self::Edge
++                | Self::XrayChrome
++                | Self::XrayFirefox
++        )
++    }
++
      pub(crate) fn cipher_suites(self) -> &'static [CipherSuite] {
          match self {
              Self::Default => &[],
 -            Self::Chrome | Self::Safari => &[
-+            Self::Chrome | Self::Edge => &[
++            Self::Chrome | Self::Edge | Self::XrayChrome | Self::Chrome120 | Self::Edge85 => &[
                  CipherSuite::TLS13_AES_128_GCM_SHA256,
                  CipherSuite::TLS13_AES_256_GCM_SHA384,
                  CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-@@ -222,16 +224,27 @@ impl ClientHelloProfile {
+@@ -222,16 +257,38 @@ impl ClientHelloProfile {
                  CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                  CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
              ],
+-            Self::Firefox => &[
+-                CipherSuite::TLS13_AES_128_GCM_SHA256,
+-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
 +            Self::Safari => &[
-+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                 CipherSuite::TLS13_AES_256_GCM_SHA384,
 +                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
 +                CipherSuite::TLS13_AES_128_GCM_SHA256,
 +                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                 CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 +                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 +                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                 CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
++            ],
++            Self::Safari16 | Self::Ios14 => &[
++                CipherSuite::TLS13_AES_128_GCM_SHA256,
++                CipherSuite::TLS13_AES_256_GCM_SHA384,
++                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                 CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                 CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
 +                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 +                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 +            ],
-             Self::Firefox => &[
-                 CipherSuite::TLS13_AES_128_GCM_SHA256,
-                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-                 CipherSuite::TLS13_AES_256_GCM_SHA384,
-                 CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                 CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
--                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
--                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++            Self::Firefox | Self::XrayFirefox | Self::Firefox120 => &[
++                CipherSuite::TLS13_AES_128_GCM_SHA256,
++                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
++                CipherSuite::TLS13_AES_256_GCM_SHA384,
++                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
                  CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                  CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 +                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
@@ -987,14 +1033,14 @@ index 8b67f8ba..0022227a 100644
              ],
          }
      }
-@@ -239,32 +252,58 @@ impl ClientHelloProfile {
+@@ -239,32 +296,69 @@ impl ClientHelloProfile {
      pub(crate) fn named_groups(self) -> &'static [NamedGroup] {
          match self {
              Self::Default => &[],
 -            Self::Chrome => &[NamedGroup::X25519, NamedGroup::secp256r1],
 -            Self::Firefox => &[
 +            // The hybrid group must be listed: its key share is sent.
-+            Self::Chrome | Self::Firefox | Self::Edge => &[
++            Self::Chrome | Self::Firefox | Self::Edge | Self::XrayChrome | Self::XrayFirefox => &[
 +                NamedGroup::X25519MLKEM768,
                  NamedGroup::X25519,
                  NamedGroup::secp256r1,
@@ -1008,6 +1054,17 @@ index 8b67f8ba..0022227a 100644
 +                NamedGroup::secp384r1,
 +                NamedGroup::secp521r1,
 +            ],
++            Self::Chrome120 | Self::Firefox120 | Self::Edge85 => &[
++                NamedGroup::X25519,
++                NamedGroup::secp256r1,
++                NamedGroup::secp384r1,
++            ],
++            Self::Safari16 | Self::Ios14 => &[
++                NamedGroup::X25519,
++                NamedGroup::secp256r1,
++                NamedGroup::secp384r1,
++                NamedGroup::secp521r1,
++            ],
          }
      }
  
@@ -1015,7 +1072,7 @@ index 8b67f8ba..0022227a 100644
          match self {
              Self::Default => &[],
 -            Self::Chrome | Self::Safari => &[
-+            Self::Firefox => &[
++            Self::Firefox | Self::XrayFirefox | Self::Firefox120 => &[
                  SignatureScheme::ECDSA_NISTP256_SHA256,
 -                SignatureScheme::RSA_PSS_SHA256,
                  SignatureScheme::ECDSA_NISTP384_SHA384,
@@ -1029,7 +1086,7 @@ index 8b67f8ba..0022227a 100644
                  SignatureScheme::ED25519,
              ],
 -            Self::Firefox => &[
-+            Self::Chrome | Self::Edge => &[
++            Self::Chrome | Self::Edge | Self::XrayChrome | Self::Chrome120 | Self::Edge85 => &[
                  SignatureScheme::ECDSA_NISTP256_SHA256,
 +                SignatureScheme::RSA_PSS_SHA256,
 +                SignatureScheme::RSA_PKCS1_SHA256,
@@ -1039,7 +1096,7 @@ index 8b67f8ba..0022227a 100644
 +                SignatureScheme::RSA_PSS_SHA512,
 +                SignatureScheme::RSA_PKCS1_SHA512,
 +            ],
-+            Self::Safari => &[
++            Self::Safari | Self::Safari16 | Self::Ios14 => &[
 +                SignatureScheme::ECDSA_NISTP256_SHA256,
                  SignatureScheme::RSA_PSS_SHA256,
 +                SignatureScheme::RSA_PKCS1_SHA256,
@@ -1053,40 +1110,46 @@ index 8b67f8ba..0022227a 100644
              ],
          }
      }
-@@ -272,48 +311,53 @@ impl ClientHelloProfile {
+@@ -272,48 +366,107 @@ impl ClientHelloProfile {
      pub(crate) fn extension_order(self) -> &'static [crate::msgs::ExtensionType] {
          use crate::msgs::ExtensionType;
          match self {
 -            Self::Default => &[],
 -            Self::Chrome => &[
-+            // Chrome 136+ / Edge 136+ permute middle extensions per connection,
+-                ExtensionType::ServerName,
++            // Chrome 106+ / Edge 136+ permute middle extensions per connection,
 +            // framed by head GREASE and tail GREASE.
-+            Self::Default | Self::Chrome | Self::Edge => &[],
-+            Self::Firefox => &[
-                 ExtensionType::ServerName,
--                ExtensionType::GREASE,
++            Self::Default | Self::Chrome | Self::Edge | Self::XrayChrome | Self::Chrome120 => &[],
++            Self::Edge85 => &[
+                 ExtensionType::GREASE,
++                ExtensionType::ServerName,
                  ExtensionType::ExtendedMainSecret,
 +                ExtensionType::RenegotiationInfo,
                  ExtensionType::EllipticCurves,
                  ExtensionType::ECPointFormats,
--                ExtensionType::SignatureAlgorithms,
++                ExtensionType::SessionTicket,
++                ExtensionType::ALProtocolNegotiation,
++                ExtensionType::StatusRequest,
+                 ExtensionType::SignatureAlgorithms,
++                ExtensionType::SCT,
++                ExtensionType::KeyShare,
++                ExtensionType::PSKKeyExchangeModes,
++                ExtensionType::SupportedVersions,
++                ExtensionType::CompressCertificate,
++                ExtensionType::GREASE_TAIL,
++            ],
++            Self::Firefox | Self::Firefox120 => &[
++                ExtensionType::ServerName,
++                ExtensionType::ExtendedMainSecret,
++                ExtensionType::RenegotiationInfo,
++                ExtensionType::EllipticCurves,
++                ExtensionType::ECPointFormats,
 +                ExtensionType::SessionTicket,
                  ExtensionType::ALProtocolNegotiation,
                  ExtensionType::StatusRequest,
--                ExtensionType::SupportedVersions,
--                ExtensionType::PSKKeyExchangeModes,
 +                ExtensionType::DelegatedCredentials,
 +                ExtensionType::SCT,
-                 ExtensionType::KeyShare,
--            ],
--            Self::Firefox => &[
--                ExtensionType::ServerName,
--                ExtensionType::GREASE,
--                ExtensionType::StatusRequest,
--                ExtensionType::EllipticCurves,
--                ExtensionType::ECPointFormats,
--                ExtensionType::SignatureAlgorithms,
--                ExtensionType::ALProtocolNegotiation,
++                ExtensionType::KeyShare,
                  ExtensionType::SupportedVersions,
 +                ExtensionType::SignatureAlgorithms,
                  ExtensionType::PSKKeyExchangeModes,
@@ -1094,8 +1157,31 @@ index 8b67f8ba..0022227a 100644
 +                ExtensionType::RecordSizeLimit,
 +                ExtensionType::CompressCertificate,
              ],
-             Self::Safari => &[
+-            Self::Firefox => &[
++            Self::XrayFirefox => &[
+                 ExtensionType::ServerName,
+-                ExtensionType::GREASE,
+-                ExtensionType::StatusRequest,
++                ExtensionType::ExtendedMainSecret,
++                ExtensionType::RenegotiationInfo,
+                 ExtensionType::EllipticCurves,
+                 ExtensionType::ECPointFormats,
+-                ExtensionType::SignatureAlgorithms,
+                 ExtensionType::ALProtocolNegotiation,
++                ExtensionType::StatusRequest,
++                ExtensionType::DelegatedCredentials,
++                ExtensionType::SCT,
++                ExtensionType::KeyShare,
+                 ExtensionType::SupportedVersions,
++                ExtensionType::SignatureAlgorithms,
+                 ExtensionType::PSKKeyExchangeModes,
+-                ExtensionType::KeyShare,
++                ExtensionType::RecordSizeLimit,
++                ExtensionType::CompressCertificate,
+             ],
+-            Self::Safari => &[
 -                ExtensionType::ServerName,
++            Self::Safari | Self::Safari16 => &[
                  ExtensionType::GREASE,
 +                ExtensionType::ServerName,
 +                ExtensionType::ExtendedMainSecret,
@@ -1105,14 +1191,29 @@ index 8b67f8ba..0022227a 100644
 -                ExtensionType::SignatureAlgorithms,
                  ExtensionType::ALProtocolNegotiation,
 -                ExtensionType::SupportedVersions,
--                ExtensionType::PSKKeyExchangeModes,
++                ExtensionType::StatusRequest,
++                ExtensionType::SignatureAlgorithms,
++                ExtensionType::SCT,
++                ExtensionType::KeyShare,
+                 ExtensionType::PSKKeyExchangeModes,
++                ExtensionType::SupportedVersions,
++                ExtensionType::CompressCertificate,
++                ExtensionType::GREASE_TAIL,
++            ],
++            Self::Ios14 => &[
++                ExtensionType::GREASE,
++                ExtensionType::ServerName,
++                ExtensionType::ExtendedMainSecret,
++                ExtensionType::RenegotiationInfo,
++                ExtensionType::EllipticCurves,
++                ExtensionType::ECPointFormats,
++                ExtensionType::ALProtocolNegotiation,
 +                ExtensionType::StatusRequest,
 +                ExtensionType::SignatureAlgorithms,
 +                ExtensionType::SCT,
                  ExtensionType::KeyShare,
 +                ExtensionType::PSKKeyExchangeModes,
 +                ExtensionType::SupportedVersions,
-+                ExtensionType::CompressCertificate,
 +                ExtensionType::GREASE_TAIL,
              ],
          }
@@ -1120,7 +1221,10 @@ index 8b67f8ba..0022227a 100644
  
      pub(crate) fn uses_grease(self) -> bool {
 -        !matches!(self, Self::Default)
-+        !matches!(self, Self::Default | Self::Firefox)
++        !matches!(
++            self,
++            Self::Default | Self::Firefox | Self::XrayFirefox | Self::Firefox120
++        )
 +    }
 +
 +    pub(crate) fn sends_renegotiation_info(self) -> bool {
@@ -1141,7 +1245,7 @@ index 2fb313b2..18c489a7 100644
                      tls12: false,
                  }),
 diff --git a/rustls/src/client/hs.rs b/rustls/src/client/hs.rs
-index c4c27be3..57667cd8 100644
+index c4c27be3..d0dbadec 100644
 --- a/rustls/src/client/hs.rs
 +++ b/rustls/src/client/hs.rs
 @@ -10,17 +10,19 @@ use pki_types::ServerName;
@@ -1268,18 +1372,30 @@ index c4c27be3..57667cd8 100644
  fn emit_client_hello_for_retry(
      mut transcript_buffer: HandshakeHashBuffer,
      retryreq: Option<&HelloRetryRequest>,
-@@ -600,11 +650,40 @@ fn emit_client_hello_for_retry(
+@@ -600,11 +650,52 @@ fn emit_client_hello_for_retry(
          .uses_grease()
          .then(|| grease_value(config.provider().secure_random))
          .transpose()?;
 +    let profile = config.client_hello_profile;
 +    let is_browser = profile != ClientHelloProfile::Default;
-+    let firefox_profile = profile == ClientHelloProfile::Firefox;
++    let firefox_profile = matches!(
++        profile,
++        ClientHelloProfile::Firefox
++            | ClientHelloProfile::XrayFirefox
++            | ClientHelloProfile::Firefox120
++    );
 +    let chromium_profile = matches!(
 +        profile,
-+        ClientHelloProfile::Chrome | ClientHelloProfile::Edge
++        ClientHelloProfile::Chrome
++            | ClientHelloProfile::Edge
++            | ClientHelloProfile::XrayChrome
++            | ClientHelloProfile::Chrome120
++            | ClientHelloProfile::Edge85
 +    );
-+    let safari_profile = profile == ClientHelloProfile::Safari;
++    let safari_profile = matches!(
++        profile,
++        ClientHelloProfile::Safari | ClientHelloProfile::Safari16 | ClientHelloProfile::Ios14
++    );
 +    let grease_profile = chromium_profile || safari_profile;
 +    let reality_browser_hello =
 +        config.client_hello_callback().is_some() && retryreq.is_none() && !input.protocol.is_quic();
@@ -1309,7 +1425,7 @@ index c4c27be3..57667cd8 100644
          tls13: config.supports_version(ProtocolVersion::TLSv1_3, input.protocol),
          tls12: config.supports_version(ProtocolVersion::TLSv1_2, input.protocol) && !forbids_tls12,
      };
-@@ -613,13 +692,13 @@ fn emit_client_hello_for_retry(
+@@ -613,13 +704,13 @@ fn emit_client_hello_for_retry(
      assert!(supported_versions.any(|_| true));
  
      let mut exts = Box::new(ClientExtensions {
@@ -1328,7 +1444,7 @@ index c4c27be3..57667cd8 100644
          // offer groups which are usable for any offered version
          named_groups: Some(
              match config
-@@ -637,21 +716,33 @@ fn emit_client_hello_for_retry(
+@@ -637,21 +728,33 @@ fn emit_client_hello_for_retry(
                              .then_some(named_group)
                      })
                      .collect(),
@@ -1377,7 +1493,7 @@ index c4c27be3..57667cd8 100644
              },
          ),
          signature_schemes: Some(
-@@ -687,6 +778,13 @@ fn emit_client_hello_for_retry(
+@@ -687,6 +790,13 @@ fn emit_client_hello_for_retry(
          exts.grease_extension = Some(ExtensionType(grease.expect("GREASE value is present")));
      }
  
@@ -1391,7 +1507,7 @@ index c4c27be3..57667cd8 100644
      if config
          .provider()
          .tls13_cipher_suites
-@@ -735,6 +833,7 @@ fn emit_client_hello_for_retry(
+@@ -735,6 +845,7 @@ fn emit_client_hello_for_retry(
          (None, false) => None,
      };
  
@@ -1399,7 +1515,7 @@ index c4c27be3..57667cd8 100644
      if let Some(GroupAndKeyShare { share, .. }) = &key_share {
          debug_assert!(supported_versions.tls13);
          let mut shares = vec![KeyShareEntry::new(share.group(), share.pub_key())];
-@@ -755,6 +854,28 @@ fn emit_client_hello_for_retry(
+@@ -755,6 +866,28 @@ fn emit_client_hello_for_retry(
              }
          }
  
@@ -1428,7 +1544,7 @@ index c4c27be3..57667cd8 100644
          exts.key_shares = Some(shares);
      }
  
-@@ -836,6 +957,123 @@ fn emit_client_hello_for_retry(
+@@ -836,6 +969,139 @@ fn emit_client_hello_for_retry(
          _ => (None, false),
      };
  
@@ -1449,18 +1565,18 @@ index c4c27be3..57667cd8 100644
 +    }
 +    if reality_browser_hello {
 +        if chromium_profile {
-+            // Live Chrome 156 / Chromium 156 wire capabilities on REALITY.
 +            exts.supported_versions = Some(SupportedProtocolVersions {
 +                tls12: true,
 +                ..supported_versions
 +            });
 +            exts.certificate_compression_algorithms =
 +                Some(vec![CertificateCompressionAlgorithm::Brotli]);
-+            // ALPS (0x44cd): advertise h2 settings when h2 is offered in ALPN.
-+            if exts
-+                .protocols
-+                .as_ref()
-+                .is_some_and(|alpn| alpn.iter().any(|p| p.as_ref() == b"h2"))
++            // ALPS: advertise h2 settings when h2 is offered in ALPN (not in Edge85).
++            if profile != ClientHelloProfile::Edge85
++                && exts
++                    .protocols
++                    .as_ref()
++                    .is_some_and(|alpn| alpn.iter().any(|p| p.as_ref() == b"h2"))
 +            {
 +                exts.application_settings =
 +                    Some(Payload::new(vec![0x00, 0x03, 0x02, b'h', b'2']));
@@ -1471,44 +1587,51 @@ index c4c27be3..57667cd8 100644
 +                    config.provider().secure_random,
 +                )?));
 +            }
++            if matches!(
++                profile,
++                ClientHelloProfile::Chrome
++                    | ClientHelloProfile::Edge
++                    | ClientHelloProfile::XrayChrome
++            ) {
++                sigs.extend([0x0904, 0x0905, 0x0906].into_iter().map(SignatureScheme));
++            }
 +            sigs.extend(
-+                [
-+                    0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806,
-+                    0x0601,
-+                ]
-+                .into_iter()
-+                .map(SignatureScheme),
++                [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
++                    .into_iter()
++                    .map(SignatureScheme),
 +            );
 +            exts.signature_schemes = Some(sigs);
 +        } else if safari_profile {
-+            // Live iOS 18.7 / Safari 27.2 wire capabilities on REALITY.
 +            exts.supported_versions = Some(SupportedProtocolVersions {
 +                tls12: true,
 +                ..supported_versions
 +            });
-+            exts.named_groups = Some(
-+                [
-+                    grease_group.expect("Safari sends GREASE"),
-+                    0x11ec,
-+                    0x001d,
-+                    0x0017,
-+                    0x0018,
-+                    0x0019,
-+                ]
-+                .into_iter()
-+                .map(NamedGroup)
-+                .collect(),
-+            );
-+            exts.signature_schemes = Some(
++            let mut groups = vec![NamedGroup(grease_group.expect("Safari sends GREASE"))];
++            if profile.offers_mlkem() {
++                groups.push(NamedGroup(0x11ec));
++            }
++            groups.extend([0x001d, 0x0017, 0x0018, 0x0019].into_iter().map(NamedGroup));
++            exts.named_groups = Some(groups);
++            exts.signature_schemes = Some(if profile == ClientHelloProfile::Safari {
 +                [
 +                    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
 +                ]
 +                .into_iter()
 +                .map(SignatureScheme)
-+                .collect(),
-+            );
-+            exts.certificate_compression_algorithms =
-+                Some(vec![CertificateCompressionAlgorithm::Zlib]);
++                .collect()
++            } else {
++                [
++                    0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601,
++                    0x0201,
++                ]
++                .into_iter()
++                .map(SignatureScheme)
++                .collect()
++            });
++            if profile != ClientHelloProfile::Ios14 {
++                exts.certificate_compression_algorithms =
++                    Some(vec![CertificateCompressionAlgorithm::Zlib]);
++            }
 +        } else if firefox_profile {
 +            // Keep the REALITY engine TLS 1.3-only; do not enable TLS 1.2, legacy
 +            // groups, SHA-1 verification, delegated credentials or decompression here.
@@ -1516,15 +1639,22 @@ index c4c27be3..57667cd8 100644
 +                tls12: true,
 +                ..supported_versions
 +            });
-+            // Live Firefox 161.0.1: dropped ffdhe2048/3072, includes session_ticket + psk_key_exchange_modes.
-+            exts.named_groups = Some(
-+                [0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]
-+                    .into_iter()
-+                    .map(NamedGroup)
-+                    .collect(),
-+            );
-+            exts.session_ticket
-+                .get_or_insert(ClientSessionTicket::Request);
++            let mut groups = Vec::with_capacity(7);
++            if profile.offers_mlkem() {
++                groups.push(NamedGroup(0x11ec));
++            }
++            groups.extend([0x001d, 0x0017, 0x0018, 0x0019].into_iter().map(NamedGroup));
++            if matches!(
++                profile,
++                ClientHelloProfile::XrayFirefox | ClientHelloProfile::Firefox120
++            ) {
++                groups.extend([0x0100, 0x0101].into_iter().map(NamedGroup));
++            }
++            exts.named_groups = Some(groups);
++            if profile != ClientHelloProfile::XrayFirefox {
++                exts.session_ticket
++                    .get_or_insert(ClientSessionTicket::Request);
++            }
 +            exts.signature_schemes = Some(
 +                [
 +                    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203,
@@ -1540,11 +1670,13 @@ index c4c27be3..57667cd8 100644
 +                    .map(SignatureScheme)
 +                    .collect(),
 +            );
-+            exts.certificate_compression_algorithms = Some(vec![
-+                CertificateCompressionAlgorithm::Zlib,
-+                CertificateCompressionAlgorithm::Brotli,
-+                CertificateCompressionAlgorithm::Zstd,
-+            ]);
++            if profile != ClientHelloProfile::Firefox120 {
++                exts.certificate_compression_algorithms = Some(vec![
++                    CertificateCompressionAlgorithm::Zlib,
++                    CertificateCompressionAlgorithm::Brotli,
++                    CertificateCompressionAlgorithm::Zstd,
++                ]);
++            }
 +            exts.record_size_limit = Some(0x4001);
 +        }
 +    }
@@ -1552,7 +1684,7 @@ index c4c27be3..57667cd8 100644
      exts.set_extension_order(
          config
              .client_hello_profile
-@@ -874,14 +1112,53 @@ fn emit_client_hello_for_retry(
+@@ -874,14 +1140,81 @@ fn emit_client_hello_for_retry(
          .client_hello_profile
          .uses_grease()
      {
@@ -1573,7 +1705,7 @@ index c4c27be3..57667cd8 100644
          cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
      }
  
-+    if reality_browser_hello && firefox_profile {
++    if reality_browser_hello && profile == ClientHelloProfile::Firefox {
 +        // Live Firefox 161.0.1: 15-suite wire list.
 +        cipher_suites.extend(
 +            [
@@ -1583,8 +1715,25 @@ index c4c27be3..57667cd8 100644
 +            .into_iter()
 +            .map(CipherSuite),
 +        );
++    } else if reality_browser_hello && profile == ClientHelloProfile::XrayFirefox {
++        // Xray Firefox 148: 9-suite wire list.
++        cipher_suites.extend(
++            [0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030]
++                .into_iter()
++                .map(CipherSuite),
++        );
++    } else if reality_browser_hello && profile == ClientHelloProfile::Firefox120 {
++        // Legacy Firefox 120: 17-suite wire list.
++        cipher_suites.extend(
++            [
++                0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013, 0xc014,
++                0x009c, 0x009d, 0x002f, 0x0035,
++            ]
++            .into_iter()
++            .map(CipherSuite),
++        );
 +    } else if reality_browser_hello && chromium_profile {
-+        // Live Chrome 156 / Chromium 156 exact 16-suite wire list.
++        // Chrome / Chromium / Edge 16-suite wire list.
 +        cipher_suites.extend(
 +            [
 +                0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d,
@@ -1593,8 +1742,19 @@ index c4c27be3..57667cd8 100644
 +            .into_iter()
 +            .map(CipherSuite),
 +        );
++    } else if reality_browser_hello && profile == ClientHelloProfile::Ios14 {
++        // Legacy iOS 14: 27-suite wire list.
++        cipher_suites.extend(
++            [
++                0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc024, 0xc023, 0xc00a, 0xc009,
++                0xc028, 0xc027, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f,
++                0xc008, 0xc012, 0x000a,
++            ]
++            .into_iter()
++            .map(CipherSuite),
++        );
 +    } else if reality_browser_hello && safari_profile {
-+        // Live iOS 18.7 / Safari 27.2 exact 21-suite wire list.
++        // Safari 27.2 / Safari 16.0: 21-suite wire list.
 +        cipher_suites.extend(
 +            [
 +                0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc014, 0xc013,
@@ -1608,7 +1768,7 @@ index c4c27be3..57667cd8 100644
      let mut chp_payload = ClientHelloPayload {
          client_version: ProtocolVersion::TLSv1_2,
          random: input.random,
-@@ -891,7 +1168,7 @@ fn emit_client_hello_for_retry(
+@@ -891,7 +1224,7 @@ fn emit_client_hello_for_retry(
          extensions: exts,
      };
  
@@ -1617,23 +1777,30 @@ index c4c27be3..57667cd8 100644
          .ech_mode
          .as_ref()
          .and_then(|mode| match mode {
-@@ -903,6 +1180,24 @@ fn emit_client_hello_for_retry(
+@@ -903,6 +1236,31 @@ fn emit_client_hello_for_retry(
              _ => None,
          });
  
 +    if config.ech_mode.is_none() && retryreq.is_none() && !input.protocol.is_quic() {
-+        if chromium_profile {
-+            // Live Chrome 156 / Chromium 156: AEAD=AES_128_GCM (0x0001), payload_len=176.
++        if chromium_profile && profile != ClientHelloProfile::Edge85 {
++            // Chrome / Chromium / Edge / Chrome120: AEAD=AES_128_GCM (0x0001), payload_len=176.
 +            ech_grease_ext = Some(browser_grease_ech(
 +                config.provider(),
 +                176,
 +                Some(HpkeAead::AES_128_GCM),
 +            ));
-+        } else if firefox_profile {
++        } else if profile == ClientHelloProfile::Firefox {
 +            // Live Firefox 161.0.1: AEAD=CHACHA20_POLY_1305 (0x0003), payload_len=240.
 +            ech_grease_ext = Some(browser_grease_ech(
 +                config.provider(),
 +                240,
++                Some(HpkeAead::CHACHA20_POLY_1305),
++            ));
++        } else if firefox_profile {
++            // Xray Firefox 148 / Firefox 120: payload_len=239.
++            ech_grease_ext = Some(browser_grease_ech(
++                config.provider(),
++                239,
 +                Some(HpkeAead::CHACHA20_POLY_1305),
 +            ));
 +        }
@@ -1642,7 +1809,7 @@ index c4c27be3..57667cd8 100644
      match (ech_status, &mut ech_state) {
          // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
          // we need to replace the client hello payload with an ECH client hello payload.
-@@ -1035,6 +1330,12 @@ fn emit_client_hello_for_retry(
+@@ -1035,6 +1393,12 @@ fn emit_client_hello_for_retry(
          tls13::emit_fake_ccs(&mut input.sent_tls13_fake_ccs, output)?;
      }
  
@@ -1655,7 +1822,7 @@ index c4c27be3..57667cd8 100644
      trace!("Sending ClientHello {ch:#?}");
  
      transcript_buffer.add_message(&ch);
-@@ -1080,6 +1381,7 @@ fn emit_client_hello_for_retry(
+@@ -1080,6 +1444,7 @@ fn emit_client_hello_for_retry(
          transcript_buffer,
          early_data_key_schedule,
          offered_key_share: key_share,
