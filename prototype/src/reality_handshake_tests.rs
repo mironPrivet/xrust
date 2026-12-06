@@ -419,7 +419,7 @@ fn parse_hello_summary(record: &[u8]) -> (Vec<u16>, Vec<u16>) {
 }
 
 #[tokio::test]
-async fn all_fresh_and_xray_fingerprints_complete_reality_e2e_and_match_live_wire() {
+async fn all_browser_fingerprints_complete_reality_e2e_and_match_live_wire() {
     let mut names = vec![NAME.to_owned()];
     names.extend((0..40).map(|index| format!("padding-{index:02}.{NAME}")));
     let certified = rcgen::generate_simple_self_signed(names).unwrap();
@@ -468,16 +468,7 @@ async fn all_fresh_and_xray_fingerprints_complete_reality_e2e_and_match_live_wir
     .unwrap();
     let post = Arc::new(mimic::PostHandshake::default());
 
-    for fp in [
-        "chrome",
-        "firefox",
-        "safari",
-        "edge",
-        "xray_chrome",
-        "xray_firefox",
-        "xray_safari",
-        "xray_edge",
-    ] {
+    for fp in ["chrome", "firefox", "safari", "edge"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client_cfg = outbound_client_with_fp(&public_b64, fp);
