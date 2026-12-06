@@ -11,6 +11,32 @@
 
 ## Дополнительный функционал
 
+### TLS / REALITY отпечатки (`fingerprint`)
+
+По умолчанию для стандартных имён (`chrome`, `firefox`, `safari`, `ios`, `edge`, `random`, а также если `fingerprint` не указан) **всегда используется ластовый отпечаток указанного браузера, снятый напрямую с последней версии этого браузера** (с поддержкой постквантового `X25519MLKEM768`).
+
+**Кастомные отпечатки (сняты и собраны нами напрямую с ластовых браузеров — используются по умолчанию):**
+
+| Значение `fingerprint` | Профиль (кастомный) | ML-KEM (`X25519MLKEM768`) |
+| --- | --- | --- |
+| `chrome`, `android`, `xrust`, `""` | **Chrome 156** (GREASE `sig_alg`, ML-DSA, ALPS `0x44cd`, GREASE ECH 176 B, перестановка расширений) | Да |
+| `firefox` | **Firefox 161** (3 key share, `session_ticket`, delegated credentials, `record_size_limit`, GREASE ECH 240 B) | Да |
+| `safari`, `ios`, `hellosafari_26_3` | **Safari 27.2 / iOS 18.7** (порядок шифров Apple, Zlib) | Да |
+| `edge` | **Chromium / Edge 156** (ML-DSA, ALPS `0x44cd`, GREASE ECH 176 B, перестановка расширений) | Да |
+| `random`, `randomized`, `randomizednoalpn` | Случайный выбор **только** среди 4 ластовых кастомных профилей выше | Да |
+
+**Старые отпечатки из Xray / uTLS (включаются только при явном указании в панели / конфиге):**
+
+| Значение `fingerprint` | Профиль (Xray / uTLS) | ML-KEM (`X25519MLKEM768`) |
+| --- | --- | --- |
+| `xray_chrome`, `chrome133`, `hellochrome_133`, `chrome_133`, `chrome131`, `hellochrome_131`, `chrome155`, `hellochrome_155` | Xray Chrome 133 | Да |
+| `xray_firefox`, `firefox148`, `hellofirefox_148`, `firefox_148` | Xray Firefox 148 | Да |
+| `chrome120`, `hellochrome_120`, `chrome_120` | Chrome 120 | Нет (только `X25519`) |
+| `firefox120`, `hellofirefox_120`, `firefox_120` | Firefox 120 | Нет (только `X25519`) |
+| `safari16`, `hellosafari_16_0`, `safari_16_0`, `safari16_0`, `xray_safari` | Safari 16.0 | Нет (только `X25519`) |
+| `ios14`, `helloios_14`, `ios_14`, `ios13`, `helloios_13`, `xray_ios` | iOS 14 | Нет (только `X25519`) |
+| `edge85`, `helloedge_85`, `edge_85`, `edge106`, `helloedge_106`, `edge_106`, `xray_edge`, `360`, `360_11`, `hello360_11_0`, `xray_360`, `qq`, `qq11`, `helloqq_11_1`, `xray_qq` | Edge 85 / 106 / 360 / QQ | Нет (только `X25519`) |
+
 ### Встроенный `tblocker` (`routing.rules[]`)
 
 В любое правило маршрутизации (например, по `protocol: ["bittorrent"]` или доменам трекеров) можно добавить:
