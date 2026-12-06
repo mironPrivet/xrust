@@ -1335,20 +1335,8 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
                 Ok::<_, anyhow::Error>(lengths)
             }
         };
-        let lengths = if class == 2 {
-            // Try XRUST Fresh pack first; fall back to Xray-compat Firefox148 if the target rejects it.
-            let fresh = build_probe_cfg(Some(rustls::client::ClientHelloProfile::FirefoxFresh))?;
-            match try_probe(fresh).await {
-                Ok(lengths) => lengths,
-                Err(_) => {
-                    let xray =
-                        build_probe_cfg(Some(rustls::client::ClientHelloProfile::Firefox148))?;
-                    try_probe(xray).await?
-                }
-            }
-        } else {
-            try_probe(build_probe_cfg(None)?).await?
-        };
+        let profile = (class == 2).then_some(rustls::client::ClientHelloProfile::Firefox);
+        let lengths = try_probe(build_probe_cfg(profile)?).await?;
         Ok::<_, anyhow::Error>(lengths)
     };
     // As upstream, a failed probe means no post-handshake records for this key.

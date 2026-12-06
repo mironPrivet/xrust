@@ -147,10 +147,8 @@ impl Egress {
     pub fn reset_connections(&self) {
         if let Self::Vless(vless) = self {
             vless.transport.reset_connections();
-            vless.reset_fingerprint_fallback();
             if let Some(dl) = &vless.download {
                 dl.transport.reset_connections();
-                dl.reset_fingerprint_fallback();
             }
         }
     }
@@ -1155,49 +1153,11 @@ pub struct VlessProxy {
     udp_mask: crate::udpmask::UdpMask,
 }
 
-/// Tracks per-outbound fallback from the XRUST Fresh fingerprint pack to the
-/// Xray-compatible pack when a server/target rejects the Fresh ClientHello.
-const FINGERPRINT_FALLBACK_TTL_SECS: u64 = 10 * 60;
-
-static FALLBACK_EPOCH: std::sync::LazyLock<std::time::Instant> =
-    std::sync::LazyLock::new(std::time::Instant::now);
-
-#[derive(Clone, Default)]
-struct FingerprintFallback {
-    until_secs: Arc<AtomicU64>,
-}
-
-impl FingerprintFallback {
-    fn now_secs() -> u64 {
-        FALLBACK_EPOCH.elapsed().as_secs() + 1
-    }
-
-    fn use_xray(&self) -> bool {
-        let until = self.until_secs.load(std::sync::atomic::Ordering::Relaxed);
-        until != 0 && Self::now_secs() < until
-    }
-
-    fn activate(&self) {
-        self.until_secs.store(
-            Self::now_secs().saturating_add(FINGERPRINT_FALLBACK_TTL_SECS),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    fn reset(&self) {
-        self.until_secs.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 #[derive(Clone)]
 enum VlessSecurity {
     Plain,
     Tls {
-        /// Primary TLS config (XRUST Fresh pack when dual-pack is active).
         config: Arc<ClientConfig>,
-        /// Optional Xray-compatible fallback config used when the server rejects Fresh.
-        fallback: Option<Arc<ClientConfig>>,
-        fallback_state: FingerprintFallback,
         name: ServerName<'static>,
         reality: bool,
         /// `alpn` as written.
@@ -1523,7 +1483,6 @@ impl VlessProxy {
         };
         if let VlessSecurity::Tls {
             config,
-            fallback,
             reality,
             alpn,
             ..
@@ -1539,19 +1498,12 @@ impl VlessProxy {
             } else {
                 alpn.iter().map(|p| p.as_bytes().to_vec().into()).collect()
             };
-            let configure = |cfg: &mut Arc<ClientConfig>| -> Result<()> {
-                let cfg = Arc::get_mut(cfg).context("outbound TLS configuration is shared")?;
-                cfg.alpn_protocols = protocols.clone();
-                // Every connection starts afresh, as with uTLS. rustls would otherwise offer
-                // only the key share of the group the server picked last time, dropping
-                // X25519MLKEM768, which a Go REALITY server requires.
-                cfg.resumption = rustls::client::Resumption::disabled();
-                Ok(())
-            };
-            configure(config)?;
-            if let Some(fb) = fallback.as_mut() {
-                configure(fb)?;
-            }
+            let cfg = Arc::get_mut(config).context("outbound TLS configuration is shared")?;
+            cfg.alpn_protocols = protocols;
+            // Every connection starts afresh, as with uTLS. rustls would otherwise offer
+            // only the key share of the group the server picked last time, dropping
+            // X25519MLKEM768, which a Go REALITY server requires.
+            cfg.resumption = rustls::client::Resumption::disabled();
         }
         let finalmask = stream.finalmask.unwrap_or_default();
         let mut finalmask = finalmask;
@@ -1687,75 +1639,17 @@ impl VlessProxy {
         Ok(socket)
     }
 
-    pub fn reset_fingerprint_fallback(&self) {
-        if let VlessSecurity::Tls { fallback_state, .. } = &self.security {
-            fallback_state.reset();
-        }
-    }
-
-    /// Runs a TLS/REALITY handshake using the Fresh pack first, transparently falling back
-    /// to the Xray-compatible pack if the server rejects the Fresh ClientHello.
-    async fn handshake_with_fallback<S, F, Fut>(
-        &self,
-        mut open_socket: F,
-    ) -> Result<TlsStream<ClientSide, S>>
+    /// Runs a TLS/REALITY handshake over `socket`.
+    async fn handshake<S>(&self, socket: S) -> Result<TlsStream<ClientSide, S>>
     where
         S: Tunnel + 'static,
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<S>>,
     {
-        let VlessSecurity::Tls {
-            config,
-            fallback,
-            fallback_state,
-            name,
-            ..
-        } = &self.security
-        else {
+        let VlessSecurity::Tls { config, name, .. } = &self.security else {
             bail!("TLS handshake requested on plain outbound");
         };
-        let fragment = self.fragment.as_deref();
-        if let Some(xray_cfg) = fallback {
-            if fallback_state.use_xray() {
-                let socket = open_socket().await?;
-                return TlsStream::connect_masked(socket, xray_cfg.clone(), name.clone(), fragment)
-                    .await
-                    .map_err(anyhow::Error::from);
-            }
-            let socket = open_socket().await?;
-            match TlsStream::connect_masked(socket, config.clone(), name.clone(), fragment).await {
-                Ok(stream) => Ok(stream),
-                Err(fresh_err) => {
-                    let retry_socket = open_socket().await?;
-                    match TlsStream::connect_masked(
-                        retry_socket,
-                        xray_cfg.clone(),
-                        name.clone(),
-                        fragment,
-                    )
-                    .await
-                    {
-                        Ok(stream) => {
-                            fallback_state.activate();
-                            crate::log::emit(
-                                crate::log::Level::Info,
-                                &format!(
-                                    "fingerprint fallback: {} rejected fresh pack ({fresh_err:#}), switched to xray pack",
-                                    self.endpoint.address
-                                ),
-                            );
-                            Ok(stream)
-                        }
-                        Err(_) => Err(fresh_err.into()),
-                    }
-                }
-            }
-        } else {
-            let socket = open_socket().await?;
-            TlsStream::connect_masked(socket, config.clone(), name.clone(), fragment)
-                .await
-                .map_err(anyhow::Error::from)
-        }
+        TlsStream::connect_masked(socket, config.clone(), name.clone(), self.fragment.as_deref())
+            .await
+            .map_err(anyhow::Error::from)
     }
 
     /// The TCP connection with its security layer, boxed for a transport.
@@ -1764,19 +1658,18 @@ impl VlessProxy {
             let target = self.endpoint.target();
             match &self.security {
                 VlessSecurity::Plain => crate::backend::dial_tag(router, proxy_tag, &target).await,
-                VlessSecurity::Tls { .. } => Ok(Box::new(
-                    self.handshake_with_fallback(|| {
-                        crate::backend::dial_tag(router, proxy_tag, &target)
-                    })
-                    .await?,
-                )),
+                VlessSecurity::Tls { .. } => {
+                    let socket = crate::backend::dial_tag(router, proxy_tag, &target).await?;
+                    Ok(Box::new(self.handshake(socket).await?))
+                }
             }
         } else {
             match &self.security {
                 VlessSecurity::Plain => Ok(Box::new(self.tcp(router).await?)),
-                VlessSecurity::Tls { .. } => Ok(Box::new(
-                    self.handshake_with_fallback(|| self.tcp(router)).await?,
-                )),
+                VlessSecurity::Tls { .. } => {
+                    let socket = self.tcp(router).await?;
+                    Ok(Box::new(self.handshake(socket).await?))
+                }
             }
         }
     }
@@ -1795,18 +1688,15 @@ impl VlessProxy {
             let proxy = proxy.clone();
             Box::pin(async move {
                 let (proxy, addresses) = &*proxy;
-                let dial_tcp = || async {
-                    let options = proxy.sockopt.connect_options();
-                    let socket =
-                        address::connect(addresses, proxy.sockopt.happy_eyeballs, &options).await?;
-                    proxy.sockopt.apply_tcp(&socket)?;
-                    Ok::<_, anyhow::Error>(socket)
-                };
+                let options = proxy.sockopt.connect_options();
+                let socket =
+                    address::connect(addresses, proxy.sockopt.happy_eyeballs, &options).await?;
+                proxy.sockopt.apply_tcp(&socket)?;
                 match &proxy.security {
-                    VlessSecurity::Plain => Ok(Box::new(dial_tcp().await?) as Box<dyn Tunnel>),
-                    VlessSecurity::Tls { .. } => Ok(Box::new(
-                        proxy.handshake_with_fallback(dial_tcp).await?,
-                    ) as Box<dyn Tunnel>),
+                    VlessSecurity::Plain => Ok(Box::new(socket) as Box<dyn Tunnel>),
+                    VlessSecurity::Tls { .. } => {
+                        Ok(Box::new(proxy.handshake(socket).await?) as Box<dyn Tunnel>)
+                    }
                 }
             })
         }))
@@ -1910,19 +1800,19 @@ impl VlessProxy {
                         VlessSecurity::Plain => VlessStream::Wrapped(
                             crate::backend::dial_tag(router, proxy_tag, &target).await?,
                         ),
-                        VlessSecurity::Tls { .. } => VlessStream::TlsBoxed(
-                            self.handshake_with_fallback(|| {
-                                crate::backend::dial_tag(router, proxy_tag, &target)
-                            })
-                            .await?,
-                        ),
+                        VlessSecurity::Tls { .. } => {
+                            let socket =
+                                crate::backend::dial_tag(router, proxy_tag, &target).await?;
+                            VlessStream::TlsBoxed(self.handshake(socket).await?)
+                        }
                     }
                 } else {
                     match &self.security {
                         VlessSecurity::Plain => VlessStream::Plain(self.tcp(router).await?),
-                        VlessSecurity::Tls { .. } => VlessStream::Tls(
-                            self.handshake_with_fallback(|| self.tcp(router)).await?,
-                        ),
+                        VlessSecurity::Tls { .. } => {
+                            let socket = self.tcp(router).await?;
+                            VlessStream::Tls(self.handshake(socket).await?)
+                        }
                     }
                 }
             }
@@ -2037,37 +1927,22 @@ impl CascadeTls {
             &self.max_version,
         )?);
         let algorithms = provider.signature_verification_algorithms;
-        let build_tls = |profile: Option<ClientHelloProfile>| -> Result<Arc<ClientConfig>> {
-            let builder = ClientConfig::builder(provider.clone());
-            let mut tls = if pins.is_empty() {
-                builder
-                    .with_root_certificates(crate::dns::system_roots_arc()?)
-                    .with_no_client_auth()?
-            } else {
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(Pins {
-                        pins: pins.clone(),
-                        algorithms,
-                    }))
-                    .with_no_client_auth()?
-            };
-            if let Some(profile) = profile {
-                tls.client_hello_profile = profile;
-            }
-            Ok(Arc::new(tls))
+        let builder = ClientConfig::builder(provider);
+        let mut tls = if pins.is_empty() {
+            builder
+                .with_root_certificates(crate::dns::system_roots_arc()?)
+                .with_no_client_auth()?
+        } else {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Pins { pins, algorithms }))
+                .with_no_client_auth()?
         };
-        let (primary_profile, fallback_profile) =
-            match parse_client_hello_profiles(&self.fingerprint, false)? {
-                Some((primary, fallback)) => (Some(primary), fallback),
-                None => (None, None),
-            };
-        let config = build_tls(primary_profile)?;
-        let fallback = fallback_profile.map(|p| build_tls(Some(p))).transpose()?;
+        if let Some(profile) = parse_client_hello_profile(&self.fingerprint, false)? {
+            tls.client_hello_profile = profile;
+        }
         Ok(VlessSecurity::Tls {
-            config,
-            fallback,
-            fallback_state: FingerprintFallback::default(),
+            config: Arc::new(tls),
             name,
             reality: false,
             alpn: self.alpn,
@@ -2114,66 +1989,44 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
     Ok(config)
 }
 
-/// Resolves a configured fingerprint name into `(primary_profile, optional_xray_fallback)`.
-///
-/// Standard browser names (`chrome`, `firefox`, `safari`, `edge`, `ios`, `android`, `random`,
-/// and empty REALITY default) use the XRUST Fresh 2026 pack first and automatically fall back
-/// to the Xray-compatible pack if the server rejects the Fresh ClientHello.
-fn parse_client_hello_profiles(
+/// Resolves a configured fingerprint name into a `ClientHelloProfile`.
+fn parse_client_hello_profile(
     fingerprint: &str,
     for_reality: bool,
-) -> Result<Option<(ClientHelloProfile, Option<ClientHelloProfile>)>> {
+) -> Result<Option<ClientHelloProfile>> {
     let lower = fingerprint.trim().to_ascii_lowercase();
-    let pair = match lower.as_str() {
-        "" => {
-            return Ok(for_reality
-                .then_some((ClientHelloProfile::ChromeFresh, Some(ClientHelloProfile::Chrome))));
+    let profile = match lower.as_str() {
+        "" => return Ok(for_reality.then_some(ClientHelloProfile::Chrome)),
+        "chrome" | "android" | "360" | "qq" | "xrust" | "xray_chrome" | "hellochrome_155"
+        | "hellochrome_133" | "hellochrome_131" | "hellochrome_120" | "hello360_11_0"
+        | "helloqq_11_1" => ClientHelloProfile::Chrome,
+        "firefox" | "xray_firefox" | "hellofirefox_148" | "hellofirefox_120" => {
+            ClientHelloProfile::Firefox
         }
-        "chrome" | "android" | "360" | "qq" | "fresh" | "xrust" | "chrome_fresh" => {
-            (ClientHelloProfile::ChromeFresh, Some(ClientHelloProfile::Chrome))
+        "safari" | "ios" | "xray_safari" | "hellosafari_26_3" | "helloios_14" | "helloios_13" => {
+            ClientHelloProfile::Safari
         }
-        "firefox" | "firefox_fresh" => (
-            ClientHelloProfile::FirefoxFresh,
-            Some(ClientHelloProfile::Firefox148),
-        ),
-        "safari" | "ios" | "safari_fresh" => (
-            ClientHelloProfile::SafariFresh,
-            Some(ClientHelloProfile::Safari),
-        ),
-        "edge" | "edge_fresh" => (ClientHelloProfile::EdgeFresh, Some(ClientHelloProfile::Edge)),
+        "edge" | "xray_edge" | "helloedge_106" => ClientHelloProfile::Edge,
         "random" | "randomized" | "randomizednoalpn" => {
             const CHOICES: [ClientHelloProfile; 4] = [
-                ClientHelloProfile::ChromeFresh,
-                ClientHelloProfile::FirefoxFresh,
-                ClientHelloProfile::SafariFresh,
-                ClientHelloProfile::EdgeFresh,
+                ClientHelloProfile::Chrome,
+                ClientHelloProfile::Firefox,
+                ClientHelloProfile::Safari,
+                ClientHelloProfile::Edge,
             ];
             let mut byte = [0u8; 1];
             let _ = aws_lc_rs::rand::fill(&mut byte);
-            let fresh = CHOICES[(byte[0] as usize) % CHOICES.len()];
-            (fresh, Some(fresh.xray_fallback()))
+            CHOICES[(byte[0] as usize) % CHOICES.len()]
         }
-        // Explicit Xray-compat pinned profiles (no fallback needed).
-        "xray_chrome" | "hellochrome_155" | "hellochrome_133" | "hellochrome_131"
-        | "hellochrome_120" | "hello360_11_0" | "helloqq_11_1" => {
-            (ClientHelloProfile::Chrome, None)
-        }
-        "xray_firefox" | "hellofirefox_148" => (ClientHelloProfile::Firefox148, None),
-        "hellofirefox_120" => (ClientHelloProfile::Firefox, None),
-        "xray_safari" | "hellosafari_26_3" | "helloios_14" | "helloios_13" => {
-            (ClientHelloProfile::Safari, None)
-        }
-        "xray_edge" | "helloedge_106" => (ClientHelloProfile::Edge, None),
         other => bail!("unsupported TLS/REALITY fingerprint: {other}"),
     };
-    Ok(Some(pair))
+    Ok(Some(profile))
 }
 
 impl CascadeReality {
     fn compile(self) -> Result<VlessSecurity> {
-        let (primary_profile, fallback_profile) =
-            parse_client_hello_profiles(&self.fingerprint, true)?
-                .unwrap_or((ClientHelloProfile::ChromeFresh, Some(ClientHelloProfile::Chrome)));
+        let profile = parse_client_hello_profile(&self.fingerprint, true)?
+            .unwrap_or(ClientHelloProfile::Chrome);
         let _ = self.show;
         let mldsa65_verify = if self.mldsa65_verify.is_empty() {
             None
@@ -2206,19 +2059,12 @@ impl CascadeReality {
         if let Some(verify_key) = mldsa65_verify {
             session = session.with_mldsa65_verify(verify_key);
         }
-        let build_reality = |profile: ClientHelloProfile| -> Result<Arc<ClientConfig>> {
-            let mut cfg =
-                session.build_browser_client_config(profile, rustls::RootCertStore::empty())?;
-            cfg.enable_sni = enable_sni;
-            cfg.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
-            Ok(Arc::new(cfg))
-        };
-        let config = build_reality(primary_profile)?;
-        let fallback = fallback_profile.map(build_reality).transpose()?;
+        let mut cfg =
+            session.build_browser_client_config(profile, rustls::RootCertStore::empty())?;
+        cfg.enable_sni = enable_sni;
+        cfg.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
         Ok(VlessSecurity::Tls {
-            config,
-            fallback,
-            fallback_state: FingerprintFallback::default(),
+            config: Arc::new(cfg),
             name,
             reality: true,
             alpn: Vec::new(),
@@ -2362,20 +2208,13 @@ mod send_through_tests {
             let outbound = vless_reality("firefox", key_field).unwrap();
             assert!(outbound.vision);
             let VlessSecurity::Tls {
-                config,
-                fallback,
-                reality,
-                ..
+                config, reality, ..
             } = outbound.security
             else {
                 panic!("expected REALITY TLS security");
             };
             assert!(reality);
-            assert_eq!(config.client_hello_profile, ClientHelloProfile::FirefoxFresh);
-            assert_eq!(
-                fallback.expect("xray fallback").client_hello_profile,
-                ClientHelloProfile::Firefox148
-            );
+            assert_eq!(config.client_hello_profile, ClientHelloProfile::Firefox);
         }
     }
 
@@ -2535,145 +2374,34 @@ mod send_through_tests {
     }
 
     #[test]
-    fn dual_fingerprint_packs_pair_fresh_with_xray_fallback() {
+    fn fingerprint_names_map_to_browser_profiles() {
         assert_eq!(
-            parse_client_hello_profiles("chrome", true).unwrap(),
-            Some((ClientHelloProfile::ChromeFresh, Some(ClientHelloProfile::Chrome)))
-        );
-        assert_eq!(
-            parse_client_hello_profiles("firefox", true).unwrap(),
-            Some((
-                ClientHelloProfile::FirefoxFresh,
-                Some(ClientHelloProfile::Firefox148)
-            ))
+            parse_client_hello_profile("chrome", true).unwrap(),
+            Some(ClientHelloProfile::Chrome)
         );
         assert_eq!(
-            parse_client_hello_profiles("safari", true).unwrap(),
-            Some((ClientHelloProfile::SafariFresh, Some(ClientHelloProfile::Safari)))
+            parse_client_hello_profile("firefox", true).unwrap(),
+            Some(ClientHelloProfile::Firefox)
         );
         assert_eq!(
-            parse_client_hello_profiles("edge", true).unwrap(),
-            Some((ClientHelloProfile::EdgeFresh, Some(ClientHelloProfile::Edge)))
+            parse_client_hello_profile("safari", true).unwrap(),
+            Some(ClientHelloProfile::Safari)
         );
         assert_eq!(
-            parse_client_hello_profiles("", true).unwrap(),
-            Some((ClientHelloProfile::ChromeFresh, Some(ClientHelloProfile::Chrome)))
-        );
-        // Pinned Xray profiles do not override into Fresh.
-        assert_eq!(
-            parse_client_hello_profiles("xray_chrome", true).unwrap(),
-            Some((ClientHelloProfile::Chrome, None))
+            parse_client_hello_profile("edge", true).unwrap(),
+            Some(ClientHelloProfile::Edge)
         );
         assert_eq!(
-            parse_client_hello_profiles("hellofirefox_148", true).unwrap(),
-            Some((ClientHelloProfile::Firefox148, None))
+            parse_client_hello_profile("", true).unwrap(),
+            Some(ClientHelloProfile::Chrome)
         );
-    }
-
-    #[tokio::test]
-    async fn fresh_fingerprint_falls_back_to_xray_on_server_rejection() {
-        use rustls::pki_types::PrivateKeyDer;
-        use rustls::pki_types::pem::PemObject;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::AsyncReadExt;
-
-        let certified = rcgen::generate_simple_self_signed(vec!["fallback.test".to_owned()]).unwrap();
-        let cert_der = certified.cert.der().clone();
-        let key_der = PrivateKeyDer::from_pem_slice(certified.signing_key.serialize_pem().as_bytes())
-            .unwrap();
-        let pin_hex: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert_der.as_ref())
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-
-        let identity = Arc::new(rustls::crypto::Identity::from_cert_chain(vec![cert_der]).unwrap());
-        let server_cfg = Arc::new(
-            rustls::ServerConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
-                .with_no_client_auth()
-                .with_single_cert(identity, key_der)
-                .unwrap(),
+        assert_eq!(
+            parse_client_hello_profile("xray_chrome", true).unwrap(),
+            Some(ClientHelloProfile::Chrome)
         );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_srv = attempts.clone();
-
-        // Mock server: inspects the raw ClientHello; rejects any ClientHello that contains
-        // GREASE ECH (0xfe0d, emitted by ChromeFresh), and completes TLS for Xray Chrome.
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let cfg = server_cfg.clone();
-                let attempts_srv = attempts_srv.clone();
-                tokio::spawn(async move {
-                    attempts_srv.fetch_add(1, Ordering::Relaxed);
-                    let mut peek = [0u8; 4096];
-                    let Ok(n) = sock.peek(&mut peek).await else {
-                        return;
-                    };
-                    // Detect GREASE ECH extension type (0xfe, 0x0d) in ClientHello.
-                    let has_ech = peek[..n].windows(2).any(|w| w == [0xfe, 0x0d]);
-                    if has_ech {
-                        // Simulate server/target rejecting the Fresh ClientHello.
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-                    let Ok(mut tls) = TlsStream::accept(sock, cfg, Vec::new()).await else {
-                        return;
-                    };
-                    let mut buf = [0u8; 16];
-                    let _ = tls.read(&mut buf).await;
-                });
-            }
-        });
-
-        let proxy = VlessProxy::compile(
-            json!({"vnext": [{
-                "address": "127.0.0.1",
-                "port": addr.port(),
-                "users": [{
-                    "id": "ff207bb7-09ae-41ee-9a93-1da42158174c",
-                    "encryption": "none"
-                }]
-            }]}),
-            json!({
-                "network": "tcp",
-                "security": "tls",
-                "tlsSettings": {
-                    "serverName": "fallback.test",
-                    "fingerprint": "chrome",
-                    "pinnedPeerCertSha256": pin_hex
-                }
-            }),
-        )
-        .unwrap();
-
-        // 1st tunnel: tries ChromeFresh -> rejected by server -> retries with Xray Chrome -> succeeds!
-        let _tls1 = proxy
-            .handshake_with_fallback(|| async { Ok(TcpStream::connect(addr).await?) })
-            .await
-            .expect("first tunnel should succeed via Xray fallback");
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-
-        // 2nd tunnel: fallback is cached -> goes straight to Xray Chrome in 1 attempt!
-        let _tls2 = proxy
-            .handshake_with_fallback(|| async { Ok(TcpStream::connect(addr).await?) })
-            .await
-            .expect("second tunnel should use cached Xray fallback directly");
-        assert_eq!(attempts.load(Ordering::Relaxed), 3);
-
-        // After reset (e.g. network change): probes Fresh again (2 attempts: Fresh rejected + Xray ok).
-        proxy.reset_fingerprint_fallback();
-        let _tls3 = proxy
-            .handshake_with_fallback(|| async { Ok(TcpStream::connect(addr).await?) })
-            .await
-            .expect("after reset should probe Fresh then fall back to Xray");
-        assert_eq!(attempts.load(Ordering::Relaxed), 5);
-
-        server_task.abort();
+        assert_eq!(
+            parse_client_hello_profile("hellofirefox_148", true).unwrap(),
+            Some(ClientHelloProfile::Firefox)
+        );
     }
 }
