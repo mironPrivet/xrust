@@ -39,6 +39,7 @@ pub struct Inbound {
     pub users: Arc<Users>,
     pub socket_options: SocketOptions,
     pub sniffing: Sniffing,
+    pub decryption: Option<Arc<crate::vless_enc::ServerInstance>>,
 }
 
 pub enum Transport {
@@ -58,7 +59,7 @@ pub enum Transport {
     /// Cleartext XHTTP behind a reverse proxy.
     Xhttp(Arc<crate::xhttp::Settings>),
     Tls {
-        tls: Arc<ServerConfig>,
+        tls: Arc<crate::cert_reload::ReloadableTlsAcceptor>,
         xhttp: Option<Arc<crate::xhttp::Settings>>,
         grpc: Option<Arc<crate::grpc::Settings>>,
     },
@@ -70,14 +71,31 @@ pub enum Transport {
         xhttp: Arc<crate::xhttp::Settings>,
     },
     WebSocketTls {
-        tls: Arc<ServerConfig>,
+        tls: Arc<crate::cert_reload::ReloadableTlsAcceptor>,
         settings: crate::ws::Settings,
     },
     HttpUpgrade(crate::httpupgrade::Settings),
     HttpUpgradeTls {
-        tls: Arc<ServerConfig>,
+        tls: Arc<crate::cert_reload::ReloadableTlsAcceptor>,
         settings: crate::httpupgrade::Settings,
     },
+}
+
+impl Transport {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Reality { .. } => "reality",
+            Self::Grpc(_) => "grpc",
+            Self::Raw => "raw",
+            Self::Xhttp(_) => "xhttp",
+            Self::Tls { .. } => "tls",
+            Self::WebSocket(_) => "ws",
+            Self::Http3 { .. } => "h3",
+            Self::WebSocketTls { .. } => "ws-tls",
+            Self::HttpUpgrade(_) => "httpupgrade",
+            Self::HttpUpgradeTls { .. } => "httpupgrade-tls",
+        }
+    }
 }
 
 /// A "/path,0666" listen address.
@@ -116,11 +134,15 @@ pub struct Config {
     pub inbounds: Vec<Inbound>,
     pub shadowsocks: Vec<crate::shadowsocks::Inbound>,
     pub hysteria: Vec<crate::hysteria::Inbound>,
+    pub wireguard: Vec<crate::wireguard::Inbound>,
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
+    pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub api_socket: Option<String>,
     pub api_tcp: Option<SocketAddr>,
+    pub metrics_listen: Option<SocketAddr>,
+    pub cert_reloader: Arc<crate::cert_reload::CertReloader>,
     pub backend: Arc<Backend>,
     pub companion: Option<Child>,
     pub state: Arc<State>,
@@ -195,6 +217,31 @@ struct ApiConfig {
     _services: Vec<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsConfig {
+    #[serde(default, rename = "tag")]
+    _tag: String,
+    #[serde(default)]
+    listen: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyConfig {
+    #[serde(default)]
+    max_connections_per_user: usize,
+    #[serde(default)]
+    levels: HashMap<String, PolicyLevelConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyLevelConfig {
+    #[serde(default)]
+    max_connections_per_user: usize,
+}
+
 #[derive(Deserialize)]
 struct Profile {
     #[serde(default)]
@@ -203,8 +250,13 @@ struct Profile {
     log: Option<crate::log::LogConfig>,
     #[serde(default)]
     api: Option<ApiConfig>,
+    #[serde(default)]
+    metrics: Option<MetricsConfig>,
+    #[serde(default)]
+    policy: Option<PolicyConfig>,
     #[serde(default, alias = "fakeDns")]
     fakedns: Option<crate::fakedns::FakeDnsConfig>,
+    #[serde(default)]
     inbounds: Vec<serde_json::Value>,
     outbounds: serde_json::Value,
     #[serde(default)]
@@ -215,6 +267,8 @@ struct Profile {
     observatory: Option<crate::balancer::ObservatoryConfig>,
     #[serde(default, rename = "burstObservatory")]
     burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
+    #[serde(default)]
+    reverse: Option<crate::reverse::ReverseConfig>,
 }
 
 #[derive(Deserialize)]
@@ -359,7 +413,7 @@ impl InboundTlsSettings {
         quic::server_config(Arc::new(certificates), b"h3", transport)
     }
 
-    fn compile(mut self) -> Result<Arc<ServerConfig>> {
+    fn compile(mut self) -> Result<Arc<crate::cert_reload::ReloadableTlsAcceptor>> {
         let _ = &self.server_name;
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         ensure!(
@@ -367,41 +421,51 @@ impl InboundTlsSettings {
             "expected one inbound TLS certificate"
         );
         let certificate = self.certificates.pop().unwrap();
-        let reload = match (&certificate.certificate_file, &certificate.key_file) {
-            (Some(_), Some(_)) if !certificate.one_time_loading => {
-                Some(Duration::from_secs(match certificate.ocsp_stapling {
-                    0 => 3600,
-                    seconds => seconds,
-                }))
+        let alpn: Vec<Vec<u8>> = if self.alpn.is_empty() {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            self.alpn.into_iter().map(String::into_bytes).collect()
+        };
+        let reject_unknown_sni = self.reject_unknown_sni;
+        let reload_paths = match (&certificate.certificate_file, &certificate.key_file) {
+            (Some(cert), Some(key)) if !certificate.one_time_loading => {
+                Some((cert.clone(), key.clone()))
             }
             _ => None,
         };
         let source = CertificateSource {
             certificate,
-            provider: provider.clone(),
+            provider,
         };
-        let resolver = Certificates {
-            current: RwLock::new((Instant::now(), Arc::new(source.load()?))),
-            source,
-            reload,
-            reject_unknown_sni: self.reject_unknown_sni,
+        let build = move || build_inbound_tls_config(&source, &alpn, reject_unknown_sni);
+        let acceptor = match reload_paths {
+            Some((cert_path, key_path)) => {
+                crate::cert_reload::ReloadableTlsAcceptor::from_files(cert_path, key_path, build)?
+            }
+            None => crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?),
         };
-        let mut tls = ServerConfig::builder(Arc::new(provider))
-            .with_no_client_auth()
-            .with_server_credential_resolver(Arc::new(resolver))
-            .context("invalid inbound TLS credentials")?;
-        tls.alpn_protocols = if self.alpn.is_empty() {
-            vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()]
-        } else {
-            self.alpn
-                .into_iter()
-                .map(|protocol| protocol.into_bytes().into())
-                .collect()
-        };
-        tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
-        tls.session_storage = Arc::new(NoServerSessionStorage {});
-        Ok(Arc::new(tls))
+        Ok(Arc::new(acceptor))
     }
+}
+
+fn build_inbound_tls_config(
+    source: &CertificateSource,
+    alpn: &[Vec<u8>],
+    reject_unknown_sni: bool,
+) -> Result<Arc<ServerConfig>> {
+    let loaded = source.load()?;
+    let resolver = StaticCertificate {
+        loaded,
+        reject_unknown_sni,
+    };
+    let mut tls = ServerConfig::builder(Arc::new(source.provider.clone()))
+        .with_no_client_auth()
+        .with_server_credential_resolver(Arc::new(resolver))
+        .context("invalid inbound TLS credentials")?;
+    tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
+    tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
+    tls.session_storage = Arc::new(NoServerSessionStorage {});
+    Ok(Arc::new(tls))
 }
 #[derive(Debug)]
 struct CertificateSource {
@@ -444,46 +508,25 @@ impl CertificateSource {
     }
 }
 
-/// One certificate, reread from its files as a renewal replaces them.
+/// One loaded certificate snapshot, optionally enforcing SNI matching.
 #[derive(Debug)]
-struct Certificates {
-    source: CertificateSource,
-    reload: Option<Duration>,
-    current: RwLock<(Instant, Arc<Loaded>)>,
+struct StaticCertificate {
+    loaded: Loaded,
     reject_unknown_sni: bool,
 }
 
-impl Certificates {
-    fn current(&self) -> Arc<Loaded> {
-        let (since, loaded) = self.current.read().unwrap().clone();
-        if self.reload.is_none_or(|period| since.elapsed() < period) {
-            return loaded;
-        }
-        let mut current = self.current.write().unwrap();
-        if current.0 == since {
-            current.0 = Instant::now();
-            match self.source.load() {
-                Ok(loaded) => current.1 = Arc::new(loaded),
-                Err(error) => eprintln!("certificate reload failed: {error:#}"),
-            }
-        }
-        current.1.clone()
-    }
-}
-
-impl ServerCredentialResolver for Certificates {
+impl ServerCredentialResolver for StaticCertificate {
     fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
-        let loaded = self.current();
         if self.reject_unknown_sni {
             let name = hello
                 .server_name()
                 .ok_or_else(|| rustls::Error::General("no server name".into()))?;
             rustls::client::verify_server_name(
-                &rustls::server::ParsedCertificate::try_from(&loaded.leaf)?,
+                &rustls::server::ParsedCertificate::try_from(&self.loaded.leaf)?,
                 &rustls::pki_types::ServerName::DnsName(name.to_owned()),
             )?;
         }
-        loaded.credential.resolve(hello)
+        self.loaded.credential.resolve(hello)
     }
 }
 
@@ -854,7 +897,7 @@ async fn load_value(mut value: serde_json::Value) -> Result<Config> {
         }
     }
     refuse_retired(&value)?;
-    if value.get("inbounds").is_some() {
+    if value.get("inbounds").is_some() || value.get("reverse").is_some() {
         from_profile(value).await
     } else {
         from_legacy(serde_json::from_value(value).context("decode test config")?)
@@ -1021,6 +1064,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
             users,
             socket_options: SocketOptions::default(),
             sniffing: Sniffing::default(),
+            decryption: None,
         }],
         Vec::new(),
         None,
@@ -1056,6 +1100,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut inbounds = Vec::new();
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
+    let mut wireguard = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut api = None;
@@ -1112,10 +1157,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("vless") => {
                 let config: VlessInbound =
                     serde_json::from_value(value).context("unsupported VLESS inbound")?;
-                ensure!(
-                    config.settings.decryption == "none",
-                    "unsupported VLESS decryption"
-                );
+                let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
                 let default_flow = config.settings.flow;
                 ensure!(
                     matches!(default_flow.as_str(), "" | VISION),
@@ -1184,6 +1226,10 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     .map(Fallback::compile)
                     .collect::<Result<Vec<_>>>()?;
                 ensure!(
+                    decryption.is_none() || fallbacks.is_empty(),
+                    "VLESS settings: fallbacks cannot be used together with decryption"
+                );
+                ensure!(
                     fallbacks.is_empty()
                         || matches!(
                             transport,
@@ -1201,9 +1247,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     .transpose()?
                     .flatten();
                 ensure!(
-                    fragment.is_none()
+                    fragment.as_ref().is_none_or(|f| !f.requires_tls())
                         || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
-                    "finalmask fragmentation requires a TLS or REALITY inbound"
+                    "finalmask tlshello fragmentation requires a TLS or REALITY inbound"
                 );
                 inbounds.push(Inbound {
                     tag: config.tag,
@@ -1215,9 +1261,11 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     users: Arc::new(RwLock::new(users)),
                     socket_options: stream.sockopt,
                     sniffing: config.sniffing.unwrap_or_default(),
+                    decryption,
                 });
             }
             Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
             Some("dokodemo-door" | "tunnel") => {
@@ -1230,12 +1278,29 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             None => bail!("inbound without a protocol"),
         }
     }
+    let (reverse_bridges, reverse_portals) = if let Some(rev) = profile.reverse {
+        let bridges = rev
+            .bridges
+            .into_iter()
+            .map(crate::reverse::Bridge::new)
+            .collect::<Result<Vec<_>>>()?;
+        let portals = rev
+            .portals
+            .into_iter()
+            .map(crate::reverse::Portal::new)
+            .collect::<Result<Vec<_>>>()?;
+        (bridges, portals)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     ensure!(
         !inbounds.is_empty()
             || !shadowsocks.is_empty()
             || !hysteria.is_empty()
+            || !wireguard.is_empty()
             || !local.is_empty()
-            || !dokodemo.is_empty(),
+            || !dokodemo.is_empty()
+            || !reverse_bridges.is_empty(),
         "no proxy inbounds"
     );
     let mut tags = std::collections::HashSet::new();
@@ -1246,9 +1311,13 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .chain(local.iter().map(|inbound| &inbound.tag))
         .chain(dokodemo.iter().map(|inbound| &inbound.tag))
         .chain(hysteria.iter().map(|inbound| &inbound.tag))
+        .chain(wireguard.iter().map(|inbound| &inbound.tag))
+        .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
     {
         ensure!(tags.insert(tag), "duplicate inbound tag");
     }
+    let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
+    let max_conns_per_user = resolve_max_conns_per_user(profile.policy.as_ref())?;
     if let Some(path) = companion_path {
         ensure!(
             shadowsocks.is_empty(),
@@ -1257,14 +1326,26 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         ensure!(local.is_empty(), "local proxies require native routing");
         ensure!(dokodemo.is_empty(), "dokodemo-door requires native routing");
         ensure!(hysteria.is_empty(), "Hysteria requires native routing");
+        ensure!(wireguard.is_empty(), "WireGuard requires native routing");
+        ensure!(
+            reverse_bridges.is_empty() && reverse_portals.is_empty(),
+            "reverse proxy requires native routing"
+        );
         let (backend, child) = GoRouter::start(&path, value).await?;
-        Ok(assemble(
+        let mut config = assemble(
             inbounds,
             shadowsocks,
             api,
             Backend::Go(backend),
             Some(child),
-        ))
+        );
+        config.metrics_listen = metrics_listen;
+        config
+            .state
+            .stats
+            .user_limiter
+            .set_max_per_user(max_conns_per_user);
+        Ok(config)
     } else {
         let mut routing_val = profile.routing;
         // Drop GUI-client API routing rules (`outboundTag == api.tag`) since the gRPC
@@ -1285,7 +1366,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .map(serde_json::from_value)
             .transpose()
             .context("unsupported native DNS settings")?;
-        let mut router = Router::new(routing, outbounds, None, dns)?;
+        let mut router = Router::new_with_reverse(routing, outbounds, None, dns, reverse_portals)?;
         if let Some(fakedns_cfg) = profile.fakedns {
             let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
             router.set_fakedns(fakedns);
@@ -1303,11 +1384,19 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .iter()
             .map(|inbound| inbound.tag.clone())
             .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
+            .chain(reverse_bridges.iter().map(|bridge| bridge.tag.clone()))
             .collect();
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
+        config.metrics_listen = metrics_listen;
+        config
+            .state
+            .stats
+            .user_limiter
+            .set_max_per_user(max_conns_per_user);
         config.local = local;
         config.dokodemo = dokodemo;
+        config.reverse_bridges = reverse_bridges;
         // The API manages their accounts like any inbound's.
         let state = Arc::get_mut(&mut config.state).expect("state is not shared yet");
         state.hysteria = hysteria
@@ -1315,6 +1404,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
             .collect();
         config.hysteria = hysteria;
+        config.wireguard = wireguard;
         Ok(config)
     }
 }
@@ -1392,8 +1482,11 @@ impl StreamSettings {
                 }
                 "tls" => {
                     ensure!(
-                        !self.sockopt.accept_proxy_protocol,
-                        "PROXY protocol is unsupported on TLS HTTPUpgrade inbound"
+                        !self.sockopt.accept_proxy_protocol
+                            || address.port() == 0
+                            || address.ip().is_loopback()
+                            || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
+                        "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                     );
                     let tls = self
                         .tls_settings
@@ -1436,18 +1529,21 @@ impl StreamSettings {
                 ensure!(
                     self.reality_settings.is_none()
                         && self.grpc_settings.is_none()
-                        && self.xhttp_settings.is_none()
-                        && !self.sockopt.accept_proxy_protocol,
-                    "unexpected transport settings or PROXY protocol on TLS WebSocket inbound"
+                        && self.xhttp_settings.is_none(),
+                    "unexpected transport settings on TLS WebSocket inbound"
                 );
                 let settings = self.ws_settings.take().unwrap_or_default();
                 ensure!(
                     settings.path.starts_with('/'),
                     "WebSocket path must start with '/'"
                 );
+                self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
                 ensure!(
-                    !settings.accept_proxy_protocol,
-                    "PROXY protocol is unsupported on TLS WebSocket inbound"
+                    !self.sockopt.accept_proxy_protocol
+                        || address.port() == 0
+                        || address.ip().is_loopback()
+                        || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
+                    "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                 );
                 let tls = self
                     .tls_settings
@@ -1666,6 +1762,46 @@ pub(crate) fn reality_tls(
     Ok((Arc::new(tls), verifier))
 }
 
+fn resolve_metrics_listen(metrics: Option<&MetricsConfig>) -> Result<Option<SocketAddr>> {
+    let raw = std::env::var("XRUST_METRICS_LISTEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            metrics
+                .map(|m| m.listen.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    match raw {
+        Some(addr) => Ok(Some(
+            addr.parse::<SocketAddr>()
+                .with_context(|| format!("invalid metrics listen address: {addr}"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn resolve_max_conns_per_user(policy: Option<&PolicyConfig>) -> Result<usize> {
+    if let Ok(raw) = std::env::var("XRUST_MAX_CONNS_PER_USER") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<usize>()
+                .with_context(|| format!("invalid XRUST_MAX_CONNS_PER_USER value: {trimmed}"));
+        }
+    }
+    if let Some(policy) = policy {
+        if policy.max_connections_per_user > 0 {
+            return Ok(policy.max_connections_per_user);
+        }
+        if let Some(level0) = policy.levels.get("0")
+            && level0.max_connections_per_user > 0
+        {
+            return Ok(level0.max_connections_per_user);
+        }
+    }
+    Ok(0)
+}
+
 fn assemble(
     inbounds: Vec<Inbound>,
     shadowsocks: Vec<crate::shadowsocks::Inbound>,
@@ -1673,6 +1809,17 @@ fn assemble(
     backend: Backend,
     companion: Option<Child>,
 ) -> Config {
+    let cert_reloader = Arc::new(crate::cert_reload::CertReloader::new());
+    for inbound in &inbounds {
+        match &inbound.transport {
+            Transport::Tls { tls, .. }
+            | Transport::WebSocketTls { tls, .. }
+            | Transport::HttpUpgradeTls { tls, .. } => {
+                cert_reloader.register(tls);
+            }
+            _ => {}
+        }
+    }
     let state = State {
         ss2022: shadowsocks
             .iter()
@@ -1687,18 +1834,30 @@ fn assemble(
             .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
             .collect(),
         hysteria: HashMap::new(),
+        dynamic_inbounds: std::sync::RwLock::new(HashMap::new()),
+        removed_inbounds: std::sync::RwLock::new(std::collections::HashSet::new()),
         mutations: tokio::sync::Mutex::new(()),
         stats: Arc::new(Traffic::default()),
         started: Instant::now(),
     };
+    let metrics_listen = resolve_metrics_listen(None).ok().flatten();
+    if let Ok(limit) = resolve_max_conns_per_user(None)
+        && limit > 0
+    {
+        state.stats.user_limiter.set_max_per_user(limit);
+    }
     Config {
         inbounds,
         shadowsocks,
         hysteria: Vec::new(),
+        wireguard: Vec::new(),
         local: Vec::new(),
         dokodemo: Vec::new(),
+        reverse_bridges: Vec::new(),
         api_socket,
         api_tcp: None,
+        metrics_listen,
+        cert_reloader,
         backend: Arc::new(backend),
         companion,
         state: Arc::new(state),
@@ -1980,5 +2139,89 @@ mod client_profile_tests {
             }]
         });
         assert!(super::from_profile(value).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_supported_on_tls_ws_and_httpupgrade_inbounds() {
+        let cert = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("xrust-pp-tls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        for (network, settings_key) in [("ws", "wsSettings"), ("httpupgrade", "httpupgradeSettings")] {
+            // Loopback listener with acceptProxyProtocol on transport settings succeeds.
+            let ok_cfg = json!({
+                "inbounds": [{
+                    "tag": format!("{network}-tls-pp"),
+                    "listen": "127.0.0.1",
+                    "port": 18444,
+                    "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {
+                        "network": network,
+                        "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificateFile": cert_path.to_str().unwrap(),
+                            "keyFile": key_path.to_str().unwrap()
+                        }]},
+                        settings_key: {"path": "/ws", "acceptProxyProtocol": true}
+                    }
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            });
+            let loaded = super::from_profile(ok_cfg).await.unwrap();
+            assert!(loaded.inbounds[0].socket_options.accept_proxy_protocol);
+
+            // Non-loopback listener without trustedProxyProtocolSources is rejected.
+            let bad_cfg = json!({
+                "inbounds": [{
+                    "tag": format!("{network}-tls-pp-bad"),
+                    "listen": "0.0.0.0",
+                    "port": 18445,
+                    "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {
+                        "network": network,
+                        "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificateFile": cert_path.to_str().unwrap(),
+                            "keyFile": key_path.to_str().unwrap()
+                        }]},
+                        settings_key: {"path": "/ws", "acceptProxyProtocol": true}
+                    }
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            });
+            assert!(super::from_profile(bad_cfg).await.is_err());
+
+            // Non-loopback listener WITH trustedProxyProtocolSources succeeds.
+            let trusted_cfg = json!({
+                "inbounds": [{
+                    "tag": format!("{network}-tls-pp-trusted"),
+                    "listen": "0.0.0.0",
+                    "port": 18446,
+                    "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {
+                        "network": network,
+                        "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificateFile": cert_path.to_str().unwrap(),
+                            "keyFile": key_path.to_str().unwrap()
+                        }]},
+                        settings_key: {"path": "/ws", "acceptProxyProtocol": true},
+                        "sockopt": {"trustedProxyProtocolSources": ["10.0.0.0/8"]}
+                    }
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            });
+            let loaded_trusted = super::from_profile(trusted_cfg).await.unwrap();
+            assert!(loaded_trusted.inbounds[0].socket_options.accept_proxy_protocol);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

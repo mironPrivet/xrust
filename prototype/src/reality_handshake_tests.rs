@@ -548,3 +548,223 @@ async fn all_browser_fingerprints_complete_reality_e2e_and_match_live_wire() {
 
     site_task.abort();
 }
+
+#[tokio::test]
+async fn reality_mldsa65_server_auth_verifies_and_rejects_mismatch() {
+    let mut names = vec![NAME.to_owned()];
+    // ML-DSA-65 signature is 3309 bytes, so the mimicked target flight must be large enough to hold it.
+    names.extend((0..250).map(|index| format!("padding-{index:03}.{NAME}")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let certificate = certified.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let site_config = Arc::new(
+        rustls::ServerConfig::builder(provider(&[kx_group::X25519MLKEM768, kx_group::X25519]))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate]).unwrap()),
+                key,
+            )
+            .unwrap(),
+    );
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = RealityTarget::Address(site_listener.local_addr().unwrap());
+    let site_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = site_listener.accept().await {
+            let config = site_config.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = TlsStream::accept(socket, config, Vec::new()).await {
+                    let _ = tls.read(&mut [0; 64]).await;
+                }
+            });
+        }
+    });
+
+    let private = PrivateKey::generate(&X25519).unwrap();
+    let private_text = URL_SAFE_NO_PAD.encode(
+        AsBigEndian::<aws_lc_rs::encoding::Curve25519SeedBin>::as_be_bytes(&private)
+            .unwrap()
+            .as_ref(),
+    );
+    let public_b64 = URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap());
+    let pq_good = crate::cli::generate_mldsa65(None).unwrap();
+    let pq_wrong = crate::cli::generate_mldsa65(None).unwrap();
+    let good_seed: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&pq_good.seed)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    let build_client = |verify: &str| {
+        let out = crate::egress::Egress::compile(
+            serde_json::from_value(serde_json::json!({
+                "tag": "out",
+                "protocol": "vless",
+                "settings": {"vnext": [{
+                    "address": "127.0.0.1",
+                    "port": 443,
+                    "users": [{"id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"}]
+                }]},
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": NAME,
+                        "publicKey": public_b64,
+                        "shortId": "0102030405060708",
+                        "fingerprint": "chrome",
+                        "mldsa65Verify": verify
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let crate::egress::Egress::Vless(vless) = out else {
+            panic!("expected Vless");
+        };
+        vless.tls_client().unwrap()
+    };
+
+    let post = Arc::new(mimic::PostHandshake::default());
+
+    // Case 1: matching mldsa65Seed & mldsa65Verify -> handshake succeeds!
+    {
+        let (tls, verifier) = config::reality_tls(
+            &private_text,
+            &["0102030405060708".to_owned()],
+            vec![NAME.to_owned()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(60),
+            Some(good_seed),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_cfg = build_client(&pq_good.verify);
+        let site = RealitySite {
+            target: &target,
+            proxy_version: 0,
+            limits: Default::default(),
+            fragment: None,
+            peer: "127.0.0.1:1".parse().unwrap(),
+            listener: addr,
+        };
+        let server_fut = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = accept_reality(socket, &site, &tls, &verifier, &post)
+                .await
+                .unwrap()
+                .expect("expected valid mldsa65 REALITY session");
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"pqok");
+            stream.write_all(b"done").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let mut stream =
+                TlsStream::connect(socket, client_cfg, ServerName::try_from(NAME).unwrap())
+                    .await
+                    .unwrap();
+            stream.write_all(b"pqok").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"done");
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+
+    // Case 2: mismatched mldsa65Verify -> client MUST reject the server!
+    {
+        let (tls, verifier) = config::reality_tls(
+            &private_text,
+            &["0102030405060708".to_owned()],
+            vec![NAME.to_owned()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(60),
+            Some(good_seed),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_cfg = build_client(&pq_wrong.verify);
+        let site = RealitySite {
+            target: &target,
+            proxy_version: 0,
+            limits: Default::default(),
+            fragment: None,
+            peer: "127.0.0.1:1".parse().unwrap(),
+            listener: addr,
+        };
+        let server_fut = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = accept_reality(socket, &site, &tls, &verifier, &post).await;
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let res =
+                TlsStream::connect(socket, client_cfg, ServerName::try_from(NAME).unwrap()).await;
+            assert!(res.is_err(), "client must reject mismatched mldsa65Verify");
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+
+    // Case 3: server without mldsa65Seed + client requiring mldsa65Verify -> client MUST reject!
+    {
+        let (tls, verifier) = config::reality_tls(
+            &private_text,
+            &["0102030405060708".to_owned()],
+            vec![NAME.to_owned()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_cfg = build_client(&pq_good.verify);
+        let site = RealitySite {
+            target: &target,
+            proxy_version: 0,
+            limits: Default::default(),
+            fragment: None,
+            peer: "127.0.0.1:1".parse().unwrap(),
+            listener: addr,
+        };
+        let server_fut = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = accept_reality(socket, &site, &tls, &verifier, &post).await;
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let res =
+                TlsStream::connect(socket, client_cfg, ServerName::try_from(NAME).unwrap()).await;
+            assert!(
+                res.is_err(),
+                "client must reject server missing mldsa65 signature"
+            );
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+
+    site_task.abort();
+}

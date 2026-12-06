@@ -288,13 +288,19 @@ impl Inbound {
         let mut users = HashMap::<Uuid, Client>::new();
         let method = Method::parse(&settings.method);
         let modern = match method {
-            Some(method) => Some(Modern {
-                method,
-                key: method.key(&settings.password)?.into(),
-                // A list, even an empty one the API will fill, means many users:
-                // the server's own key alone never admits anyone then.
-                many: settings.clients.is_some(),
-            }),
+            Some(method) => {
+                ensure!(
+                    !method.is_chacha() || settings.clients.is_none(),
+                    "2022-blake3-chacha20-poly1305 does not support multi-user mode"
+                );
+                Some(Modern {
+                    method,
+                    key: method.key(&settings.password)?.into(),
+                    // A list, even an empty one the API will fill, means many users:
+                    // the server's own key alone never admits anyone then.
+                    many: settings.clients.is_some(),
+                })
+            }
             None => None,
         };
         // As Xray: a client list, even an empty one, replaces the account here.
@@ -1388,38 +1394,68 @@ async fn serve_modern_udp(
             received = socket.recv_from(&mut data) => received?,
         };
         let packet = &mut data[..size];
-        let Ok((header, identity)) =
-            ss2022::packet_identity(modern.method, &modern.key, packet, modern.many)
-        else {
-            continue;
-        };
-        let id = u64::from_be_bytes(header[..8].try_into()?);
-        let number = u64::from_be_bytes(header[8..].try_into()?);
-        if sessions
-            .get(&id)
-            .is_some_and(|session| session.sender.is_closed())
-        {
-            sessions.remove(&id);
-        }
-        let known = sessions.get(&id);
-        if known.is_some_and(|session| !session.window.fresh(number)) {
-            continue;
-        }
-        let client = match known {
-            Some(session) => session.client.clone(),
-            None => match inbound.named(identity) {
-                Ok(client) => client,
-                Err(_) => continue,
-            },
-        };
-        let Some((psk, _)) = client.psk.clone() else {
-            continue;
-        };
-        let body = &mut packet[if modern.many { 32 } else { 16 }..];
-        let Ok((target, payload)) =
-            ss2022::packet_payload(modern.method, &psk, &header, body).await
-        else {
-            continue;
+        let (id, number, client, psk, target, payload) = if modern.method.is_chacha() {
+            let Ok((id, number, target, payload)) =
+                ss2022::open_chacha_client_packet(&modern.key, packet).await
+            else {
+                continue;
+            };
+            if sessions
+                .get(&id)
+                .is_some_and(|session| session.sender.is_closed())
+            {
+                sessions.remove(&id);
+            }
+            let known = sessions.get(&id);
+            if known.is_some_and(|session| !session.window.fresh(number)) {
+                continue;
+            }
+            let client = match known {
+                Some(session) => session.client.clone(),
+                None => match inbound.named(None) {
+                    Ok(client) => client,
+                    Err(_) => continue,
+                },
+            };
+            let Some((psk, _)) = client.psk.clone() else {
+                continue;
+            };
+            (id, number, client, psk, target, payload)
+        } else {
+            let Ok((header, identity)) =
+                ss2022::packet_identity(modern.method, &modern.key, packet, modern.many)
+            else {
+                continue;
+            };
+            let id = u64::from_be_bytes(header[..8].try_into()?);
+            let number = u64::from_be_bytes(header[8..].try_into()?);
+            if sessions
+                .get(&id)
+                .is_some_and(|session| session.sender.is_closed())
+            {
+                sessions.remove(&id);
+            }
+            let known = sessions.get(&id);
+            if known.is_some_and(|session| !session.window.fresh(number)) {
+                continue;
+            }
+            let client = match known {
+                Some(session) => session.client.clone(),
+                None => match inbound.named(identity) {
+                    Ok(client) => client,
+                    Err(_) => continue,
+                },
+            };
+            let Some((psk, _)) = client.psk.clone() else {
+                continue;
+            };
+            let body = &mut packet[if modern.many { 32 } else { 16 }..];
+            let Ok((target, payload)) =
+                ss2022::packet_payload(modern.method, &psk, &header, body).await
+            else {
+                continue;
+            };
+            (id, number, client, psk, target, payload)
         };
         if !sessions.contains_key(&id) {
             if sessions.len() >= MAX_UDP_SESSIONS {

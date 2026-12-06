@@ -120,20 +120,37 @@ pub async fn dial(
         }
         Egress::Http(proxy) => Box::new(proxy.connect(target).await?),
         Egress::Socks(proxy) => Box::new(proxy.socks_request(1, target).await?.0),
-        Egress::Vless(proxy) => match proxy.open(router, target, 1).await? {
-            (VlessStream::Plain(stream), _) => Box::new(RelayTcp::new(stream)),
-            (VlessStream::Tls(stream), header) if proxy.vision => {
-                Box::new(vision_cascade(stream, proxy.id, header))
+        Egress::Vless(proxy) => {
+            if let Some(mux) = proxy.mux() {
+                if mux.tcp_enabled() && !proxy.vision {
+                    return mux
+                        .open_tcp(target, || proxy.open_mux_transport(router))
+                        .await;
+                }
             }
-            (VlessStream::TlsBoxed(stream), header) if proxy.vision => {
-                Box::new(vision_cascade(stream, proxy.id, header))
+            match proxy.open(router, target, 1).await? {
+                (VlessStream::Plain(stream), _) => Box::new(RelayTcp::new(stream)),
+                (VlessStream::Tls(stream), header) if proxy.vision => {
+                    Box::new(vision_cascade(stream, proxy.id, header))
+                }
+                (VlessStream::TlsBoxed(stream), header) if proxy.vision => {
+                    Box::new(vision_cascade(stream, proxy.id, header))
+                }
+                (VlessStream::Tls(stream), _) => Box::new(RelayTcp::new(stream)),
+                (VlessStream::TlsBoxed(stream), _) => Box::new(RelayTcp::new(stream)),
+                (VlessStream::Wrapped(stream), _) => Box::new(RelayTcp::new(stream)),
             }
-            (VlessStream::Tls(stream), _) => Box::new(RelayTcp::new(stream)),
-            (VlessStream::TlsBoxed(stream), _) => Box::new(RelayTcp::new(stream)),
-            (VlessStream::Wrapped(stream), _) => Box::new(RelayTcp::new(stream)),
-        },
+        }
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),
+        Egress::WireGuard(wg) => Box::new(wg.open_tcp(router, target).await?),
+        Egress::ReversePortal(portal) => {
+            if portal.is_bridge_target(target) {
+                portal.accept_bridge().await?
+            } else {
+                portal.open_tcp(target).await?
+            }
+        }
         Egress::Dns(dns_out) => {
             let dns_out = dns_out.clone();
             let (client, mut bridge) = tokio::io::duplex(16 * 1024);
@@ -316,14 +333,14 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Observed<'_, W> {
     }
 }
 
-struct RelayTcp<S> {
+pub(crate) struct RelayTcp<S> {
     stream: S,
     header: [u8; 2],
     offset: usize,
 }
 
 impl<S> RelayTcp<S> {
-    fn new(stream: S) -> Self {
+    pub(crate) fn new(stream: S) -> Self {
         Self {
             stream,
             header: [0; 2],

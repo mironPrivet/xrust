@@ -4,6 +4,7 @@ mod backend;
 mod balancer;
 mod bbr;
 mod bdp;
+mod cert_reload;
 mod cli;
 mod client;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod client_profile_tests;
 mod config;
 mod dns;
 mod dokodemo;
+mod domain_trie;
 mod egress;
 pub mod embed;
 mod fallback;
@@ -26,8 +28,10 @@ mod half_close;
 mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
+mod ip_set;
 mod log;
 mod masquerade;
+pub mod metrics;
 mod mimic;
 mod mux;
 #[cfg(test)]
@@ -37,6 +41,7 @@ mod quic;
 #[cfg(test)]
 mod reality_handshake_tests;
 mod retired;
+mod reverse;
 mod routing;
 mod shadowsocks;
 mod sniff;
@@ -50,7 +55,9 @@ mod udp;
 mod udpmask;
 mod vision;
 mod vless;
+pub mod vless_enc;
 mod webhook;
+mod wireguard;
 mod ws;
 mod xhttp;
 mod xhttp_client;
@@ -78,7 +85,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
-use vless::{VISION_FLOW, read_target};
+use vless::{VISION_FLOW, read_target_allow_zero_port};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Xray's default `handshake` policy: how long a client may take with its request.
@@ -217,6 +224,7 @@ enum CliAction {
     Uuid(Vec<String>),
     X25519 { args: Vec<String>, std_encoding: bool },
     Mldsa65(Vec<String>),
+    VlessEnc,
     Run {
         paths: Vec<String>,
         test_only: bool,
@@ -253,6 +261,9 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         "mldsa65" => {
             args.next();
             return Ok(CliAction::Mldsa65(args.collect()));
+        }
+        "vlessenc" => {
+            return Ok(CliAction::VlessEnc);
         }
         "run" => {
             args.next();
@@ -337,6 +348,7 @@ pub async fn run_cli() -> Result<()> {
         CliAction::Uuid(args) => return cli::run_uuid(&args),
         CliAction::X25519 { args, std_encoding } => return cli::run_x25519(&args, std_encoding),
         CliAction::Mldsa65(args) => return cli::run_mldsa65(&args),
+        CliAction::VlessEnc => return cli::run_vlessenc(),
         CliAction::Run {
             paths,
             test_only,
@@ -358,15 +370,27 @@ pub async fn run_cli() -> Result<()> {
     );
     config.state.stats.start_clock();
     tblocker::registry().attach_state(&config.state);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let _cert_watcher =
+        config
+            .cert_reloader
+            .spawn_watcher(Duration::from_secs(30), shutdown_rx.clone());
     let mut services = JoinSet::new();
     for inbound in config.inbounds {
         let backend = config.backend.clone();
         let stats = config.state.stats.clone();
+        let shutdown = shutdown_rx.clone();
         if let Some(unix) = &inbound.unix {
             #[cfg(unix)]
             {
                 let listener = bind_unix(unix)?;
-                services.spawn(serve_unix(listener, Arc::new(inbound), backend, stats));
+                services.spawn(serve_unix(
+                    listener,
+                    Arc::new(inbound),
+                    backend,
+                    stats,
+                    shutdown,
+                ));
                 continue;
             }
             #[cfg(not(unix))]
@@ -377,13 +401,19 @@ pub async fn run_cli() -> Result<()> {
         }
         if let config::Transport::Http3 { server, mask, .. } = &inbound.transport {
             let endpoint = quic::listen(inbound.address, server.clone(), mask)?;
-            services.spawn(serve_http3(endpoint, Arc::new(inbound), backend, stats));
+            services.spawn(serve_http3(
+                endpoint,
+                Arc::new(inbound),
+                backend,
+                stats,
+                shutdown,
+            ));
             continue;
         }
         let listener = bind(&inbound)?;
         let inbound = Arc::new(inbound);
         start_probes(&inbound);
-        services.spawn(serve(listener, inbound, backend, stats));
+        services.spawn(serve(listener, inbound, backend, stats, shutdown));
     }
     for inbound in config.local {
         let listener = TcpListener::bind(inbound.address).await?;
@@ -415,6 +445,20 @@ pub async fn run_cli() -> Result<()> {
             config.state.stats.clone(),
         )?;
     }
+    for inbound in config.wireguard {
+        inbound.start(
+            &mut services,
+            config.backend.clone(),
+            config.state.stats.clone(),
+        )?;
+    }
+    for bridge in config.reverse_bridges {
+        services.spawn(bridge.run(
+            config.backend.clone(),
+            config.state.stats.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
     if matches!(config.backend.as_ref(), Backend::Native(router) if router.observer().is_some()) {
         services.spawn(balancer::observe(config.backend.clone()));
     }
@@ -436,6 +480,14 @@ pub async fn run_cli() -> Result<()> {
             config.backend.clone(),
         ));
     }
+    if let Some(metrics_addr) = config.metrics_listen {
+        let listener = TcpListener::bind(metrics_addr).await?;
+        services.spawn(metrics::serve(
+            listener,
+            config.state.stats.metrics.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
     let monitor = async {
         match config.companion.as_mut() {
             Some(child) => child.wait().await,
@@ -443,12 +495,40 @@ pub async fn run_cli() -> Result<()> {
         }
     };
     tokio::select! {
-        result = shutdown_signal() => result?,
+        result = shutdown_signal() => {
+            result?;
+        }
         result = monitor => bail!("routing companion exited ({})", result?),
         result = services.join_next() => {
             result.context("no services running")???;
             bail!("service unexpectedly exited");
         }
+    }
+    {
+        let _ = shutdown_tx.send(true);
+        let drain_secs = std::env::var("XRUST_DRAIN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(5);
+        let active = config.state.stats.metrics.total_active_connections();
+        if active > 0 {
+            eprintln!(
+                "Graceful shutdown: stopped accepting new connections, draining {active} active connection(s) (timeout {drain_secs}s)"
+            );
+            let drained = config
+                .state
+                .stats
+                .metrics
+                .drain(Duration::from_secs(drain_secs))
+                .await;
+            if !drained {
+                let remaining = config.state.stats.metrics.total_active_connections();
+                eprintln!(
+                    "Graceful shutdown: drain timeout reached with {remaining} connection(s) still active"
+                );
+            }
+        }
+        services.abort_all();
     }
     if let Some(mut child) = config.companion.take() {
         child.kill().await?;
@@ -535,25 +615,45 @@ async fn serve_unix(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let counters = traffic
+        .metrics
+        .inbound_counters(&inbound.tag, inbound.transport.label());
     println!("VLESS listener ready on {:?}", listener.local_addr()?);
     loop {
-        let socket = match listener.accept().await {
-            Ok((socket, _)) => socket,
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
-            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        let socket = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                    Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        let (inbound, backend, traffic, counters) = (
+            inbound.clone(),
+            backend.clone(),
+            traffic.clone(),
+            counters.clone(),
+        );
         tokio::spawn(async move {
             let _slot = slot;
+            let _active = traffic.metrics.track_connection(&counters);
             if let Err(error) = unix_session(socket, &inbound, &backend, traffic).await {
                 eprintln!("Session rejected or closed: {error:#}");
             }
@@ -587,18 +687,42 @@ async fn serve_http3(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     println!("HTTP/3 listener ready on {}", endpoint.local_addr()?);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let counters = traffic
+        .metrics
+        .inbound_counters(&inbound.tag, inbound.transport.label());
     let listener = canonical_address(endpoint.local_addr()?);
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            next = endpoint.accept() => {
+                let Some(incoming) = next else {
+                    break;
+                };
+                incoming
+            }
+        };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
         };
-        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        let (inbound, backend, traffic, counters) = (
+            inbound.clone(),
+            backend.clone(),
+            traffic.clone(),
+            counters.clone(),
+        );
         tokio::spawn(async move {
             let _slot = slot;
+            let _active = traffic.metrics.track_connection(&counters);
             let served = async {
                 let Transport::Http3 { xhttp, .. } = &inbound.transport else {
                     bail!("not an HTTP/3 inbound");
@@ -852,11 +976,23 @@ async fn serve(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let counters = traffic
+        .metrics
+        .inbound_counters(&inbound.tag, inbound.transport.label());
     println!("VLESS listener ready on {}", listener.local_addr()?);
     loop {
-        let (socket, peer) = accept_tcp(&listener).await?;
+        let (socket, peer) = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            accepted = accept_tcp(&listener) => accepted?,
+        };
         let peer = canonical_address(peer);
         if tblocker::registry().is_ip_banned(peer.ip()) {
             continue;
@@ -867,8 +1003,10 @@ async fn serve(
         let inbound = inbound.clone();
         let backend = backend.clone();
         let traffic = traffic.clone();
+        let counters = counters.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            let _active = traffic.metrics.track_connection(&counters);
             if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {
                 eprintln!("Session rejected or closed: {error:#}");
             }
@@ -928,6 +1066,12 @@ async fn session(
         SockRef::from(&socket).set_tcp_keepalive(&keepalive)?;
     }
     let local_listener = canonical_address(socket.local_addr()?);
+    if let Some(mask) = &inbound.fragment {
+        ensure!(
+            mask.permits_peer(peer.ip()),
+            "peer blocked by finalmask filter"
+        );
+    }
     let (peer, listener) = if inbound.socket_options.accept_proxy_protocol {
         let trusted = &inbound.socket_options.trusted_proxy_protocol_sources;
         ensure!(
@@ -966,14 +1110,24 @@ async fn session(
                         listener,
                     };
                     let accepted =
-                        accept_reality(socket, &site, tls, verifier, post_handshake).await?;
+                        accept_reality(socket, &site, tls, verifier, post_handshake).await;
                     match accepted {
-                        Some(stream) => stream,
-                        None => return Ok(()),
+                        Ok(Some(stream)) => {
+                            traffic.metrics.inc_reality_ok();
+                            stream
+                        }
+                        Ok(None) => {
+                            traffic.metrics.inc_reality_fallback();
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            traffic.metrics.inc_reality_error();
+                            return Err(err);
+                        }
                     }
                 }
                 None => {
-                    timeout(
+                    let res = timeout(
                         CONNECT_TIMEOUT,
                         TlsStream::accept_masked(
                             socket,
@@ -982,7 +1136,21 @@ async fn session(
                             inbound.fragment.as_ref(),
                         ),
                     )
-                    .await??
+                    .await;
+                    match res {
+                        Ok(Ok(stream)) => {
+                            traffic.metrics.inc_reality_ok();
+                            stream
+                        }
+                        Ok(Err(err)) => {
+                            traffic.metrics.inc_reality_error();
+                            return Err(err.into());
+                        }
+                        Err(err) => {
+                            traffic.metrics.inc_reality_error();
+                            return Err(err.into());
+                        }
+                    }
                 }
             };
             if let Some(settings) = xhttp {
@@ -1000,21 +1168,39 @@ async fn session(
             raw_session(stream, peer, listener, inbound, backend, traffic).await
         }
         Transport::Raw => {
-            vless_session(socket, peer, listener, inbound, backend, traffic, None).await
+            if let Some(mask) = inbound
+                .fragment
+                .as_ref()
+                .filter(|m| m.needs_stream_wrapper())
+            {
+                let masked = Arc::new(mask.clone()).wrap(socket, true);
+                vless_session(masked, peer, listener, inbound, backend, traffic, None).await
+            } else {
+                vless_session(socket, peer, listener, inbound, backend, traffic, None).await
+            }
         }
         Transport::Grpc(_)
         | Transport::Xhttp(_)
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
             let trusted = peer.ip().is_loopback();
-            cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
+            if let Some(mask) = inbound
+                .fragment
+                .as_ref()
+                .filter(|m| m.needs_stream_wrapper())
+            {
+                let masked = Arc::new(mask.clone()).wrap(socket, true);
+                cleartext_session(masked, trusted, peer, listener, inbound, backend, traffic).await
+            } else {
+                cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
+            }
         }
         Transport::WebSocketTls { tls, settings } => {
             let stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
-                    tls.clone(),
+                    tls.current(),
                     Vec::new(),
                     inbound.fragment.as_ref(),
                 ),
@@ -1046,7 +1232,7 @@ async fn session(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
-                    tls.clone(),
+                    tls.current(),
                     Vec::new(),
                     inbound.fragment.as_ref(),
                 ),
@@ -1060,7 +1246,7 @@ async fn session(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
-                    tls.clone(),
+                    tls.current(),
                     Vec::new(),
                     inbound.fragment.as_ref(),
                 ),
@@ -1388,9 +1574,31 @@ fn start_probes(inbound: &Arc<Inbound>) {
                 post_handshake
                     .lengths(&name, class, probe_post_handshake(&site, &name, class))
                     .await;
+                let _ = post_handshake
+                    .max_useless_records(&name, class, probe_max_useless_ccs(&site))
+                    .await;
             });
         }
     }
+}
+
+async fn probe_max_useless_ccs(site: &RealitySite<'_>) -> usize {
+    let probe = async {
+        match site.open(&[]).await.ok()? {
+            RealityConnection::Tcp(mut socket) => {
+                Some(mimic::probe_max_useless_records(&mut socket, mimic::CCS_PROBE_WAIT).await)
+            }
+            #[cfg(unix)]
+            RealityConnection::Unix(mut socket) => {
+                Some(mimic::probe_max_useless_records(&mut socket, mimic::CCS_PROBE_WAIT).await)
+            }
+        }
+    };
+    timeout(mimic::PROBE_TIMEOUT, probe)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(usize::MAX)
 }
 
 type SiteRead = Box<dyn AsyncRead + Unpin + Send>;
@@ -1490,6 +1698,24 @@ fn request_timeout(transport: &Transport) -> Option<Duration> {
 }
 
 async fn vless_session(
+    stream: impl Tunnel,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+) -> Result<()> {
+    if let Some(decryption) = &inbound.decryption {
+        let deadline = request_timeout(&inbound.transport).map(|limit| Instant::now() + limit);
+        let encrypted = before(deadline, decryption.handshake(stream)).await??;
+        return vless_session_inner(encrypted, peer, listener, inbound, backend, traffic, None)
+            .await;
+    }
+    vless_session_inner(stream, peer, listener, inbound, backend, traffic, direct).await
+}
+
+async fn vless_session_inner(
     mut stream: impl Tunnel,
     peer: SocketAddr,
     listener: SocketAddr,
@@ -1508,6 +1734,18 @@ async fn vless_session(
         .get(&state::user_key(id))
         .cloned()
         .context("invalid VLESS UUID")?;
+    let user_limit_key = if user.email.is_empty() {
+        id.to_string()
+    } else {
+        user.email.clone()
+    };
+    let Some(_user_conn_guard) = traffic.user_limiter.acquire(&user_limit_key) else {
+        eprintln!(
+            "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
+            traffic.user_limiter.max_per_user()
+        );
+        bail!("user connection limit exceeded");
+    };
     if !matches!(inbound.transport, Transport::Reality { fallback: None, .. }) {
         ensure!(
             (!vision || user.vision) && (command != 1 || user.vision == vision),
@@ -1520,7 +1758,16 @@ async fn vless_session(
     );
     ensure!(!vision || command != 2, "Vision UDP requires XUDP");
     let target = match command {
-        1 | 2 => Some(before(deadline, read_target(&mut stream)).await??),
+        1 | 2 => {
+            let target = before(deadline, read_target_allow_zero_port(&mut stream)).await??;
+            if target.port == 0 {
+                let allow_zero = command == 1
+                    && matches!(target.host, routing::Host::Name(_))
+                    && matches!(backend.as_ref(), Backend::Native(r) if r.has_reverse_portals());
+                ensure!(allow_zero, "invalid VLESS port");
+            }
+            Some(target)
+        }
         3 => None,
         _ => bail!("unsupported VLESS command"),
     };

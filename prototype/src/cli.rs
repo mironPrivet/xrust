@@ -22,6 +22,7 @@ pub fn print_help() {
          \txrust x25519 [-i <private_key>] [--std-encoding]\n\
          \txrust wg [-i <private_key>]\n\
          \txrust mldsa65 [-i <seed>]\n\
+         \txrust vlessenc\n\
          \txrust help",
         env!("CARGO_PKG_VERSION")
     );
@@ -183,6 +184,40 @@ pub fn run_mldsa65(args: &[String]) -> Result<()> {
     let pair = generate_mldsa65(input)?;
     println!("Seed: {}", pair.seed);
     println!("Verify: {}", pair.verify);
+    Ok(())
+}
+
+pub struct VlessEncPairs {
+    pub x25519_decryption: String,
+    pub x25519_encryption: String,
+    pub mlkem768_decryption: String,
+    pub mlkem768_encryption: String,
+}
+
+pub fn generate_vlessenc() -> Result<VlessEncPairs> {
+    let x25519 = generate_x25519(None, false)?;
+    let (seed, pq_pub) = crate::vless_enc::generate_mlkem768_seed()?;
+    let pq_seed = URL_SAFE_NO_PAD.encode(seed);
+    let pq_key = URL_SAFE_NO_PAD.encode(pq_pub);
+    Ok(VlessEncPairs {
+        x25519_decryption: format!("mlkem768x25519plus.native.600s.{}", x25519.private_key),
+        x25519_encryption: format!("mlkem768x25519plus.native.0rtt.{}", x25519.public_key),
+        mlkem768_decryption: format!("mlkem768x25519plus.native.600s.{pq_seed}"),
+        mlkem768_encryption: format!("mlkem768x25519plus.native.0rtt.{pq_key}"),
+    })
+}
+
+pub fn run_vlessenc() -> Result<()> {
+    let pairs = generate_vlessenc()?;
+    println!("Choose one Authentication to use, do not mix them. Ephemeral key exchange is Post-Quantum safe anyway.\n");
+    println!(
+        "Authentication: X25519, not Post-Quantum\n\"decryption\": \"{}\"\n\"encryption\": \"{}\"\n",
+        pairs.x25519_decryption, pairs.x25519_encryption
+    );
+    println!(
+        "Authentication: ML-KEM-768, Post-Quantum\n\"decryption\": \"{}\"\n\"encryption\": \"{}\"",
+        pairs.mlkem768_decryption, pairs.mlkem768_encryption
+    );
     Ok(())
 }
 

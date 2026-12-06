@@ -1,8 +1,45 @@
 syntax = "proto3";
 package xray.app.router.command;
 
-message RemoveRuleRequest { string ruleTag = 1; }
-message RemoveRuleResponse {}
+enum Network {
+  Unknown = 0;
+  TCP = 2;
+  UDP = 3;
+  UNIX = 4;
+}
+
+message TypedMessage {
+  string type = 1;
+  bytes value = 2;
+}
+
+message RoutingContext {
+  string InboundTag = 1;
+  Network Network = 2;
+  repeated bytes SourceIPs = 3;
+  repeated bytes TargetIPs = 4;
+  uint32 SourcePort = 5;
+  uint32 TargetPort = 6;
+  string TargetDomain = 7;
+  string Protocol = 8;
+  string User = 9;
+  map<string, string> Attributes = 10;
+  repeated string OutboundGroupTags = 11;
+  string OutboundTag = 12;
+  repeated bytes LocalIPs = 13;
+  uint32 LocalPort = 14;
+  uint32 VlessRoute = 15;
+}
+
+message SubscribeRoutingStatsRequest {
+  repeated string FieldSelectors = 1;
+}
+
+message TestRouteRequest {
+  RoutingContext RoutingContext = 1;
+  repeated string FieldSelectors = 2;
+  bool PublishResult = 3;
+}
 
 message PrincipleTargetInfo {
   repeated string tag = 1;
@@ -32,8 +69,33 @@ message OverrideBalancerTargetRequest {
 
 message OverrideBalancerTargetResponse {}
 
+message AddRuleRequest {
+  TypedMessage config = 1;
+  bool shouldAppend = 2;
+}
+
+message AddRuleResponse {}
+
+message RemoveRuleRequest { string ruleTag = 1; }
+message RemoveRuleResponse {}
+
+message ListRuleRequest {}
+
+message ListRuleItem {
+  string tag = 1;
+  string ruleTag = 2;
+}
+
+message ListRuleResponse {
+  repeated ListRuleItem rules = 1;
+}
+
 service RoutingService {
-  rpc RemoveRule(RemoveRuleRequest) returns (RemoveRuleResponse);
+  rpc SubscribeRoutingStats(SubscribeRoutingStatsRequest) returns (stream RoutingContext);
+  rpc TestRoute(TestRouteRequest) returns (RoutingContext);
   rpc GetBalancerInfo(GetBalancerInfoRequest) returns (GetBalancerInfoResponse);
   rpc OverrideBalancerTarget(OverrideBalancerTargetRequest) returns (OverrideBalancerTargetResponse);
+  rpc AddRule(AddRuleRequest) returns (AddRuleResponse);
+  rpc RemoveRule(RemoveRuleRequest) returns (RemoveRuleResponse);
+  rpc ListRule(ListRuleRequest) returns (ListRuleResponse);
 }

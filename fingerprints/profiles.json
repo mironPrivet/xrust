@@ -1,0 +1,1308 @@
+{
+  "schema_version": 1,
+  "description": "Canonical browser TLS/REALITY ClientHello fingerprint specification shared by XRUST and CRUST.",
+  "default_profile": "Chrome",
+  "random_aliases": [
+    "random",
+    "randomized",
+    "randomizednoalpn"
+  ],
+  "random_pool": [
+    "Chrome",
+    "Firefox",
+    "Safari",
+    "Edge"
+  ],
+  "constants": {
+    "grease_placeholder": "0x0a0a",
+    "groups": {
+      "0x11ec": "X25519MLKEM768",
+      "0x001d": "X25519",
+      "0x0017": "secp256r1",
+      "0x0018": "secp384r1",
+      "0x0019": "secp521r1",
+      "0x0100": "ffdhe2048",
+      "0x0101": "ffdhe3072"
+    },
+    "cert_compression": {
+      "1": "zlib",
+      "2": "brotli",
+      "3": "zstd"
+    },
+    "hpke_aead": {
+      "0x0001": "AES_128_GCM",
+      "0x0003": "CHACHA20_POLY1305"
+    },
+    "alps_codepoints": {
+      "0x4469": "application_settings_legacy",
+      "0x44cd": "application_settings_new"
+    }
+  },
+  "profiles": [
+    {
+      "id": "Chrome",
+      "tier": "latest",
+      "label": "Chrome 156",
+      "description": "Live Chrome 156 (GREASE sig_alg, ML-DSA, ALPS 0x44cd, GREASE ECH 176 B, permuted extensions)",
+      "aliases": [
+        "",
+        "chrome",
+        "android",
+        "xrust"
+      ],
+      "offers_mlkem": true,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": true
+      },
+      "shuffle_extensions": true,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02b",
+        "0xc02f",
+        "0xc02c",
+        "0xc030",
+        "0xcca9",
+        "0xcca8",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x11ec",
+        "0x001d",
+        "0x0017",
+        "0x0018"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x11ec",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "GREASE",
+        "0x0904",
+        "0x0905",
+        "0x0906",
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "application_settings_new",
+        "encrypted_client_hello",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        2
+      ],
+      "alps": {
+        "codepoint": "0x44cd",
+        "protocols": [
+          "h2"
+        ]
+      },
+      "grease_ech": {
+        "aeads": [
+          "0x0001"
+        ],
+        "payload_lens": [
+          176
+        ]
+      },
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "Firefox",
+      "tier": "latest",
+      "label": "Firefox 161",
+      "description": "Live Firefox 161 (15 suites, session_ticket, 3 key shares, delegated credentials, record size limit, zlib+brotli+zstd, GREASE ECH 240 B)",
+      "aliases": [
+        "firefox"
+      ],
+      "offers_mlkem": true,
+      "grease": {
+        "enabled": false,
+        "cipher": false,
+        "group": false,
+        "version": false,
+        "extensions": false,
+        "key_share": false,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "0x1301",
+        "0x1303",
+        "0x1302",
+        "0xc02b",
+        "0xc02f",
+        "0xcca9",
+        "0xcca8",
+        "0xc02c",
+        "0xc030",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "0x11ec",
+        "0x001d",
+        "0x0017",
+        "0x0018",
+        "0x0019"
+      ],
+      "key_shares": [
+        "0x11ec",
+        "0x001d",
+        "0x0017"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0503",
+        "0x0603",
+        "0x0804",
+        "0x0805",
+        "0x0806",
+        "0x0401",
+        "0x0501",
+        "0x0601",
+        "0x0203",
+        "0x0201"
+      ],
+      "supported_versions": [
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "delegated_credentials",
+        "sct",
+        "key_share",
+        "supported_versions",
+        "signature_algorithms",
+        "psk_key_exchange_modes",
+        "record_size_limit",
+        "compress_certificate",
+        "encrypted_client_hello"
+      ],
+      "cert_compression": [
+        1,
+        2,
+        3
+      ],
+      "alps": null,
+      "grease_ech": {
+        "aeads": [
+          "0x0001",
+          "0x0003"
+        ],
+        "payload_lens": [
+          240
+        ]
+      },
+      "delegated_credentials": [
+        "0x0403",
+        "0x0503",
+        "0x0603",
+        "0x0203"
+      ],
+      "record_size_limit": "0x4001",
+      "padding": null
+    },
+    {
+      "id": "Safari",
+      "tier": "latest",
+      "label": "Safari 27.2 / iOS 18.7",
+      "description": "Live iOS 18.7 / Safari 27.2 (Apple 0x1302/0x1303/0x1301 suite order, distinct GREASE, X25519MLKEM768, zlib)",
+      "aliases": [
+        "safari",
+        "ios",
+        "hellosafari_26_3"
+      ],
+      "offers_mlkem": true,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1302",
+        "0x1303",
+        "0x1301",
+        "0xc02c",
+        "0xc02b",
+        "0xcca9",
+        "0xc030",
+        "0xc02f",
+        "0xcca8",
+        "0xc00a",
+        "0xc009",
+        "0xc014",
+        "0xc013",
+        "0x009d",
+        "0x009c",
+        "0x0035",
+        "0x002f",
+        "0xc008",
+        "0xc012",
+        "0x000a"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x11ec",
+        "0x001d",
+        "0x0017",
+        "0x0018",
+        "0x0019"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x11ec",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0805",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601",
+        "0x0201"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        1
+      ],
+      "alps": null,
+      "grease_ech": null,
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "Edge",
+      "tier": "latest",
+      "label": "Chromium / Edge 156",
+      "description": "Live Chromium / Edge 156 (as Chrome 156, without GREASE sig_alg)",
+      "aliases": [
+        "edge"
+      ],
+      "offers_mlkem": true,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": true,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02b",
+        "0xc02f",
+        "0xc02c",
+        "0xc030",
+        "0xcca9",
+        "0xcca8",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x11ec",
+        "0x001d",
+        "0x0017",
+        "0x0018"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x11ec",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0904",
+        "0x0905",
+        "0x0906",
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "application_settings_new",
+        "encrypted_client_hello",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        2
+      ],
+      "alps": {
+        "codepoint": "0x44cd",
+        "protocols": [
+          "h2"
+        ]
+      },
+      "grease_ech": {
+        "aeads": [
+          "0x0001"
+        ],
+        "payload_lens": [
+          176
+        ]
+      },
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "XrayChrome",
+      "tier": "legacy_xray",
+      "label": "Chrome 133",
+      "description": "Explicit Xray uTLS HelloChrome_Auto / Chrome 133 (ML-KEM, ML-DSA, ALPS 0x44cd, ECH 144..240 B)",
+      "aliases": [
+        "xray_chrome",
+        "chrome133",
+        "hellochrome_133",
+        "chrome_133",
+        "chrome131",
+        "hellochrome_131",
+        "chrome155",
+        "hellochrome_155"
+      ],
+      "offers_mlkem": true,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": true,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02b",
+        "0xc02f",
+        "0xc02c",
+        "0xc030",
+        "0xcca9",
+        "0xcca8",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x11ec",
+        "0x001d",
+        "0x0017",
+        "0x0018"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x11ec",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0904",
+        "0x0905",
+        "0x0906",
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "application_settings_new",
+        "encrypted_client_hello",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        2
+      ],
+      "alps": {
+        "codepoint": "0x44cd",
+        "protocols": [
+          "h2"
+        ]
+      },
+      "grease_ech": {
+        "aeads": [
+          "0x0001"
+        ],
+        "payload_lens": [
+          144,
+          176,
+          208,
+          240
+        ]
+      },
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "XrayFirefox",
+      "tier": "legacy_xray",
+      "label": "Firefox 148",
+      "description": "Explicit Xray uTLS HelloFirefox_148 (ML-KEM, 9 suites, no session_ticket, ffdhe2048/3072, ECH 239 B)",
+      "aliases": [
+        "xray_firefox",
+        "firefox148",
+        "hellofirefox_148",
+        "firefox_148"
+      ],
+      "offers_mlkem": true,
+      "grease": {
+        "enabled": false,
+        "cipher": false,
+        "group": false,
+        "version": false,
+        "extensions": false,
+        "key_share": false,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "0x1301",
+        "0x1303",
+        "0x1302",
+        "0xc02b",
+        "0xc02f",
+        "0xcca9",
+        "0xcca8",
+        "0xc02c",
+        "0xc030"
+      ],
+      "supported_groups": [
+        "0x11ec",
+        "0x001d",
+        "0x0017",
+        "0x0018",
+        "0x0019",
+        "0x0100",
+        "0x0101"
+      ],
+      "key_shares": [
+        "0x11ec",
+        "0x001d",
+        "0x0017"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0503",
+        "0x0603",
+        "0x0804",
+        "0x0805",
+        "0x0806",
+        "0x0401",
+        "0x0501",
+        "0x0601",
+        "0x0203",
+        "0x0201"
+      ],
+      "supported_versions": [
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "alpn",
+        "status_request",
+        "delegated_credentials",
+        "sct",
+        "key_share",
+        "supported_versions",
+        "signature_algorithms",
+        "psk_key_exchange_modes",
+        "record_size_limit",
+        "compress_certificate",
+        "encrypted_client_hello"
+      ],
+      "cert_compression": [
+        1,
+        2,
+        3
+      ],
+      "alps": null,
+      "grease_ech": {
+        "aeads": [
+          "0x0001",
+          "0x0003"
+        ],
+        "payload_lens": [
+          239
+        ]
+      },
+      "delegated_credentials": [
+        "0x0403",
+        "0x0503",
+        "0x0603",
+        "0x0203"
+      ],
+      "record_size_limit": "0x4001",
+      "padding": null
+    },
+    {
+      "id": "Chrome120",
+      "tier": "legacy_xray",
+      "label": "Chrome 120",
+      "description": "Explicit legacy Xray uTLS HelloChrome_120 (no ML-KEM, classic sig_algs, legacy ALPS 0x4469, shuffled)",
+      "aliases": [
+        "chrome120",
+        "hellochrome_120",
+        "chrome_120"
+      ],
+      "offers_mlkem": false,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": true,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02b",
+        "0xc02f",
+        "0xc02c",
+        "0xc030",
+        "0xcca9",
+        "0xcca8",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x001d",
+        "0x0017",
+        "0x0018"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "application_settings",
+        "encrypted_client_hello",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        2
+      ],
+      "alps": {
+        "codepoint": "0x4469",
+        "protocols": [
+          "h2"
+        ]
+      },
+      "grease_ech": {
+        "aeads": [
+          "0x0001"
+        ],
+        "payload_lens": [
+          144,
+          176,
+          208,
+          240
+        ]
+      },
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "Firefox120",
+      "tier": "legacy_xray",
+      "label": "Firefox 120",
+      "description": "Explicit legacy Xray uTLS HelloFirefox_120 (no ML-KEM, 17 suites, session_ticket, ffdhe2048/3072, no SCT, ECH 239 B)",
+      "aliases": [
+        "firefox120",
+        "hellofirefox_120",
+        "firefox_120"
+      ],
+      "offers_mlkem": false,
+      "grease": {
+        "enabled": false,
+        "cipher": false,
+        "group": false,
+        "version": false,
+        "extensions": false,
+        "key_share": false,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "0x1301",
+        "0x1303",
+        "0x1302",
+        "0xc02b",
+        "0xc02f",
+        "0xcca9",
+        "0xcca8",
+        "0xc02c",
+        "0xc030",
+        "0xc00a",
+        "0xc009",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "0x001d",
+        "0x0017",
+        "0x0018",
+        "0x0019",
+        "0x0100",
+        "0x0101"
+      ],
+      "key_shares": [
+        "0x001d",
+        "0x0017"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0503",
+        "0x0603",
+        "0x0804",
+        "0x0805",
+        "0x0806",
+        "0x0401",
+        "0x0501",
+        "0x0601",
+        "0x0203",
+        "0x0201"
+      ],
+      "supported_versions": [
+        "0x0304",
+        "0x0303"
+      ],
+      "extensions": [
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "delegated_credentials",
+        "key_share",
+        "supported_versions",
+        "signature_algorithms",
+        "psk_key_exchange_modes",
+        "record_size_limit",
+        "encrypted_client_hello"
+      ],
+      "cert_compression": [],
+      "alps": null,
+      "grease_ech": {
+        "aeads": [
+          "0x0001",
+          "0x0003"
+        ],
+        "payload_lens": [
+          239
+        ]
+      },
+      "delegated_credentials": [
+        "0x0403",
+        "0x0503",
+        "0x0603",
+        "0x0203"
+      ],
+      "record_size_limit": "0x4001",
+      "padding": null
+    },
+    {
+      "id": "Safari16",
+      "tier": "legacy_xray",
+      "label": "Safari 16.0",
+      "description": "Explicit legacy Xray uTLS HelloSafari_16_0 (no ML-KEM, Apple 0x1301/0x1302/0x1303 order, zlib)",
+      "aliases": [
+        "safari16",
+        "hellosafari_16_0",
+        "safari_16_0",
+        "safari16_0",
+        "xray_safari"
+      ],
+      "offers_mlkem": false,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02c",
+        "0xc02b",
+        "0xcca9",
+        "0xc030",
+        "0xc02f",
+        "0xcca8",
+        "0xc00a",
+        "0xc009",
+        "0xc014",
+        "0xc013",
+        "0x009d",
+        "0x009c",
+        "0x0035",
+        "0x002f",
+        "0xc008",
+        "0xc012",
+        "0x000a"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x001d",
+        "0x0017",
+        "0x0018",
+        "0x0019"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0203",
+        "0x0805",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601",
+        "0x0201"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303",
+        "0x0302",
+        "0x0301"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        1
+      ],
+      "alps": null,
+      "grease_ech": null,
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "Ios14",
+      "tier": "legacy_xray",
+      "label": "iOS 14",
+      "description": "Explicit legacy Xray uTLS HelloIOS_14 (no ML-KEM, 27 suites, no compress_certificate)",
+      "aliases": [
+        "ios14",
+        "helloios_14",
+        "ios_14",
+        "ios13",
+        "helloios_13",
+        "xray_ios"
+      ],
+      "offers_mlkem": false,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02c",
+        "0xc02b",
+        "0xcca9",
+        "0xc030",
+        "0xc02f",
+        "0xcca8",
+        "0xc024",
+        "0xc023",
+        "0xc00a",
+        "0xc009",
+        "0xc028",
+        "0xc027",
+        "0xc014",
+        "0xc013",
+        "0x009d",
+        "0x009c",
+        "0x003d",
+        "0x003c",
+        "0x0035",
+        "0x002f",
+        "0xc008",
+        "0xc012",
+        "0x000a"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x001d",
+        "0x0017",
+        "0x0018",
+        "0x0019"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0203",
+        "0x0805",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601",
+        "0x0201"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303",
+        "0x0302",
+        "0x0301"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [],
+      "alps": null,
+      "grease_ech": null,
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    },
+    {
+      "id": "Edge85",
+      "tier": "legacy_xray",
+      "label": "Edge 85 / 106 / 360 / QQ",
+      "description": "Explicit legacy Xray uTLS HelloEdge_85 / HelloEdge_106 / Hello360_11_0 / HelloQQ_11_1 (no ML-KEM, unshuffled, no ALPS / ECH)",
+      "aliases": [
+        "edge85",
+        "helloedge_85",
+        "edge_85",
+        "edge106",
+        "helloedge_106",
+        "edge_106",
+        "xray_edge",
+        "360",
+        "360_11",
+        "hello360_11_0",
+        "xray_360",
+        "qq",
+        "qq11",
+        "helloqq_11_1",
+        "xray_qq"
+      ],
+      "offers_mlkem": false,
+      "grease": {
+        "enabled": true,
+        "cipher": true,
+        "group": true,
+        "version": true,
+        "extensions": true,
+        "key_share": true,
+        "signature_algorithms": false
+      },
+      "shuffle_extensions": false,
+      "default_alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "cipher_suites": [
+        "GREASE",
+        "0x1301",
+        "0x1302",
+        "0x1303",
+        "0xc02b",
+        "0xc02f",
+        "0xc02c",
+        "0xc030",
+        "0xcca9",
+        "0xcca8",
+        "0xc013",
+        "0xc014",
+        "0x009c",
+        "0x009d",
+        "0x002f",
+        "0x0035"
+      ],
+      "supported_groups": [
+        "GREASE",
+        "0x001d",
+        "0x0017",
+        "0x0018"
+      ],
+      "key_shares": [
+        "GREASE",
+        "0x001d"
+      ],
+      "signature_algorithms": [
+        "0x0403",
+        "0x0804",
+        "0x0401",
+        "0x0503",
+        "0x0805",
+        "0x0501",
+        "0x0806",
+        "0x0601"
+      ],
+      "supported_versions": [
+        "GREASE",
+        "0x0304",
+        "0x0303",
+        "0x0302",
+        "0x0301"
+      ],
+      "extensions": [
+        "grease_head",
+        "server_name",
+        "extended_master_secret",
+        "renegotiation_info",
+        "supported_groups",
+        "ec_point_formats",
+        "session_ticket",
+        "alpn",
+        "status_request",
+        "signature_algorithms",
+        "sct",
+        "key_share",
+        "psk_key_exchange_modes",
+        "supported_versions",
+        "compress_certificate",
+        "grease_tail",
+        "padding"
+      ],
+      "cert_compression": [
+        2
+      ],
+      "alps": null,
+      "grease_ech": null,
+      "delegated_credentials": [],
+      "record_size_limit": null,
+      "padding": {
+        "enabled": true,
+        "min_unpadded": 256,
+        "target_len": 512
+      }
+    }
+  ]
+}

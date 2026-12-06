@@ -42,7 +42,10 @@ enum Sender {
     Socks(Arc<UdpSocket>, Target),
     Shadowsocks(Arc<UdpSocket>, crate::shadowsocks::Remote, Target),
     Stream(Box<dyn AsyncWrite + Send + Unpin>, Option<(Target, bool)>),
+    Mux(crate::mux::MuxUdpSender, Target),
+    ReverseMux(crate::reverse::ReverseUdpSender, Target),
     Hysteria(crate::hysteria_out::Session, Target),
+    WireGuard(crate::wireguard::UdpSender),
     Dns(mpsc::Sender<Vec<u8>>),
 }
 
@@ -55,8 +58,20 @@ impl Sender {
                     .map_err(|_| anyhow::anyhow!("DNS outbound closed"))?;
                 Ok(payload.len())
             }
+            Self::Mux(sender, target) => {
+                sender.send(target, payload).await?;
+                Ok(payload.len())
+            }
+            Self::ReverseMux(sender, target) => {
+                sender.send(target, payload).await?;
+                Ok(payload.len())
+            }
             Self::Hysteria(session, target) => {
                 session.send(target, payload).await?;
+                Ok(payload.len())
+            }
+            Self::WireGuard(sender) => {
+                sender.send(payload).await?;
                 Ok(payload.len())
             }
             Self::Datagram(socket) => Ok(socket.send(payload).await?),
@@ -364,38 +379,75 @@ async fn open(
                     (Sender::Socks(socket, route.target), abort)
                 }
                 Egress::Vless(proxy) => {
-                    let (stream, header) = proxy
-                        .open(router, &route.target, if proxy.vision { 3 } else { 2 })
-                        .await?;
-                    let stream: Box<dyn Tunnel> = match stream {
-                        VlessStream::Plain(stream) => Box::new(stream),
-                        VlessStream::Tls(stream) if proxy.vision => {
-                            Box::new(vision_cascade(stream, proxy.id, header))
+                    let mut use_xudp_mux = false;
+                    if let Some(mux) = proxy.mux() {
+                        if route.target.port == 443 {
+                            match mux.udp443() {
+                                crate::mux::Udp443Policy::Reject => {
+                                    bail!("XUDP rejected UDP/443 traffic");
+                                }
+                                crate::mux::Udp443Policy::Skip => {}
+                                crate::mux::Udp443Policy::Allow => {
+                                    use_xudp_mux = mux.xudp_enabled();
+                                }
+                            }
+                        } else {
+                            use_xudp_mux = mux.xudp_enabled();
                         }
-                        VlessStream::TlsBoxed(stream) if proxy.vision => {
-                            Box::new(vision_cascade(stream, proxy.id, header))
-                        }
-                        VlessStream::Wrapped(stream) => stream,
-                        VlessStream::Tls(stream) => Box::new(stream),
-                        VlessStream::TlsBoxed(stream) => Box::new(stream),
-                    };
-                    let (reader, writer) = tokio::io::split(stream);
-                    let abort = tasks.spawn(receive_stream(
-                        reader,
-                        !proxy.vision,
-                        proxy.vision,
-                        target,
-                        meter.clone(),
-                        active.clone(),
-                        replies,
-                    ));
-                    (
-                        Sender::Stream(
-                            Box::new(writer),
-                            proxy.vision.then_some((route.target, true)),
-                        ),
-                        abort,
-                    )
+                    }
+                    if use_xudp_mux {
+                        let mux = proxy.mux().unwrap();
+                        let global_id = crate::mux::xudp_global_id(&format!("udp:{}", flow.peer));
+                        let (mux_sender, mut mux_receiver) = mux
+                            .open_udp(&route.target, global_id, || proxy.open_mux_transport(router))
+                            .await?;
+                        let meter = meter.clone();
+                        let active = active.clone();
+                        let abort = tasks.spawn(async move {
+                            while let Some(mut packet) = mux_receiver.recv().await {
+                                meter.add(packet.data.len(), false);
+                                active.store(true, Relaxed);
+                                packet.target = target.clone();
+                                if replies.send(packet).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        (Sender::Mux(mux_sender, route.target), abort)
+                    } else {
+                        let (stream, header) = proxy
+                            .open(router, &route.target, if proxy.vision { 3 } else { 2 })
+                            .await?;
+                        let stream: Box<dyn Tunnel> = match stream {
+                            VlessStream::Plain(stream) => Box::new(stream),
+                            VlessStream::Tls(stream) if proxy.vision => {
+                                Box::new(vision_cascade(stream, proxy.id, header))
+                            }
+                            VlessStream::TlsBoxed(stream) if proxy.vision => {
+                                Box::new(vision_cascade(stream, proxy.id, header))
+                            }
+                            VlessStream::Wrapped(stream) => stream,
+                            VlessStream::Tls(stream) => Box::new(stream),
+                            VlessStream::TlsBoxed(stream) => Box::new(stream),
+                        };
+                        let (reader, writer) = tokio::io::split(stream);
+                        let abort = tasks.spawn(receive_stream(
+                            reader,
+                            !proxy.vision,
+                            proxy.vision,
+                            target,
+                            meter.clone(),
+                            active.clone(),
+                            replies,
+                        ));
+                        (
+                            Sender::Stream(
+                                Box::new(writer),
+                                proxy.vision.then_some((route.target, true)),
+                            ),
+                            abort,
+                        )
+                    }
                 }
                 Egress::Shadowsocks(remote) => {
                     let remote = remote.flow();
@@ -449,6 +501,44 @@ async fn open(
                         replies,
                     ));
                     (Sender::Hysteria(session, route.target), abort)
+                }
+                Egress::WireGuard(wg) => {
+                    let (sender, mut packets) = wg.open_udp(router, &route.target).await?;
+                    let meter = meter.clone();
+                    let active = active.clone();
+                    let abort = tasks.spawn(async move {
+                        while let Some((_src, data)) = packets.recv().await {
+                            active.store(true, Relaxed);
+                            meter.add(data.len(), false);
+                            if replies
+                                .send(Packet {
+                                    target: target.clone(),
+                                    data,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    (Sender::WireGuard(sender), abort)
+                }
+                Egress::ReversePortal(portal) => {
+                    let (mux_sender, mut mux_receiver) = portal.open_udp(&route.target).await?;
+                    let meter = meter.clone();
+                    let active = active.clone();
+                    let abort = tasks.spawn(async move {
+                        while let Some(mut packet) = mux_receiver.recv().await {
+                            meter.add(packet.data.len(), false);
+                            active.store(true, Relaxed);
+                            packet.target = target.clone();
+                            if replies.send(packet).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    (Sender::ReverseMux(mux_sender, route.target), abort)
                 }
                 _ => bail!("outbound does not support UDP"),
             };

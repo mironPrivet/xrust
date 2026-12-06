@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use regex::RegexSet;
 use serde::Deserialize;
 use tokio::net::lookup_host;
@@ -15,9 +15,11 @@ use crate::balancer::{
     Balancer, BalancerConfig, BurstObservatoryConfig, Observatory, ObservatoryConfig, Observer,
 };
 use crate::dns::{self, Resolver};
+use crate::domain_trie::{DomainTrie, is_indexable};
 use crate::egress::Egress;
 pub use crate::egress::Outbound;
-use crate::geodata::Geodata;
+use crate::geodata::{DomainKind, Geodata};
+use crate::ip_set::{IpRangeSet, IpRangeSetBuilder};
 use crate::sniff::{Detected, Sniffing};
 use crate::tblocker::RuleAction;
 use crate::webhook::{Webhook, WebhookConfig};
@@ -120,47 +122,47 @@ pub struct RoutingConfig {
     balancers: Vec<BalancerConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RuleConfig {
+pub(crate) struct RuleConfig {
     #[serde(rename = "type", default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
-    rule_tag: String,
+    pub(crate) rule_tag: String,
     #[serde(default, alias = "domains")]
-    domain: StringList,
+    pub(crate) domain: StringList,
     #[serde(default)]
-    ip: StringList,
+    pub(crate) ip: StringList,
     #[serde(default)]
-    network: String,
+    pub(crate) network: String,
     #[serde(default)]
-    port: serde_json::Value,
+    pub(crate) port: serde_json::Value,
     #[serde(default)]
-    source_port: serde_json::Value,
+    pub(crate) source_port: serde_json::Value,
     #[serde(default)]
-    local_port: serde_json::Value,
+    pub(crate) local_port: serde_json::Value,
     #[serde(default)]
-    inbound_tag: StringList,
+    pub(crate) inbound_tag: StringList,
     #[serde(default)]
-    user: StringList,
+    pub(crate) user: StringList,
     #[serde(default)]
-    protocol: StringList,
+    pub(crate) protocol: StringList,
     #[serde(default)]
     webhook: Option<WebhookConfig>,
     #[serde(default)]
-    outbound_tag: String,
+    pub(crate) outbound_tag: String,
     #[serde(default)]
-    balancer_tag: String,
+    pub(crate) balancer_tag: String,
     #[serde(default, alias = "sourceIP")]
-    source: StringList,
+    pub(crate) source: StringList,
     #[serde(default, rename = "localIP")]
-    local_ip: StringList,
+    pub(crate) local_ip: StringList,
     #[serde(default)]
-    vless_route: serde_json::Value,
+    pub(crate) vless_route: serde_json::Value,
     #[serde(default, rename = "domainMatcher")]
     _domain_matcher: String,
     #[serde(default)]
-    enabled: Option<bool>,
+    pub(crate) enabled: Option<bool>,
     #[serde(default)]
     _attrs: Option<serde_json::Value>,
     #[serde(default)]
@@ -173,84 +175,227 @@ struct RuleConfig {
     user_ban_duration: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RoutingEvent {
+    pub inbound_tag: String,
+    pub network: String,
+    pub source_ips: Vec<IpAddr>,
+    pub target_ips: Vec<IpAddr>,
+    pub source_port: u16,
+    pub target_port: u16,
+    pub target_domain: String,
+    pub protocol: String,
+    pub user: String,
+    pub attributes: HashMap<String, String>,
+    pub outbound_group_tags: Vec<String>,
+    pub outbound_tag: String,
+    pub local_ips: Vec<IpAddr>,
+    pub local_port: u16,
+    pub vless_route: u16,
+}
+
+const KEYWORD_REGEX_THRESHOLD: usize = 8;
+
+#[inline]
+fn normalize_domain<'a>(name: &'a str, stack: &'a mut [u8; 256]) -> Cow<'a, str> {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(name);
+    }
+    if name.len() <= stack.len() {
+        let lower = &mut stack[..name.len()];
+        lower.copy_from_slice(name.as_bytes());
+        lower.make_ascii_lowercase();
+        // ASCII case folding preserves UTF-8 validity.
+        return Cow::Borrowed(std::str::from_utf8(lower).unwrap());
+    }
+    Cow::Owned(name.to_ascii_lowercase())
+}
+
 #[derive(Default)]
 pub(crate) struct Domains {
-    exact: HashSet<String>,
-    suffix: HashSet<String>,
-    keywords: Vec<String>,
-    dotless: Vec<String>,
+    trie: DomainTrie<()>,
+    degenerate_exact: Box<[Box<str>]>,
+    degenerate_suffix: Box<[Box<str>]>,
+    keywords: Box<[Box<str>]>,
+    keyword_set: Option<RegexSet>,
+    dotless: Box<[Box<str>]>,
     regexes: Option<RegexSet>,
+    match_all: bool,
 }
 
 impl Domains {
     pub(crate) fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
-        let mut result = Self::default();
-        let mut patterns = Vec::new();
-        for item in items {
-            if let Some(group) = geodata.domains(&item)? {
-                for domain in group {
-                    result.add(&domain, &mut patterns)?;
-                }
-            } else {
-                result.add(&item, &mut patterns)?;
-            }
-        }
-        if !patterns.is_empty() {
-            result.regexes = Some(RegexSet::new(&patterns)?);
-        }
-        result.exact.shrink_to_fit();
-        result.suffix.shrink_to_fit();
-        result.keywords.shrink_to_fit();
-        result.dotless.shrink_to_fit();
-        Ok(result)
+        Self::compile_with_index(items, geodata, None)
     }
 
-    fn add(&mut self, value: &str, patterns: &mut Vec<String>) -> Result<()> {
-        match value.split_once(':') {
-            Some(("full", text)) => {
-                self.exact.insert(text.to_ascii_lowercase());
-            }
-            Some(("domain", text)) => {
-                let text = text.strip_prefix('.').unwrap_or(text);
-                self.suffix.insert(text.to_ascii_lowercase());
-            }
-            Some(("keyword" | "plain", text)) => self.keywords.push(text.to_ascii_lowercase()),
-            Some(("dotless", text)) => {
-                ensure!(!text.contains('.'), "dotless rule cannot contain '.'");
-                self.dotless.push(text.to_ascii_lowercase());
-            }
-            Some(("regexp", text)) => patterns.push(text.to_owned()),
-            Some(_) => bail!("unsupported domain matcher"),
-            None => self.keywords.push(value.to_ascii_lowercase()),
+    fn compile_with_index(
+        items: Vec<String>,
+        geodata: &mut Geodata,
+        index: Option<(&mut DomainTrie<u32>, u32)>,
+    ) -> Result<Self> {
+        struct Acc<'a> {
+            trie: DomainTrie<()>,
+            index: Option<(&'a mut DomainTrie<u32>, u32)>,
+            degenerate_exact: Vec<Box<str>>,
+            degenerate_suffix: Vec<Box<str>>,
+            keywords: Vec<Box<str>>,
+            dotless: Vec<Box<str>>,
+            patterns: Vec<String>,
+            match_all: bool,
         }
-        Ok(())
+        impl Acc<'_> {
+            fn add_exact(&mut self, text: &str) {
+                let mut stack = [0u8; 256];
+                let lower = normalize_domain(text, &mut stack);
+                let lower = lower.as_ref();
+                if is_indexable(lower) {
+                    if let Some((idx_trie, rule_idx)) = self.index.as_mut() {
+                        idx_trie.insert_exact(lower, *rule_idx);
+                    } else {
+                        self.trie.insert_exact(lower, ());
+                    }
+                } else {
+                    self.degenerate_exact.push(Box::<str>::from(lower));
+                }
+            }
+
+            fn add_suffix(&mut self, text: &str) {
+                let text = text.strip_prefix('.').unwrap_or(text);
+                let mut stack = [0u8; 256];
+                let lower = normalize_domain(text, &mut stack);
+                let lower = lower.as_ref();
+                if is_indexable(lower) {
+                    if let Some((idx_trie, rule_idx)) = self.index.as_mut() {
+                        idx_trie.insert_suffix(lower, *rule_idx);
+                    } else {
+                        self.trie.insert_suffix(lower, ());
+                    }
+                } else {
+                    self.degenerate_suffix.push(Box::<str>::from(lower));
+                }
+            }
+
+            fn add_keyword(&mut self, text: &str) {
+                if text.is_empty() {
+                    self.match_all = true;
+                } else {
+                    self.keywords.push(Box::<str>::from(text.to_ascii_lowercase()));
+                }
+            }
+        }
+
+        let mut acc = Acc {
+            trie: DomainTrie::new(),
+            index,
+            degenerate_exact: Vec::new(),
+            degenerate_suffix: Vec::new(),
+            keywords: Vec::new(),
+            dotless: Vec::new(),
+            patterns: Vec::new(),
+            match_all: false,
+        };
+
+        for item in items {
+            let matched = geodata.visit_domains(&item, |kind, val| {
+                match kind {
+                    DomainKind::Full => acc.add_exact(val),
+                    DomainKind::Domain => acc.add_suffix(val),
+                    DomainKind::Keyword => acc.add_keyword(val),
+                    DomainKind::Regexp => acc.patterns.push(val.to_owned()),
+                }
+                Ok(())
+            })?;
+            if !matched {
+                match item.split_once(':') {
+                    Some(("full", text)) => acc.add_exact(text),
+                    Some(("domain", text)) => acc.add_suffix(text),
+                    Some(("keyword" | "plain", text)) => acc.add_keyword(text),
+                    Some(("dotless", text)) => {
+                        ensure!(!text.contains('.'), "dotless rule cannot contain '.'");
+                        acc.dotless.push(Box::<str>::from(text.to_ascii_lowercase()));
+                    }
+                    Some(("regexp", text)) => acc.patterns.push(text.to_owned()),
+                    Some(_) => bail!("unsupported domain matcher"),
+                    None => acc.add_keyword(&item),
+                }
+            }
+        }
+
+        acc.trie.seal();
+        let (keywords, keyword_set) = if acc.keywords.len() >= KEYWORD_REGEX_THRESHOLD {
+            let escaped: Vec<String> = acc.keywords.iter().map(|k| regex::escape(k)).collect();
+            (Box::default(), Some(RegexSet::new(&escaped)?))
+        } else {
+            (acc.keywords.into_boxed_slice(), None)
+        };
+        let regexes = (!acc.patterns.is_empty())
+            .then(|| RegexSet::new(&acc.patterns))
+            .transpose()?;
+
+        Ok(Self {
+            trie: acc.trie,
+            degenerate_exact: acc.degenerate_exact.into_boxed_slice(),
+            degenerate_suffix: acc.degenerate_suffix.into_boxed_slice(),
+            keywords,
+            keyword_set,
+            dotless: acc.dotless.into_boxed_slice(),
+            regexes,
+            match_all: acc.match_all,
+        })
     }
 
     fn is_empty(&self) -> bool {
-        self.exact.is_empty()
-            && self.suffix.is_empty()
+        self.trie.is_empty()
+            && self.degenerate_exact.is_empty()
+            && self.degenerate_suffix.is_empty()
             && self.keywords.is_empty()
+            && self.keyword_set.is_none()
             && self.dotless.is_empty()
             && self.regexes.is_none()
+            && !self.match_all
+    }
+
+    #[inline]
+    pub(crate) fn matches_normalized(&self, name: &str) -> bool {
+        if self.match_all {
+            return true;
+        }
+        if !self.trie.is_empty() && self.trie.contains_normalized(name) {
+            return true;
+        }
+        if !self.degenerate_exact.is_empty()
+            && self.degenerate_exact.iter().any(|e| e.as_ref() == name)
+        {
+            return true;
+        }
+        if !self.degenerate_suffix.is_empty()
+            && (self.degenerate_suffix.iter().any(|s| s.as_ref() == name)
+                || name.match_indices('.').any(|(dot, _)| {
+                    let rest = &name[dot + 1..];
+                    self.degenerate_suffix.iter().any(|s| s.as_ref() == rest)
+                }))
+        {
+            return true;
+        }
+        if !self.keywords.is_empty() && self.keywords.iter().any(|p| name.contains(p.as_ref())) {
+            return true;
+        }
+        if self.keyword_set.as_ref().is_some_and(|s| s.is_match(name)) {
+            return true;
+        }
+        if !self.dotless.is_empty()
+            && !name.contains('.')
+            && self.dotless.iter().any(|sub| name.contains(sub.as_ref()))
+        {
+            return true;
+        }
+        self.regexes.as_ref().is_some_and(|set| set.is_match(name))
     }
 
     pub(crate) fn matches(&self, name: &str) -> bool {
-        let name: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
-        };
-        let name = name.as_ref();
-        self.exact.contains(name)
-            || self.suffix.contains(name)
-            || name
-                .match_indices('.')
-                .any(|(dot, _)| self.suffix.contains(&name[dot + 1..]))
-            || self.keywords.iter().any(|pattern| name.contains(pattern))
-            || (!self.dotless.is_empty()
-                && !name.contains('.')
-                && self.dotless.iter().any(|sub| name.contains(sub)))
-            || self.regexes.as_ref().is_some_and(|set| set.is_match(name))
+        let mut stack = [0u8; 256];
+        let lower = normalize_domain(name, &mut stack);
+        self.matches_normalized(lower.as_ref())
     }
 }
 
@@ -288,46 +433,21 @@ impl UsersMatcher {
 
 #[derive(Default)]
 struct IpGroups {
-    pos_v4: Vec<Ipv4Net>,
-    pos_v6: Vec<Ipv6Net>,
-    neg_v4: Vec<Ipv4Net>,
-    neg_v6: Vec<Ipv6Net>,
-}
-
-fn build_v4_v6(nets: Vec<IpNet>) -> (Vec<Ipv4Net>, Vec<Ipv6Net>) {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for net in IpNet::aggregate(&nets) {
-        match net {
-            IpNet::V4(n) => v4.push(n),
-            IpNet::V6(n) => v6.push(n),
-        }
-    }
-    v4.sort_unstable_by_key(|net| net.network());
-    v6.sort_unstable_by_key(|net| net.network());
-    (v4, v6)
-}
-
-fn contains_v4(nets: &[Ipv4Net], ip: std::net::Ipv4Addr) -> bool {
-    let n = nets.partition_point(|net| net.network() <= ip);
-    n > 0 && nets[n - 1].contains(&ip)
-}
-
-fn contains_v6(nets: &[Ipv6Net], ip: std::net::Ipv6Addr) -> bool {
-    let n = nets.partition_point(|net| net.network() <= ip);
-    n > 0 && nets[n - 1].contains(&ip)
+    pos: IpRangeSet,
+    neg: IpRangeSet,
 }
 
 impl IpGroups {
     fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
-        let mut positive = Vec::new();
-        let mut negative = Vec::new();
+        let mut pos = IpRangeSetBuilder::default();
+        let mut neg = IpRangeSetBuilder::default();
+        let mut tmp = Vec::new();
         for item in items {
-            if let Some((networks, inverse)) = geodata.cidrs(&item)? {
-                if inverse {
-                    negative.extend(networks);
-                } else {
-                    positive.extend(networks);
+            tmp.clear();
+            if let Some(inverse) = geodata.visit_cidrs(&item, |net| tmp.push(net))? {
+                let target = if inverse { &mut neg } else { &mut pos };
+                for net in tmp.drain(..) {
+                    target.add(net);
                 }
             } else {
                 let (stripped, inverse) = crate::geodata::strip_negation(&item);
@@ -336,89 +456,150 @@ impl IpGroups {
                     .or_else(|_| stripped.parse::<IpAddr>().map(IpNet::from))
                     .context("unsupported IP matcher")?;
                 if inverse {
-                    negative.push(net);
+                    neg.add(net);
                 } else {
-                    positive.push(net);
+                    pos.add(net);
                 }
             }
         }
-        let (pos_v4, pos_v6) = build_v4_v6(positive);
-        let (neg_v4, neg_v6) = build_v4_v6(negative);
         Ok(Self {
-            pos_v4,
-            pos_v6,
-            neg_v4,
-            neg_v6,
+            pos: pos.build(),
+            neg: neg.build(),
         })
     }
 
     fn is_empty(&self) -> bool {
-        self.pos_v4.is_empty()
-            && self.pos_v6.is_empty()
-            && self.neg_v4.is_empty()
-            && self.neg_v6.is_empty()
+        self.pos.is_empty() && self.neg.is_empty()
     }
 
+    #[inline]
     fn matches(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => {
-                (!self.pos_v4.is_empty() && contains_v4(&self.pos_v4, v4))
-                    || (!self.neg_v4.is_empty() && !contains_v4(&self.neg_v4, v4))
+                (self.pos.has_v4() && self.pos.contains_v4(v4))
+                    || (self.neg.has_v4() && !self.neg.contains_v4(v4))
             }
             IpAddr::V6(v6) => {
-                (!self.pos_v6.is_empty() && contains_v6(&self.pos_v6, v6))
-                    || (!self.neg_v6.is_empty() && !contains_v6(&self.neg_v6, v6))
+                (self.pos.has_v6() && self.pos.contains_v6(v6))
+                    || (self.neg.has_v6() && !self.neg.contains_v6(v6))
             }
         }
     }
 }
 
-/// Xray's port list: a number, or "80,443,1000-2000".
-fn port_ranges(value: serde_json::Value) -> Result<Vec<(u16, u16)>> {
-    Ok(match value {
-        serde_json::Value::Null => Vec::new(),
-        serde_json::Value::Number(number) => {
-            let port = number
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .context("invalid port")?;
-            vec![(port, port)]
-        }
-        serde_json::Value::String(text) => text
-            .split(',')
-            .filter(|v| !v.trim().is_empty())
-            .map(|value| {
-                let (start, end) = value.split_once('-').unwrap_or((value, value));
-                let (start, end) = (start.trim().parse()?, end.trim().parse()?);
-                ensure!(start <= end, "invalid port range");
-                Ok((start, end))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        _ => bail!("unsupported port matcher"),
-    })
+#[derive(Default)]
+enum PortMatcher {
+    #[default]
+    Any,
+    Single(u16),
+    Range(u16, u16),
+    Many(Box<[(u16, u16)]>),
 }
 
-fn in_ranges(ranges: &[(u16, u16)], port: u16) -> bool {
-    ranges.is_empty()
-        || ranges
-            .iter()
-            .any(|&(start, end)| (start..=end).contains(&port))
+impl PortMatcher {
+    fn compile(value: serde_json::Value) -> Result<Self> {
+        let mut ranges = match value {
+            serde_json::Value::Null => return Ok(Self::Any),
+            serde_json::Value::Number(number) => {
+                let port = number
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .context("invalid port")?;
+                return Ok(Self::Single(port));
+            }
+            serde_json::Value::String(text) => text
+                .split(',')
+                .filter(|v| !v.trim().is_empty())
+                .map(|value| {
+                    let (start, end) = value.split_once('-').unwrap_or((value, value));
+                    let (start, end) = (start.trim().parse()?, end.trim().parse()?);
+                    ensure!(start <= end, "invalid port range");
+                    Ok((start, end))
+                })
+                .collect::<Result<Vec<(u16, u16)>>>()?,
+            _ => bail!("unsupported port matcher"),
+        };
+        if ranges.is_empty() {
+            return Ok(Self::Any);
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && (start <= last.1 || last.1.checked_add(1) == Some(start))
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+            merged.push((start, end));
+        }
+        Ok(match merged.as_slice() {
+            [] => Self::Any,
+            &[(p, q)] if p == q => Self::Single(p),
+            &[(lo, hi)] => Self::Range(lo, hi),
+            _ => Self::Many(merged.into_boxed_slice()),
+        })
+    }
+
+    #[inline]
+    fn is_any(&self) -> bool {
+        matches!(self, Self::Any)
+    }
+
+    #[inline]
+    fn matches(&self, port: u16) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Single(p) => port == *p,
+            Self::Range(lo, hi) => port >= *lo && port <= *hi,
+            Self::Many(ranges) => ranges.iter().any(|&(lo, hi)| port >= lo && port <= hi),
+        }
+    }
+}
+
+const FIELD_DOMAIN: u16 = 1 << 0;
+const FIELD_IP: u16 = 1 << 1;
+const FIELD_SOURCE: u16 = 1 << 2;
+const FIELD_SOURCE_PORT: u16 = 1 << 3;
+const FIELD_LOCAL: u16 = 1 << 4;
+const FIELD_LOCAL_PORT: u16 = 1 << 5;
+const FIELD_PORT: u16 = 1 << 6;
+const FIELD_ROUTE: u16 = 1 << 7;
+const FIELD_NETWORK: u16 = 1 << 8;
+const FIELD_INBOUND: u16 = 1 << 9;
+const FIELD_USER: u16 = 1 << 10;
+const FIELD_PROTOCOL: u16 = 1 << 11;
+
+const NET_TCP: u8 = 1 << 0;
+const NET_UDP: u8 = 1 << 1;
+
+#[inline]
+fn network_bit(network: &str) -> u8 {
+    match network {
+        "tcp" => NET_TCP,
+        "udp" => NET_UDP,
+        _ => 0,
+    }
 }
 
 struct Rule {
     rule_tag: String,
-    sources: IpGroups,
-    source_ports: Vec<(u16, u16)>,
-    locals: IpGroups,
-    local_ports: Vec<(u16, u16)>,
-    routes: Vec<(u16, u16)>,
-    domains: Domains,
-    ips: IpGroups,
-    ports: Vec<(u16, u16)>,
-    networks: Vec<String>,
-    inbounds: Vec<String>,
+    present_mask: u16,
+    network_mask: u8,
+    removed: bool,
+    ports: PortMatcher,
+    source_ports: PortMatcher,
+    local_ports: PortMatcher,
+    routes: PortMatcher,
+    inbounds: Box<[Box<str>]>,
+    protocols: Box<[Box<str>]>,
     users: UsersMatcher,
-    protocols: Vec<String>,
+    sources: IpGroups,
+    locals: IpGroups,
+    ips: IpGroups,
+    domains: Domains,
     webhook: Option<Webhook>,
     action: Option<RuleAction>,
     tag: Destination,
@@ -431,30 +612,49 @@ enum Destination {
 }
 
 impl Rule {
-    fn compile(config: RuleConfig, geodata: &mut Geodata) -> Result<Self> {
+    /// Compiles a rule. Returns `(rule, absorbed_into_domain_index)`.
+    fn compile(
+        config: RuleConfig,
+        rule_idx: u32,
+        geodata: &mut Geodata,
+        domain_index: Option<&mut DomainTrie<u32>>,
+    ) -> Result<(Self, bool)> {
         ensure!(
             matches!(config.kind.as_str(), "" | "field"),
             "unsupported routing rule type"
         );
-        let domains = Domains::compile(config.domain.into(), geodata)?;
         let ips = IpGroups::compile(config.ip.into(), geodata)?;
         let sources = IpGroups::compile(config.source.into(), geodata)?;
         let locals = IpGroups::compile(config.local_ip.into(), geodata)?;
-        let ports = port_ranges(config.port)?;
-        let source_ports = port_ranges(config.source_port)?;
-        let local_ports = port_ranges(config.local_port)?;
-        let routes = port_ranges(config.vless_route)?;
-        let networks: Vec<_> = config
+        let ports = PortMatcher::compile(config.port)?;
+        let source_ports = PortMatcher::compile(config.source_port)?;
+        let local_ports = PortMatcher::compile(config.local_port)?;
+        let routes = PortMatcher::compile(config.vless_route)?;
+        let mut network_mask = 0u8;
+        for v in config
             .network
             .split(',')
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .map(str::to_ascii_lowercase)
+        {
+            if v.eq_ignore_ascii_case("tcp") {
+                network_mask |= NET_TCP;
+            } else if v.eq_ignore_ascii_case("udp") {
+                network_mask |= NET_UDP;
+            } else {
+                bail!("invalid route network");
+            }
+        }
+        let inbounds: Box<[Box<str>]> = Vec::from(config.inbound_tag)
+            .into_iter()
+            .map(Box::<str>::from)
             .collect();
-        ensure!(
-            networks.iter().all(|v| matches!(v.as_str(), "tcp" | "udp")),
-            "invalid route network"
-        );
+        let protocols: Box<[Box<str>]> = Vec::from(config.protocol)
+            .into_iter()
+            .map(Box::<str>::from)
+            .collect();
+        let users = UsersMatcher::compile(config.user.into())?;
+        let webhook = config.webhook.map(Webhook::compile).transpose()?;
         let action = RuleAction::compile(
             &config.action,
             &config.ip_ban_duration,
@@ -467,66 +667,158 @@ impl Rule {
             _ if action.as_ref().is_some_and(|a| a.block_traffic) => Destination::Block,
             _ => bail!("routing rule names no outbound"),
         };
-        Ok(Self {
-            rule_tag: config.rule_tag,
-            sources,
-            source_ports,
-            locals,
-            local_ports,
-            routes,
-            domains,
-            ips,
-            ports,
-            networks,
-            inbounds: config.inbound_tag.into(),
-            users: UsersMatcher::compile(config.user.into())?,
-            protocols: config.protocol.into(),
-            webhook: config.webhook.map(Webhook::compile).transpose()?,
-            action,
-            tag,
-        })
-    }
 
-    fn matches_metadata(&self, query: &Query<'_>) -> bool {
-        let match_ip = |groups: &IpGroups, ip: Option<IpAddr>| {
-            groups.is_empty() || ip.is_some_and(|ip| groups.matches(ip))
+        let mut present_mask = 0u16;
+        if !ips.is_empty() {
+            present_mask |= FIELD_IP;
+        }
+        if !sources.is_empty() {
+            present_mask |= FIELD_SOURCE;
+        }
+        if !source_ports.is_any() {
+            present_mask |= FIELD_SOURCE_PORT;
+        }
+        if !locals.is_empty() {
+            present_mask |= FIELD_LOCAL;
+        }
+        if !local_ports.is_any() {
+            present_mask |= FIELD_LOCAL_PORT;
+        }
+        if !ports.is_any() {
+            present_mask |= FIELD_PORT;
+        }
+        if !routes.is_any() {
+            present_mask |= FIELD_ROUTE;
+        }
+        if network_mask != 0 {
+            present_mask |= FIELD_NETWORK;
+        }
+        if !inbounds.is_empty() {
+            present_mask |= FIELD_INBOUND;
+        }
+        if !users.is_empty() {
+            present_mask |= FIELD_USER;
+        }
+        if !protocols.is_empty() {
+            present_mask |= FIELD_PROTOCOL;
+        }
+
+        let raw_domains: Vec<String> = config.domain.into();
+        let has_domain_input = !raw_domains.is_empty();
+        // Pure-domain rules that cannot be dynamically removed (anonymous & no webhook)
+        // absorb their exact/suffix patterns directly into the policy-wide DomainIndex,
+        // avoiding duplicate RAM and turning O(R) scans into one trie probe.
+        let absorb = domain_index.is_some()
+            && present_mask == 0
+            && has_domain_input
+            && config.rule_tag.is_empty()
+            && webhook.is_none();
+        let domains = if absorb {
+            Domains::compile_with_index(raw_domains, geodata, domain_index.map(|i| (i, rule_idx)))?
+        } else {
+            Domains::compile(raw_domains, geodata)?
         };
-        (self.domains.is_empty()
-            || matches!(&query.target.host, Host::Name(name) if self.domains.matches(name)))
-            && match_ip(&self.sources, query.source)
-            && in_ranges(&self.source_ports, query.source_port)
-            && match_ip(&self.locals, query.local)
-            && in_ranges(&self.local_ports, query.local_port)
-            && in_ranges(&self.ports, query.target.port)
-            && in_ranges(&self.routes, query.route)
-            && (self.networks.is_empty() || self.networks.iter().any(|v| v == query.network))
-            && (self.inbounds.is_empty() || self.inbounds.iter().any(|v| v == query.inbound))
-            && (self.users.is_empty() || self.users.matches(query.user))
-            && (self.protocols.is_empty()
-                || self
-                    .protocols
-                    .iter()
-                    .any(|value| query.protocol.starts_with(value)))
+        if has_domain_input && (absorb || !domains.is_empty()) {
+            present_mask |= FIELD_DOMAIN;
+        }
+        let fully_trie_owned = absorb && domains.is_empty();
+
+        Ok((
+            Self {
+                rule_tag: config.rule_tag,
+                present_mask,
+                network_mask,
+                removed: false,
+                ports,
+                source_ports,
+                local_ports,
+                routes,
+                inbounds,
+                protocols,
+                users,
+                sources,
+                locals,
+                ips,
+                domains,
+                webhook,
+                action,
+                tag,
+            },
+            fully_trie_owned,
+        ))
     }
 
-    fn matches(&self, query: &Query<'_>, ip: Option<IpAddr>) -> bool {
-        self.matches_metadata(query)
-            && (self.ips.is_empty() || ip.is_some_and(|ip| self.ips.matches(ip)))
+    #[inline]
+    fn matches_metadata(&self, query: &Query<'_>) -> bool {
+        let mask = self.present_mask;
+        if (mask & FIELD_DOMAIN != 0) && query.domain_lower.is_none() {
+            return false;
+        }
+        if (mask & FIELD_NETWORK != 0) && (self.network_mask & query.network_bit == 0) {
+            return false;
+        }
+        if (mask & FIELD_PORT != 0) && !self.ports.matches(query.dst_port) {
+            return false;
+        }
+        if (mask & FIELD_SOURCE_PORT != 0) && !self.source_ports.matches(query.source_port) {
+            return false;
+        }
+        if (mask & FIELD_LOCAL_PORT != 0) && !self.local_ports.matches(query.local_port) {
+            return false;
+        }
+        if (mask & FIELD_ROUTE != 0) && !self.routes.matches(query.route) {
+            return false;
+        }
+        if (mask & FIELD_INBOUND != 0) && !self.inbounds.iter().any(|v| v.as_ref() == query.inbound)
+        {
+            return false;
+        }
+        if (mask & FIELD_PROTOCOL != 0)
+            && !self
+                .protocols
+                .iter()
+                .any(|value| query.protocol.starts_with(value.as_ref()))
+        {
+            return false;
+        }
+        if (mask & FIELD_USER != 0) && !self.users.matches(query.user) {
+            return false;
+        }
+        if (mask & FIELD_SOURCE != 0) && !query.source.is_some_and(|ip| self.sources.matches(ip)) {
+            return false;
+        }
+        if (mask & FIELD_LOCAL != 0) && !query.local.is_some_and(|ip| self.locals.matches(ip)) {
+            return false;
+        }
+        if (mask & FIELD_DOMAIN != 0)
+            && !query
+                .domain_lower
+                .is_some_and(|d| self.domains.matches_normalized(d))
+        {
+            return false;
+        }
+        true
     }
 }
 
-/// What routing rules look at, besides the destination address.
+/// What routing rules look at, besides the destination IP.
 struct Query<'a> {
-    target: &'a Target,
+    domain_lower: Option<&'a str>,
+    dst_port: u16,
     source: Option<IpAddr>,
     source_port: u16,
     local: Option<IpAddr>,
     local_port: u16,
     route: u16,
-    network: &'a str,
+    network_bit: u8,
     inbound: &'a str,
     user: &'a str,
     protocol: &'a str,
+}
+
+enum OnDemandStep {
+    Matched(Option<usize>),
+    NeedsDns { resume_rule_idx: usize },
 }
 
 pub struct Router {
@@ -540,12 +832,101 @@ pub struct Router {
     dns: Option<Arc<Resolver>>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
     observer: Option<Observer>,
+    routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
+    has_portals: bool,
 }
 
 struct Policy {
     balancers: HashMap<String, Balancer>,
     rules: Vec<Rule>,
+    domain_index: DomainTrie<u32>,
+    /// Indices into `rules` of active rules not fully owned by `domain_index`.
+    non_trie_rules: Vec<u32>,
+    /// Indices into `rules` of active rules that carry a destination `ip` condition.
+    ip_rules: Vec<u32>,
     outbounds: HashMap<String, Arc<Egress>>,
+}
+
+impl Policy {
+    #[inline]
+    fn trie_hit(&self, query: &Query<'_>) -> Option<usize> {
+        query
+            .domain_lower
+            .and_then(|d| self.domain_index.search_min_normalized(d))
+            .map(|i| i as usize)
+    }
+
+    fn match_direct(&self, query: &Query<'_>, ip: Option<IpAddr>) -> Option<usize> {
+        let trie_hit = self.trie_hit(query);
+        let ceiling = trie_hit.unwrap_or(usize::MAX);
+        for &idx in &self.non_trie_rules {
+            let idx = idx as usize;
+            if idx >= ceiling {
+                break;
+            }
+            let rule = &self.rules[idx];
+            if (rule.present_mask & FIELD_IP != 0) && ip.is_none() {
+                continue;
+            }
+            if rule.matches_metadata(query)
+                && ((rule.present_mask & FIELD_IP == 0)
+                    || ip.is_some_and(|ip| rule.ips.matches(ip)))
+            {
+                return Some(idx);
+            }
+        }
+        trie_hit
+    }
+
+    fn match_ip_pass(&self, query: &Query<'_>, addrs: &[SocketAddr]) -> Option<usize> {
+        if addrs.is_empty() || self.ip_rules.is_empty() {
+            return None;
+        }
+        for &idx in &self.ip_rules {
+            let idx = idx as usize;
+            let rule = &self.rules[idx];
+            if rule.matches_metadata(query) && addrs.iter().any(|a| rule.ips.matches(a.ip())) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn match_on_demand_pass(
+        &self,
+        query: &Query<'_>,
+        resume_rule_idx: usize,
+        trie_hit: Option<usize>,
+        resolved_ips: Option<&[IpAddr]>,
+    ) -> OnDemandStep {
+        let ceiling = trie_hit.unwrap_or(usize::MAX);
+        let start = self
+            .non_trie_rules
+            .partition_point(|&i| (i as usize) < resume_rule_idx);
+        for &idx in &self.non_trie_rules[start..] {
+            let idx = idx as usize;
+            if idx >= ceiling {
+                break;
+            }
+            let rule = &self.rules[idx];
+            if !rule.matches_metadata(query) {
+                continue;
+            }
+            if rule.present_mask & FIELD_IP == 0 {
+                return OnDemandStep::Matched(Some(idx));
+            }
+            if let Some(ips) = resolved_ips {
+                if ips.iter().any(|&ip| rule.ips.matches(ip)) {
+                    return OnDemandStep::Matched(Some(idx));
+                }
+            } else {
+                return OnDemandStep::NeedsDns {
+                    resume_rule_idx: idx,
+                };
+            }
+        }
+        OnDemandStep::Matched(trie_hit)
+    }
 }
 
 pub struct Route {
@@ -566,13 +947,32 @@ impl Router {
         }
     }
 
+    pub fn has_reverse_portals(&self) -> bool {
+        self.has_portals
+    }
+
     pub fn new(
         config: RoutingConfig,
         outbounds: Vec<Outbound>,
         allow: Option<Vec<SocketAddr>>,
         dns: Option<dns::Config>,
     ) -> Result<Self> {
-        let default = outbounds.first().context("no outbounds")?.tag.clone();
+        Self::new_with_reverse(config, outbounds, allow, dns, Vec::new())
+    }
+
+    pub fn new_with_reverse(
+        config: RoutingConfig,
+        outbounds: Vec<Outbound>,
+        allow: Option<Vec<SocketAddr>>,
+        dns: Option<dns::Config>,
+        portals: Vec<Arc<crate::reverse::Portal>>,
+    ) -> Result<Self> {
+        let has_portals = !portals.is_empty();
+        let default = outbounds
+            .first()
+            .map(|o| o.tag.clone())
+            .or_else(|| portals.first().map(|p| p.tag().to_string()))
+            .context("no outbounds")?;
         let mut handlers = HashMap::new();
         for outbound in outbounds {
             let tag = outbound.tag.clone();
@@ -584,19 +984,43 @@ impl Router {
                 "duplicate outbound tag"
             );
         }
+        for portal in portals {
+            let tag = portal.tag().to_string();
+            ensure!(
+                handlers
+                    .insert(tag, Arc::new(Egress::ReversePortal(portal)))
+                    .is_none(),
+                "duplicate outbound tag"
+            );
+        }
         let mut geodata = Geodata::default();
         let mut dns = dns
             .map(|config| Resolver::compile(config, &mut geodata))
             .transpose()?;
         let fakedns = dns.as_ref().and_then(|r| r.fakedns().cloned());
         let dns = dns.take().map(Arc::new);
-        let rules = config
+        let mut domain_index = DomainTrie::new();
+        let mut rules = Vec::new();
+        let mut non_trie_rules = Vec::new();
+        let mut ip_rules = Vec::new();
+        for rule_cfg in config
             .rules
             .into_iter()
             .filter(|rule| rule.outbound_tag != "REMNAWAVE_API")
             .filter(|rule| rule.enabled.unwrap_or(true))
-            .map(|rule| Rule::compile(rule, &mut geodata))
-            .collect::<Result<Vec<_>>>()?;
+        {
+            let rule_idx = u32::try_from(rules.len()).context("routing rule count overflow")?;
+            let (rule, fully_trie_owned) =
+                Rule::compile(rule_cfg, rule_idx, &mut geodata, Some(&mut domain_index))?;
+            if !fully_trie_owned {
+                non_trie_rules.push(rule_idx);
+            }
+            if rule.present_mask & FIELD_IP != 0 {
+                ip_rules.push(rule_idx);
+            }
+            rules.push(rule);
+        }
+        domain_index.seal();
         let mut balancers = HashMap::new();
         for balancer in config.balancers {
             let (tag, balancer) = Balancer::compile(balancer, handlers.keys())?;
@@ -634,12 +1058,16 @@ impl Router {
             "IPOnDemand" => (true, false),
             _ => bail!("unsupported domain strategy"),
         };
+        let (routing_events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
             local: HashSet::new(),
             observer: None,
             policy: RwLock::new(Policy {
                 balancers,
                 rules,
+                domain_index,
+                non_trie_rules,
+                ip_rules,
                 outbounds: handlers,
             }),
             default,
@@ -648,6 +1076,8 @@ impl Router {
             allow,
             dns,
             fakedns,
+            routing_events,
+            has_portals,
         })
     }
 
@@ -713,27 +1143,23 @@ impl Router {
     }
 
     fn direct_dns(&self, inbound: &str, address: SocketAddr, network: &str) -> bool {
-        let target = Target {
-            host: Host::Ip(address.ip()),
-            port: address.port(),
-        };
         let policy = self.policy.read().unwrap();
         let query = Query {
-            target: &target,
+            domain_lower: None,
+            dst_port: address.port(),
             source: None,
             source_port: 0,
             local: None,
             local_port: 0,
             route: 0,
-            network,
+            network_bit: network_bit(network),
             inbound,
             user: "",
             protocol: "",
         };
         let rule = policy
-            .rules
-            .iter()
-            .find(|rule| rule.matches(&query, Some(address.ip())));
+            .match_direct(&query, Some(address.ip()))
+            .and_then(|idx| policy.rules.get(idx));
         let tag = self.destination(&policy, rule);
         matches!(
             policy.outbounds.get(tag.as_ref()).map(Arc::as_ref),
@@ -792,9 +1218,221 @@ impl Router {
             return false;
         }
         let mut policy = self.policy.write().unwrap();
-        let before = policy.rules.len();
-        policy.rules.retain(|rule| rule.rule_tag != rule_tag);
-        policy.rules.len() != before
+        let policy = &mut *policy;
+        let mut removed_any = false;
+        for rule in &mut policy.rules {
+            if !rule.removed && rule.rule_tag == rule_tag {
+                rule.removed = true;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let rules = &policy.rules;
+            policy
+                .non_trie_rules
+                .retain(|&idx| !rules[idx as usize].removed);
+            policy.ip_rules.retain(|&idx| !rules[idx as usize].removed);
+        }
+        removed_any
+    }
+
+    pub(crate) fn add_rules(&self, configs: Vec<RuleConfig>, should_append: bool) -> Result<()> {
+        let mut geodata = Geodata::default();
+        let mut policy = self.policy.write().unwrap();
+        let policy = &mut *policy;
+        if !should_append {
+            let mut domain_index = DomainTrie::new();
+            let mut rules = Vec::new();
+            let mut non_trie_rules = Vec::new();
+            let mut ip_rules = Vec::new();
+            for cfg in configs
+                .into_iter()
+                .filter(|r| r.outbound_tag != "REMNAWAVE_API")
+                .filter(|r| r.enabled.unwrap_or(true))
+            {
+                let rule_idx = u32::try_from(rules.len()).context("routing rule count overflow")?;
+                let (rule, fully_trie_owned) =
+                    Rule::compile(cfg, rule_idx, &mut geodata, Some(&mut domain_index))?;
+                match &rule.tag {
+                    Destination::Outbound(tag) => ensure!(
+                        policy.outbounds.contains_key(tag),
+                        "rule references unknown outbound {tag:?}"
+                    ),
+                    Destination::Balancer(tag) => ensure!(
+                        policy.balancers.contains_key(tag),
+                        "rule references unknown balancer {tag:?}"
+                    ),
+                    Destination::Block => {}
+                }
+                if !fully_trie_owned {
+                    non_trie_rules.push(rule_idx);
+                }
+                if rule.present_mask & FIELD_IP != 0 {
+                    ip_rules.push(rule_idx);
+                }
+                rules.push(rule);
+            }
+            domain_index.seal();
+            policy.rules = rules;
+            policy.domain_index = domain_index;
+            policy.non_trie_rules = non_trie_rules;
+            policy.ip_rules = ip_rules;
+            return Ok(());
+        }
+
+        let mut compiled = Vec::new();
+        let base = policy.rules.len();
+        for cfg in configs
+            .into_iter()
+            .filter(|r| r.outbound_tag != "REMNAWAVE_API")
+            .filter(|r| r.enabled.unwrap_or(true))
+        {
+            let rule_idx =
+                u32::try_from(base + compiled.len()).context("routing rule count overflow")?;
+            let (rule, _) = Rule::compile(cfg, rule_idx, &mut geodata, None)?;
+            match &rule.tag {
+                Destination::Outbound(tag) => ensure!(
+                    policy.outbounds.contains_key(tag),
+                    "rule references unknown outbound {tag:?}"
+                ),
+                Destination::Balancer(tag) => ensure!(
+                    policy.balancers.contains_key(tag),
+                    "rule references unknown balancer {tag:?}"
+                ),
+                Destination::Block => {}
+            }
+            compiled.push((rule_idx, rule));
+        }
+        for (rule_idx, rule) in compiled {
+            policy.non_trie_rules.push(rule_idx);
+            if rule.present_mask & FIELD_IP != 0 {
+                policy.ip_rules.push(rule_idx);
+            }
+            policy.rules.push(rule);
+        }
+        Ok(())
+    }
+
+    pub fn list_rules(&self) -> Vec<(String, String)> {
+        let policy = self.policy.read().unwrap();
+        policy
+            .rules
+            .iter()
+            .filter(|rule| !rule.removed)
+            .map(|rule| {
+                let tag = match &rule.tag {
+                    Destination::Outbound(t) | Destination::Balancer(t) => t.clone(),
+                    Destination::Block => "block".to_owned(),
+                };
+                (tag, rule.rule_tag.clone())
+            })
+            .collect()
+    }
+
+    pub fn add_outbound(&self, outbound: Outbound) -> Result<()> {
+        let tag = outbound.tag.clone();
+        ensure!(!tag.is_empty(), "outbound tag is empty");
+        let egress = Arc::new(
+            Egress::compile(outbound).with_context(|| format!("configure outbound {tag}"))?,
+        );
+        let mut policy = self.policy.write().unwrap();
+        ensure!(
+            !policy.outbounds.contains_key(&tag),
+            "outbound {tag:?} already exists"
+        );
+        policy.outbounds.insert(tag, egress);
+        Ok(())
+    }
+
+    pub fn remove_outbound(&self, tag: &str) -> bool {
+        self.policy.write().unwrap().outbounds.remove(tag).is_some()
+    }
+
+    pub fn list_outbounds(&self) -> Vec<(String, String)> {
+        let policy = self.policy.read().unwrap();
+        let mut list: Vec<(String, String)> = policy
+            .outbounds
+            .iter()
+            .map(|(tag, egress)| (tag.clone(), egress.protocol_type().to_owned()))
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    pub fn subscribe_routing_events(&self) -> tokio::sync::broadcast::Receiver<RoutingEvent> {
+        self.routing_events.subscribe()
+    }
+
+    pub fn publish_routing_event(&self, event: RoutingEvent) {
+        if self.routing_events.receiver_count() > 0 {
+            let _ = self.routing_events.send(event);
+        }
+    }
+
+    /// Dry-run route evaluation for `RoutingService.TestRoute` without opening any connection.
+    pub async fn test_route(&self, mut event: RoutingEvent, publish: bool) -> Result<RoutingEvent> {
+        let network = if event.network.is_empty() {
+            "tcp"
+        } else {
+            event.network.as_str()
+        };
+        let net_bit = network_bit(network);
+        let mut domain_stack = [0u8; 256];
+        let domain_lower = if !event.target_domain.is_empty() {
+            Some(normalize_domain(&event.target_domain, &mut domain_stack))
+        } else {
+            None
+        };
+        let initial_ip = event.target_ips.first().copied();
+        let source = event.source_ips.first().copied();
+        let local = event.local_ips.first().copied();
+        let mut current_inbound = Cow::Borrowed(event.inbound_tag.as_str());
+        let mut loopback_hops = 0u8;
+        let (tag, group_tags) = loop {
+            let query = Query {
+                inbound: current_inbound.as_ref(),
+                network_bit: net_bit,
+                protocol: event.protocol.as_str(),
+                domain_lower: domain_lower.as_deref(),
+                dst_port: event.target_port,
+                source,
+                source_port: event.source_port,
+                local,
+                local_port: event.local_port,
+                user: event.user.as_str(),
+                route: event.vless_route,
+            };
+            let (tag, group_tags, loopback_next) = {
+                let policy = self.policy.read().unwrap();
+                let matched_idx = policy.match_direct(&query, initial_ip);
+                let matched_rule = matched_idx.map(|i| &policy.rules[i]);
+                let mut groups = Vec::new();
+                if let Some(rule) = matched_rule
+                    && let Destination::Balancer(btag) = &rule.tag
+                {
+                    groups.push(btag.clone());
+                }
+                let tag = self.destination(&policy, matched_rule).into_owned();
+                let loopback = policy.outbounds.get(&tag).and_then(|e| match e.as_ref() {
+                    Egress::Loopback(next) => Some(next.clone()),
+                    _ => None,
+                });
+                (tag, groups, loopback)
+            };
+            if let Some(next_inbound) = loopback_next {
+                loopback_hops += 1;
+                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                current_inbound = Cow::Owned(next_inbound);
+                continue;
+            }
+            break (tag, group_tags);
+        };
+        event.outbound_tag = tag;
+        event.outbound_group_tags = group_tags;
+        if publish {
+            self.publish_routing_event(event.clone());
+        }
+        Ok(event)
     }
 
     pub fn observe(&mut self, config: ObservatoryConfig) {
@@ -865,18 +1503,25 @@ impl Router {
             Host::Ip(ip) => Some(ip),
             Host::Name(_) => None,
         };
+        let mut domain_stack = [0u8; 256];
+        let domain_lower = match &route_target.host {
+            Host::Name(name) => Some(normalize_domain(name, &mut domain_stack)),
+            Host::Ip(_) => None,
+        };
+        let net_bit = network_bit(network);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         let mut loopback_hops = 0u8;
         let (tag, egress, action) = loop {
             let query = Query {
-                target: route_target,
+                domain_lower: domain_lower.as_deref(),
+                dst_port: route_target.port,
                 source: Some(flow.peer.ip()),
                 source_port: flow.peer.port(),
                 local: Some(flow.listener.ip()),
                 local_port: flow.listener.port(),
                 route: flow.route,
-                network,
+                network_bit: net_bit,
                 inbound: &current_inbound,
                 user: flow.email,
                 protocol: detected.protocol,
@@ -907,47 +1552,52 @@ impl Router {
                 Ok((tag.into_owned(), egress, action))
             };
             let (tag, egress, action) = if self.resolve_before && initial_ip.is_none() {
-                let mut idx = 0;
-                let matched_rule_idx: Option<usize> = loop {
-                    let action = {
-                        let policy = self.policy.read().unwrap();
-                        let Some(rule) = policy.rules.get(idx) else {
-                            break None;
-                        };
-                        if !rule.matches_metadata(&query) {
-                            None
-                        } else if rule.ips.is_empty() {
-                            break Some(idx);
-                        } else if let Some(ips) = &resolved_ips {
-                            if ips.iter().any(|&ip| rule.ips.matches(ip)) {
-                                break Some(idx);
-                            }
-                            None
-                        } else {
-                            Some(())
+                let first_pass = {
+                    let policy = self.policy.read().unwrap();
+                    let trie_hit = policy.trie_hit(&query);
+                    match policy.match_on_demand_pass(
+                        &query,
+                        0,
+                        trie_hit,
+                        resolved_ips.as_deref(),
+                    ) {
+                        OnDemandStep::Matched(matched) => {
+                            Ok(resolve_matched(&policy, matched)?)
                         }
-                    };
-                    if action.is_some() {
+                        OnDemandStep::NeedsDns { resume_rule_idx } => Err((resume_rule_idx, trie_hit)),
+                    }
+                };
+                match first_pass {
+                    Ok(res) => res,
+                    Err((resume_rule_idx, trie_hit)) => {
                         let addrs = self
                             .resolve(route_target, true, false)
                             .await
                             .unwrap_or_default();
-                        resolved_ips = Some(addrs.into_iter().map(|a| a.ip()).collect());
-                        // Re-check this same rule with the freshly resolved IPs before advancing.
-                        continue;
+                        let ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
+                        resolved_ips = Some(ips);
+                        let policy = self.policy.read().unwrap();
+                        let matched = match policy.match_on_demand_pass(
+                            &query,
+                            resume_rule_idx,
+                            trie_hit,
+                            resolved_ips.as_deref(),
+                        ) {
+                            OnDemandStep::Matched(matched) => matched,
+                            OnDemandStep::NeedsDns { .. } => unreachable!(),
+                        };
+                        resolve_matched(&policy, matched)?
                     }
-                    idx += 1;
-                };
-                let policy = self.policy.read().unwrap();
-                resolve_matched(&policy, matched_rule_idx)?
+                }
             } else {
                 let fast = {
                     let policy = self.policy.read().unwrap();
-                    let direct_hit = policy
-                        .rules
-                        .iter()
-                        .position(|rule| rule.matches(&query, initial_ip));
-                    if direct_hit.is_some() || !(self.resolve_on_miss && initial_ip.is_none()) {
+                    let direct_hit = policy.match_direct(&query, initial_ip);
+                    if direct_hit.is_some()
+                        || !(self.resolve_on_miss
+                            && initial_ip.is_none()
+                            && !policy.ip_rules.is_empty())
+                    {
                         Some(resolve_matched(&policy, direct_hit)?)
                     } else {
                         None
@@ -961,11 +1611,7 @@ impl Router {
                             .await
                             .unwrap_or_default();
                         let policy = self.policy.read().unwrap();
-                        let matched_rule_idx = policy.rules.iter().position(|rule| {
-                            rule.matches_metadata(&query)
-                                && (rule.ips.is_empty()
-                                    || addrs.iter().any(|addr| rule.ips.matches(addr.ip())))
-                        });
+                        let matched_rule_idx = policy.match_ip_pass(&query, &addrs);
                         resolve_matched(&policy, matched_rule_idx)?
                     }
                 }
@@ -990,6 +1636,29 @@ impl Router {
             if action.block_traffic {
                 blocked = true;
             }
+        }
+        if self.routing_events.receiver_count() > 0 {
+            let (target_domain, target_ips) = match &connect_target.host {
+                Host::Name(name) => (name.clone(), Vec::new()),
+                Host::Ip(ip) => (String::new(), vec![*ip]),
+            };
+            let _ = self.routing_events.send(RoutingEvent {
+                inbound_tag: flow.inbound.to_owned(),
+                network: network.to_owned(),
+                source_ips: vec![flow.peer.ip()],
+                target_ips,
+                source_port: flow.peer.port(),
+                target_port: connect_target.port,
+                target_domain,
+                protocol: detected.protocol.to_owned(),
+                user: flow.email.to_owned(),
+                attributes: HashMap::new(),
+                outbound_group_tags: Vec::new(),
+                outbound_tag: tag.clone(),
+                local_ips: vec![flow.listener.ip()],
+                local_port: flow.listener.port(),
+                vless_route: flow.route,
+            });
         }
         if crate::log::access_enabled() {
             crate::log::access(
@@ -1029,11 +1698,25 @@ impl Router {
 
     pub fn disable_torrent(&self) {
         let mut policy = self.policy.write().unwrap();
+        let policy = &mut *policy;
         let tag = crate::go_router::TORRENT_OUTBOUND;
-        policy.rules.retain(|rule| {
-            !matches!(&rule.tag, Destination::Outbound(name) if name == tag)
-                || rule.webhook.is_none()
-        });
+        let mut removed_any = false;
+        for rule in &mut policy.rules {
+            if !rule.removed
+                && matches!(&rule.tag, Destination::Outbound(name) if name == tag)
+                && rule.webhook.is_some()
+            {
+                rule.removed = true;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let rules = &policy.rules;
+            policy
+                .non_trie_rules
+                .retain(|&idx| !rules[idx as usize].removed);
+            policy.ip_rules.retain(|&idx| !rules[idx as usize].removed);
+        }
         policy.outbounds.remove(tag);
     }
 }
@@ -1565,5 +2248,433 @@ mod tests {
         let router = Router::new(routing, outbounds, None, None).unwrap();
         assert_eq!(router.policy.read().unwrap().balancers.len(), 2);
         assert_eq!(router.policy.read().unwrap().rules.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn domain_index_first_match_wins_with_broader_suffix_and_residuals() {
+        let router = test_router(json!({
+            "rules": [
+                // Rule 0: pure-domain with broad suffix + residual regex
+                {
+                    "type": "field",
+                    "domain": ["domain:broad.test", "regexp:^special-[0-9]+\\.late\\.test$"],
+                    "outboundTag": "DIRECT"
+                },
+                // Rule 1: non-domain rule (port 8443)
+                {
+                    "type": "field",
+                    "port": 8443,
+                    "outboundTag": "EXIT"
+                },
+                // Rule 2: pure-domain with specific exact under broad.test + late.test + >=8 keywords
+                {
+                    "type": "field",
+                    "domain": [
+                        "full:sub.broad.test",
+                        "domain:late.test",
+                        "kw0", "kw1", "kw2", "kw3", "kw4", "kw5", "kw6", "kw7", "kw8"
+                    ],
+                    "outboundTag": "EXIT"
+                }
+            ]
+        }));
+        let f = flow("127.0.0.1:100", "127.0.0.1:1080", "");
+        let run = |host: &str, port: u16| {
+            let r = &router;
+            let t = Target {
+                host: Host::Name(host.into()),
+                port,
+            };
+            async move {
+                r.route(&t, "tcp", f, &Default::default(), &Default::default())
+                    .await
+                    .unwrap()
+                    .tag
+            }
+        };
+
+        // Broader rule 0 beats more specific rule 2 (first-match-wins!)
+        assert_eq!(run("sub.broad.test", 443).await, "DIRECT");
+        assert_eq!(run("SUB.BROAD.TEST", 8443).await, "DIRECT");
+        // Rule 0's residual regex beats rule 2's domain:late.test
+        assert_eq!(run("special-99.late.test", 443).await, "DIRECT");
+        // Rule 1 (port 8443) beats rule 2 (domain:late.test)
+        assert_eq!(run("other.late.test", 8443).await, "EXIT");
+        // Rule 2 domain:late.test matches on port 443
+        assert_eq!(run("other.late.test", 443).await, "EXIT");
+        // Rule 2 >=8-keyword RegexSet matches
+        assert_eq!(run("foo-kw7-bar.example", 443).await, "EXIT");
+        // Miss falls back to DEFAULT
+        assert_eq!(run("nomatch.example", 443).await, "DEFAULT");
+    }
+
+    #[tokio::test]
+    async fn remove_rule_preserves_domain_index_indices() {
+        let router = test_router(json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "ruleTag": "removable",
+                    "domain": ["domain:target.test"],
+                    "outboundTag": "DIRECT"
+                },
+                {
+                    "type": "field",
+                    "domain": ["domain:target.test"],
+                    "outboundTag": "EXIT"
+                }
+            ]
+        }));
+        let f = flow("127.0.0.1:100", "127.0.0.1:1080", "");
+        let t = Target {
+            host: Host::Name("api.target.test".into()),
+            port: 443,
+        };
+        assert_eq!(
+            router
+                .route(&t, "tcp", f, &Default::default(), &Default::default())
+                .await
+                .unwrap()
+                .tag,
+            "DIRECT"
+        );
+        assert!(router.remove_rule("removable"));
+        assert!(!router.remove_rule("removable"));
+        // After removing rule 0, rule 1 (in DomainIndex!) must still match EXIT.
+        assert_eq!(
+            router
+                .route(&t, "tcp", f, &Default::default(), &Default::default())
+                .await
+                .unwrap()
+                .tag,
+            "EXIT"
+        );
+    }
+
+    #[tokio::test]
+    async fn ip_on_demand_dns_gating_and_ip_if_non_match_no_ip_rules() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let queries_srv = queries.clone();
+        let dns_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                queries_srv.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut msg) = Message::from_vec(&buf[..n])
+                    && let Some(q) = msg.queries.first().cloned()
+                {
+                    msg.metadata.message_type = MessageType::Response;
+                    if q.query_type() == RecordType::A {
+                        msg.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            600,
+                            RData::A(A(Ipv4Addr::new(10, 20, 30, 40))),
+                        ));
+                    }
+                    if let Ok(wire) = msg.to_vec() {
+                        let _ = dns_sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+
+        let dns_cfg = || -> dns::Config {
+            serde_json::from_value(json!({
+                "servers": [{"address": "127.0.0.1", "port": dns_port, "tag": "dns-out"}],
+                "disableCache": true,
+                "queryStrategy": "UseIPv4"
+            }))
+            .unwrap()
+        };
+        let outs = || -> Vec<Outbound> {
+            serde_json::from_value(json!([
+                {"tag": "DEFAULT", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1}},
+                {"tag": "DIRECT", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 2}},
+                {"tag": "EXIT", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 3}},
+                {"tag": "DNS_DIRECT", "protocol": "freedom"}
+            ]))
+            .unwrap()
+        };
+
+        // IPOnDemand: DomainIndex rule BEFORE IP rule skips DNS; IP rule BEFORE DomainIndex rule triggers DNS.
+        let r_ondemand = Router::new(
+            serde_json::from_value(json!({
+                "domainStrategy": "IPOnDemand",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-out"], "outboundTag": "DNS_DIRECT"},
+                    {"type": "field", "domain": ["domain:early.test"], "outboundTag": "DIRECT"},
+                    {"type": "field", "ip": ["10.20.0.0/16"], "outboundTag": "EXIT"},
+                    {"type": "field", "domain": ["domain:late.test"], "outboundTag": "DIRECT"}
+                ]
+            }))
+            .unwrap(),
+            outs(),
+            None,
+            Some(dns_cfg()),
+        )
+        .unwrap();
+
+        let f = flow("127.0.0.1:1", "127.0.0.1:2", "");
+        let before = queries.load(Ordering::Relaxed);
+        let r1 = r_ondemand
+            .route(
+                &Target {
+                    host: Host::Name("a.early.test".into()),
+                    port: 443,
+                },
+                "tcp",
+                f,
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.tag, "DIRECT");
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            before,
+            "DomainIndex rule before IP rule must not trigger DNS"
+        );
+
+        let r2 = r_ondemand
+            .route(
+                &Target {
+                    host: Host::Name("a.late.test".into()),
+                    port: 443,
+                },
+                "tcp",
+                f,
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.tag, "EXIT");
+        assert!(
+            queries.load(Ordering::Relaxed) > before,
+            "IP rule before DomainIndex rule must trigger DNS"
+        );
+
+        // IPIfNonMatch with NO IP rules skips DNS on miss.
+        let r_no_ip = Router::new(
+            serde_json::from_value(json!({
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-out"], "outboundTag": "DNS_DIRECT"},
+                    {"type": "field", "domain": ["domain:only.test"], "outboundTag": "DIRECT"}
+                ]
+            }))
+            .unwrap(),
+            outs(),
+            None,
+            Some(dns_cfg()),
+        )
+        .unwrap();
+        let before2 = queries.load(Ordering::Relaxed);
+        let r3 = r_no_ip
+            .route(
+                &Target {
+                    host: Host::Name("miss.test".into()),
+                    port: 443,
+                },
+                "tcp",
+                f,
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.tag, "DEFAULT");
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            before2,
+            "IPIfNonMatch with no IP rules must skip DNS"
+        );
+        dns_task.abort();
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with cargo test --release bench_routing_100k_domains_10k_cidrs -- --ignored --nocapture"]
+    fn bench_routing_100k_domains_10k_cidrs() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let tlds = ["com", "net", "org", "io", "dev", "ru", "cn", "de", "uk", "jp"];
+        let mut rules_json: Vec<serde_json::Value> = Vec::new();
+
+        // 10 metadata rules (port / protocol / inbound / network)
+        rules_json.push(json!({"type": "field", "protocol": ["bittorrent"], "outboundTag": "EXIT"}));
+        rules_json.push(json!({"type": "field", "network": "udp", "port": 53, "outboundTag": "DIRECT"}));
+        for i in 0..8 {
+            rules_json.push(json!({
+                "type": "field",
+                "inboundTag": [format!("special-in-{i}")],
+                "port": format!("{}", 10000 + i),
+                "outboundTag": "EXIT"
+            }));
+        }
+
+        // 5 large pure-domain rules totaling 120,000 domains (24k each)
+        for group in 0..5usize {
+            let mut doms = Vec::with_capacity(24_000);
+            for i in 0..24_000usize {
+                let tld = tlds[(group * 7 + i) % tlds.len()];
+                if i % 5 == 0 {
+                    doms.push(format!("full:host-{i}.g{group}.{tld}"));
+                } else {
+                    doms.push(format!("domain:site-{i}.g{group}.{tld}"));
+                }
+            }
+            let tag = if group % 2 == 0 { "DIRECT" } else { "EXIT" };
+            rules_json.push(json!({
+                "type": "field",
+                "domain": doms,
+                "outboundTag": tag
+            }));
+        }
+
+        // 4 IP rules totaling 10,000 IPv4 + 2,000 IPv6 CIDRs
+        for group in 0..4usize {
+            let mut ips = Vec::with_capacity(3_000);
+            for i in 0..2_500usize {
+                let b1 = 11 + group as u8 * 10 + ((i >> 8) as u8);
+                let b2 = (i & 0xFF) as u8;
+                // Deliberately create both adjacent and gapped /24s
+                let b3 = ((i * 3) & 0xFE) as u8;
+                ips.push(format!("{b1}.{b2}.{b3}.0/24"));
+            }
+            for i in 0..500usize {
+                ips.push(format!("2001:db8:{:x}:{:x}::/64", group, i * 2));
+            }
+            rules_json.push(json!({
+                "type": "field",
+                "ip": ips,
+                "outboundTag": if group % 2 == 0 { "DIRECT" } else { "EXIT" }
+            }));
+        }
+
+        let t0 = Instant::now();
+        let router = test_router(json!({
+            "domainStrategy": "AsIs",
+            "rules": rules_json
+        }));
+        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let policy = router.policy.read().unwrap();
+        let trie_bytes = policy.domain_index.heap_bytes();
+        let ip_bytes: usize = policy
+            .rules
+            .iter()
+            .map(|r| r.ips.pos.heap_bytes() + r.ips.neg.heap_bytes())
+            .sum();
+        let total_intervals: (usize, usize) = policy.rules.iter().fold((0, 0), |acc, r| {
+            let (v4, v6) = r.ips.pos.interval_counts();
+            (acc.0 + v4, acc.1 + v6)
+        });
+
+        println!("=== xrust Routing Microbenchmark (120k domains + 12k CIDRs + 19 rules) ===");
+        println!("compile time     : {compile_ms:.2} ms");
+        println!(
+            "DomainIndex heap : {:.2} MB ({:.1} bytes/domain)",
+            trie_bytes as f64 / (1024.0 * 1024.0),
+            trie_bytes as f64 / 120_000.0
+        );
+        println!(
+            "IpRangeSet heap  : {:.2} KB ({} v4 + {} v6 coalesced intervals)",
+            ip_bytes as f64 / 1024.0,
+            total_intervals.0,
+            total_intervals.1
+        );
+        println!(
+            "non_trie_rules   : {} / {} total rules",
+            policy.non_trie_rules.len(),
+            policy.rules.len()
+        );
+
+        let iters = 200_000usize;
+        let run_bench = |label: &str, f: &dyn Fn(usize) -> Option<usize>| {
+            let start = Instant::now();
+            let mut acc = 0usize;
+            for i in 0..iters {
+                if let Some(idx) = f(i) {
+                    acc = acc.wrapping_add(idx);
+                }
+            }
+            let elapsed = start.elapsed();
+            let ns = elapsed.as_nanos() as f64 / iters as f64;
+            black_box(acc);
+            println!("{label:<28}: {ns:7.1} ns/op ({:.2} M ops/s)", 1000.0 / ns);
+        };
+
+        fn make_query(dom: Option<&str>) -> Query<'_> {
+            Query {
+                domain_lower: dom,
+                dst_port: 443,
+                source: Some("198.51.100.7".parse().unwrap()),
+                source_port: 54321,
+                local: Some("127.0.0.1".parse().unwrap()),
+                local_port: 1080,
+                route: 0,
+                network_bit: NET_TCP,
+                inbound: "in",
+                user: "alice@example.com",
+                protocol: "tls",
+            }
+        }
+
+        // 1. Early domain hit (group 0)
+        let q_early = make_query(Some("api.site-1234.g0.dev"));
+        run_bench("domain hit (group 0/5)", &|_| {
+            policy.match_direct(black_box(&q_early), None)
+        });
+
+        // 2. Late domain hit (group 4 — 120k domains)
+        let q_late = make_query(Some("cdn.edge.site-23999.g4.uk"));
+        run_bench("domain hit (group 4/5)", &|_| {
+            policy.match_direct(black_box(&q_late), None)
+        });
+
+        // 3. Domain miss (not in any of 120k domains)
+        let q_miss = make_query(Some("unknown.notfound.example.org"));
+        run_bench("domain miss (120k doms)", &|_| {
+            policy.match_direct(black_box(&q_miss), None)
+        });
+
+        // 4. Uppercase domain normalization + hit (zero-alloc stack buffer)
+        let upper = "CDN.EDGE.SITE-23999.G4.UK";
+        run_bench("uppercase norm + hit", &|_| {
+            let mut stack = [0u8; 256];
+            let lower = normalize_domain(black_box(upper), &mut stack);
+            let q = make_query(Some(lower.as_ref()));
+            policy.match_direct(&q, None)
+        });
+
+        // 5. IPv4 hit (last IP rule)
+        let q_ip = make_query(None);
+        let v4_hit: IpAddr = "45.100.200.5".parse().unwrap();
+        run_bench("IPv4 CIDR hit (10k v4)", &|_| {
+            policy.match_direct(black_box(&q_ip), Some(black_box(v4_hit)))
+        });
+
+        // 6. IPv4 miss
+        let v4_miss: IpAddr = "8.8.8.8".parse().unwrap();
+        run_bench("IPv4 CIDR miss (10k v4)", &|_| {
+            policy.match_direct(black_box(&q_ip), Some(black_box(v4_miss)))
+        });
+
+        // 7. IPv6 hit
+        let v6_hit: IpAddr = "2001:db8:3:1f4::1".parse().unwrap();
+        run_bench("IPv6 CIDR hit (2k v6)", &|_| {
+            policy.match_direct(black_box(&q_ip), Some(black_box(v6_hit)))
+        });
     }
 }

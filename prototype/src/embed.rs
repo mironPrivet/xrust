@@ -82,10 +82,12 @@ impl Instance {
                     let observatory_refresh = Arc::new(tokio::sync::Notify::new());
 
                     let mut services = JoinSet::new();
+                    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
                     let start_res: Result<()> = async {
                         for inbound in cfg.inbounds {
                             let backend = cfg.backend.clone();
                             let stats = cfg.state.stats.clone();
+                            let shutdown = shutdown_rx.clone();
                             if let Some(unix) = &inbound.unix {
                                 #[cfg(unix)]
                                 {
@@ -95,6 +97,7 @@ impl Instance {
                                         Arc::new(inbound),
                                         backend,
                                         stats,
+                                        shutdown,
                                     ));
                                     continue;
                                 }
@@ -114,13 +117,16 @@ impl Instance {
                                     Arc::new(inbound),
                                     backend,
                                     stats,
+                                    shutdown,
                                 ));
                                 continue;
                             }
                             let listener = crate::bind(&inbound)?;
                             let inbound = Arc::new(inbound);
                             crate::start_probes(&inbound);
-                            services.spawn(crate::serve(listener, inbound, backend, stats));
+                            services.spawn(crate::serve(
+                                listener, inbound, backend, stats, shutdown,
+                            ));
                         }
                         for inbound in cfg.local {
                             let listener = TcpListener::bind(inbound.address)
@@ -155,6 +161,20 @@ impl Instance {
                                 cfg.backend.clone(),
                                 cfg.state.stats.clone(),
                             )?;
+                        }
+                        for inbound in cfg.wireguard {
+                            inbound.start(
+                                &mut services,
+                                cfg.backend.clone(),
+                                cfg.state.stats.clone(),
+                            )?;
+                        }
+                        for bridge in cfg.reverse_bridges {
+                            services.spawn(bridge.run(
+                                cfg.backend.clone(),
+                                cfg.state.stats.clone(),
+                                shutdown_rx.clone(),
+                            ));
                         }
                         if matches!(
                             cfg.backend.as_ref(),

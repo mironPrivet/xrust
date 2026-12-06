@@ -1,5 +1,6 @@
-//! Shadowsocks 2022 (SIP022) with AES-GCM, as Xray's `shadowsocks_2022` speaks
-//! it: BLAKE3 subkeys, identity headers for many users, TCP and UDP.
+//! Shadowsocks 2022 (SIP022) with AES-GCM and ChaCha20-Poly1305, as Xray's
+//! `shadowsocks_2022` speaks it: BLAKE3 subkeys, identity headers for many
+//! users (AES), TCP and UDP (AES-GCM / XChaCha20-Poly1305).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ use crate::shadowsocks::{append_sealed, open};
 pub const ACCOUNT_TYPE: &str = "xray.proxy.shadowsocks_2022.Account";
 pub const TAG: usize = 16;
 const BLOCK: usize = 16;
+const CHACHA_UDP_NONCE: usize = 24;
 const MAX_CHUNK: usize = 0xffff;
 const MAX_PADDING: usize = 900;
 /// type, timestamp, length.
@@ -30,6 +32,7 @@ const CLOCK_SKEW: u64 = 30;
 pub enum Method {
     Aes128,
     Aes256,
+    ChaCha20Poly1305,
 }
 
 impl Method {
@@ -37,14 +40,19 @@ impl Method {
         match name.to_ascii_lowercase().as_str() {
             "2022-blake3-aes-128-gcm" => Some(Self::Aes128),
             "2022-blake3-aes-256-gcm" => Some(Self::Aes256),
+            "2022-blake3-chacha20-poly1305" => Some(Self::ChaCha20Poly1305),
             _ => None,
         }
+    }
+
+    pub fn is_chacha(self) -> bool {
+        matches!(self, Self::ChaCha20Poly1305)
     }
 
     pub fn key_length(self) -> usize {
         match self {
             Self::Aes128 => 16,
-            Self::Aes256 => 32,
+            Self::Aes256 | Self::ChaCha20Poly1305 => 32,
         }
     }
 
@@ -72,6 +80,7 @@ impl Method {
         let algorithm = match self {
             Self::Aes128 => &aead::AES_128_GCM,
             Self::Aes256 => &aead::AES_256_GCM,
+            Self::ChaCha20Poly1305 => &aead::CHACHA20_POLY1305,
         };
         aead::LessSafeKey::new(
             aead::UnboundKey::new(algorithm, &subkey).expect("subkey of the algorithm's length"),
@@ -82,6 +91,9 @@ impl Method {
         let algorithm = match self {
             Self::Aes128 => &AES_128,
             Self::Aes256 => &AES_256,
+            Self::ChaCha20Poly1305 => {
+                bail!("2022-blake3-chacha20-poly1305 does not use AES block headers")
+            }
         };
         UnboundCipherKey::new(algorithm, key).map_err(|_| anyhow::anyhow!("invalid AES key"))
     }
@@ -257,6 +269,10 @@ impl Keys {
             .split(':')
             .map(|key| method.key(key))
             .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            !method.is_chacha() || chain.len() == 1,
+            "2022-blake3-chacha20-poly1305 does not support multiple keys"
+        );
         Ok(Self { method, chain })
     }
 
@@ -347,6 +363,30 @@ impl Keys {
         data: &[u8],
     ) -> Result<Vec<u8>> {
         let method = self.method;
+        // As Xray, DNS queries are padded so their size says less.
+        let padding = if target.port == 53 && data.len() < MAX_PADDING {
+            padding_length(MAX_PADDING)
+        } else {
+            0
+        };
+        if method.is_chacha() {
+            let mut nonce = [0u8; CHACHA_UDP_NONCE];
+            random(&mut nonce)?;
+            let mut body = Vec::with_capacity(16 + 11 + padding + 32 + data.len() + TAG);
+            body.extend_from_slice(&session.to_be_bytes());
+            body.extend_from_slice(&packet.to_be_bytes());
+            body.push(CLIENT);
+            body.extend_from_slice(&now().to_be_bytes());
+            body.extend_from_slice(&(padding as u16).to_be_bytes());
+            body.resize(body.len() + padding, 0);
+            put_socks_target(&mut body, target)?;
+            body.extend_from_slice(data);
+            xchacha20_poly1305_seal(self.user(), &nonce, &mut body)?;
+            let mut wire = Vec::with_capacity(CHACHA_UDP_NONCE + body.len());
+            wire.extend_from_slice(&nonce);
+            wire.extend_from_slice(&body);
+            return Ok(wire);
+        }
         let header = udp_header(session, packet);
         let mut sealed = header;
         method.encrypt_block(&self.chain[0], &mut sealed)?;
@@ -361,12 +401,6 @@ impl Keys {
         }
         let mut body = vec![CLIENT];
         body.extend_from_slice(&now().to_be_bytes());
-        // As Xray, DNS queries are padded so their size says less.
-        let padding = if target.port == 53 && data.len() < MAX_PADDING {
-            padding_length(MAX_PADDING)
-        } else {
-            0
-        };
         body.extend_from_slice(&(padding as u16).to_be_bytes());
         body.resize(body.len() + padding, 0);
         put_socks_target(&mut body, target)?;
@@ -379,6 +413,29 @@ impl Keys {
 
     /// The payload of a server's UDP packet answering session `session`.
     pub async fn open_datagram(&self, session: u64, packet: &mut [u8]) -> Result<Vec<u8>> {
+        if self.method.is_chacha() {
+            ensure!(
+                packet.len() > CHACHA_UDP_NONCE + TAG,
+                "short Shadowsocks 2022 packet"
+            );
+            let (nonce_bytes, ciphertext) = packet.split_at_mut(CHACHA_UDP_NONCE);
+            let nonce: [u8; CHACHA_UDP_NONCE] = (&*nonce_bytes).try_into()?;
+            let plain = xchacha20_poly1305_open(self.user(), &nonce, ciphertext)?;
+            ensure!(
+                plain.len() >= 16 + 19 && plain[16] == SERVER,
+                "not a Shadowsocks 2022 response packet"
+            );
+            let body = &plain[16..];
+            fresh(&body[1..9])?;
+            ensure!(
+                body[9..17] == session.to_be_bytes(),
+                "Shadowsocks 2022 packet for another session"
+            );
+            let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+            let mut rest = body.get(19 + padding..).context("short padding")?;
+            read_socks_target(&mut rest).await?;
+            return Ok(rest.to_vec());
+        }
         ensure!(packet.len() > BLOCK + TAG, "short Shadowsocks 2022 packet");
         let (header, body) = packet.split_at_mut(BLOCK);
         let mut header: [u8; BLOCK] = (&*header).try_into()?;
@@ -427,6 +484,125 @@ fn open_packet<'a>(
 ) -> Result<&'a mut [u8]> {
     key.open_in_place(packet_nonce(header), aead::Aad::empty(), body)
         .map_err(|_| anyhow::anyhow!("invalid Shadowsocks 2022 packet"))
+}
+
+/// HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha §2.2).
+fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
+    #[inline]
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+    let u = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let mut s = [
+        0x6170_7865,
+        0x3320_646e,
+        0x7962_2d32,
+        0x6b20_6574,
+        u(&key[0..4]),
+        u(&key[4..8]),
+        u(&key[8..12]),
+        u(&key[12..16]),
+        u(&key[16..20]),
+        u(&key[20..24]),
+        u(&key[24..28]),
+        u(&key[28..32]),
+        u(&nonce[0..4]),
+        u(&nonce[4..8]),
+        u(&nonce[8..12]),
+        u(&nonce[12..16]),
+    ];
+    for _ in 0..10 {
+        qr(&mut s, 0, 4, 8, 12);
+        qr(&mut s, 1, 5, 9, 13);
+        qr(&mut s, 2, 6, 10, 14);
+        qr(&mut s, 3, 7, 11, 15);
+        qr(&mut s, 0, 5, 10, 15);
+        qr(&mut s, 1, 6, 11, 12);
+        qr(&mut s, 2, 7, 8, 13);
+        qr(&mut s, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for (i, &w) in s[0..4].iter().chain(s[12..16].iter()).enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn xchacha20_subkey_and_nonce(
+    key: &[u8],
+    nonce: &[u8; CHACHA_UDP_NONCE],
+) -> Result<(aead::LessSafeKey, aead::Nonce)> {
+    let key32: [u8; 32] = key
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid XChaCha20-Poly1305 key length"))?;
+    let n16: [u8; 16] = nonce[..16].try_into().unwrap();
+    let subkey = hchacha20(&key32, &n16);
+    let mut ietf_nonce = [0u8; aead::NONCE_LEN];
+    ietf_nonce[4..12].copy_from_slice(&nonce[16..24]);
+    let aead_key = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &subkey)
+            .map_err(|_| anyhow::anyhow!("invalid ChaCha20-Poly1305 subkey"))?,
+    );
+    Ok((aead_key, aead::Nonce::assume_unique_for_key(ietf_nonce)))
+}
+
+fn xchacha20_poly1305_seal(
+    key: &[u8],
+    nonce: &[u8; CHACHA_UDP_NONCE],
+    body: &mut Vec<u8>,
+) -> Result<()> {
+    let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, nonce)?;
+    aead_key
+        .seal_in_place_append_tag(ietf_nonce, aead::Aad::empty(), body)
+        .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 XChaCha20-Poly1305 encryption failed"))
+}
+
+fn xchacha20_poly1305_open<'a>(
+    key: &[u8],
+    nonce: &[u8; CHACHA_UDP_NONCE],
+    body: &'a mut [u8],
+) -> Result<&'a mut [u8]> {
+    let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, nonce)?;
+    aead_key
+        .open_in_place(ietf_nonce, aead::Aad::empty(), body)
+        .map_err(|_| anyhow::anyhow!("invalid Shadowsocks 2022 XChaCha20-Poly1305 packet"))
+}
+
+/// Decodes a `2022-blake3-chacha20-poly1305` client UDP packet.
+pub async fn open_chacha_client_packet(
+    psk: &[u8],
+    packet: &mut [u8],
+) -> Result<(u64, u64, Target, Vec<u8>)> {
+    ensure!(
+        packet.len() > CHACHA_UDP_NONCE + TAG,
+        "short Shadowsocks 2022 packet"
+    );
+    let (nonce_bytes, ciphertext) = packet.split_at_mut(CHACHA_UDP_NONCE);
+    let nonce: [u8; CHACHA_UDP_NONCE] = (&*nonce_bytes).try_into()?;
+    let plain = xchacha20_poly1305_open(psk, &nonce, ciphertext)?;
+    ensure!(
+        plain.len() >= 16 + 11 && plain[16] == CLIENT,
+        "not a Shadowsocks 2022 request packet"
+    );
+    let session = u64::from_be_bytes(plain[..8].try_into()?);
+    let number = u64::from_be_bytes(plain[8..16].try_into()?);
+    let body = &plain[16..];
+    fresh(&body[1..9])?;
+    let padding = usize::from(u16::from_be_bytes([body[9], body[10]]));
+    let mut rest = body.get(11 + padding..).context("short padding")?;
+    let target = read_socks_target(&mut rest).await?;
+    Ok((session, number, target, rest.to_vec()))
 }
 
 /// A server's first look at a client packet: its decrypted header and, on a
@@ -497,8 +673,27 @@ impl Replies {
     }
 
     pub fn seal(&mut self, from: &Target, data: &[u8]) -> Result<Vec<u8>> {
-        let header = udp_header(self.session, self.packet);
+        let packet_id = self.packet;
         self.packet = self.packet.checked_add(1).context("packet numbers spent")?;
+        if self.method.is_chacha() {
+            let mut nonce = [0u8; CHACHA_UDP_NONCE];
+            random(&mut nonce)?;
+            let mut body = Vec::with_capacity(16 + 19 + 32 + data.len() + TAG);
+            body.extend_from_slice(&self.session.to_be_bytes());
+            body.extend_from_slice(&packet_id.to_be_bytes());
+            body.push(SERVER);
+            body.extend_from_slice(&now().to_be_bytes());
+            body.extend_from_slice(&self.client_session.to_be_bytes());
+            body.extend_from_slice(&[0, 0]);
+            put_socks_target(&mut body, from)?;
+            body.extend_from_slice(data);
+            xchacha20_poly1305_seal(&self.user, &nonce, &mut body)?;
+            let mut wire = Vec::with_capacity(CHACHA_UDP_NONCE + body.len());
+            wire.extend_from_slice(&nonce);
+            wire.extend_from_slice(&body);
+            return Ok(wire);
+        }
+        let header = udp_header(self.session, packet_id);
         let mut wire = header;
         self.method.encrypt_block(&self.user, &mut wire)?;
         let mut body = vec![SERVER];
@@ -716,5 +911,69 @@ mod tests {
                 b"reply-cloudflare-dns"
             );
         }
+    }
+
+    #[test]
+    fn hchacha20_matches_rfc_vector() {
+        // draft-irtf-cfrg-xchacha §2.2.1 test vector
+        let key: [u8; 32] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let nonce: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00, 0x31, 0x41,
+            0x59, 0x27,
+        ];
+        let expected: [u8; 32] = [
+            0x82, 0x41, 0x3b, 0x42, 0x27, 0xb2, 0x7b, 0xfe, 0xd3, 0x0e, 0x42, 0x50, 0x8a, 0x87,
+            0x7d, 0x73, 0xa0, 0xf9, 0xe4, 0xd5, 0x8a, 0x74, 0xa8, 0x53, 0xc1, 0x2e, 0xc4, 0x13,
+            0x26, 0xd3, 0xec, 0xdc,
+        ];
+        assert_eq!(hchacha20(&key, &nonce), expected);
+    }
+
+    #[tokio::test]
+    async fn chacha20_poly1305_tcp_and_udp_roundtrip() {
+        let method = Method::parse("2022-blake3-chacha20-poly1305").unwrap();
+        assert!(method.is_chacha());
+        assert_eq!(method.key_length(), 32);
+        // Multi-key must be rejected for ChaCha20-Poly1305.
+        assert!(Keys::parse(method, &format!("{SERVER_KEY}:{USER_KEY}")).is_err());
+
+        let keys = Keys::parse(method, USER_KEY).unwrap();
+        let psk = method.key(USER_KEY).unwrap();
+        let target = Target::socket("1.2.3.4:443".parse().unwrap());
+
+        // TCP request + response header
+        let (salt, wire, _) = keys.request(&target, b"hello-chacha").unwrap();
+        let mut rest = &wire[32..];
+        let mut fixed = [0; FIXED_REQUEST + TAG];
+        rest.read_exact(&mut fixed).await.unwrap();
+        let key = method.session(&psk, &salt);
+        let (to, payload) = request_body(&mut rest, &key, &mut fixed).await.unwrap();
+        assert_eq!((to, payload), (target.clone(), b"hello-chacha".to_vec()));
+        assert!(rest.is_empty());
+
+        let mut resp_wire = Vec::new();
+        let _resp_key =
+            encode_response_header(method, &psk, &salt, b"resp-chacha", &mut resp_wire).unwrap();
+        assert!(resp_wire.len() > 32 + TAG);
+
+        // UDP client -> server -> client via XChaCha20-Poly1305
+        let sid = 0xfeed_beef_cafe_babe;
+        let udp_target = Target::socket("9.9.9.9:53".parse().unwrap());
+        let mut pkt = keys.seal_datagram(sid, 0, &udp_target, b"dns-q").unwrap();
+        let (got_sid, got_num, got_target, got_payload) =
+            open_chacha_client_packet(&psk, &mut pkt).await.unwrap();
+        assert_eq!(got_sid, sid);
+        assert_eq!(got_num, 0);
+        assert_eq!(got_target, udp_target);
+        assert_eq!(got_payload, b"dns-q");
+
+        let mut replies = Replies::new(method, &psk, sid).unwrap();
+        let mut answer = replies.seal(&udp_target, b"dns-a").unwrap();
+        assert!(keys.open_datagram(sid + 1, &mut answer.clone()).await.is_err());
+        assert_eq!(keys.open_datagram(sid, &mut answer).await.unwrap(), b"dns-a");
     }
 }

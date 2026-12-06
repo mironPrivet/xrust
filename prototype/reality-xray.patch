@@ -921,7 +921,7 @@ index 3a1f0f92..2f322df3 100644
      fn install_helper_sets_a_sealed_client_hello_session_id() {
          let server_private_key = agreement::PrivateKey::generate(&agreement::X25519).unwrap();
 diff --git a/rustls/src/client/config.rs b/rustls/src/client/config.rs
-index 8b67f8ba..0011a425 100644
+index 8b67f8ba..800821ec 100644
 --- a/rustls/src/client/config.rs
 +++ b/rustls/src/client/config.rs
 @@ -192,26 +192,61 @@ pub struct ClientConfig {
@@ -1042,11 +1042,10 @@ index 8b67f8ba..0011a425 100644
 +            // The hybrid group must be listed: its key share is sent.
 +            Self::Chrome | Self::Firefox | Self::Edge | Self::XrayChrome | Self::XrayFirefox => &[
 +                NamedGroup::X25519MLKEM768,
-                 NamedGroup::X25519,
-                 NamedGroup::secp256r1,
-                 NamedGroup::secp384r1,
-             ],
--            Self::Safari => &[NamedGroup::X25519, NamedGroup::secp256r1],
++                NamedGroup::X25519,
++                NamedGroup::secp256r1,
++                NamedGroup::secp384r1,
++            ],
 +            Self::Safari => &[
 +                NamedGroup::X25519MLKEM768,
 +                NamedGroup::X25519,
@@ -1060,11 +1059,12 @@ index 8b67f8ba..0011a425 100644
 +                NamedGroup::secp384r1,
 +            ],
 +            Self::Safari16 | Self::Ios14 => &[
-+                NamedGroup::X25519,
-+                NamedGroup::secp256r1,
-+                NamedGroup::secp384r1,
+                 NamedGroup::X25519,
+                 NamedGroup::secp256r1,
+                 NamedGroup::secp384r1,
 +                NamedGroup::secp521r1,
-+            ],
+             ],
+-            Self::Safari => &[NamedGroup::X25519, NamedGroup::secp256r1],
          }
      }
  
@@ -1110,7 +1110,7 @@ index 8b67f8ba..0011a425 100644
              ],
          }
      }
-@@ -272,48 +366,107 @@ impl ClientHelloProfile {
+@@ -272,48 +366,124 @@ impl ClientHelloProfile {
      pub(crate) fn extension_order(self) -> &'static [crate::msgs::ExtensionType] {
          use crate::msgs::ExtensionType;
          match self {
@@ -1127,38 +1127,21 @@ index 8b67f8ba..0011a425 100644
 +                ExtensionType::RenegotiationInfo,
                  ExtensionType::EllipticCurves,
                  ExtensionType::ECPointFormats,
+-                ExtensionType::SignatureAlgorithms,
 +                ExtensionType::SessionTicket,
-+                ExtensionType::ALProtocolNegotiation,
-+                ExtensionType::StatusRequest,
-                 ExtensionType::SignatureAlgorithms,
+                 ExtensionType::ALProtocolNegotiation,
+                 ExtensionType::StatusRequest,
+-                ExtensionType::SupportedVersions,
+-                ExtensionType::PSKKeyExchangeModes,
++                ExtensionType::SignatureAlgorithms,
 +                ExtensionType::SCT,
-+                ExtensionType::KeyShare,
+                 ExtensionType::KeyShare,
 +                ExtensionType::PSKKeyExchangeModes,
 +                ExtensionType::SupportedVersions,
 +                ExtensionType::CompressCertificate,
 +                ExtensionType::GREASE_TAIL,
-+            ],
-+            Self::Firefox | Self::Firefox120 => &[
-+                ExtensionType::ServerName,
-+                ExtensionType::ExtendedMainSecret,
-+                ExtensionType::RenegotiationInfo,
-+                ExtensionType::EllipticCurves,
-+                ExtensionType::ECPointFormats,
-+                ExtensionType::SessionTicket,
-                 ExtensionType::ALProtocolNegotiation,
-                 ExtensionType::StatusRequest,
-+                ExtensionType::DelegatedCredentials,
-+                ExtensionType::SCT,
-+                ExtensionType::KeyShare,
-                 ExtensionType::SupportedVersions,
-+                ExtensionType::SignatureAlgorithms,
-                 ExtensionType::PSKKeyExchangeModes,
--                ExtensionType::KeyShare,
-+                ExtensionType::RecordSizeLimit,
-+                ExtensionType::CompressCertificate,
              ],
--            Self::Firefox => &[
-+            Self::XrayFirefox => &[
+             Self::Firefox => &[
                  ExtensionType::ServerName,
 -                ExtensionType::GREASE,
 -                ExtensionType::StatusRequest,
@@ -1167,6 +1150,7 @@ index 8b67f8ba..0011a425 100644
                  ExtensionType::EllipticCurves,
                  ExtensionType::ECPointFormats,
 -                ExtensionType::SignatureAlgorithms,
++                ExtensionType::SessionTicket,
                  ExtensionType::ALProtocolNegotiation,
 +                ExtensionType::StatusRequest,
 +                ExtensionType::DelegatedCredentials,
@@ -1180,17 +1164,49 @@ index 8b67f8ba..0011a425 100644
 +                ExtensionType::CompressCertificate,
              ],
 -            Self::Safari => &[
--                ExtensionType::ServerName,
-+            Self::Safari | Self::Safari16 => &[
-                 ExtensionType::GREASE,
-+                ExtensionType::ServerName,
++            Self::Firefox120 => &[
+                 ExtensionType::ServerName,
+-                ExtensionType::GREASE,
 +                ExtensionType::ExtendedMainSecret,
 +                ExtensionType::RenegotiationInfo,
                  ExtensionType::EllipticCurves,
                  ExtensionType::ECPointFormats,
--                ExtensionType::SignatureAlgorithms,
++                ExtensionType::SessionTicket,
++                ExtensionType::ALProtocolNegotiation,
++                ExtensionType::StatusRequest,
++                ExtensionType::DelegatedCredentials,
++                ExtensionType::KeyShare,
++                ExtensionType::SupportedVersions,
+                 ExtensionType::SignatureAlgorithms,
++                ExtensionType::PSKKeyExchangeModes,
++                ExtensionType::RecordSizeLimit,
++                ExtensionType::CompressCertificate,
++            ],
++            Self::XrayFirefox => &[
++                ExtensionType::ServerName,
++                ExtensionType::ExtendedMainSecret,
++                ExtensionType::RenegotiationInfo,
++                ExtensionType::EllipticCurves,
++                ExtensionType::ECPointFormats,
                  ExtensionType::ALProtocolNegotiation,
--                ExtensionType::SupportedVersions,
++                ExtensionType::StatusRequest,
++                ExtensionType::DelegatedCredentials,
++                ExtensionType::SCT,
++                ExtensionType::KeyShare,
+                 ExtensionType::SupportedVersions,
++                ExtensionType::SignatureAlgorithms,
++                ExtensionType::PSKKeyExchangeModes,
++                ExtensionType::RecordSizeLimit,
++                ExtensionType::CompressCertificate,
++            ],
++            Self::Safari | Self::Safari16 => &[
++                ExtensionType::GREASE,
++                ExtensionType::ServerName,
++                ExtensionType::ExtendedMainSecret,
++                ExtensionType::RenegotiationInfo,
++                ExtensionType::EllipticCurves,
++                ExtensionType::ECPointFormats,
++                ExtensionType::ALProtocolNegotiation,
 +                ExtensionType::StatusRequest,
 +                ExtensionType::SignatureAlgorithms,
 +                ExtensionType::SCT,
@@ -1233,19 +1249,22 @@ index 8b67f8ba..0011a425 100644
  }
  
 diff --git a/rustls/src/client/ech.rs b/rustls/src/client/ech.rs
-index 2fb313b2..18c489a7 100644
+index 2fb313b2..99aa1352 100644
 --- a/rustls/src/client/ech.rs
 +++ b/rustls/src/client/ech.rs
-@@ -1309,6 +1309,7 @@ mod tests {
+@@ -1309,8 +1309,10 @@ mod tests {
              extensions: Box::new(ClientExtensions {
                  server_name: Some(ServerNamePayload::from(&public_name())),
                  supported_versions: Some(SupportedProtocolVersions {
 +                    grease: None,
                      tls13: true,
                      tls12: false,
++                    legacy_tls10_11: false,
                  }),
+                 ..Default::default()
+             }),
 diff --git a/rustls/src/client/hs.rs b/rustls/src/client/hs.rs
-index c4c27be3..d0dbadec 100644
+index c4c27be3..73b570a3 100644
 --- a/rustls/src/client/hs.rs
 +++ b/rustls/src/client/hs.rs
 @@ -10,17 +10,19 @@ use pki_types::ServerName;
@@ -1372,7 +1391,7 @@ index c4c27be3..d0dbadec 100644
  fn emit_client_hello_for_retry(
      mut transcript_buffer: HandshakeHashBuffer,
      retryreq: Option<&HelloRetryRequest>,
-@@ -600,11 +650,52 @@ fn emit_client_hello_for_retry(
+@@ -600,26 +650,68 @@ fn emit_client_hello_for_retry(
          .uses_grease()
          .then(|| grease_value(config.provider().secure_random))
          .transpose()?;
@@ -1424,8 +1443,10 @@ index c4c27be3..d0dbadec 100644
 +        },
          tls13: config.supports_version(ProtocolVersion::TLSv1_3, input.protocol),
          tls12: config.supports_version(ProtocolVersion::TLSv1_2, input.protocol) && !forbids_tls12,
++        legacy_tls10_11: false,
      };
-@@ -613,13 +704,13 @@ fn emit_client_hello_for_retry(
+ 
+     // should be unreachable thanks to config builder
      assert!(supported_versions.any(|_| true));
  
      let mut exts = Box::new(ClientExtensions {
@@ -1444,7 +1465,7 @@ index c4c27be3..d0dbadec 100644
          // offer groups which are usable for any offered version
          named_groups: Some(
              match config
-@@ -637,21 +728,33 @@ fn emit_client_hello_for_retry(
+@@ -637,21 +729,33 @@ fn emit_client_hello_for_retry(
                              .then_some(named_group)
                      })
                      .collect(),
@@ -1493,7 +1514,7 @@ index c4c27be3..d0dbadec 100644
              },
          ),
          signature_schemes: Some(
-@@ -687,6 +790,13 @@ fn emit_client_hello_for_retry(
+@@ -687,6 +791,13 @@ fn emit_client_hello_for_retry(
          exts.grease_extension = Some(ExtensionType(grease.expect("GREASE value is present")));
      }
  
@@ -1507,7 +1528,7 @@ index c4c27be3..d0dbadec 100644
      if config
          .provider()
          .tls13_cipher_suites
-@@ -735,6 +845,7 @@ fn emit_client_hello_for_retry(
+@@ -735,6 +846,7 @@ fn emit_client_hello_for_retry(
          (None, false) => None,
      };
  
@@ -1515,7 +1536,7 @@ index c4c27be3..d0dbadec 100644
      if let Some(GroupAndKeyShare { share, .. }) = &key_share {
          debug_assert!(supported_versions.tls13);
          let mut shares = vec![KeyShareEntry::new(share.group(), share.pub_key())];
-@@ -755,6 +866,28 @@ fn emit_client_hello_for_retry(
+@@ -755,6 +867,28 @@ fn emit_client_hello_for_retry(
              }
          }
  
@@ -1544,11 +1565,15 @@ index c4c27be3..d0dbadec 100644
          exts.key_shares = Some(shares);
      }
  
-@@ -836,6 +969,139 @@ fn emit_client_hello_for_retry(
+@@ -836,6 +970,152 @@ fn emit_client_hello_for_retry(
          _ => (None, false),
      };
  
-+    if is_browser && retryreq.is_none() && !input.protocol.is_quic() {
++    if is_browser
++        && profile != ClientHelloProfile::Firefox120
++        && retryreq.is_none()
++        && !input.protocol.is_quic()
++    {
 +        exts.sct_request = Some(());
 +    }
 +    if grease_profile && retryreq.is_none() && !input.protocol.is_quic() {
@@ -1567,6 +1592,7 @@ index c4c27be3..d0dbadec 100644
 +        if chromium_profile {
 +            exts.supported_versions = Some(SupportedProtocolVersions {
 +                tls12: true,
++                legacy_tls10_11: profile == ClientHelloProfile::Edge85,
 +                ..supported_versions
 +            });
 +            exts.certificate_compression_algorithms =
@@ -1578,8 +1604,12 @@ index c4c27be3..d0dbadec 100644
 +                    .as_ref()
 +                    .is_some_and(|alpn| alpn.iter().any(|p| p.as_ref() == b"h2"))
 +            {
-+                exts.application_settings =
-+                    Some(Payload::new(vec![0x00, 0x03, 0x02, b'h', b'2']));
++                let alps_payload = Payload::new(vec![0x00, 0x03, 0x02, b'h', b'2']);
++                if profile == ClientHelloProfile::Chrome120 {
++                    exts.application_settings_legacy = Some(alps_payload);
++                } else {
++                    exts.application_settings = Some(alps_payload);
++                }
 +            }
 +            let mut sigs = Vec::with_capacity(12);
 +            if profile == ClientHelloProfile::Chrome {
@@ -1604,6 +1634,10 @@ index c4c27be3..d0dbadec 100644
 +        } else if safari_profile {
 +            exts.supported_versions = Some(SupportedProtocolVersions {
 +                tls12: true,
++                legacy_tls10_11: matches!(
++                    profile,
++                    ClientHelloProfile::Safari16 | ClientHelloProfile::Ios14
++                ),
 +                ..supported_versions
 +            });
 +            let mut groups = vec![NamedGroup(grease_group.expect("Safari sends GREASE"))];
@@ -1684,7 +1718,7 @@ index c4c27be3..d0dbadec 100644
      exts.set_extension_order(
          config
              .client_hello_profile
-@@ -874,14 +1140,81 @@ fn emit_client_hello_for_retry(
+@@ -874,14 +1154,81 @@ fn emit_client_hello_for_retry(
          .client_hello_profile
          .uses_grease()
      {
@@ -1768,7 +1802,7 @@ index c4c27be3..d0dbadec 100644
      let mut chp_payload = ClientHelloPayload {
          client_version: ProtocolVersion::TLSv1_2,
          random: input.random,
-@@ -891,7 +1224,7 @@ fn emit_client_hello_for_retry(
+@@ -891,7 +1238,7 @@ fn emit_client_hello_for_retry(
          extensions: exts,
      };
  
@@ -1777,39 +1811,66 @@ index c4c27be3..d0dbadec 100644
          .ech_mode
          .as_ref()
          .and_then(|mode| match mode {
-@@ -903,6 +1236,31 @@ fn emit_client_hello_for_retry(
+@@ -903,6 +1250,40 @@ fn emit_client_hello_for_retry(
              _ => None,
          });
  
 +    if config.ech_mode.is_none() && retryreq.is_none() && !input.protocol.is_quic() {
-+        if chromium_profile && profile != ClientHelloProfile::Edge85 {
-+            // Chrome / Chromium / Edge / Chrome120: AEAD=AES_128_GCM (0x0001), payload_len=176.
++        if matches!(
++            profile,
++            ClientHelloProfile::XrayChrome | ClientHelloProfile::Chrome120
++        ) {
++            // XrayChrome / Chrome120: AEAD=AES_128_GCM (0x0001), random payload_len from [144, 176, 208, 240].
++            const XRAY_CHROME_ECH_LENS: [usize; 4] = [144, 176, 208, 240];
++            let mut pick = [0u8; 1];
++            config
++                .provider()
++                .secure_random
++                .fill(&mut pick)?;
++            let payload_len = XRAY_CHROME_ECH_LENS[(pick[0] as usize) & 3];
++            ech_grease_ext = Some(browser_grease_ech(
++                config.provider(),
++                payload_len,
++                Some(HpkeAead::AES_128_GCM),
++            ));
++        } else if chromium_profile && profile != ClientHelloProfile::Edge85 {
++            // Live Chrome / Edge: AEAD=AES_128_GCM (0x0001), payload_len=176.
 +            ech_grease_ext = Some(browser_grease_ech(
 +                config.provider(),
 +                176,
 +                Some(HpkeAead::AES_128_GCM),
 +            ));
 +        } else if profile == ClientHelloProfile::Firefox {
-+            // Live Firefox 161.0.1: AEAD=CHACHA20_POLY_1305 (0x0003), payload_len=240.
-+            ech_grease_ext = Some(browser_grease_ech(
-+                config.provider(),
-+                240,
-+                Some(HpkeAead::CHACHA20_POLY_1305),
-+            ));
++            // Live Firefox 161.0.1: random AEAD (AES_128_GCM or CHACHA20_POLY_1305), payload_len=240.
++            ech_grease_ext = Some(browser_grease_ech(config.provider(), 240, None));
 +        } else if firefox_profile {
-+            // Xray Firefox 148 / Firefox 120: payload_len=239.
-+            ech_grease_ext = Some(browser_grease_ech(
-+                config.provider(),
-+                239,
-+                Some(HpkeAead::CHACHA20_POLY_1305),
-+            ));
++            // Xray Firefox 148 / Firefox 120: random AEAD (AES_128_GCM or CHACHA20_POLY_1305), payload_len=239.
++            ech_grease_ext = Some(browser_grease_ech(config.provider(), 239, None));
 +        }
 +    }
 +
      match (ech_status, &mut ech_state) {
          // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
          // we need to replace the client hello payload with an ECH client hello payload.
-@@ -1035,6 +1393,12 @@ fn emit_client_hello_for_retry(
+@@ -942,6 +1323,17 @@ fn emit_client_hello_for_retry(
+         _ => {}
+     }
+ 
++    // BoringSSL-style Padding extension (0x0015) for GREASE browser profiles:
++    // pad the handshake message (4-byte header + ClientHello payload) to 512 bytes
++    // whenever its unpadded length falls in 256..512.
++    if grease_profile && retryreq.is_none() && !input.protocol.is_quic() {
++        let unpadded = 4 + chp_payload.get_encoding().len();
++        if (0x100..0x200).contains(&unpadded) {
++            let pad_len = (0x200 - unpadded).saturating_sub(4).max(1);
++            chp_payload.padding = Some(Payload::new(vec![0u8; pad_len]));
++        }
++    }
++
+     // Note what extensions we sent.
+     input.hello.sent_extensions = chp_payload.collect_used();
+     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
+@@ -1035,6 +1427,12 @@ fn emit_client_hello_for_retry(
          tls13::emit_fake_ccs(&mut input.sent_tls13_fake_ccs, output)?;
      }
  
@@ -1822,7 +1883,7 @@ index c4c27be3..d0dbadec 100644
      trace!("Sending ClientHello {ch:#?}");
  
      transcript_buffer.add_message(&ch);
-@@ -1080,6 +1444,7 @@ fn emit_client_hello_for_retry(
+@@ -1080,6 +1478,7 @@ fn emit_client_hello_for_retry(
          transcript_buffer,
          early_data_key_schedule,
          offered_key_share: key_share,
@@ -2187,10 +2248,10 @@ index 1f640ff1..a2b06e8b 100644
          self.name
      }
 diff --git a/rustls/src/msgs/client_hello.rs b/rustls/src/msgs/client_hello.rs
-index 7837d0b4..4f5f0fa5 100644
+index 7837d0b4..27114f20 100644
 --- a/rustls/src/msgs/client_hello.rs
 +++ b/rustls/src/msgs/client_hello.rs
-@@ -179,10 +179,26 @@ extension_struct! {
+@@ -179,10 +179,34 @@ extension_struct! {
          ExtensionType::ExtendedMainSecret =>
              pub(crate) extended_main_secret_request: Option<()>,
  
@@ -2210,14 +2271,22 @@ index 7837d0b4..4f5f0fa5 100644
 +        ExtensionType::DelegatedCredentials =>
 +            pub(crate) delegated_credentials: Option<Vec<SignatureScheme>>,
 +
++        /// Application-Layer Protocol Settings legacy codepoint (ALPS, 0x4469).
++        ExtensionType::ApplicationSettingsLegacy =>
++            pub(crate) application_settings_legacy: Option<Payload<'a>>,
++
 +        /// Application-Layer Protocol Settings (ALPS, 0x44cd).
 +        ExtensionType::ApplicationSettings =>
 +            pub(crate) application_settings: Option<Payload<'a>>,
 +
++        /// ClientHello padding extension (RFC 7685, 0x0015).
++        ExtensionType::Padding =>
++            pub(crate) padding: Option<Payload<'a>>,
++
          /// Session ticket offer or request (RFC 5077)
          ExtensionType::SessionTicket =>
              pub(crate) session_ticket: Option<ClientSessionTicket>,
-@@ -244,19 +260,23 @@ extension_struct! {
+@@ -244,19 +268,23 @@ extension_struct! {
  
          /// The per-ClientHello GREASE extension type, when enabled.
          pub(crate) grease_extension: Option<ExtensionType>,
@@ -2245,7 +2314,7 @@ index 7837d0b4..4f5f0fa5 100644
                      self.grease_extension
                  } else {
                      Some(*extension)
-@@ -294,6 +314,11 @@ impl ClientExtensions<'_> {
+@@ -294,6 +322,13 @@ impl ClientExtensions<'_> {
              order_seed,
              contiguous_extensions,
              grease_extension,
@@ -2253,11 +2322,13 @@ index 7837d0b4..4f5f0fa5 100644
 +            sct_request,
 +            record_size_limit,
 +            delegated_credentials,
++            application_settings_legacy,
 +            application_settings,
++            padding,
          } = self;
          ClientExtensions {
              server_name: server_name.map(|x| x.into_owned()),
-@@ -326,11 +351,31 @@ impl ClientExtensions<'_> {
+@@ -326,11 +361,33 @@ impl ClientExtensions<'_> {
              order_seed,
              contiguous_extensions,
              grease_extension,
@@ -2265,7 +2336,9 @@ index 7837d0b4..4f5f0fa5 100644
 +            sct_request,
 +            record_size_limit,
 +            delegated_credentials,
++            application_settings_legacy: application_settings_legacy.map(|x| x.into_owned()),
 +            application_settings: application_settings.map(|x| x.into_owned()),
++            padding: padding.map(|x| x.into_owned()),
          }
      }
  
@@ -2290,7 +2363,7 @@ index 7837d0b4..4f5f0fa5 100644
          exts.extend(&self.contiguous_extensions);
  
          if self
-@@ -342,6 +387,11 @@ impl ClientExtensions<'_> {
+@@ -342,6 +399,14 @@ impl ClientExtensions<'_> {
          if self.encrypted_client_hello.is_some() {
              exts.push(ExtensionType::EncryptedClientHello);
          }
@@ -2299,10 +2372,13 @@ index 7837d0b4..4f5f0fa5 100644
 +                exts.push(tail);
 +            }
 +        }
++        if self.padding.is_some() {
++            exts.push(ExtensionType::Padding);
++        }
          if self.preshared_key_offer.is_some() {
              exts.push(ExtensionType::PreSharedKey);
          }
-@@ -363,9 +413,8 @@ impl ClientExtensions<'_> {
+@@ -363,9 +428,8 @@ impl ClientExtensions<'_> {
      ///   are required to be last by the standard.
      fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
          let mut order = self.collect_used();
@@ -2314,7 +2390,15 @@ index 7837d0b4..4f5f0fa5 100644
  
          // Remove extensions which have specific order requirements.
          order.retain(|ext| {
-@@ -399,6 +448,9 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
+@@ -374,6 +438,7 @@ impl ClientExtensions<'_> {
+                 ExtensionType::PreSharedKey
+                     | ExtensionType::EncryptedClientHello
+                     | ExtensionType::EncryptedClientHelloOuterExtensions
++                    | ExtensionType::Padding
+             ) || self.contiguous_extensions.contains(ext))
+         });
+ 
+@@ -399,6 +464,9 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
              if self.grease_extension == Some(item) {
                  item.encode(body.buf);
                  ().encode(LengthPrefixedBuffer::new(ListLength::U16, body.buf).buf);
@@ -2325,7 +2409,7 @@ index 7837d0b4..4f5f0fa5 100644
                  self.encode_one(item, body.buf);
              }
 diff --git a/rustls/src/msgs/enums.rs b/rustls/src/msgs/enums.rs
-index d2d41e55..8ef4de5e 100644
+index d2d41e55..2a1009c2 100644
 --- a/rustls/src/msgs/enums.rs
 +++ b/rustls/src/msgs/enums.rs
 @@ -60,6 +60,8 @@ enum_builder! {
@@ -2337,15 +2421,16 @@ index d2d41e55..8ef4de5e 100644
          ExtendedMainSecret => 0x0017,
          CompressCertificate => 0x001b,
          SessionTicket => 0x0023,
-@@ -77,6 +79,7 @@ enum_builder! {
+@@ -77,6 +79,8 @@ enum_builder! {
          TransportParameters => 0x0039,
          TicketRequest => 0x003a,
          NextProtocolNegotiation => 0x3374,
++        ApplicationSettingsLegacy => 0x4469,
 +        ApplicationSettings => 0x44cd,
          ChannelId => 0x754f,
          RenegotiationInfo => 0xff01,
          EncryptedClientHello => 0xfe0d, // https://datatracker.ietf.org/doc/html/rfc9849#section-11.1
-@@ -87,6 +90,7 @@ enum_builder! {
+@@ -87,6 +91,7 @@ enum_builder! {
  impl ExtensionType {
      /// The reserved GREASE extension value from RFC 8701.
      pub(crate) const GREASE: Self = Self(0x0a0a);
@@ -2354,18 +2439,21 @@ index d2d41e55..8ef4de5e 100644
      pub(crate) fn is_grease(self) -> bool {
          u16::from(self) & 0x0f0f == 0x0a0a
 diff --git a/rustls/src/msgs/handshake.rs b/rustls/src/msgs/handshake.rs
-index 95791594..d7ce4d32 100644
+index 95791594..38baa7be 100644
 --- a/rustls/src/msgs/handshake.rs
 +++ b/rustls/src/msgs/handshake.rs
-@@ -287,6 +287,7 @@ impl TlsListElement for KeyShareEntry {
+@@ -287,8 +287,10 @@ impl TlsListElement for KeyShareEntry {
  /// RFC 9846: `ProtocolVersion versions<2..254>;`
  #[derive(Clone, Copy, Debug, Default)]
  pub(crate) struct SupportedProtocolVersions {
 +    pub(crate) grease: Option<ProtocolVersion>,
      pub(crate) tls13: bool,
      pub(crate) tls12: bool,
++    pub(crate) legacy_tls10_11: bool,
  }
-@@ -311,6 +312,9 @@ impl SupportedProtocolVersions {
+ 
+ impl SupportedProtocolVersions {
+@@ -311,12 +313,19 @@ impl SupportedProtocolVersions {
  impl Codec<'_> for SupportedProtocolVersions {
      fn encode(&self, bytes: &mut Vec<u8>) {
          let inner = LengthPrefixedBuffer::new(Self::LIST_LENGTH, bytes);
@@ -2375,7 +2463,17 @@ index 95791594..d7ce4d32 100644
          if self.tls13 {
              ProtocolVersion::TLSv1_3.encode(inner.buf);
          }
-@@ -331,7 +335,11 @@ impl Codec<'_> for SupportedProtocolVersions {
+         if self.tls12 {
+             ProtocolVersion::TLSv1_2.encode(inner.buf);
+         }
++        if self.legacy_tls10_11 {
++            ProtocolVersion::TLSv1_1.encode(inner.buf);
++            ProtocolVersion::TLSv1_0.encode(inner.buf);
++        }
+     }
+ 
+     fn read(reader: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
+@@ -331,7 +340,12 @@ impl Codec<'_> for SupportedProtocolVersions {
              };
          }
  
@@ -2384,6 +2482,7 @@ index 95791594..d7ce4d32 100644
 +            grease: None,
 +            tls13,
 +            tls12,
++            legacy_tls10_11: false,
 +        })
      }
  }
@@ -2720,17 +2819,20 @@ index 30e51560..677e2d7d 100644
      pub fn key_share(&self, group: NamedGroup) -> Option<&[u8]> {
          self.input
 diff --git a/rustls/src/server/test.rs b/rustls/src/server/test.rs
-index 37c24a7d..e9b6ac83 100644
+index 37c24a7d..cd86905d 100644
 --- a/rustls/src/server/test.rs
 +++ b/rustls/src/server/test.rs
-@@ -808,6 +808,7 @@ fn minimal_client_hello() -> ClientHelloPayload {
+@@ -808,8 +808,10 @@ fn minimal_client_hello() -> ClientHelloPayload {
              signature_schemes: Some(vec![SignatureScheme::ECDSA_NISTP256_SHA256]),
              named_groups: Some(vec![NamedGroup::from(0xfe00)]),
              supported_versions: Some(SupportedProtocolVersions {
 +                grease: None,
                  tls12: true,
                  tls13: true,
++                legacy_tls10_11: false,
              }),
+             key_shares: Some(vec![KeyShareEntry {
+                 group: KEY_EXCHANGE_GROUP.name(),
 diff --git a/rustls/src/server/tls13.rs b/rustls/src/server/tls13.rs
 index ec01d6c0..92a7fd57 100644
 --- a/rustls/src/server/tls13.rs

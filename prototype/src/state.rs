@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -70,12 +71,25 @@ impl User {
     }
 }
 
+pub struct DynamicInbound {
+    pub receiver_type: String,
+    pub receiver_value: Vec<u8>,
+    pub proxy_type: String,
+    pub proxy_value: Vec<u8>,
+    pub users: Option<Arc<Users>>,
+    pub ss_users: Option<Arc<crate::shadowsocks::Users>>,
+    pub ss2022: Option<crate::ss2022::Method>,
+    pub task: Option<tokio::task::AbortHandle>,
+}
+
 pub struct State {
     pub inbounds: HashMap<String, Arc<Users>>,
     /// The method of each Shadowsocks 2022 inbound.
     pub ss2022: HashMap<String, crate::ss2022::Method>,
     pub shadowsocks: HashMap<String, Arc<crate::shadowsocks::Users>>,
     pub hysteria: HashMap<String, Arc<crate::hysteria::Users>>,
+    pub dynamic_inbounds: RwLock<HashMap<String, DynamicInbound>>,
+    pub removed_inbounds: RwLock<HashSet<String>>,
     pub mutations: tokio::sync::Mutex<()>,
     pub stats: Arc<Traffic>,
     pub started: Instant,
@@ -86,6 +100,87 @@ pub struct Traffic {
     pub counters: Mutex<HashMap<String, Arc<Counter>>>,
     online: Mutex<HashMap<String, HashMap<IpAddr, i64>>>,
     clock: AtomicI64,
+    pub metrics: Arc<crate::metrics::MetricsRegistry>,
+    pub user_limiter: Arc<UserConnLimiter>,
+}
+
+/// Per-user active connection limiter with RAII release guards.
+#[derive(Default)]
+pub struct UserConnLimiter {
+    max_per_user: AtomicUsize,
+    counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+}
+
+/// RAII guard that decrements a user's active connection count on drop.
+pub struct ConnGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl UserConnLimiter {
+    pub fn new(max_per_user: usize) -> Self {
+        Self {
+            max_per_user: AtomicUsize::new(max_per_user),
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_max_per_user(&self, max_per_user: usize) {
+        self.max_per_user.store(max_per_user, Ordering::Release);
+    }
+
+    pub fn max_per_user(&self) -> usize {
+        self.max_per_user.load(Ordering::Acquire)
+    }
+
+    /// Acquires one connection slot for `user_key` (email or UUID).
+    /// Returns `None` if `max_per_user > 0` and the user has already reached the cap.
+    pub fn acquire(&self, user_key: &str) -> Option<ConnGuard> {
+        let max = self.max_per_user.load(Ordering::Acquire);
+        if max == 0 {
+            return Some(ConnGuard { counter: None });
+        }
+        let counter = {
+            let mut map = self.counts.lock().unwrap();
+            map.entry(user_key.to_owned())
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .clone()
+        };
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnGuard {
+                        counter: Some(counter),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn active_for(&self, user_key: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap()
+            .get(user_key)
+            .map_or(0, |c| c.load(Ordering::Acquire))
+    }
 }
 
 fn now() -> i64 {
@@ -305,6 +400,7 @@ impl Meter {
         for counter in handles {
             counter.add(inner.shard, size as i64);
         }
+        inner.stats.metrics.add_bytes(size as u64, uplink);
         if !inner.email.is_empty() {
             let time = inner.stats.clock.load(Relaxed);
             let next = inner.next_touch.load(Relaxed);
@@ -433,5 +529,45 @@ mod tests {
         assert_eq!(read_counter(&counter, false), 1);
         assert_eq!(read_counter(&counter, true), 1);
         assert_eq!(read_counter(&counter, false), 0);
+    }
+
+    #[test]
+    fn user_conn_limiter_enforces_cap_and_releases_on_drop() {
+        let limiter = UserConnLimiter::new(2);
+        let g1 = limiter.acquire("alice@test").expect("1st conn allowed");
+        let g2 = limiter.acquire("alice@test").expect("2nd conn allowed");
+        assert!(limiter.acquire("alice@test").is_none(), "3rd conn rejected");
+        assert_eq!(limiter.active_for("alice@test"), 2);
+
+        // Another user is unaffected.
+        let _bob = limiter.acquire("bob@test").expect("bob allowed");
+        assert_eq!(limiter.active_for("bob@test"), 1);
+
+        // Dropping g1 frees a slot for alice.
+        drop(g1);
+        assert_eq!(limiter.active_for("alice@test"), 1);
+        let g3 = limiter.acquire("alice@test").expect("slot freed");
+        assert_eq!(limiter.active_for("alice@test"), 2);
+        drop(g2);
+        drop(g3);
+        assert_eq!(limiter.active_for("alice@test"), 0);
+    }
+
+    #[tokio::test]
+    async fn user_conn_guard_releases_when_task_is_aborted() {
+        let limiter = Arc::new(UserConnLimiter::new(1));
+        let guard = limiter.acquire("cancel@test").expect("1st conn allowed");
+        assert!(limiter.acquire("cancel@test").is_none());
+
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(limiter.active_for("cancel@test"), 0);
+        assert!(limiter.acquire("cancel@test").is_some());
     }
 }

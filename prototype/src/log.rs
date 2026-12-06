@@ -33,7 +33,7 @@ pub enum MaskAddress {
     Full,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboundLogConfig {
     pub inbound_tag: StringList,
@@ -47,7 +47,7 @@ pub struct InboundLogConfig {
     pub mask_address: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogConfig {
     #[serde(default)]
@@ -140,7 +140,18 @@ struct Logger {
 }
 
 static LOGGER: RwLock<Option<Logger>> = RwLock::new(None);
+static LAST_CONFIG: RwLock<Option<LogConfig>> = RwLock::new(None);
 static ACCESS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Re-opens all configured log file sinks (used by `LoggerService.RestartLogger`
+/// after log rotation).
+pub fn restart() -> Result<()> {
+    let cfg = LAST_CONFIG.read().unwrap().clone();
+    if let Some(cfg) = cfg {
+        init(&cfg)?;
+    }
+    Ok(())
+}
 
 pub fn access_enabled() -> bool {
     ACCESS_ENABLED.load(Ordering::Relaxed)
@@ -236,6 +247,7 @@ pub fn init(config: &LogConfig) -> Result<()> {
         inbounds,
         dns_log: config.dns_log,
     });
+    *LAST_CONFIG.write().unwrap() = Some(config.clone());
     ACCESS_ENABLED.store(any_access, Ordering::Release);
     Ok(())
 }

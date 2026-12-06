@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use anyhow::Context;
@@ -6,15 +9,18 @@ use anyhow::Result;
 use prost::Message;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::net::UnixListener;
+use tokio_stream::Stream;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio_stream::wrappers::UnixListenerStream;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::backend::Backend;
 use crate::go_router::TORRENT_OUTBOUND;
-use crate::state::{State, User as Client, Users, VISION, read_counter, user_key};
+use crate::routing::{Outbound, RoutingEvent, RuleConfig, StringList};
+use crate::state::{DynamicInbound, State, User as Client, Users, VISION, read_counter, user_key};
 
 mod handler {
     tonic::include_proto!("xray.app.proxyman.command");
@@ -28,15 +34,37 @@ mod routing {
     tonic::include_proto!("xray.app.router.command");
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+mod logger {
+    tonic::include_proto!("xray.app.log.command");
+}
+
+mod reflection_v1 {
+    tonic::include_proto!("grpc.reflection.v1");
+}
+
+mod reflection_v1alpha {
+    tonic::include_proto!("grpc.reflection.v1alpha");
+}
+
 use handler::handler_service_server::HandlerServiceServer;
 use handler::{handler_service_server::HandlerService, *};
+use logger::logger_service_server::{LoggerService, LoggerServiceServer};
+use logger::{RestartLoggerRequest, RestartLoggerResponse};
 use routing::routing_service_server::RoutingService;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use routing::routing_service_server::RoutingServiceServer;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use stats::stats_service_server::StatsServiceServer;
 use stats::{stats_service_server::StatsService, *};
+
+const DESCRIPTOR_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xrust_descriptor.bin"));
+
+const REFLECTED_SERVICES: &[&str] = &[
+    "xray.app.proxyman.command.HandlerService",
+    "xray.app.router.command.RoutingService",
+    "xray.app.stats.command.StatsService",
+    "xray.app.log.command.LoggerService",
+    "grpc.reflection.v1.ServerReflection",
+    "grpc.reflection.v1alpha.ServerReflection",
+];
 
 #[derive(Clone)]
 struct Api {
@@ -185,13 +213,72 @@ impl Api {
         Ok(Response::new(AlterInboundResponse {}))
     }
 
-    fn inbound(&self, tag: &str) -> Result<&Arc<Users>, Status> {
+    fn is_removed(&self, tag: &str) -> bool {
+        self.state.removed_inbounds.read().unwrap().contains(tag)
+    }
+
+    fn is_inbound_active(&self, tag: &str) -> bool {
+        if self.state.dynamic_inbounds.read().unwrap().contains_key(tag) {
+            return true;
+        }
+        if self.is_removed(tag) {
+            return false;
+        }
+        self.state.inbounds.contains_key(tag)
+            || self.state.shadowsocks.contains_key(tag)
+            || self.state.hysteria.contains_key(tag)
+    }
+
+    fn inbound(&self, tag: &str) -> Result<Arc<Users>, Status> {
+        if let Some(users) = self
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .get(tag)
+            .and_then(|d| d.users.clone())
+        {
+            return Ok(users);
+        }
+        if self.is_removed(tag) {
+            return Err(Status::not_found("unknown inbound"));
+        }
         self.state
             .inbounds
             .get(tag)
+            .cloned()
             .ok_or_else(|| Status::not_found("unknown inbound"))
     }
+
+    fn shadowsocks_inbound(
+        &self,
+        tag: &str,
+    ) -> Option<(Arc<crate::shadowsocks::Users>, Option<crate::ss2022::Method>)> {
+        if let Some(dyn_in) = self.state.dynamic_inbounds.read().unwrap().get(tag)
+            && let Some(users) = &dyn_in.ss_users
+        {
+            return Some((users.clone(), dyn_in.ss2022));
+        }
+        if self.is_removed(tag) {
+            return None;
+        }
+        self.state
+            .shadowsocks
+            .get(tag)
+            .map(|u| (u.clone(), self.state.ss2022.get(tag).copied()))
+    }
 }
+
+fn build_server(api: Api) -> tonic::transport::server::Router {
+    tonic::transport::Server::builder()
+        .add_service(HandlerServiceServer::new(api.clone()))
+        .add_service(RoutingServiceServer::new(api.clone()))
+        .add_service(StatsServiceServer::new(api.clone()))
+        .add_service(LoggerServiceServer::new(api.clone()))
+        .add_service(reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()))
+        .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
+}
+
 pub async fn serve_tcp(
     address: std::net::SocketAddr,
     state: Arc<State>,
@@ -199,12 +286,7 @@ pub async fn serve_tcp(
 ) -> Result<()> {
     let api = Api { state, backend };
     println!("gRPC API ready on {address}");
-    tonic::transport::Server::builder()
-        .add_service(HandlerServiceServer::new(api.clone()))
-        .add_service(RoutingServiceServer::new(api.clone()))
-        .add_service(StatsServiceServer::new(api))
-        .serve(address)
-        .await?;
+    build_server(api).serve(address).await?;
     Ok(())
 }
 
@@ -235,12 +317,7 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
                 Err(error) => Some(Err(error)),
             }
         });
-    tonic::transport::Server::builder()
-        .add_service(HandlerServiceServer::new(api.clone()))
-        .add_service(RoutingServiceServer::new(api.clone()))
-        .add_service(StatsServiceServer::new(api))
-        .serve_with_incoming(incoming)
-        .await?;
+    build_server(api).serve_with_incoming(incoming).await?;
     Ok(())
 }
 
@@ -250,7 +327,427 @@ pub async fn serve(_name: String, _state: Arc<State>, _backend: Arc<Backend>) ->
 }
 
 #[tonic::async_trait]
+impl LoggerService for Api {
+    async fn restart_logger(
+        &self,
+        _request: Request<RestartLoggerRequest>,
+    ) -> Result<Response<RestartLoggerResponse>, Status> {
+        crate::log::restart().map_err(|err| Status::internal(err.to_string()))?;
+        Ok(Response::new(RestartLoggerResponse {}))
+    }
+}
+
+/// Minimal protobuf representations of `xray.app.router.Config` / `RoutingRule`
+/// for `RoutingService.AddRule`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbDomainRule {
+    #[prost(int32, tag = "1")]
+    r#type: i32,
+    #[prost(string, tag = "2")]
+    value: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbCidr {
+    #[prost(bytes = "vec", tag = "1")]
+    ip: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    prefix: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbIpRule {
+    #[prost(repeated, message, tag = "1")]
+    cidr: Vec<PbCidr>,
+    #[prost(string, tag = "2")]
+    country_code: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbPortRange {
+    #[prost(uint32, tag = "1")]
+    from: u32,
+    #[prost(uint32, tag = "2")]
+    to: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbPortList {
+    #[prost(repeated, message, tag = "1")]
+    range: Vec<PbPortRange>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbRoutingRule {
+    #[prost(string, tag = "1")]
+    tag: String,
+    #[prost(string, tag = "12")]
+    balancing_tag: String,
+    #[prost(string, tag = "19")]
+    rule_tag: String,
+    #[prost(repeated, message, tag = "2")]
+    domain: Vec<PbDomainRule>,
+    #[prost(repeated, message, tag = "10")]
+    ip: Vec<PbIpRule>,
+    #[prost(message, optional, tag = "14")]
+    port_list: Option<PbPortList>,
+    #[prost(repeated, int32, tag = "13")]
+    networks: Vec<i32>,
+    #[prost(repeated, message, tag = "11")]
+    source_ip: Vec<PbIpRule>,
+    #[prost(message, optional, tag = "16")]
+    source_port_list: Option<PbPortList>,
+    #[prost(repeated, string, tag = "7")]
+    user_email: Vec<String>,
+    #[prost(repeated, string, tag = "8")]
+    inbound_tag: Vec<String>,
+    #[prost(repeated, string, tag = "9")]
+    protocol: Vec<String>,
+    #[prost(repeated, message, tag = "17")]
+    local_ip: Vec<PbIpRule>,
+    #[prost(message, optional, tag = "18")]
+    local_port_list: Option<PbPortList>,
+    #[prost(message, optional, tag = "20")]
+    vless_route_list: Option<PbPortList>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbRouterConfig {
+    #[prost(repeated, message, tag = "2")]
+    rule: Vec<PbRoutingRule>,
+}
+
+fn pb_ports_to_json(list: Option<PbPortList>) -> serde_json::Value {
+    let Some(list) = list else {
+        return serde_json::Value::Null;
+    };
+    if list.range.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let parts: Vec<String> = list
+        .range
+        .into_iter()
+        .map(|r| {
+            if r.from == r.to {
+                r.from.to_string()
+            } else {
+                format!("{}-{}", r.from, r.to)
+            }
+        })
+        .collect();
+    serde_json::Value::String(parts.join(","))
+}
+
+fn pb_ips_to_list(rules: Vec<PbIpRule>) -> StringList {
+    let mut out = Vec::new();
+    for r in rules {
+        if !r.country_code.is_empty() {
+            out.push(format!("geoip:{}", r.country_code.to_ascii_lowercase()));
+        }
+        for c in r.cidr {
+            if let Ok(octets) = <[u8; 4]>::try_from(c.ip.as_slice()) {
+                out.push(format!("{}/{}", std::net::Ipv4Addr::from(octets), c.prefix));
+            } else if let Ok(octets) = <[u8; 16]>::try_from(c.ip.as_slice()) {
+                out.push(format!("{}/{}", std::net::Ipv6Addr::from(octets), c.prefix));
+            }
+        }
+    }
+    StringList(out)
+}
+
+fn pb_domains_to_list(domains: Vec<PbDomainRule>) -> StringList {
+    let out = domains
+        .into_iter()
+        .map(|d| match d.r#type {
+            1 => format!("regexp:{}", d.value),
+            2 => format!("domain:{}", d.value),
+            3 => format!("full:{}", d.value),
+            _ => d.value,
+        })
+        .collect();
+    StringList(out)
+}
+
+fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Status> {
+    let is_json = typed.r#type.eq_ignore_ascii_case("json")
+        || typed.r#type.contains("json")
+        || typed.value.first().is_some_and(|b| matches!(*b, b'{' | b'['));
+    if is_json {
+        let val: serde_json::Value = serde_json::from_slice(&typed.value)
+            .map_err(|err| Status::invalid_argument(format!("invalid JSON rule config: {err}")))?;
+        if let Some(rules_val) = val.get("rules") {
+            return serde_json::from_value(rules_val.clone())
+                .map_err(|err| Status::invalid_argument(format!("invalid rules JSON: {err}")));
+        }
+        if val.is_array() {
+            return serde_json::from_value(val)
+                .map_err(|err| Status::invalid_argument(format!("invalid rules array: {err}")));
+        }
+        let single: RuleConfig = serde_json::from_value(val)
+            .map_err(|err| Status::invalid_argument(format!("invalid rule JSON: {err}")))?;
+        return Ok(vec![single]);
+    }
+    let pb_cfg = PbRouterConfig::decode(typed.value.as_slice())
+        .map_err(|_| Status::invalid_argument("invalid protobuf router config"))?;
+    let mut rules = Vec::with_capacity(pb_cfg.rule.len());
+    for r in pb_cfg.rule {
+        let mut nets = Vec::new();
+        for n in r.networks {
+            match n {
+                2 => nets.push("tcp"),
+                3 => nets.push("udp"),
+                _ => {}
+            }
+        }
+        let mut rc = RuleConfig::default();
+        rc.kind = "field".to_owned();
+        rc.rule_tag = r.rule_tag;
+        rc.domain = pb_domains_to_list(r.domain);
+        rc.ip = pb_ips_to_list(r.ip);
+        rc.network = nets.join(",");
+        rc.port = pb_ports_to_json(r.port_list);
+        rc.source_port = pb_ports_to_json(r.source_port_list);
+        rc.local_port = pb_ports_to_json(r.local_port_list);
+        rc.inbound_tag = StringList(r.inbound_tag);
+        rc.user = StringList(r.user_email);
+        rc.protocol = StringList(r.protocol);
+        rc.outbound_tag = r.tag;
+        rc.balancer_tag = r.balancing_tag;
+        rc.source = pb_ips_to_list(r.source_ip);
+        rc.local_ip = pb_ips_to_list(r.local_ip);
+        rc.vless_route = pb_ports_to_json(r.vless_route_list);
+        rules.push(rc);
+    }
+    Ok(rules)
+}
+
+fn ip_to_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+fn bytes_to_ip(bytes: &[u8]) -> Option<IpAddr> {
+    if let Ok(v4) = <[u8; 4]>::try_from(bytes) {
+        Some(IpAddr::V4(std::net::Ipv4Addr::from(v4)))
+    } else if let Ok(v6) = <[u8; 16]>::try_from(bytes) {
+        Some(IpAddr::V6(std::net::Ipv6Addr::from(v6)))
+    } else {
+        None
+    }
+}
+
+fn network_from_proto(net: i32) -> String {
+    match net {
+        2 => "tcp".to_owned(),
+        3 => "udp".to_owned(),
+        4 => "unix".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn network_to_proto(net: &str) -> i32 {
+    if net.eq_ignore_ascii_case("tcp") {
+        2
+    } else if net.eq_ignore_ascii_case("udp") {
+        3
+    } else if net.eq_ignore_ascii_case("unix") {
+        4
+    } else {
+        0
+    }
+}
+
+fn event_from_proto(ctx: routing::RoutingContext) -> RoutingEvent {
+    RoutingEvent {
+        inbound_tag: ctx.inbound_tag,
+        network: network_from_proto(ctx.network),
+        source_ips: ctx
+            .source_i_ps
+            .iter()
+            .filter_map(|b| bytes_to_ip(b))
+            .collect(),
+        target_ips: ctx
+            .target_i_ps
+            .iter()
+            .filter_map(|b| bytes_to_ip(b))
+            .collect(),
+        source_port: ctx.source_port as u16,
+        target_port: ctx.target_port as u16,
+        target_domain: ctx.target_domain,
+        protocol: ctx.protocol,
+        user: ctx.user,
+        attributes: ctx.attributes,
+        outbound_group_tags: ctx.outbound_group_tags,
+        outbound_tag: ctx.outbound_tag,
+        local_ips: ctx
+            .local_i_ps
+            .iter()
+            .filter_map(|b| bytes_to_ip(b))
+            .collect(),
+        local_port: ctx.local_port as u16,
+        vless_route: ctx.vless_route as u16,
+    }
+}
+
+fn event_to_proto(event: &RoutingEvent, selectors: &[String]) -> routing::RoutingContext {
+    let all = selectors.is_empty();
+    let want = |prefix: &str| {
+        all || selectors
+            .iter()
+            .any(|s| s == prefix || prefix.starts_with(s.as_str()))
+    };
+    routing::RoutingContext {
+        inbound_tag: if want("inbound") {
+            event.inbound_tag.clone()
+        } else {
+            String::new()
+        },
+        network: if want("network") {
+            network_to_proto(&event.network)
+        } else {
+            0
+        },
+        source_i_ps: if want("ip_source") {
+            event.source_ips.iter().copied().map(ip_to_bytes).collect()
+        } else {
+            Vec::new()
+        },
+        target_i_ps: if want("ip_target") {
+            event.target_ips.iter().copied().map(ip_to_bytes).collect()
+        } else {
+            Vec::new()
+        },
+        source_port: if want("port_source") {
+            u32::from(event.source_port)
+        } else {
+            0
+        },
+        target_port: if want("port_target") {
+            u32::from(event.target_port)
+        } else {
+            0
+        },
+        target_domain: if want("domain") {
+            event.target_domain.clone()
+        } else {
+            String::new()
+        },
+        protocol: if want("protocol") {
+            event.protocol.clone()
+        } else {
+            String::new()
+        },
+        user: if want("user") {
+            event.user.clone()
+        } else {
+            String::new()
+        },
+        attributes: if want("attributes") {
+            event.attributes.clone()
+        } else {
+            HashMap::new()
+        },
+        outbound_group_tags: if want("outbound_group") {
+            event.outbound_group_tags.clone()
+        } else {
+            Vec::new()
+        },
+        outbound_tag: if want("outbound") {
+            event.outbound_tag.clone()
+        } else {
+            String::new()
+        },
+        local_i_ps: if want("ip_local") || all {
+            event.local_ips.iter().copied().map(ip_to_bytes).collect()
+        } else {
+            Vec::new()
+        },
+        local_port: if want("port_local") || all {
+            u32::from(event.local_port)
+        } else {
+            0
+        },
+        vless_route: if all {
+            u32::from(event.vless_route)
+        } else {
+            0
+        },
+    }
+}
+
+#[tonic::async_trait]
 impl RoutingService for Api {
+    type SubscribeRoutingStatsStream =
+        Pin<Box<dyn Stream<Item = Result<routing::RoutingContext, Status>> + Send + 'static>>;
+
+    async fn subscribe_routing_stats(
+        &self,
+        request: Request<routing::SubscribeRoutingStatsRequest>,
+    ) -> Result<Response<Self::SubscribeRoutingStatsStream>, Status> {
+        let selectors = request.into_inner().field_selectors;
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented(
+                "routing stats subscription requires native router",
+            ));
+        };
+        let mut rx = router.subscribe_routing_events();
+        let (tx, out_rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let msg = event_to_proto(&event, &selectors);
+                        if tx.send(Ok(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+    }
+
+    async fn test_route(
+        &self,
+        request: Request<routing::TestRouteRequest>,
+    ) -> Result<Response<routing::RoutingContext>, Status> {
+        let req = request.into_inner();
+        let ctx = req
+            .routing_context
+            .ok_or_else(|| Status::invalid_argument("routing_context missing"))?;
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented("test route requires native router"));
+        };
+        let event = event_from_proto(ctx);
+        let result = router
+            .test_route(event, req.publish_result)
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(Response::new(event_to_proto(&result, &req.field_selectors)))
+    }
+
+    async fn add_rule(
+        &self,
+        request: Request<routing::AddRuleRequest>,
+    ) -> Result<Response<routing::AddRuleResponse>, Status> {
+        let req = request.into_inner();
+        let config = req
+            .config
+            .ok_or_else(|| Status::invalid_argument("config missing"))?;
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented("add rule requires native router"));
+        };
+        let rules = decode_add_rules(config)?;
+        router
+            .add_rules(rules, req.should_append)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        Ok(Response::new(routing::AddRuleResponse {}))
+    }
+
     async fn remove_rule(
         &self,
         request: Request<routing::RemoveRuleRequest>,
@@ -267,6 +764,21 @@ impl RoutingService for Api {
             .remove_rule(routing::RemoveRuleRequest { rule_tag })
             .await
             .map_err(|status| Status::new(status.code(), status.message()))
+    }
+
+    async fn list_rule(
+        &self,
+        _request: Request<routing::ListRuleRequest>,
+    ) -> Result<Response<routing::ListRuleResponse>, Status> {
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented("list rule requires native router"));
+        };
+        let rules = router
+            .list_rules()
+            .into_iter()
+            .map(|(tag, rule_tag)| routing::ListRuleItem { tag, rule_tag })
+            .collect();
+        Ok(Response::new(routing::ListRuleResponse { rules }))
     }
 
     async fn get_balancer_info(
@@ -311,8 +823,370 @@ impl RoutingService for Api {
     }
 }
 
+fn parse_dynamic_outbound(config: OutboundHandlerConfig) -> Result<Outbound, Status> {
+    if config.tag.is_empty() {
+        return Err(Status::invalid_argument("outbound tag is empty"));
+    }
+    let proxy = config
+        .proxy_settings
+        .ok_or_else(|| Status::invalid_argument("proxy_settings missing"))?;
+    let is_json = proxy.r#type.eq_ignore_ascii_case("json")
+        || proxy.r#type.contains("json")
+        || proxy.value.first() == Some(&b'{');
+    if is_json {
+        let mut val: serde_json::Value = serde_json::from_slice(&proxy.value)
+            .map_err(|err| Status::invalid_argument(format!("invalid outbound JSON: {err}")))?;
+        if let Some(obj) = val.as_object_mut()
+            && !obj.contains_key("tag")
+        {
+            obj.insert("tag".to_owned(), serde_json::Value::String(config.tag));
+        }
+        return serde_json::from_value(val)
+            .map_err(|err| Status::invalid_argument(format!("invalid outbound config: {err}")));
+    }
+    let protocol = match proxy.r#type.as_str() {
+        "xray.proxy.freedom.Config" => "freedom",
+        "xray.proxy.blackhole.Config" => "blackhole",
+        "xray.proxy.dns.Config" => "dns",
+        "xray.proxy.loopback.Config" => "loopback",
+        other => {
+            return Err(Status::unimplemented(format!(
+                "unsupported protobuf outbound type {other:?}; pass JSON in proxy_settings"
+            )));
+        }
+    };
+    let settings = if protocol == "loopback" {
+        #[derive(prost::Message)]
+        struct PbLoopback {
+            #[prost(string, tag = "1")]
+            inbound_tag: String,
+        }
+        let lb = PbLoopback::decode(proxy.value.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid loopback config"))?;
+        serde_json::json!({ "inboundTag": lb.inbound_tag })
+    } else {
+        serde_json::json!({})
+    };
+    serde_json::from_value(serde_json::json!({
+        "tag": config.tag,
+        "protocol": protocol,
+        "settings": settings,
+    }))
+    .map_err(|err| Status::invalid_argument(format!("invalid outbound config: {err}")))
+}
+
 #[tonic::async_trait]
 impl HandlerService for Api {
+    async fn add_inbound(
+        &self,
+        request: Request<AddInboundRequest>,
+    ) -> Result<Response<AddInboundResponse>, Status> {
+        let inbound = request
+            .into_inner()
+            .inbound
+            .ok_or_else(|| Status::invalid_argument("inbound config missing"))?;
+        if inbound.tag.is_empty() {
+            return Err(Status::invalid_argument("inbound tag is empty"));
+        }
+        let _guard = self.state.mutations.lock().await;
+        if self.is_inbound_active(&inbound.tag) {
+            return Err(Status::already_exists("inbound already exists"));
+        }
+        let (receiver_type, receiver_value) = inbound
+            .receiver_settings
+            .map(|m| (m.r#type, m.value))
+            .unwrap_or_default();
+        let (mut proxy_type, proxy_value) = inbound
+            .proxy_settings
+            .map(|m| (m.r#type, m.value))
+            .unwrap_or_default();
+
+        let mut users: Option<Arc<Users>> = None;
+        let mut ss_users: Option<Arc<crate::shadowsocks::Users>> = None;
+        let mut ss2022: Option<crate::ss2022::Method> = None;
+
+        let is_json = proxy_type.eq_ignore_ascii_case("json")
+            || proxy_type.contains("json")
+            || proxy_value.first() == Some(&b'{');
+        if is_json {
+            let val: serde_json::Value = serde_json::from_slice(&proxy_value)
+                .map_err(|err| Status::invalid_argument(format!("invalid inbound JSON: {err}")))?;
+            let protocol = val
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match protocol.as_str() {
+                "vless" => {
+                    proxy_type = "xray.proxy.vless.inbound.Config".to_owned();
+                    let mut map = HashMap::new();
+                    if let Some(clients) = val
+                        .get("settings")
+                        .and_then(|s| s.get("clients"))
+                        .and_then(|c| c.as_array())
+                    {
+                        for c in clients {
+                            let id_str = c
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| Status::invalid_argument("vless client missing id"))?;
+                            let id = uuid::Uuid::parse_str(id_str)
+                                .map_err(|_| Status::invalid_argument("invalid vless uuid"))?;
+                            let email = c
+                                .get("email")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let flow = c.get("flow").and_then(|v| v.as_str()).unwrap_or_default();
+                            let client = Client::new(email, flow)
+                                .map_err(|e| Status::invalid_argument(e.to_string()))?
+                                .with_id(id);
+                            map.insert(user_key(id), client);
+                        }
+                    }
+                    users = Some(Arc::new(std::sync::RwLock::new(map)));
+                }
+                "shadowsocks" => {
+                    let method_str = val
+                        .get("settings")
+                        .and_then(|s| s.get("method"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default();
+                    let parsed_ss2022 = crate::ss2022::Method::parse(method_str);
+                    proxy_type = if parsed_ss2022.is_some() {
+                        "xray.proxy.shadowsocks_2022.ServerConfig".to_owned()
+                    } else {
+                        "xray.proxy.shadowsocks.ServerConfig".to_owned()
+                    };
+                    ss2022 = parsed_ss2022;
+                    ss_users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                }
+                "dokodemo-door" => {
+                    proxy_type = "xray.proxy.dokodemo.Config".to_owned();
+                }
+                "socks" => {
+                    proxy_type = "xray.proxy.socks.ServerConfig".to_owned();
+                }
+                "http" => {
+                    proxy_type = "xray.proxy.http.ServerConfig".to_owned();
+                }
+                other => {
+                    return Err(Status::unimplemented(format!(
+                        "unsupported dynamic inbound protocol {other:?}"
+                    )));
+                }
+            }
+        } else {
+            match proxy_type.as_str() {
+                "xray.proxy.vless.inbound.Config" | "" => {
+                    if proxy_type.is_empty() {
+                        proxy_type = "xray.proxy.vless.inbound.Config".to_owned();
+                    }
+                    users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                }
+                "xray.proxy.shadowsocks.ServerConfig" => {
+                    ss_users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                }
+                "xray.proxy.shadowsocks_2022.ServerConfig"
+                | "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => {
+                    ss_users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                }
+                "xray.proxy.dokodemo.Config"
+                | "xray.proxy.socks.ServerConfig"
+                | "xray.proxy.http.ServerConfig" => {}
+                other => {
+                    return Err(Status::unimplemented(format!(
+                        "unsupported inbound proxy type {other:?}"
+                    )));
+                }
+            }
+        }
+
+        self.state
+            .removed_inbounds
+            .write()
+            .unwrap()
+            .remove(&inbound.tag);
+        self.state.dynamic_inbounds.write().unwrap().insert(
+            inbound.tag,
+            DynamicInbound {
+                receiver_type,
+                receiver_value,
+                proxy_type,
+                proxy_value,
+                users,
+                ss_users,
+                ss2022,
+                task: None,
+            },
+        );
+        Ok(Response::new(AddInboundResponse {}))
+    }
+
+    async fn remove_inbound(
+        &self,
+        request: Request<RemoveInboundRequest>,
+    ) -> Result<Response<RemoveInboundResponse>, Status> {
+        let tag = request.into_inner().tag;
+        let _guard = self.state.mutations.lock().await;
+        if let Some(dyn_in) = self.state.dynamic_inbounds.write().unwrap().remove(&tag) {
+            if let Some(handle) = dyn_in.task {
+                handle.abort();
+            }
+            if let Some(users) = dyn_in.users {
+                for user in users.read().unwrap().values() {
+                    user.cancel();
+                }
+            }
+            if let Some(users) = dyn_in.ss_users {
+                for client in users.read().unwrap().values() {
+                    client.user.cancel();
+                }
+            }
+            return Ok(Response::new(RemoveInboundResponse {}));
+        }
+        if self.is_removed(&tag) {
+            return Err(Status::not_found("unknown inbound"));
+        }
+        let mut existed = false;
+        if let Some(users) = self.state.inbounds.get(&tag) {
+            for user in users.read().unwrap().values() {
+                user.cancel();
+            }
+            existed = true;
+        }
+        if let Some(users) = self.state.shadowsocks.get(&tag) {
+            for client in users.read().unwrap().values() {
+                client.user.cancel();
+            }
+            existed = true;
+        }
+        if let Some(users) = self.state.hysteria.get(&tag) {
+            for client in users.read().unwrap().values() {
+                client.user.cancel();
+            }
+            existed = true;
+        }
+        if !existed {
+            return Err(Status::not_found("unknown inbound"));
+        }
+        self.state.removed_inbounds.write().unwrap().insert(tag);
+        Ok(Response::new(RemoveInboundResponse {}))
+    }
+
+    async fn list_inbounds(
+        &self,
+        request: Request<ListInboundsRequest>,
+    ) -> Result<Response<ListInboundsResponse>, Status> {
+        let is_only_tags = request.into_inner().is_only_tags;
+        let removed = self.state.removed_inbounds.read().unwrap();
+        let dyn_inbounds = self.state.dynamic_inbounds.read().unwrap();
+        let mut seen = HashSet::new();
+        let mut inbounds = Vec::new();
+
+        for (tag, dyn_in) in dyn_inbounds.iter() {
+            seen.insert(tag.clone());
+            inbounds.push(InboundHandlerConfig {
+                tag: tag.clone(),
+                receiver_settings: if is_only_tags || dyn_in.receiver_type.is_empty() {
+                    None
+                } else {
+                    Some(TypedMessage {
+                        r#type: dyn_in.receiver_type.clone(),
+                        value: dyn_in.receiver_value.clone(),
+                    })
+                },
+                proxy_settings: if is_only_tags {
+                    None
+                } else {
+                    Some(TypedMessage {
+                        r#type: dyn_in.proxy_type.clone(),
+                        value: dyn_in.proxy_value.clone(),
+                    })
+                },
+            });
+        }
+        for tag in self.state.inbounds.keys() {
+            if !removed.contains(tag) && seen.insert(tag.clone()) {
+                inbounds.push(InboundHandlerConfig {
+                    tag: tag.clone(),
+                    receiver_settings: None,
+                    proxy_settings: if is_only_tags {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: "xray.proxy.vless.inbound.Config".to_owned(),
+                            value: Vec::new(),
+                        })
+                    },
+                });
+            }
+        }
+        for tag in self.state.shadowsocks.keys() {
+            if !removed.contains(tag) && seen.insert(tag.clone()) {
+                let kind = if self.state.ss2022.contains_key(tag) {
+                    "xray.proxy.shadowsocks_2022.ServerConfig"
+                } else {
+                    "xray.proxy.shadowsocks.ServerConfig"
+                };
+                inbounds.push(InboundHandlerConfig {
+                    tag: tag.clone(),
+                    receiver_settings: None,
+                    proxy_settings: if is_only_tags {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: kind.to_owned(),
+                            value: Vec::new(),
+                        })
+                    },
+                });
+            }
+        }
+        for tag in self.state.hysteria.keys() {
+            if !removed.contains(tag) && seen.insert(tag.clone()) {
+                inbounds.push(InboundHandlerConfig {
+                    tag: tag.clone(),
+                    receiver_settings: None,
+                    proxy_settings: if is_only_tags {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: "xray.proxy.hysteria.ServerConfig".to_owned(),
+                            value: Vec::new(),
+                        })
+                    },
+                });
+            }
+        }
+        inbounds.sort_by(|a, b| a.tag.cmp(&b.tag));
+        Ok(Response::new(ListInboundsResponse { inbounds }))
+    }
+
+    async fn add_outbound(
+        &self,
+        request: Request<AddOutboundRequest>,
+    ) -> Result<Response<AddOutboundResponse>, Status> {
+        let config = request
+            .into_inner()
+            .outbound
+            .ok_or_else(|| Status::invalid_argument("outbound config missing"))?;
+        let _guard = self.state.mutations.lock().await;
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented("add outbound requires native router"));
+        };
+        let outbound = parse_dynamic_outbound(config)?;
+        router.add_outbound(outbound).map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("already exists") {
+                Status::already_exists(msg)
+            } else {
+                Status::invalid_argument(msg)
+            }
+        })?;
+        Ok(Response::new(AddOutboundResponse {}))
+    }
+
     async fn remove_outbound(
         &self,
         request: Request<RemoveOutboundRequest>,
@@ -324,9 +1198,10 @@ impl HandlerService for Api {
                 router.disable_torrent();
                 return Ok(Response::new(RemoveOutboundResponse {}));
             }
-            return Err(Status::unimplemented(
-                "native outbound removal is only supported for Torrent Blocker",
-            ));
+            if router.remove_outbound(&request.tag) {
+                return Ok(Response::new(RemoveOutboundResponse {}));
+            }
+            return Err(Status::not_found("unknown outbound"));
         }
         let router = self.backend.go().expect("Go backend");
         if request.tag == TORRENT_OUTBOUND {
@@ -350,6 +1225,48 @@ impl HandlerService for Api {
             })
     }
 
+    async fn alter_outbound(
+        &self,
+        request: Request<AlterOutboundRequest>,
+    ) -> Result<Response<AlterOutboundResponse>, Status> {
+        let req = request.into_inner();
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented(
+                "alter outbound requires native router",
+            ));
+        };
+        if router.egress(&req.tag).is_none() {
+            return Err(Status::not_found("unknown outbound"));
+        }
+        Err(Status::unimplemented("outbound does not support AlterOutbound"))
+    }
+
+    async fn list_outbounds(
+        &self,
+        _request: Request<ListOutboundsRequest>,
+    ) -> Result<Response<ListOutboundsResponse>, Status> {
+        let Backend::Native(router) = self.backend.as_ref() else {
+            return Err(Status::unimplemented(
+                "list outbounds requires native router",
+            ));
+        };
+        let outbounds = router
+            .list_outbounds()
+            .into_iter()
+            .map(|(tag, proxy_type)| OutboundHandlerConfig {
+                tag,
+                sender_settings: None,
+                proxy_settings: Some(TypedMessage {
+                    r#type: proxy_type,
+                    value: Vec::new(),
+                }),
+                expire: 0,
+                comment: String::new(),
+            })
+            .collect();
+        Ok(Response::new(ListOutboundsResponse { outbounds }))
+    }
+
     async fn alter_inbound(
         &self,
         request: Request<AlterInboundRequest>,
@@ -369,11 +1286,12 @@ impl HandlerService for Api {
             return Err(Status::unimplemented(crate::retired::message(name)));
         }
         let _guard = self.state.mutations.lock().await;
-        if let Some(users) = self.state.shadowsocks.get(&request.tag) {
-            let modern = self.state.ss2022.get(&request.tag).copied();
-            return self.alter_shadowsocks(users, modern, op);
+        if let Some((users, modern)) = self.shadowsocks_inbound(&request.tag) {
+            return self.alter_shadowsocks(&users, modern, op);
         }
-        if let Some(users) = self.state.hysteria.get(&request.tag) {
+        if !self.is_removed(&request.tag)
+            && let Some(users) = self.state.hysteria.get(&request.tag)
+        {
             return self.alter_hysteria(users, op);
         }
         let users = self.inbound(&request.tag)?;
@@ -453,7 +1371,7 @@ impl HandlerService for Api {
         request: Request<GetInboundUserRequest>,
     ) -> Result<Response<GetInboundUserResponse>, Status> {
         let request = request.into_inner();
-        if let Some(users) = self.state.shadowsocks.get(&request.tag) {
+        if let Some((users, _)) = self.shadowsocks_inbound(&request.tag) {
             let users = users
                 .read()
                 .unwrap()
@@ -473,7 +1391,9 @@ impl HandlerService for Api {
                 .collect();
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
-        if let Some(users) = self.state.hysteria.get(&request.tag) {
+        if !self.is_removed(&request.tag)
+            && let Some(users) = self.state.hysteria.get(&request.tag)
+        {
             let users = users
                 .read()
                 .unwrap()
@@ -493,7 +1413,8 @@ impl HandlerService for Api {
                 .collect();
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
-        let inbound = self.inbound(&request.tag)?.read().unwrap();
+        let inbound_arc = self.inbound(&request.tag)?;
+        let inbound = inbound_arc.read().unwrap();
         let users = inbound
             .iter()
             .filter(|(_, user)| request.email.is_empty() || user.email == request.email)
@@ -525,14 +1446,283 @@ impl HandlerService for Api {
         request: Request<GetInboundUserRequest>,
     ) -> Result<Response<GetInboundUsersCountResponse>, Status> {
         let tag = request.into_inner().tag;
-        let count = if let Some(users) = self.state.shadowsocks.get(&tag) {
+        let count = if let Some((users, _)) = self.shadowsocks_inbound(&tag) {
             users.read().unwrap().len()
-        } else if let Some(users) = self.state.hysteria.get(&tag) {
+        } else if !self.is_removed(&tag)
+            && let Some(users) = self.state.hysteria.get(&tag)
+        {
             users.read().unwrap().len()
         } else {
             self.inbound(&tag)?.read().unwrap().len()
         } as i64;
         Ok(Response::new(GetInboundUsersCountResponse { count }))
+    }
+}
+
+/// Lightweight parsed index over the embedded `FileDescriptorSet` for gRPC
+/// Server Reflection (`v1` and `v1alpha`).
+struct DescriptorIndex {
+    by_filename: HashMap<String, Vec<u8>>,
+    by_symbol: HashMap<String, Vec<u8>>,
+}
+
+#[derive(prost::Message)]
+struct RawFileDescriptorSet {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    file: Vec<Vec<u8>>,
+}
+
+#[derive(prost::Message)]
+struct RawNamedItem {
+    #[prost(string, tag = "1")]
+    name: String,
+}
+
+#[derive(prost::Message)]
+struct RawFileDescriptorProto {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    package: String,
+    #[prost(message, repeated, tag = "4")]
+    message_type: Vec<RawNamedItem>,
+    #[prost(message, repeated, tag = "5")]
+    enum_type: Vec<RawNamedItem>,
+    #[prost(message, repeated, tag = "6")]
+    service: Vec<RawNamedItem>,
+}
+
+fn descriptor_index() -> &'static DescriptorIndex {
+    static INDEX: OnceLock<DescriptorIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut by_filename = HashMap::new();
+        let mut by_symbol = HashMap::new();
+        if let Ok(set) = RawFileDescriptorSet::decode(DESCRIPTOR_BYTES) {
+            for raw in set.file {
+                if let Ok(fd) = RawFileDescriptorProto::decode(raw.as_slice()) {
+                    by_filename.insert(fd.name.clone(), raw.clone());
+                    let qualify = |item: &str| {
+                        if fd.package.is_empty() {
+                            item.to_owned()
+                        } else {
+                            format!("{}.{item}", fd.package)
+                        }
+                    };
+                    for item in fd
+                        .service
+                        .iter()
+                        .chain(fd.message_type.iter())
+                        .chain(fd.enum_type.iter())
+                    {
+                        by_symbol.insert(qualify(&item.name), raw.clone());
+                    }
+                }
+            }
+        }
+        DescriptorIndex {
+            by_filename,
+            by_symbol,
+        }
+    })
+}
+
+#[tonic::async_trait]
+impl reflection_v1::server_reflection_server::ServerReflection for Api {
+    type ServerReflectionInfoStream = Pin<
+        Box<
+            dyn Stream<Item = Result<reflection_v1::ServerReflectionResponse, Status>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    async fn server_reflection_info(
+        &self,
+        request: Request<Streaming<reflection_v1::ServerReflectionRequest>>,
+    ) -> Result<Response<Self::ServerReflectionInfoStream>, Status> {
+        let mut stream = request.into_inner();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        tokio::spawn(async move {
+            let idx = descriptor_index();
+            while let Ok(Some(req)) = stream.message().await {
+                let message_response = match &req.message_request {
+                    Some(reflection_v1::server_reflection_request::MessageRequest::ListServices(
+                        _,
+                    )) => Some(
+                        reflection_v1::server_reflection_response::MessageResponse::ListServicesResponse(
+                            reflection_v1::ListServiceResponse {
+                                service: REFLECTED_SERVICES
+                                    .iter()
+                                    .map(|name| reflection_v1::ServiceResponse {
+                                        name: (*name).to_owned(),
+                                    })
+                                    .collect(),
+                            },
+                        ),
+                    ),
+                    Some(
+                        reflection_v1::server_reflection_request::MessageRequest::FileByFilename(
+                            name,
+                        ),
+                    ) => match idx.by_filename.get(name) {
+                        Some(bytes) => Some(
+                            reflection_v1::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                                reflection_v1::FileDescriptorResponse {
+                                    file_descriptor_proto: vec![bytes.clone()],
+                                },
+                            ),
+                        ),
+                        None => Some(
+                            reflection_v1::server_reflection_response::MessageResponse::ErrorResponse(
+                                reflection_v1::ErrorResponse {
+                                    error_code: tonic::Code::NotFound as i32,
+                                    error_message: format!("file not found: {name}"),
+                                },
+                            ),
+                        ),
+                    },
+                    Some(
+                        reflection_v1::server_reflection_request::MessageRequest::FileContainingSymbol(
+                            sym,
+                        ),
+                    ) => match idx.by_symbol.get(sym.trim_start_matches('.')) {
+                        Some(bytes) => Some(
+                            reflection_v1::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                                reflection_v1::FileDescriptorResponse {
+                                    file_descriptor_proto: vec![bytes.clone()],
+                                },
+                            ),
+                        ),
+                        None => Some(
+                            reflection_v1::server_reflection_response::MessageResponse::ErrorResponse(
+                                reflection_v1::ErrorResponse {
+                                    error_code: tonic::Code::NotFound as i32,
+                                    error_message: format!("symbol not found: {sym}"),
+                                },
+                            ),
+                        ),
+                    },
+                    _ => Some(
+                        reflection_v1::server_reflection_response::MessageResponse::ErrorResponse(
+                            reflection_v1::ErrorResponse {
+                                error_code: tonic::Code::Unimplemented as i32,
+                                error_message: "unsupported reflection request".to_owned(),
+                            },
+                        ),
+                    ),
+                };
+                let resp = reflection_v1::ServerReflectionResponse {
+                    valid_host: req.host.clone(),
+                    original_request: Some(req),
+                    message_response,
+                };
+                if tx.send(Ok(resp)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+#[tonic::async_trait]
+impl reflection_v1alpha::server_reflection_server::ServerReflection for Api {
+    type ServerReflectionInfoStream = Pin<
+        Box<
+            dyn Stream<Item = Result<reflection_v1alpha::ServerReflectionResponse, Status>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    async fn server_reflection_info(
+        &self,
+        request: Request<Streaming<reflection_v1alpha::ServerReflectionRequest>>,
+    ) -> Result<Response<Self::ServerReflectionInfoStream>, Status> {
+        let mut stream = request.into_inner();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        tokio::spawn(async move {
+            let idx = descriptor_index();
+            while let Ok(Some(req)) = stream.message().await {
+                let message_response = match &req.message_request {
+                    Some(
+                        reflection_v1alpha::server_reflection_request::MessageRequest::ListServices(
+                            _,
+                        ),
+                    ) => Some(
+                        reflection_v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
+                            reflection_v1alpha::ListServiceResponse {
+                                service: REFLECTED_SERVICES
+                                    .iter()
+                                    .map(|name| reflection_v1alpha::ServiceResponse {
+                                        name: (*name).to_owned(),
+                                    })
+                                    .collect(),
+                            },
+                        ),
+                    ),
+                    Some(
+                        reflection_v1alpha::server_reflection_request::MessageRequest::FileByFilename(
+                            name,
+                        ),
+                    ) => match idx.by_filename.get(name) {
+                        Some(bytes) => Some(
+                            reflection_v1alpha::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                                reflection_v1alpha::FileDescriptorResponse {
+                                    file_descriptor_proto: vec![bytes.clone()],
+                                },
+                            ),
+                        ),
+                        None => Some(
+                            reflection_v1alpha::server_reflection_response::MessageResponse::ErrorResponse(
+                                reflection_v1alpha::ErrorResponse {
+                                    error_code: tonic::Code::NotFound as i32,
+                                    error_message: format!("file not found: {name}"),
+                                },
+                            ),
+                        ),
+                    },
+                    Some(
+                        reflection_v1alpha::server_reflection_request::MessageRequest::FileContainingSymbol(
+                            sym,
+                        ),
+                    ) => match idx.by_symbol.get(sym.trim_start_matches('.')) {
+                        Some(bytes) => Some(
+                            reflection_v1alpha::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                                reflection_v1alpha::FileDescriptorResponse {
+                                    file_descriptor_proto: vec![bytes.clone()],
+                                },
+                            ),
+                        ),
+                        None => Some(
+                            reflection_v1alpha::server_reflection_response::MessageResponse::ErrorResponse(
+                                reflection_v1alpha::ErrorResponse {
+                                    error_code: tonic::Code::NotFound as i32,
+                                    error_message: format!("symbol not found: {sym}"),
+                                },
+                            ),
+                        ),
+                    },
+                    _ => Some(
+                        reflection_v1alpha::server_reflection_response::MessageResponse::ErrorResponse(
+                            reflection_v1alpha::ErrorResponse {
+                                error_code: tonic::Code::Unimplemented as i32,
+                                error_message: "unsupported reflection request".to_owned(),
+                            },
+                        ),
+                    ),
+                };
+                let resp = reflection_v1alpha::ServerReflectionResponse {
+                    valid_host: req.host.clone(),
+                    original_request: Some(req),
+                    message_response,
+                };
+                if tx.send(Ok(resp)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 }
 fn decode<T: Message + Default>(bytes: &[u8]) -> Result<T, Status> {
@@ -743,6 +1933,8 @@ mod tests {
             ss2022: HashMap::new(),
             shadowsocks: HashMap::new(),
             hysteria: HashMap::new(),
+            dynamic_inbounds: RwLock::new(HashMap::new()),
+            removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
             stats: Arc::new(Traffic::default()),
             started: Instant::now(),
@@ -833,5 +2025,418 @@ mod tests {
         assert_eq!(users[&user_key(rotated_id)].email, "alice");
         assert!(users[&user_key(rotated_id)].vision);
         assert_eq!(users[&user_key(new_user_id)].email, "bob");
+    }
+
+    #[tokio::test]
+    async fn loopback_grpc_all_services_and_reflection() {
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "DIRECT", "protocol": "freedom"},
+            {"tag": "PROXY_A", "protocol": "blackhole"},
+            {"tag": "PROXY_B", "protocol": "blackhole"}
+        ]))
+        .unwrap();
+        let routing_cfg: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "balancers": [{
+                "tag": "bal-1",
+                "selector": ["PROXY_"]
+            }],
+            "rules": [{
+                "type": "field",
+                "ruleTag": "r-bal",
+                "domain": ["full:balanced.example"],
+                "balancerTag": "bal-1"
+            }]
+        }))
+        .unwrap();
+        let router = Router::new(routing_cfg, outbounds, None, None).unwrap();
+        let state = Arc::new(State {
+            inbounds: HashMap::from([(
+                "vless-in".to_owned(),
+                Arc::new(RwLock::new(HashMap::new())),
+            )]),
+            ss2022: HashMap::new(),
+            shadowsocks: HashMap::new(),
+            hysteria: HashMap::new(),
+            dynamic_inbounds: RwLock::new(HashMap::new()),
+            removed_inbounds: RwLock::new(HashSet::new()),
+            mutations: tokio::sync::Mutex::new(()),
+            stats: Arc::new(Traffic::default()),
+            started: Instant::now(),
+        });
+        let backend = Arc::new(Backend::Native(router));
+
+        // Bind a real loopback TCP listener for full end-to-end gRPC tests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let api = Api {
+            state: state.clone(),
+            backend: backend.clone(),
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = build_server(api).serve_with_incoming(incoming).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+
+        // 1. LoggerService.RestartLogger (with file rotation check)
+        let log_path = std::env::temp_dir().join(format!("xrust-api-log-{}.log", uuid::Uuid::new_v4()));
+        let log_cfg: crate::log::LogConfig = serde_json::from_value(serde_json::json!({
+            "access": log_path.to_str().unwrap(),
+            "error": "none",
+            "loglevel": "info"
+        }))
+        .unwrap();
+        crate::log::init(&log_cfg).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        let mut log_client =
+            logger::logger_service_client::LoggerServiceClient::new(channel.clone());
+        log_client
+            .restart_logger(RestartLoggerRequest {})
+            .await
+            .unwrap();
+        assert!(log_path.exists(), "RestartLogger must reopen log file");
+        let _ = std::fs::remove_file(&log_path);
+
+        // 2. HandlerService: ListInbounds, AddInbound, AlterInbound, RemoveInbound
+        let mut h_client =
+            handler::handler_service_client::HandlerServiceClient::new(channel.clone());
+        let list = h_client
+            .list_inbounds(ListInboundsRequest { is_only_tags: true })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.inbounds.len(), 1);
+        assert_eq!(list.inbounds[0].tag, "vless-in");
+        assert!(list.inbounds[0].proxy_settings.is_none());
+
+        let dyn_uid = uuid::Uuid::new_v4();
+        let dyn_json = serde_json::json!({
+            "protocol": "vless",
+            "settings": { "clients": [{ "id": dyn_uid.to_string(), "email": "dyn@test" }] }
+        })
+        .to_string();
+        h_client
+            .add_inbound(AddInboundRequest {
+                inbound: Some(InboundHandlerConfig {
+                    tag: "dyn-vless".into(),
+                    receiver_settings: None,
+                    proxy_settings: Some(TypedMessage {
+                        r#type: "json".into(),
+                        value: dyn_json.into_bytes(),
+                    }),
+                }),
+            })
+            .await
+            .unwrap();
+        let full_list = h_client
+            .list_inbounds(ListInboundsRequest {
+                is_only_tags: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(full_list.inbounds.len(), 2);
+        assert!(full_list.inbounds.iter().all(|i| i.proxy_settings.is_some()));
+
+        let cnt = h_client
+            .get_inbound_users_count(GetInboundUserRequest {
+                tag: "dyn-vless".into(),
+                email: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(cnt.count, 1);
+
+        h_client
+            .remove_inbound(RemoveInboundRequest {
+                tag: "dyn-vless".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            h_client
+                .remove_inbound(RemoveInboundRequest {
+                    tag: "dyn-vless".into(),
+                })
+                .await
+                .is_err()
+        );
+
+        // 3. HandlerService: ListOutbounds, AddOutbound, AlterOutbound, RemoveOutbound
+        let obs = h_client
+            .list_outbounds(ListOutboundsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(obs.outbounds.len(), 3);
+
+        h_client
+            .add_outbound(AddOutboundRequest {
+                outbound: Some(OutboundHandlerConfig {
+                    tag: "DYN_BLOCK".into(),
+                    sender_settings: None,
+                    proxy_settings: Some(TypedMessage {
+                        r#type: "xray.proxy.blackhole.Config".into(),
+                        value: Vec::new(),
+                    }),
+                    expire: 0,
+                    comment: String::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            h_client
+                .list_outbounds(ListOutboundsRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .outbounds
+                .len(),
+            4
+        );
+        assert_eq!(
+            h_client
+                .alter_outbound(AlterOutboundRequest {
+                    tag: "DYN_BLOCK".into(),
+                    operation: None,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        h_client
+            .remove_outbound(RemoveOutboundRequest {
+                tag: "DYN_BLOCK".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            h_client
+                .remove_outbound(RemoveOutboundRequest {
+                    tag: "DYN_BLOCK".into(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+
+        // 4. RoutingService: GetBalancerInfo, OverrideBalancerTarget, AddRule, ListRule,
+        //    TestRoute, SubscribeRoutingStats, RemoveRule
+        let mut r_client =
+            routing::routing_service_client::RoutingServiceClient::new(channel.clone());
+        let binfo = r_client
+            .get_balancer_info(routing::GetBalancerInfoRequest {
+                tag: "bal-1".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .balancer
+            .unwrap();
+        assert_eq!(binfo.r#override.unwrap().target, "");
+        assert!(!binfo.principle_target.unwrap().tag.is_empty());
+
+        r_client
+            .override_balancer_target(routing::OverrideBalancerTargetRequest {
+                balancer_tag: "bal-1".into(),
+                target: "PROXY_B".into(),
+            })
+            .await
+            .unwrap();
+        let binfo2 = r_client
+            .get_balancer_info(routing::GetBalancerInfoRequest {
+                tag: "bal-1".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .balancer
+            .unwrap();
+        assert_eq!(binfo2.r#override.unwrap().target, "PROXY_B");
+
+        // AddRule (protobuf) with shouldAppend = true
+        let pb_cfg = PbRouterConfig {
+            rule: vec![PbRoutingRule {
+                tag: "PROXY_A".into(),
+                rule_tag: "r-dyn".into(),
+                domain: vec![PbDomainRule {
+                    r#type: 3, // Full
+                    value: "blocked.example".into(),
+                }],
+                ..Default::default()
+            }],
+        };
+        r_client
+            .add_rule(routing::AddRuleRequest {
+                config: Some(routing::TypedMessage {
+                    r#type: "xray.app.router.Config".into(),
+                    value: pb_cfg.encode_to_vec(),
+                }),
+                should_append: true,
+            })
+            .await
+            .unwrap();
+
+        let listed = r_client
+            .list_rule(routing::ListRuleRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.rules.len(), 2);
+
+        // SubscribeRoutingStats + TestRoute(publish_result = true)
+        let mut sub_stream = r_client
+            .subscribe_routing_stats(routing::SubscribeRoutingStatsRequest {
+                field_selectors: vec!["inbound".into(), "domain".into(), "outbound".into()],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        let tested = r_client
+            .test_route(routing::TestRouteRequest {
+                routing_context: Some(routing::RoutingContext {
+                    inbound_tag: "vless-in".into(),
+                    network: 2, // TCP
+                    target_domain: "blocked.example".into(),
+                    target_port: 443,
+                    ..Default::default()
+                }),
+                field_selectors: vec![],
+                publish_result: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(tested.outbound_tag, "PROXY_A");
+
+        let pushed = tokio::time::timeout(Duration::from_secs(2), sub_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pushed.inbound_tag, "vless-in");
+        assert_eq!(pushed.target_domain, "blocked.example");
+        assert_eq!(pushed.outbound_tag, "PROXY_A");
+        assert_eq!(pushed.target_port, 0, "field selector must omit unselected port");
+
+        // RemoveRule
+        r_client
+            .remove_rule(routing::RemoveRuleRequest {
+                rule_tag: "r-dyn".into(),
+            })
+            .await
+            .unwrap();
+        let tested_after = r_client
+            .test_route(routing::TestRouteRequest {
+                routing_context: Some(routing::RoutingContext {
+                    inbound_tag: "vless-in".into(),
+                    network: 2,
+                    target_domain: "blocked.example".into(),
+                    target_port: 443,
+                    ..Default::default()
+                }),
+                field_selectors: vec![],
+                publish_result: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(tested_after.outbound_tag, "DIRECT");
+
+        // 5. StatsService.GetSysStats
+        let mut s_client =
+            stats::stats_service_client::StatsServiceClient::new(channel.clone());
+        let _sys = s_client
+            .get_sys_stats(SysStatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+
+        // 6. gRPC Server Reflection v1 & v1alpha
+        let mut ref_v1 =
+            reflection_v1::server_reflection_client::ServerReflectionClient::new(channel.clone());
+        let req_stream = tokio_stream::iter(vec![
+            reflection_v1::ServerReflectionRequest {
+                host: String::new(),
+                message_request: Some(
+                    reflection_v1::server_reflection_request::MessageRequest::ListServices(
+                        String::new(),
+                    ),
+                ),
+            },
+            reflection_v1::ServerReflectionRequest {
+                host: String::new(),
+                message_request: Some(
+                    reflection_v1::server_reflection_request::MessageRequest::FileContainingSymbol(
+                        "xray.app.log.command.LoggerService".into(),
+                    ),
+                ),
+            },
+        ]);
+        let mut resp_stream = ref_v1
+            .server_reflection_info(req_stream)
+            .await
+            .unwrap()
+            .into_inner();
+        let r1 = resp_stream.message().await.unwrap().unwrap();
+        let Some(
+            reflection_v1::server_reflection_response::MessageResponse::ListServicesResponse(svcs),
+        ) = r1.message_response
+        else {
+            panic!("expected ListServicesResponse");
+        };
+        let names: Vec<String> = svcs.service.into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&"xray.app.log.command.LoggerService".to_owned()));
+        assert!(names.contains(&"xray.app.proxyman.command.HandlerService".to_owned()));
+        assert!(names.contains(&"xray.app.router.command.RoutingService".to_owned()));
+        assert!(names.contains(&"xray.app.stats.command.StatsService".to_owned()));
+
+        let r2 = resp_stream.message().await.unwrap().unwrap();
+        assert!(matches!(
+            r2.message_response,
+            Some(
+                reflection_v1::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                    _
+                )
+            )
+        ));
+
+        let mut ref_v1a =
+            reflection_v1alpha::server_reflection_client::ServerReflectionClient::new(channel);
+        let req_stream_a = tokio_stream::iter(vec![reflection_v1alpha::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                reflection_v1alpha::server_reflection_request::MessageRequest::ListServices(
+                    String::new(),
+                ),
+            ),
+        }]);
+        let mut resp_stream_a = ref_v1a
+            .server_reflection_info(req_stream_a)
+            .await
+            .unwrap()
+            .into_inner();
+        let ra = resp_stream_a.message().await.unwrap().unwrap();
+        assert!(matches!(
+            ra.message_response,
+            Some(
+                reflection_v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
+                    _
+                )
+            )
+        ));
+
+        server_task.abort();
     }
 }

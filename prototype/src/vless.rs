@@ -8,8 +8,13 @@ use crate::routing::{Host, Target, validate_domain};
 pub const VISION_FLOW: &[u8] = b"\x0a\x10xtls-rprx-vision";
 
 pub async fn read_target(reader: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
+    let target = read_target_allow_zero_port(reader).await?;
+    ensure!(target.port != 0, "invalid VLESS port");
+    Ok(target)
+}
+
+pub async fn read_target_allow_zero_port(reader: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
     let port = reader.read_u16().await?;
-    ensure!(port != 0, "invalid VLESS port");
     let host = match reader.read_u8().await? {
         1 => {
             let mut bytes = [0; 4];
