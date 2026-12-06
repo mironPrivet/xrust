@@ -42,7 +42,17 @@ async fn handshake_with_openssl(profile: ClientHelloProfile, groups: &str) {
     roots
         .add(CertificateDer::from_pem_file(&cert).unwrap())
         .unwrap();
-    let mut config = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+    let mut provider = rustls_aws_lc_rs::DEFAULT_PROVIDER;
+    if !profile.offers_mlkem() {
+        let filtered: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .copied()
+            .filter(|g| g.name() != rustls::crypto::kx::NamedGroup::X25519MLKEM768)
+            .collect();
+        provider.kx_groups = std::borrow::Cow::Owned(filtered);
+    }
+    let mut config = rustls::ClientConfig::builder(Arc::new(provider))
         .with_root_certificates(roots)
         .with_no_client_auth()
         .unwrap();
@@ -73,14 +83,34 @@ fn openssl_supports_mlkem() -> bool {
 
 #[tokio::test]
 async fn every_profile_is_accepted_by_openssl() {
-    use ClientHelloProfile::{Chrome, Edge, Firefox, Safari};
+    use ClientHelloProfile::{
+        Chrome, Chrome120, Edge, Edge85, Firefox, Firefox120, Ios14, Safari, Safari16, XrayChrome,
+        XrayFirefox,
+    };
     let primary_groups = if openssl_supports_mlkem() {
         "X25519MLKEM768:X25519"
     } else {
         "X25519"
     };
-    for profile in [Chrome, Safari, Edge, Firefox] {
-        handshake_with_openssl(profile, primary_groups).await;
+    for profile in [
+        Chrome,
+        Safari,
+        Edge,
+        Firefox,
+        XrayChrome,
+        XrayFirefox,
+        Chrome120,
+        Firefox120,
+        Safari16,
+        Ios14,
+        Edge85,
+    ] {
+        let groups = if profile.offers_mlkem() {
+            primary_groups
+        } else {
+            "X25519"
+        };
+        handshake_with_openssl(profile, groups).await;
         // P-256 is offered without a key share, so this goes through a retry.
         handshake_with_openssl(profile, "P-256").await;
     }
