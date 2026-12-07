@@ -13,6 +13,7 @@
 //! | [`gecko`] | Gecko (Salamander + handshake fragmentation) frame format and sizes | xrust `udpmask.rs`; crust `hysteria2/obfs.rs` |
 //! | [`finalmask`] | `finalmask` TCP masks (sans-IO session) and UDP layers, with their settings | xrust `finalmask/`, `udpmask.rs`; crust `meow-transport` `finalmask`, `hysteria2` |
 //! | [`quic_fingerprint`] | Browser QUIC / HTTP/3 Initial transport parameter profiles (generated from `fingerprints/profiles.json`) | xrust `quic.rs`, `egress.rs`, `hysteria_out.rs`; crust `xhttp_h3.rs`, `hysteria2/` |
+//! | [`hints`] | In-Band node overload hints wire codec (VLESS Protobuf Addons), composite load calculation, and ping+load scoring | xrust `hints.rs`, `balancer.rs`, `lib.rs`, `backend.rs`; crust (TASK-1.5c) |
 //!
 //! Rules for what goes in:
 //!
@@ -44,6 +45,7 @@
 pub mod blake3_ctx;
 pub mod finalmask;
 pub mod gecko;
+pub mod hints;
 pub mod ip_set;
 pub mod quic_fingerprint;
 pub mod vless_enc;

@@ -27,6 +27,9 @@ mod grpc;
 #[cfg(test)]
 mod h3_backpressure_tests;
 mod half_close;
+pub mod hints;
+#[cfg(test)]
+mod hints_e2e_tests;
 mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
@@ -89,7 +92,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
-use vless::{VISION_FLOW, read_target_allow_zero_port};
+use vless::read_target_allow_zero_port;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INBOUND_CONNECTIONS: usize = 32_768;
@@ -553,6 +556,7 @@ pub async fn run_cli() -> Result<()> {
         error = reloader.wait_inbound_failure() => return Err(error),
     }
     {
+        config.state.stats.load_sampler.set_draining(true);
         let _ = shutdown_tx.send(true);
         reloader.stop_all().await;
         let drain_secs = std::env::var("XRUST_DRAIN_TIMEOUT_SECS")
@@ -1744,7 +1748,7 @@ fn request_timeout(transport: &Transport, policy: &state::RuntimePolicy) -> Opti
     }
 }
 
-async fn vless_session(
+pub(crate) async fn vless_session(
     stream: impl Tunnel,
     peer: SocketAddr,
     listener: SocketAddr,
@@ -1775,7 +1779,12 @@ async fn vless_session_inner(
     // One deadline for the whole request, the target included.
     let deadline =
         request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
-    let (id, vision, command) = before(deadline, request_header(&mut stream)).await??;
+    let (id, vision, command, hint_cap) = before(deadline, request_header(&mut stream)).await??;
+    let server_hint = if hint_cap >= crate::hints::CAP_V1 {
+        traffic.load_sampler.current_hint()
+    } else {
+        None
+    };
     let user = inbound
         .users
         .read()
@@ -1850,7 +1859,7 @@ async fn vless_session_inner(
                 })
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
-                reply(&mut stream).await?;
+                reply(&mut stream, server_hint).await?;
                 return relay_sniffed_tcp(
                     stream,
                     backend,
@@ -1873,7 +1882,7 @@ async fn vless_session_inner(
                 &sniff::Detected::default(),
             )
             .await?;
-            reply(&mut stream).await?;
+            reply(&mut stream, server_hint).await?;
             if vision {
                 relay_vision_tcp(
                     stream,
@@ -1888,7 +1897,7 @@ async fn vless_session_inner(
                 relay_plain_tcp(stream, origin).await
             }
         } else if command == 2 {
-            reply(&mut stream).await?;
+            reply(&mut stream, server_hint).await?;
             let ctx = udp::ContextInfo {
                 backend,
                 traffic,
@@ -1898,7 +1907,7 @@ async fn vless_session_inner(
             let (read, write) = split_stream(stream);
             udp::relay(read, write, target, ctx, None).await
         } else {
-            reply(&mut stream).await?;
+            reply(&mut stream, server_hint).await?;
             let context = mux::Context {
                 inbound: inbound.clone(),
                 backend: backend.clone(),
@@ -1997,7 +2006,7 @@ async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Ou
     })
 }
 
-async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<(Uuid, bool, u8)> {
+async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<(Uuid, bool, u8, u8)> {
     let version = reader.read_u8().await?;
     if version.is_ascii_hexdigit() {
         // Possibly a Trojan client: say so in the log if the rest agrees.
@@ -2011,19 +2020,34 @@ async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<(Uuid, 
     reader.read_exact(&mut id).await?;
     let mut addons = vec![0; usize::from(reader.read_u8().await?)];
     reader.read_exact(&mut addons).await?;
+    let parsed = crate::hints::decode_request_addons(&addons)
+        .map_err(|err| anyhow::anyhow!("unsupported VLESS add-ons: {err}"))?;
     ensure!(
-        addons.is_empty() || addons == VISION_FLOW,
+        matches!(parsed.flow, "" | state::VISION),
         "unsupported VLESS add-ons"
     );
     Ok((
         Uuid::from_bytes(id),
-        !addons.is_empty(),
+        parsed.flow == state::VISION,
         reader.read_u8().await?,
+        parsed.hint_cap,
     ))
 }
 
-async fn reply(writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-    writer.write_all(&[0, 0]).await?;
+async fn reply(
+    writer: &mut (impl AsyncWrite + Unpin),
+    hint: Option<crate::hints::NodeHint>,
+) -> Result<()> {
+    if let Some(hint) = hint {
+        let addons = crate::hints::encode_response_addons(&hint);
+        let mut header = [0u8; 2 + xcommon::hints::RESPONSE_ADDONS_V1_LEN];
+        header[0] = 0;
+        header[1] = addons.len() as u8;
+        header[2..].copy_from_slice(&addons);
+        writer.write_all(&header).await?;
+    } else {
+        writer.write_all(&[0, 0]).await?;
+    }
     writer.flush().await?;
     Ok(())
 }

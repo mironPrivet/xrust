@@ -337,6 +337,8 @@ struct Profile {
     burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
     #[serde(default)]
     reverse: Option<crate::reverse::ReverseConfig>,
+    #[serde(default)]
+    hints: Option<crate::hints::HintsConfig>,
 }
 
 #[derive(Deserialize)]
@@ -1275,6 +1277,8 @@ pub(crate) struct ReloadConfig {
     pub fakedns: Option<crate::fakedns::FakeDnsConfig>,
     pub observatory: Option<crate::balancer::ObservatoryConfig>,
     pub burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
+    /// Built here so an invalid `hints` section fails before anything changes.
+    pub hints: crate::hints::NodeLoadSampler,
 }
 
 /// Parses and validates an Xray/XRUST JSON profile for hot-reload without
@@ -1399,6 +1403,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         fakedns: profile.fakedns,
         observatory: profile.observatory,
         burst_observatory: profile.burst_observatory,
+        hints: crate::hints::NodeLoadSampler::new(&profile.hints.unwrap_or_default())?,
     })
 }
 
@@ -1811,7 +1816,10 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .map(serde_json::from_value)
             .transpose()
             .context("unsupported native DNS settings")?;
+        let hints_cfg = profile.hints.unwrap_or_default();
+        let load_sampler = Arc::new(crate::hints::NodeLoadSampler::new(&hints_cfg)?);
         let mut router = Router::new_with_reverse(routing, outbounds, None, dns, reverse_portals)?;
+        router.set_hints_enabled(hints_cfg.enabled);
         if let Some(fakedns_cfg) = profile.fakedns {
             let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
             router.set_fakedns(fakedns);
@@ -1836,6 +1844,11 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
         config.metrics_listen = metrics_listen;
+        if let Some(state) = Arc::get_mut(&mut config.state)
+            && let Some(stats) = Arc::get_mut(&mut state.stats)
+        {
+            stats.load_sampler = load_sampler;
+        }
         compiled_policy.apply(&config.state.stats);
         config.local = local;
         config.dokodemo = dokodemo;

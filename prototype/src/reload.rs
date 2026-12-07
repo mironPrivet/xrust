@@ -335,8 +335,10 @@ impl ConfigReloader {
         }
 
         parsed.policy.apply(&self.state.stats);
+        self.state.stats.load_sampler.reconfigure(&parsed.hints);
 
         if let (Backend::Native(router), Some(prouter)) = (self.backend.as_ref(), prepared_router) {
+            router.set_hints_enabled(parsed.hints.is_enabled());
             router.apply_reload(prouter);
         }
 
@@ -1091,6 +1093,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// The logger is process-global and every reload replaces it, so the tests
+    /// that reload must not run beside the one that reads its own log files.
+    static LOG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn spawn_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1115,12 +1121,16 @@ mod tests {
         (addr, handle)
     }
 
+    /// Below the ephemeral range and never handed out twice, so a parallel test
+    /// cannot take the port between this probe and the real bind.
     fn free_tcp_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(21_000);
+        loop {
+            let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
     }
 
     async fn socks5_connect(proxy: SocketAddr, target: SocketAddr) -> Result<TcpStream> {
@@ -1198,6 +1208,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_routing_outbounds_balancers_observatory_and_tblocker_under_active_traffic() {
+        let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1350,6 +1361,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_log_and_logrotate_reopen_under_active_traffic() {
+        let _log = LOG_GUARD.lock().await;
         let dir = std::env::temp_dir().join(format!("xrust-reload-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let access_a = dir.join("access.log");
@@ -1435,6 +1447,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_policy_timeouts_levels_and_max_conns_under_active_traffic() {
+        let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1528,6 +1541,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_dns_and_fakedns_preserves_valid_mappings_under_active_traffic() {
+        let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1655,6 +1669,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_inbounds_add_live_update_users_tls_reality_and_graceful_drain() {
+        let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let vless_port = free_tcp_port();
         let tls_port = free_tcp_port();
@@ -1928,6 +1943,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_rollback_on_invalid_config_keeps_old_serving() {
+        let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let occupied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2038,6 +2054,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_triggers_grpc_mtime_and_sighup() {
+        let _log = LOG_GUARD.lock().await;
         let dir = std::env::temp_dir().join(format!("xrust-reload-trig-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
@@ -2178,7 +2195,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hot_reload_applies_hints_section_and_reports_a_dead_inbound() {
+        let _log = LOG_GUARD.lock().await;
+        let port = free_tcp_port();
+        let mut config = serde_json::json!({
+            "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": port}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, state, backend) = start_reloader_from_json(&config).await;
+        let Backend::Native(router) = backend.as_ref() else {
+            panic!("native backend expected");
+        };
+        assert!(router.hints_enabled());
+        assert!(state.stats.load_sampler.current_hint().is_some());
+
+        config["hints"] = serde_json::json!({"enabled": false});
+        reloader.reload_value(config.clone()).await.unwrap();
+        assert!(!router.hints_enabled());
+        assert!(state.stats.load_sampler.current_hint().is_none());
+
+        config["hints"] = serde_json::json!({"bandwidth": "not-a-speed"});
+        assert!(reloader.reload_value(config).await.is_err());
+        assert!(!router.hints_enabled());
+
+        for running in reloader.inbounds.lock().await.running.values() {
+            running.tasks.iter().for_each(|task| task.abort());
+        }
+        let error = tokio::time::timeout(Duration::from_secs(10), reloader.wait_inbound_failure())
+            .await
+            .expect("dead inbound must be reported");
+        assert!(error.to_string().contains("socks-in"), "{error:#}");
+    }
+
+    #[tokio::test]
     async fn hot_reload_speed_limit_policy_and_rollback_on_invalid_unit() {
+        let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let vless_port = free_tcp_port();
         let socks_port = free_tcp_port();

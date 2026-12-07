@@ -2,6 +2,7 @@ use crate::address::Strategy;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -826,6 +827,9 @@ pub struct Router {
     allow: Option<Vec<SocketAddr>>,
     routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
     observer_changed: Arc<tokio::sync::Notify>,
+    /// Outside `Policy`: received hints outlive a hot-reload.
+    hints: Arc<crate::hints::HintCache>,
+    hints_enabled: AtomicBool,
 }
 
 pub struct PreparedRouterPolicy(Policy);
@@ -1175,6 +1179,8 @@ impl Router {
             allow,
             routing_events,
             observer_changed: Arc::new(tokio::sync::Notify::new()),
+            hints: Arc::new(crate::hints::HintCache::new()),
+            hints_enabled: AtomicBool::new(true),
         })
     }
 
@@ -1312,7 +1318,7 @@ impl Router {
         match rule.map(|rule| &rule.tag) {
             Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_str()),
             Some(Destination::Balancer(tag)) => policy.balancers[tag]
-                .pick(policy.observer.as_deref())
+                .pick(policy.observer.as_deref(), self.active_hints())
                 .map(Cow::Owned)
                 .unwrap_or_else(|| Cow::Borrowed(policy.default.as_str())),
             Some(Destination::Block) => Cow::Borrowed("block"),
@@ -1328,7 +1334,7 @@ impl Router {
             .with_context(|| format!("unknown balancer {tag:?}"))?;
         Ok((
             balancer.override_target(),
-            balancer.principle_targets(policy.observer.as_deref()),
+            balancer.principle_targets(policy.observer.as_deref(), self.active_hints()),
         ))
     }
 
@@ -1593,6 +1599,26 @@ impl Router {
 
     pub fn observer(&self) -> Option<Arc<Observer>> {
         self.policy.read().unwrap().observer.clone()
+    }
+
+    pub fn hints(&self) -> &Arc<crate::hints::HintCache> {
+        &self.hints
+    }
+
+    pub fn hints_enabled(&self) -> bool {
+        self.hints_enabled.load(Relaxed)
+    }
+
+    pub fn set_hints_enabled(&self, enabled: bool) {
+        self.hints_enabled.store(enabled, Relaxed);
+    }
+
+    pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
+        self.hints_enabled().then_some(self.hints.as_ref())
+    }
+
+    pub fn hint_sink(&self, tag: &str) -> Option<(Arc<crate::hints::HintCache>, String)> {
+        (self.hints_enabled() && !tag.is_empty()).then(|| (self.hints.clone(), tag.to_owned()))
     }
 
     pub fn egress(&self, tag: &str) -> Option<Arc<Egress>> {

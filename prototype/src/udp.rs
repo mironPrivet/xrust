@@ -20,7 +20,7 @@ type RouteEntry = (Sender, Meter, Arc<AtomicBool>, tokio::task::AbortHandle);
 
 use crate::backend::{Backend, Flow, Tunnel, vision_cascade};
 use crate::egress::{Egress, VlessStream, put_socks_target, read_socks_target};
-use crate::go_router::read_response;
+use crate::go_router::read_response_hint;
 use crate::routing::{Host, Target};
 use crate::sniff::{Detected, QuicProbe, Sniffing};
 use crate::state::{Meter, Traffic};
@@ -420,16 +420,17 @@ async fn open(
                         });
                         (Sender::Mux(mux_sender, route.target), abort)
                     } else {
+                        let hint_sink = router.hint_sink(&proxy.tag);
                         let (stream, header) = proxy
                             .open(router, &route.target, if proxy.vision { 3 } else { 2 })
                             .await?;
                         let stream: Box<dyn Tunnel> = match stream {
                             VlessStream::Plain(stream) => Box::new(stream),
                             VlessStream::Tls(stream) if proxy.vision => {
-                                Box::new(vision_cascade(stream, proxy.id, header))
+                                Box::new(vision_cascade(stream, proxy.id, header, hint_sink.clone()))
                             }
                             VlessStream::TlsBoxed(stream) if proxy.vision => {
-                                Box::new(vision_cascade(stream, proxy.id, header))
+                                Box::new(vision_cascade(stream, proxy.id, header, hint_sink.clone()))
                             }
                             VlessStream::Wrapped(stream) => stream,
                             VlessStream::Tls(stream) => Box::new(stream),
@@ -444,6 +445,7 @@ async fn open(
                             meter.clone(),
                             active.clone(),
                             replies,
+                            if proxy.vision { None } else { hint_sink },
                         ));
                         (
                             Sender::Stream(
@@ -570,6 +572,7 @@ async fn open(
                 meter.clone(),
                 active.clone(),
                 replies,
+                None,
             ));
             Ok((Sender::Stream(Box::new(writer), None), meter, active, abort))
         }
@@ -718,9 +721,18 @@ async fn receive_stream(
     meter: Meter,
     active: Arc<AtomicBool>,
     replies: mpsc::Sender<Packet>,
+    hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
 ) {
-    if header && read_response(&mut reader).await.is_err() {
-        return;
+    if header {
+        match read_response_hint(&mut reader).await {
+            Ok(Some(hint)) => {
+                if let Some((cache, tag)) = &hint_sink {
+                    cache.record(tag, hint);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return,
+        }
     }
     let mut default = Some(target.clone());
     while let Ok(Some(packet)) = read_packet(&mut reader, xudp, &mut default).await {
