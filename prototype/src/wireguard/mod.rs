@@ -1461,7 +1461,7 @@ async fn serve_inbound_tcp(
         &email,
         src.ip(),
     );
-    let mut metered = Metered(&mut stream, meter);
+    let mut metered = Metered::new(&mut stream, meter);
     let _ = tokio::io::copy_bidirectional(&mut metered, &mut remote).await;
     Ok(())
 }

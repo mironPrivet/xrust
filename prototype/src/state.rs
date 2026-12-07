@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -30,6 +31,10 @@ pub struct User {
     pub id: Uuid,
     pub email: String,
     pub vision: bool,
+    /// Policy level (`policy.levels[N]`), default 0.
+    pub level: u32,
+    /// Optional per-user speed limit override (overrides `policy.levels[level]`).
+    pub speed_limit: Option<crate::shaper::SpeedLimit>,
     /// Generation counter: `u64::MAX` means permanently revoked, incrementing kicks active sessions.
     generation: watch::Sender<u64>,
 }
@@ -42,12 +47,24 @@ impl User {
             id: Uuid::nil(),
             email,
             vision: flow == VISION,
+            level: 0,
+            speed_limit: None,
             generation: watch::channel(0).0,
         })
     }
 
     pub fn with_id(mut self, id: Uuid) -> Self {
         self.id = id;
+        self
+    }
+
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn with_speed_limit(mut self, speed_limit: Option<crate::shaper::SpeedLimit>) -> Self {
+        self.speed_limit = speed_limit;
         self
     }
 
@@ -102,6 +119,7 @@ pub struct LevelPolicy {
     pub uplink_only_secs: u64,
     pub downlink_only_secs: u64,
     pub max_connections_per_user: usize,
+    pub speed_limit: crate::shaper::SpeedLimit,
 }
 
 impl Default for LevelPolicy {
@@ -112,6 +130,7 @@ impl Default for LevelPolicy {
             uplink_only_secs: 120,
             downlink_only_secs: 120,
             max_connections_per_user: 0,
+            speed_limit: crate::shaper::SpeedLimit::UNLIMITED,
         }
     }
 }
@@ -179,6 +198,7 @@ impl RuntimePolicy {
                 uplink_only_secs: self.uplink_only_secs.load(Ordering::Acquire),
                 downlink_only_secs: self.downlink_only_secs.load(Ordering::Acquire),
                 max_connections_per_user: 0,
+                speed_limit: crate::shaper::SpeedLimit::UNLIMITED,
             })
     }
 }
@@ -191,6 +211,7 @@ pub struct Traffic {
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
     pub policy: Arc<RuntimePolicy>,
+    pub shaper: Arc<crate::shaper::UserShaper>,
 }
 
 /// Per-user active connection limiter with RAII release guards.
@@ -320,6 +341,8 @@ impl Traffic {
             ips.retain(|_, seen| time - *seen < 300);
             !ips.is_empty()
         });
+        drop(online);
+        self.shaper.prune_idle(Duration::from_secs(300));
     }
 
     fn touch(&self, email: &str, ip: IpAddr, time: i64) {
@@ -341,6 +364,8 @@ impl Traffic {
             let mut counters = self.counters.lock().unwrap();
             counters.remove(&format!("user>>>{email}>>>traffic>>>uplink"));
             counters.remove(&format!("user>>>{email}>>>traffic>>>downlink"));
+            drop(counters);
+            self.shaper.remove_user(email);
         }
     }
 
@@ -371,11 +396,13 @@ pub struct Meter(Arc<MeterInner>);
 struct MeterInner {
     stats: Arc<Traffic>,
     email: String,
+    shaper_key: String,
     ip: IpAddr,
     inbound: String,
     outbound: Option<String>,
     up: OnceLock<Vec<Arc<Counter>>>,
     down: OnceLock<Vec<Arc<Counter>>>,
+    bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
     next_touch: AtomicI64,
     shard: usize,
 }
@@ -437,19 +464,39 @@ impl Meter {
         email: &str,
         ip: IpAddr,
     ) -> Self {
+        Self::new_with_id(stats, inbound, outbound, email, Uuid::nil(), ip)
+    }
+
+    pub fn new_with_id(
+        stats: Arc<Traffic>,
+        inbound: &str,
+        outbound: Option<&str>,
+        email: &str,
+        id: Uuid,
+        ip: IpAddr,
+    ) -> Self {
         let cached = stats.clock.load(Relaxed);
         let time = if cached > 0 { cached } else { now() };
         if !email.is_empty() {
             stats.touch(email, ip, time);
         }
+        let shaper_key = if !email.is_empty() {
+            email.to_owned()
+        } else if !id.is_nil() {
+            id.to_string()
+        } else {
+            String::new()
+        };
         Self(Arc::new(MeterInner {
             stats,
             email: email.to_owned(),
+            shaper_key,
             ip,
             inbound: inbound.to_owned(),
             outbound: outbound.map(str::to_owned),
             up: OnceLock::new(),
             down: OnceLock::new(),
+            bucket: OnceLock::new(),
             next_touch: AtomicI64::new(time + ONLINE_UPDATE_INTERVAL),
             shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
         }))
@@ -457,6 +504,48 @@ impl Meter {
 
     pub fn policy(&self) -> &Arc<RuntimePolicy> {
         &self.0.stats.policy
+    }
+
+    #[inline]
+    fn bucket(&self) -> Option<&Arc<crate::shaper::UserBucket>> {
+        let inner = &self.0;
+        if inner.shaper_key.is_empty() {
+            return None;
+        }
+        if let Some(bucket) = inner.bucket.get() {
+            return Some(bucket);
+        }
+        if !inner.stats.shaper.is_enabled() {
+            return None;
+        }
+        let bucket = inner.stats.shaper.bucket_for(&inner.shaper_key)?;
+        let _ = inner.bucket.set(bucket);
+        inner.bucket.get()
+    }
+
+    #[inline]
+    pub fn is_shaped(&self) -> bool {
+        self.bucket().is_some_and(|b| b.is_shaped())
+    }
+
+    #[inline]
+    pub fn shape_chunk_limit(&self, uplink: bool) -> Option<usize> {
+        self.bucket().and_then(|b| b.max_chunk(uplink))
+    }
+
+    #[inline]
+    pub fn reserve_shape(&self, size: usize, uplink: bool) -> Duration {
+        self.bucket()
+            .map_or(Duration::ZERO, |b| b.reserve(size, uplink))
+    }
+
+    /// Asynchronously paces `size` bytes for datagram/UDP paths.
+    /// Zero-overhead no-op when shaping is disabled for this user.
+    pub async fn shape(&self, size: usize, uplink: bool) {
+        let wait = self.reserve_shape(size, uplink);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
     }
 
     pub fn add(&self, size: usize, uplink: bool) {
@@ -509,7 +598,35 @@ impl Meter {
     }
 }
 
-pub struct Metered<T>(pub T, pub Meter);
+pub struct Metered<T> {
+    inner: T,
+    meter: Meter,
+    read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    read_sleeping: bool,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_sleeping: bool,
+}
+
+impl<T> Metered<T> {
+    pub fn new(inner: T, meter: Meter) -> Self {
+        Self {
+            inner,
+            meter,
+            read_sleep: None,
+            read_sleeping: false,
+            write_sleep: None,
+            write_sleeping: false,
+        }
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    pub fn meter(&self) -> &Meter {
+        &self.meter
+    }
+}
 
 impl Metered<Box<dyn crate::backend::Tunnel>> {
     pub fn into_split(
@@ -518,21 +635,67 @@ impl Metered<Box<dyn crate::backend::Tunnel>> {
         Metered<Box<dyn AsyncRead + Unpin + Send>>,
         Metered<Box<dyn AsyncWrite + Unpin + Send>>,
     ) {
-        let (read, write) = crate::split_boxed_tunnel(self.0);
-        (Metered(read, self.1.clone()), Metered(write, self.1))
+        let (read, write) = crate::split_boxed_tunnel(self.inner);
+        (
+            Metered::new(read, self.meter.clone()),
+            Metered::new(write, self.meter),
+        )
+    }
+}
+
+fn arm_sleep(slot: &mut Option<Pin<Box<tokio::time::Sleep>>>, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    match slot {
+        Some(sleep) => sleep.as_mut().reset(deadline),
+        None => *slot = Some(Box::pin(tokio::time::sleep_until(deadline))),
     }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let previous = buffer.filled().len();
-        let result = Pin::new(&mut self.0).poll_read(cx, buffer);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.1.add(buffer.filled().len() - previous, false);
+        let this = self.get_mut();
+        if this.read_sleeping {
+            if let Some(sleep) = this.read_sleep.as_mut()
+                && sleep.as_mut().poll(cx).is_pending()
+            {
+                return Poll::Pending;
+            }
+            this.read_sleeping = false;
+        }
+
+        let (result, read_bytes) = if let Some(limit) = this.meter.shape_chunk_limit(false)
+            && buffer.remaining() > limit
+        {
+            let slice = buffer.initialize_unfilled_to(limit);
+            let mut sub = ReadBuf::new(slice);
+            let result = Pin::new(&mut this.inner).poll_read(cx, &mut sub);
+            let n = sub.filled().len();
+            if matches!(result, Poll::Ready(Ok(()))) && n > 0 {
+                buffer.advance(n);
+            }
+            (result, n)
+        } else {
+            let previous = buffer.filled().len();
+            let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
+            let n = if matches!(result, Poll::Ready(Ok(()))) {
+                buffer.filled().len().saturating_sub(previous)
+            } else {
+                0
+            };
+            (result, n)
+        };
+
+        if read_bytes > 0 {
+            this.meter.add(read_bytes, false);
+            let wait = this.meter.reserve_shape(read_bytes, false);
+            if !wait.is_zero() {
+                arm_sleep(&mut this.read_sleep, wait);
+                this.read_sleeping = true;
+            }
         }
         result
     }
@@ -540,23 +703,44 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
 
 impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let result = Pin::new(&mut self.0).poll_write(cx, bytes);
-        if let Poll::Ready(Ok(size)) = result {
-            self.1.add(size, true);
+        let this = self.get_mut();
+        if this.write_sleeping {
+            if let Some(sleep) = this.write_sleep.as_mut()
+                && sleep.as_mut().poll(cx).is_pending()
+            {
+                return Poll::Pending;
+            }
+            this.write_sleeping = false;
+        }
+
+        let to_write = match this.meter.shape_chunk_limit(true) {
+            Some(limit) if bytes.len() > limit => &bytes[..limit],
+            _ => bytes,
+        };
+        let result = Pin::new(&mut this.inner).poll_write(cx, to_write);
+        if let Poll::Ready(Ok(size)) = result
+            && size > 0
+        {
+            this.meter.add(size, true);
+            let wait = this.meter.reserve_shape(size, true);
+            if !wait.is_zero() {
+                arm_sleep(&mut this.write_sleep, wait);
+                this.write_sleeping = true;
+            }
         }
         result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

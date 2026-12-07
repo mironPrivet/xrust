@@ -232,6 +232,14 @@ pub(crate) struct PolicyConfig {
     #[serde(default)]
     pub max_connections_per_user: usize,
     #[serde(default)]
+    pub speed_limit: Option<String>,
+    #[serde(default)]
+    pub uplink_speed_limit: Option<String>,
+    #[serde(default)]
+    pub downlink_speed_limit: Option<String>,
+    #[serde(default)]
+    pub speed_burst: Option<String>,
+    #[serde(default)]
     pub levels: HashMap<String, PolicyLevelConfig>,
     #[serde(default, rename = "system")]
     pub _system: Option<PolicySystemConfig>,
@@ -263,6 +271,14 @@ pub(crate) struct PolicyLevelConfig {
     pub downlink_only: Option<u64>,
     #[serde(default)]
     pub max_connections_per_user: usize,
+    #[serde(default)]
+    pub speed_limit: Option<String>,
+    #[serde(default)]
+    pub uplink_speed_limit: Option<String>,
+    #[serde(default)]
+    pub downlink_speed_limit: Option<String>,
+    #[serde(default)]
+    pub speed_burst: Option<String>,
     #[serde(default, rename = "bufferSize")]
     pub _buffer_size: Option<usize>,
     #[serde(default, rename = "statsUserUplink")]
@@ -288,6 +304,9 @@ impl CompiledPolicy {
         stats
             .user_limiter
             .set_max_per_user(self.max_connections_per_user);
+        stats
+            .shaper
+            .apply_policy(&self.default_level, &self.levels);
     }
 }
 
@@ -346,7 +365,7 @@ struct VlessSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct VlessClient {
     id: String,
     #[serde(default)]
@@ -355,6 +374,14 @@ struct VlessClient {
     flow: String,
     #[serde(default)]
     level: u32,
+    #[serde(default)]
+    speed_limit: Option<String>,
+    #[serde(default)]
+    uplink_speed_limit: Option<String>,
+    #[serde(default)]
+    downlink_speed_limit: Option<String>,
+    #[serde(default)]
+    speed_burst: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1295,7 +1322,6 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
     let transport = stream.transport(address)?;
     let mut users = HashMap::new();
     for client in config.settings.clients {
-        ensure!(client.level == 0, "unsupported client level");
         let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
         let flow = if client.flow.is_empty() {
             &default_flow
@@ -1320,9 +1346,22 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
             ) || flow.is_empty(),
             "Vision requires a TLS or REALITY TCP inbound"
         );
+        let client_speed = crate::shaper::resolve_speed_fields(
+            client.speed_limit.as_deref(),
+            client.uplink_speed_limit.as_deref(),
+            client.downlink_speed_limit.as_deref(),
+            client.speed_burst.as_deref(),
+        )
+        .with_context(|| format!("invalid speed limit for client {:?}", client.email))?;
         ensure!(
             users
-                .insert(user_key(id), User::new(client.email, flow)?.with_id(id))
+                .insert(
+                    user_key(id),
+                    User::new(client.email, flow)?
+                        .with_id(id)
+                        .with_level(client.level)
+                        .with_speed_limit(client_speed),
+                )
                 .is_none(),
             "duplicate client UUID"
         );
@@ -1472,7 +1511,6 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 let transport = stream.transport(address)?;
                 let mut users = HashMap::new();
                 for client in config.settings.clients {
-                    ensure!(client.level == 0, "unsupported client level");
                     let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
                     let flow = if client.flow.is_empty() {
                         &default_flow
@@ -1497,9 +1535,22 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                         ) || flow.is_empty(),
                         "Vision requires a TLS or REALITY TCP inbound"
                     );
+                    let client_speed = crate::shaper::resolve_speed_fields(
+                        client.speed_limit.as_deref(),
+                        client.uplink_speed_limit.as_deref(),
+                        client.downlink_speed_limit.as_deref(),
+                        client.speed_burst.as_deref(),
+                    )
+                    .with_context(|| format!("invalid speed limit for client {:?}", client.email))?;
                     ensure!(
                         users
-                            .insert(user_key(id), User::new(client.email, flow)?.with_id(id))
+                            .insert(
+                                user_key(id),
+                                User::new(client.email, flow)?
+                                    .with_id(id)
+                                    .with_level(client.level)
+                                    .with_speed_limit(client_speed),
+                            )
                             .is_none(),
                         "duplicate client UUID"
                     );
@@ -2083,7 +2134,15 @@ fn resolve_metrics_listen(metrics: Option<&MetricsConfig>) -> Result<Option<Sock
 pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPolicy> {
     let mut levels = HashMap::new();
     let mut default_level = crate::state::LevelPolicy::default();
+    let mut top_speed_limit = None;
     if let Some(policy) = policy {
+        top_speed_limit = crate::shaper::resolve_speed_fields(
+            policy.speed_limit.as_deref(),
+            policy.uplink_speed_limit.as_deref(),
+            policy.downlink_speed_limit.as_deref(),
+            policy.speed_burst.as_deref(),
+        )
+        .context("invalid top-level policy speed limit")?;
         for (key, cfg) in &policy.levels {
             let level_id: u32 = key
                 .parse()
@@ -2106,11 +2165,26 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
                 lp.downlink_only_secs = v;
             }
             lp.max_connections_per_user = cfg.max_connections_per_user;
+            if let Some(limit) = crate::shaper::resolve_speed_fields(
+                cfg.speed_limit.as_deref(),
+                cfg.uplink_speed_limit.as_deref(),
+                cfg.downlink_speed_limit.as_deref(),
+                cfg.speed_burst.as_deref(),
+            )
+            .with_context(|| format!("invalid policy.levels.{key} speed limit"))?
+            {
+                lp.speed_limit = limit;
+            }
             if level_id == 0 {
                 default_level = lp.clone();
             }
             levels.insert(level_id, lp);
         }
+    }
+    if let Some(top) = top_speed_limit
+        && default_level.speed_limit.is_unlimited()
+    {
+        default_level.speed_limit = top;
     }
     let max_connections_per_user = resolve_max_conns_per_user(policy)?;
     default_level.max_connections_per_user = max_connections_per_user;
