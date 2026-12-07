@@ -62,6 +62,7 @@ pub enum Link {
     H3 {
         sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         connection: quinn::Connection,
+        endpoint: Option<crate::quic::RebindableEndpoint>,
     },
 }
 
@@ -381,8 +382,12 @@ async fn h1_post(dial: Dial, idle: Idle, mut request: Request<Outgoing>) -> Resu
     }
 }
 
-/// Runs HTTP/3 on a QUIC connection already made.
-pub async fn h3(connection: quinn::Connection) -> Result<Link> {
+/// Runs HTTP/3 on a QUIC connection already made, retaining a rebindable
+/// endpoint handle for QUIC connection migration on network changes.
+pub async fn h3_with_endpoint(
+    connection: quinn::Connection,
+    endpoint: Option<crate::quic::RebindableEndpoint>,
+) -> Result<Link> {
     let (mut driver, sender) = h3::client::builder()
         .send_grease(false)
         .build(h3_quinn::Connection::new(connection.clone()))
@@ -393,7 +398,16 @@ pub async fn h3(connection: quinn::Connection) -> Result<Link> {
             eprintln!("outbound HTTP/3 connection closed: {error}");
         }
     });
-    Ok(Link::H3 { sender, connection })
+    Ok(Link::H3 {
+        sender,
+        connection,
+        endpoint,
+    })
+}
+
+/// Runs HTTP/3 on a QUIC connection already made.
+pub async fn h3(connection: quinn::Connection) -> Result<Link> {
+    h3_with_endpoint(connection, None).await
 }
 
 impl Link {
@@ -405,6 +419,36 @@ impl Link {
             }
             Self::H3 { ref connection, .. } => connection.close_reason().is_none().then_some(self),
             Self::H1 { .. } => Some(self),
+        }
+    }
+
+    /// Attempts live QUIC socket rebind on HTTP/3 links. Returns `true` if the
+    /// link migrated successfully and may stay pooled; returns `false` (closing
+    /// any QUIC connection immediately) when the link should be evicted.
+    pub fn on_network_changed(&self) -> bool {
+        match self {
+            Self::H3 {
+                connection,
+                endpoint,
+                ..
+            } => {
+                if connection.close_reason().is_none()
+                    && let Some(ep) = endpoint
+                    && ep.rebind().is_ok()
+                {
+                    return true;
+                }
+                connection.close(0u32.into(), b"network changed");
+                false
+            }
+            Self::H2(_, _) | Self::H1 { .. } => false,
+        }
+    }
+
+    /// Forcefully closes an underlying QUIC connection if present.
+    pub fn close_now(&self) {
+        if let Self::H3 { connection, .. } = self {
+            connection.close(0u32.into(), b"reset");
         }
     }
 }

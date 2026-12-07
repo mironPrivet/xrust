@@ -157,6 +157,29 @@ impl Egress {
                     mux.reset_connections();
                 }
             }
+            Self::Hysteria(h) => h.reset_connections(),
+            Self::WireGuard(wg) => wg.reset_connections(),
+            Self::ReversePortal(portal) => portal.reset_connections(),
+            _ => {}
+        }
+    }
+
+    /// Fast Rebind handler for network / route / IP changes: evicts stale TCP
+    /// pools, attempts QUIC socket rebind (closing on failure), and rebinds
+    /// WireGuard UDP sockets with immediate keepalive / re-handshake.
+    pub fn on_network_changed(&self) {
+        match self {
+            Self::Vless(vless) => {
+                vless.transport.on_network_changed();
+                if let Some(dl) = &vless.download {
+                    dl.transport.on_network_changed();
+                }
+                if let Some(mux) = &vless.mux {
+                    mux.reset_connections();
+                }
+            }
+            Self::Hysteria(h) => h.on_network_changed(),
+            Self::WireGuard(wg) => wg.rebind(),
             Self::ReversePortal(portal) => portal.reset_connections(),
             _ => {}
         }
@@ -1844,11 +1867,19 @@ impl VlessProxy {
         for address in addresses {
             let attempt = tokio::time::timeout(
                 crate::CONNECT_TIMEOUT,
-                crate::quic::connect(address, &name.to_str(), quic.clone(), &self.udp_mask, mark),
+                crate::quic::connect_with_endpoint(
+                    address,
+                    &name.to_str(),
+                    quic.clone(),
+                    &self.udp_mask,
+                    mark,
+                ),
             )
             .await;
             match attempt {
-                Ok(Ok(connection)) => return xhttp_link::h3(connection).await,
+                Ok(Ok((connection, endpoint))) => {
+                    return xhttp_link::h3_with_endpoint(connection, Some(endpoint)).await;
+                }
                 Ok(Err(error)) => failure = Some(error),
                 Err(elapsed) => failure = Some(elapsed.into()),
             }
@@ -2018,28 +2049,33 @@ impl VlessProxy {
                 user_agent,
                 keepalive,
                 initial_window,
+                generation,
                 shared,
             } => {
                 let (sender, arrived) = {
                     // One connection for every stream, as grpc-go; the lock also
                     // keeps a burst of tunnels from dialling one each.
                     let mut shared = shared.lock().await;
+                    let current_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
                     let alive = match shared.as_ref() {
-                        Some((sender, arrived)) => sender
+                        Some((epoch, sender, arrived)) if *epoch == current_gen => sender
                             .clone()
                             .ready()
                             .await
                             .ok()
                             .map(|sender| (sender, arrived.clone())),
-                        None => None,
+                        _ => None,
                     };
                     match alive {
                         Some(alive) => alive,
                         None => {
+                            let dial_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
                             let io = self.secured(router).await?;
                             let (sender, arrived) =
                                 transport::connect_grpc(io, *keepalive, *initial_window).await?;
-                            *shared = Some((sender.clone(), arrived.clone()));
+                            if generation.load(std::sync::atomic::Ordering::Relaxed) == dial_gen {
+                                *shared = Some((dial_gen, sender.clone(), arrived.clone()));
+                            }
                             (sender, arrived)
                         }
                     }

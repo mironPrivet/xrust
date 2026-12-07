@@ -44,6 +44,7 @@ pub struct Outbound(Arc<Shared>);
 struct Shared {
     settings: Settings,
     connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    generation: AtomicU64,
 }
 
 type Reply = (String, Vec<u8>);
@@ -56,6 +57,8 @@ struct Inbox {
 
 struct Connection {
     quic: quinn::Connection,
+    endpoint: quic::RebindableEndpoint,
+    generation: u64,
     /// Dropping it closes the connection.
     _http: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     /// Whether the server relays UDP.
@@ -72,21 +75,72 @@ impl Outbound {
         Ok(Self(Arc::new(Shared {
             settings,
             connection: tokio::sync::Mutex::default(),
+            generation: AtomicU64::new(0),
         })))
+    }
+
+    /// Handles an OS or manual network change: attempts live QUIC UDP socket
+    /// rebind / connection migration, and immediately closes and evicts the
+    /// connection on failure so the next stream/UDP reconnects without waiting
+    /// for idle timeouts.
+    pub fn on_network_changed(&self) {
+        if let Ok(mut current) = self.0.connection.try_lock() {
+            if let Some(conn) = current.as_ref() {
+                if conn.quic.close_reason().is_none() && conn.endpoint.rebind().is_ok() {
+                    return;
+                }
+                conn.quic.close(0u32.into(), b"network changed");
+            }
+            *current = None;
+            self.0.generation.fetch_add(1, Relaxed);
+        } else {
+            // A dial is currently in progress on the old network; bump generation
+            // so its result will not be reused once it finishes.
+            self.0.generation.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Forcefully closes and evicts the pooled QUIC connection.
+    pub fn reset_connections(&self) {
+        self.0.generation.fetch_add(1, Relaxed);
+        if let Ok(mut current) = self.0.connection.try_lock() {
+            if let Some(conn) = current.take() {
+                conn.quic.close(0u32.into(), b"reset");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.0
+            .connection
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .and_then(|c| c.endpoint.local_addr().ok())
     }
 
     /// The connection in use, or a new one.
     async fn connection(&self, router: &Router) -> Result<Arc<Connection>> {
         // Held while dialling, so that a burst of tunnels dials once.
         let mut current = self.0.connection.lock().await;
+        let current_gen = self.0.generation.load(Relaxed);
         if let Some(connection) = &*current
+            && connection.generation == current_gen
             && connection.quic.close_reason().is_none()
         {
             return Ok(connection.clone());
         }
-        let connection = timeout(crate::CONNECT_TIMEOUT, dial(&self.0.settings, router))
-            .await
-            .context("Hysteria server did not answer")??;
+        if let Some(stale) = current.take() {
+            stale.quic.close(0u32.into(), b"stale");
+        }
+        let dial_gen = self.0.generation.load(Relaxed);
+        let connection = timeout(
+            crate::CONNECT_TIMEOUT,
+            dial(&self.0.settings, router, dial_gen),
+        )
+        .await
+        .context("Hysteria server did not answer")??;
         *current = Some(connection.clone());
         Ok(connection)
     }
@@ -163,7 +217,7 @@ fn brutal_rate(congestion: Congestion, up: u64, server_receives: u64) -> u64 {
     }
 }
 
-async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
+async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<Arc<Connection>> {
     let addresses = router
         .resolve_as(&settings.server, settings.strategy)
         .await?;
@@ -175,7 +229,7 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
         rate.clone(),
         settings.fingerprint,
     )?));
-    let quic = quic::connect(
+    let (quic, endpoint) = quic::connect_with_endpoint(
         address,
         &settings.name,
         config,
@@ -220,6 +274,8 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
     );
     let connection = Arc::new(Connection {
         quic,
+        endpoint,
+        generation,
         udp: header("hysteria-udp").is_some_and(|value| value == "true"),
         _http: http,
         sessions: Mutex::default(),

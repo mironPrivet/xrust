@@ -1,14 +1,61 @@
 //! Embeddable XRUST runtime API for mobile/desktop host applications.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::{api, backend::Backend, balancer, client, config, quic, state, tblocker};
+use crate::{api, backend::Backend, balancer, client, config, net_monitor, quic, state, tblocker};
+
+type NetworkHook = dyn Fn() + Send + Sync;
+
+static NETWORK_HOOKS: LazyLock<Mutex<Vec<Weak<NetworkHook>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub(crate) fn register_network_hook(hook: &Arc<NetworkHook>) {
+    let mut hooks = NETWORK_HOOKS.lock().unwrap();
+    hooks.retain(|w| w.strong_count() > 0);
+    hooks.push(Arc::downgrade(hook));
+}
+
+/// Immediately triggers Fast Rebind (0 ms delay) across all running embedded
+/// XRUST instances. Returns the number of active instances notified.
+///
+/// Intended for Android (`ConnectivityManager.NetworkCallback`), iOS
+/// (`NWPathMonitor`), and desktop host apps to invoke on Wi-Fi <-> LTE or
+/// Wi-Fi <-> Wi-Fi handover.
+pub fn on_network_changed() -> usize {
+    let active: Vec<Arc<NetworkHook>> = {
+        let mut hooks = NETWORK_HOOKS.lock().unwrap();
+        let mut live = Vec::with_capacity(hooks.len());
+        hooks.retain(|w| {
+            if let Some(cb) = w.upgrade() {
+                live.push(cb);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
+    let count = active.len();
+    for hook in active {
+        hook();
+    }
+    count
+}
+
+/// C-ABI / FFI entrypoint for triggering immediate Fast Rebind (0 ms delay)
+/// from Android JNI, iOS Swift/Obj-C, or C hosts.
+///
+/// Returns the number of active XRUST instances notified (0 if none running).
+#[unsafe(no_mangle)]
+pub extern "C" fn xrust_on_network_changed() -> i32 {
+    on_network_changed().min(i32::MAX as usize) as i32
+}
 
 /// Returns the core version string.
 pub fn version() -> &'static str {
@@ -30,6 +77,7 @@ pub struct Instance {
     stats: Arc<state::Traffic>,
     backend: Arc<Backend>,
     observatory_refresh: Arc<tokio::sync::Notify>,
+    _network_hook: Arc<NetworkHook>,
 }
 
 type ReadyPayload = (
@@ -82,7 +130,20 @@ impl Instance {
                     let observatory_refresh = Arc::new(tokio::sync::Notify::new());
 
                     let mut services = JoinSet::new();
-                    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    let (watch_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    let net_backend = cfg.backend.clone();
+                    let net_obs = observatory_refresh.clone();
+                    let _net_monitor = net_monitor::spawn_default(
+                        shutdown_rx.clone(),
+                        Arc::new(move |_kind| {
+                            if let Backend::Native(router) = net_backend.as_ref() {
+                                router.on_network_changed();
+                                if router.observer().is_some() {
+                                    net_obs.notify_one();
+                                }
+                            }
+                        }),
+                    );
                     let start_res: Result<()> = async {
                         for inbound in cfg.inbounds {
                             let backend = cfg.backend.clone();
@@ -198,6 +259,7 @@ impl Instance {
                     .await;
 
                     if let Err(err) = start_res {
+                        let _ = watch_shutdown_tx.send(true);
                         services.abort_all();
                         running_bg.store(false, Ordering::Release);
                         let _ = ready_tx.send(Err(err));
@@ -217,6 +279,7 @@ impl Instance {
                         )))
                         .is_err()
                     {
+                        let _ = watch_shutdown_tx.send(true);
                         services.abort_all();
                         running_bg.store(false, Ordering::Release);
                         return;
@@ -226,6 +289,8 @@ impl Instance {
                         _ = shutdown_rx => {}
                         _ = services.join_next() => {}
                     }
+                    let _ = watch_shutdown_tx.send(true);
+                    let _ = _net_monitor.await;
                     services.abort_all();
                     running_bg.store(false, Ordering::Release);
                 });
@@ -233,15 +298,29 @@ impl Instance {
             .context("spawn xrust runtime thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh))) => Ok(Self {
-                shutdown: Some(shutdown),
-                thread: Some(thread),
-                handle,
-                running,
-                stats,
-                backend,
-                observatory_refresh,
-            }),
+            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh))) => {
+                let hook_backend = backend.clone();
+                let hook_obs = observatory_refresh.clone();
+                let network_hook: Arc<NetworkHook> = Arc::new(move || {
+                    if let Backend::Native(router) = hook_backend.as_ref() {
+                        router.on_network_changed();
+                        if router.observer().is_some() {
+                            hook_obs.notify_one();
+                        }
+                    }
+                });
+                register_network_hook(&network_hook);
+                Ok(Self {
+                    shutdown: Some(shutdown),
+                    thread: Some(thread),
+                    handle,
+                    running,
+                    stats,
+                    backend,
+                    observatory_refresh,
+                    _network_hook: network_hook,
+                })
+            }
             Ok(Err(err)) => {
                 let _ = thread.join();
                 Err(err)
@@ -257,6 +336,16 @@ impl Instance {
     /// can share the same worker threads instead of spawning a second runtime.
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
         self.handle.clone()
+    }
+
+    /// Immediately triggers Fast Rebind (0 ms delay) on network / route / IP
+    /// change: evicts stale TCP pools, rebinds QUIC and WireGuard sockets,
+    /// flushes stale DNS pools, and wakes observatory probing.
+    pub fn on_network_changed(&self) {
+        if let Backend::Native(router) = self.backend.as_ref() {
+            router.on_network_changed();
+        }
+        self.refresh_observatory();
     }
 
     /// Clears pooled outbound/DNS connections (e.g. on Wi-Fi <-> cellular handover).

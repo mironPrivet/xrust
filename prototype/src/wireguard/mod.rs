@@ -350,11 +350,14 @@ enum OutboundCmd {
     CloseUdp {
         local_port: u16,
     },
+    Rebind,
 }
 
 struct OutboundHandle {
     cmd_tx: mpsc::Sender<OutboundCmd>,
     wake: Arc<Notify>,
+    local_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    rebind_count: Arc<std::sync::atomic::AtomicU64>,
     _abort: AbortOnDrop,
 }
 
@@ -417,6 +420,33 @@ impl Outbound {
         })
     }
 
+    /// Rebinds the WireGuard outbound UDP socket and immediately sends a
+    /// keepalive + fresh handshake initiation to every configured peer so
+    /// traffic resumes in milliseconds after a network change.
+    pub fn rebind(&self) {
+        if let Some(handle) = self.runtime.get() {
+            let _ = handle.cmd_tx.try_send(OutboundCmd::Rebind);
+            handle.wake.notify_one();
+        }
+    }
+
+    /// Alias for [`Self::rebind`] called during global connection reset.
+    pub fn reset_connections(&self) {
+        self.rebind();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
+        *self.runtime.get()?.local_addr.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebind_count(&self) -> u64 {
+        self.runtime
+            .get()
+            .map_or(0, |h| h.rebind_count.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     async fn resolve_target(&self, router: &Router, target: &Target) -> Result<SocketAddr> {
         let addrs = match &target.host {
             Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
@@ -463,14 +493,27 @@ impl Outbound {
                 let socket = bind_udp(bind_addr)
                     .await
                     .context("bind WireGuard outbound UDP socket")?;
+                let local_addr = Arc::new(std::sync::Mutex::new(socket.local_addr().ok()));
+                let rebind_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
                 let (cmd_tx, cmd_rx) = mpsc::channel(256);
                 let wake = Arc::new(Notify::new());
                 let cfg = self.config.clone();
                 let wake_actor = wake.clone();
+                let local_addr_actor = local_addr.clone();
+                let rebind_count_actor = rebind_count.clone();
                 let task = tokio::spawn(async move {
-                    if let Err(err) =
-                        run_outbound_actor(cfg, resolved_endpoints, socket, cmd_rx, wake_actor).await
+                    if let Err(err) = run_outbound_actor(
+                        cfg,
+                        resolved_endpoints,
+                        bind_addr,
+                        socket,
+                        local_addr_actor,
+                        rebind_count_actor,
+                        cmd_rx,
+                        wake_actor,
+                    )
+                    .await
                     {
                         eprintln!("WireGuard outbound actor stopped: {err:#}");
                     }
@@ -478,6 +521,8 @@ impl Outbound {
                 Ok(OutboundHandle {
                     cmd_tx,
                     wake,
+                    local_addr,
+                    rebind_count,
                     _abort: AbortOnDrop(task.abort_handle()),
                 })
             })
@@ -562,10 +607,14 @@ struct OutboundPeer {
     tx_queue: VecDeque<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_outbound_actor(
     config: Arc<DeviceConfig>,
     endpoints: Vec<SocketAddr>,
-    socket: UdpSocket,
+    bind_addr: SocketAddr,
+    mut socket: UdpSocket,
+    local_addr_slot: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    rebind_count: Arc<std::sync::atomic::AtomicU64>,
     mut cmd_rx: mpsc::Receiver<OutboundCmd>,
     wake: Arc<Notify>,
 ) -> Result<()> {
@@ -702,7 +751,10 @@ async fn run_outbound_actor(
                     &allowed,
                     &mut peers,
                     &mut index_to_peer,
-                    &socket,
+                    bind_addr,
+                    &mut socket,
+                    &local_addr_slot,
+                    &rebind_count,
                 ).await;
                 // Drain any other queued commands without waiting.
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -719,7 +771,10 @@ async fn run_outbound_actor(
                         &allowed,
                         &mut peers,
                         &mut index_to_peer,
-                        &socket,
+                        bind_addr,
+                        &mut socket,
+                        &local_addr_slot,
+                        &rebind_count,
                     ).await;
                 }
             }
@@ -775,7 +830,10 @@ async fn handle_outbound_cmd(
     allowed: &AllowedIpsTable,
     peers: &mut [OutboundPeer],
     index_to_peer: &mut HashMap<u32, usize>,
-    socket: &UdpSocket,
+    bind_addr: SocketAddr,
+    socket: &mut UdpSocket,
+    local_addr_slot: &Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    rebind_count: &Arc<std::sync::atomic::AtomicU64>,
 ) {
     match cmd {
         OutboundCmd::DialTcp { dst, reply } => {
@@ -864,6 +922,29 @@ async fn handle_outbound_cmd(
         }
         OutboundCmd::CloseUdp { local_port } => {
             udp_ports.remove(&local_port);
+        }
+        OutboundCmd::Rebind => {
+            match bind_udp(bind_addr).await {
+                Ok(new_socket) => {
+                    *local_addr_slot.lock().unwrap() = new_socket.local_addr().ok();
+                    *socket = new_socket;
+                    rebind_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(err) => {
+                    eprintln!("WireGuard outbound UDP rebind failed: {err:#}");
+                }
+            }
+            for (peer_idx, peer) in peers.iter_mut().enumerate() {
+                if peer.crypto.has_active_session()
+                    && let Ok(ka) = peer.crypto.seal_transport(&[])
+                {
+                    let _ = socket.send_to(&ka, peer.endpoint).await;
+                }
+                if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
+                    index_to_peer.insert(idx, peer_idx);
+                    let _ = socket.send_to(&init_pkt, peer.endpoint).await;
+                }
+            }
         }
     }
 }

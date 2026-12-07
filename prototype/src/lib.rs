@@ -35,6 +35,7 @@ mod masquerade;
 pub mod metrics;
 mod mimic;
 mod mux;
+mod net_monitor;
 #[cfg(test)]
 mod panel_compat_tests;
 mod proxy_protocol;
@@ -443,6 +444,15 @@ pub async fn run_cli() -> Result<()> {
         config
             .cert_reloader
             .spawn_watcher(Duration::from_secs(30), shutdown_rx.clone());
+    let net_backend = config.backend.clone();
+    let _net_monitor = net_monitor::spawn_default(
+        shutdown_rx.clone(),
+        Arc::new(move |_kind| {
+            if let Backend::Native(router) = net_backend.as_ref() {
+                router.on_network_changed();
+            }
+        }),
+    );
     let mut services = JoinSet::new();
     for inbound in config.inbounds {
         let backend = config.backend.clone();

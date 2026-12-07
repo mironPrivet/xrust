@@ -127,8 +127,10 @@ const DOQ_NO_ERROR: u32 = 0;
 
 struct PooledQuic {
     id: u64,
+    generation: u64,
     peer: SocketAddr,
     conn: quinn::Connection,
+    endpoint: quinn::Endpoint,
     last_used: Instant,
 }
 
@@ -139,6 +141,7 @@ struct QuicUpstream {
     pool: tokio::sync::Mutex<Option<PooledQuic>>,
     dial_lock: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
+    generation: AtomicU64,
     #[cfg(test)]
     zero_rtt_accepted: AtomicU64,
     #[cfg(test)]
@@ -197,6 +200,7 @@ impl QuicUpstream {
             pool: tokio::sync::Mutex::new(None),
             dial_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
             #[cfg(test)]
             zero_rtt_accepted: AtomicU64::new(0),
             #[cfg(test)]
@@ -207,6 +211,7 @@ impl QuicUpstream {
 
 struct PooledH2 {
     id: u64,
+    generation: u64,
     peer: SocketAddr,
     sender: h2::client::SendRequest<bytes::Bytes>,
     _driver: AbortOnDrop<Result<(), h2::Error>>,
@@ -218,6 +223,7 @@ struct HttpsUpstream {
     uri: http::Uri,
     pool: tokio::sync::Mutex<Option<PooledH2>>,
     next_id: AtomicU64,
+    generation: AtomicU64,
 }
 
 impl HttpsUpstream {
@@ -233,6 +239,7 @@ impl HttpsUpstream {
             uri,
             pool: tokio::sync::Mutex::new(None),
             next_id: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
         })
     }
 }
@@ -948,15 +955,65 @@ impl Resolver {
                     upstream.pool.lock().unwrap().clear();
                 }
                 ServerAddress::Https(upstream) => {
+                    upstream.generation.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut guard) = upstream.pool.try_lock() {
                         *guard = None;
                     }
                 }
                 ServerAddress::Quic(upstream) => {
+                    upstream.generation.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut guard) = upstream.pool.try_lock()
                         && let Some(pooled) = guard.take()
                     {
                         pooled.conn.close(DOQ_NO_ERROR.into(), b"");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Fast Rebind handler for network / route / IP changes: flushes DNS cache
+    /// and TCP/TLS/DoH pools immediately, and attempts live QUIC socket rebind
+    /// on pooled DoQ upstreams (closing & evicting on failure).
+    pub fn on_network_changed(&self) {
+        if let Some(cache) = &self.cache {
+            cache.lock().unwrap().clear();
+        }
+        for server in &self.servers {
+            match &server.address {
+                ServerAddress::Tls(upstream) => {
+                    upstream.pool.lock().unwrap().clear();
+                }
+                ServerAddress::Https(upstream) => {
+                    upstream.generation.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                        *guard = None;
+                    }
+                }
+                ServerAddress::Quic(upstream) => {
+                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                        if let Some(pooled) = guard.as_ref() {
+                            let local: SocketAddr = if pooled.peer.is_ipv6() {
+                                (Ipv6Addr::UNSPECIFIED, 0).into()
+                            } else {
+                                (Ipv4Addr::UNSPECIFIED, 0).into()
+                            };
+                            let migrated = pooled.conn.close_reason().is_none()
+                                && crate::quic::socket(local)
+                                    .ok()
+                                    .and_then(|sock| pooled.endpoint.rebind(sock).ok())
+                                    .is_some();
+                            if migrated {
+                                continue;
+                            }
+                        }
+                        upstream.generation.fetch_add(1, Ordering::Relaxed);
+                        if let Some(pooled) = guard.take() {
+                            pooled.conn.close(DOQ_NO_ERROR.into(), b"network changed");
+                        }
+                    } else {
+                        upstream.generation.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 _ => {}
@@ -1143,7 +1200,7 @@ async fn dial_and_exchange_doq(
     peer: SocketAddr,
     bytes: &[u8],
     query: &Query,
-) -> Result<(quinn::Connection, Message)> {
+) -> Result<(quinn::Connection, quinn::Endpoint, Message)> {
     let local: SocketAddr = match peer {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -1156,7 +1213,6 @@ async fn dial_and_exchange_doq(
         Arc::new(quinn::TokioRuntime),
     )?;
     let connecting = endpoint.connect_with(config.clone(), peer, &upstream.host)?;
-    drop(endpoint);
 
     match connecting.into_0rtt() {
         Ok((conn, zero_rtt_accepted)) => match doq_stream_exchange(&conn, bytes).await {
@@ -1170,7 +1226,7 @@ async fn dial_and_exchange_doq(
                 }
                 let _ = accepted;
                 let reply = checked_reply(&answer, 0, query)?;
-                Ok((conn, reply))
+                Ok((conn, endpoint, reply))
             }
             Err(first_err) => {
                 let accepted = zero_rtt_accepted.await;
@@ -1190,14 +1246,14 @@ async fn dial_and_exchange_doq(
                     .await
                     .context("DoQ 1-RTT retry after 0-RTT rejection failed")?;
                 let reply = checked_reply(&answer, 0, query)?;
-                Ok((conn, reply))
+                Ok((conn, endpoint, reply))
             }
         },
         Err(connecting) => {
             let conn = connecting.await.context("DoQ handshake failed")?;
             let answer = doq_stream_exchange(&conn, bytes).await?;
             let reply = checked_reply(&answer, 0, query)?;
-            Ok((conn, reply))
+            Ok((conn, endpoint, reply))
         }
     }
 }
@@ -1232,9 +1288,11 @@ async fn doq_exchange(
     query: &Query,
     allow_udp: &impl Fn(SocketAddr) -> bool,
 ) -> Result<Message> {
+    let current_gen = upstream.generation.load(Ordering::Relaxed);
     let pooled = {
         let mut guard = upstream.pool.lock().await;
         if let Some(conn) = guard.as_mut()
+            && conn.generation == current_gen
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
             && (upstream.local || allow_udp(conn.peer))
@@ -1266,9 +1324,11 @@ async fn doq_exchange(
     // Serialize dialing so concurrent queries (e.g. A + AAAA) share one QUIC connection.
     let _dial_guard = upstream.dial_lock.lock().await;
 
+    let dial_gen = upstream.generation.load(Ordering::Relaxed);
     let existing = {
         let mut guard = upstream.pool.lock().await;
         if let Some(conn) = guard.as_mut()
+            && conn.generation == dial_gen
             && pooled.as_ref().is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
@@ -1307,10 +1367,11 @@ async fn doq_exchange(
     ensure!(!addresses.is_empty(), "DoQ upstream is blocked by routing");
 
     let addresses = interleave_families(addresses);
-    let (peer, conn, reply) = if addresses.len() == 1 {
+    let (peer, conn, endpoint, reply) = if addresses.len() == 1 {
         let peer = addresses[0];
-        let (conn, reply) = dial_and_exchange_doq(upstream, config, peer, bytes, query).await?;
-        (peer, conn, reply)
+        let (conn, endpoint, reply) =
+            dial_and_exchange_doq(upstream, config, peer, bytes, query).await?;
+        (peer, conn, endpoint, reply)
     } else {
         use futures_util::stream::{FuturesUnordered, StreamExt};
         let mut attempts = FuturesUnordered::new();
@@ -1321,7 +1382,7 @@ async fn doq_exchange(
                 }
                 dial_and_exchange_doq(upstream, config, peer, bytes, query)
                     .await
-                    .map(|(conn, reply)| (peer, conn, reply))
+                    .map(|(conn, endpoint, reply)| (peer, conn, endpoint, reply))
             });
         }
         let mut last_err = None;
@@ -1343,13 +1404,17 @@ async fn doq_exchange(
         }
     };
 
-    if conn.close_reason().is_none() {
+    if conn.close_reason().is_none()
+        && upstream.generation.load(Ordering::Relaxed) == dial_gen
+    {
         let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = upstream.pool.lock().await;
         if let Some(prev) = guard.replace(PooledQuic {
             id: conn_id,
+            generation: dial_gen,
             peer,
             conn,
+            endpoint,
             last_used: Instant::now(),
         }) {
             prev.conn.close(DOQ_NO_ERROR.into(), b"");
@@ -1420,9 +1485,11 @@ async fn exchange(
             }
         }
         QueryTransport::Https(upstream, tls) => {
+            let current_gen = upstream.generation.load(Ordering::Relaxed);
             let pooled = {
                 let mut guard = upstream.pool.lock().await;
                 if let Some(conn) = guard.as_mut()
+                    && conn.generation == current_gen
                     && conn.last_used.elapsed() < POOL_IDLE_TTL
                     && allow_tcp(conn.peer)
                 {
@@ -1453,7 +1520,9 @@ async fn exchange(
                     {
                         *guard = None;
                     }
+                    let dial_gen = upstream.generation.load(Ordering::Relaxed);
                     if let Some(conn) = guard.as_mut()
+                        && conn.generation == dial_gen
                         && conn.last_used.elapsed() < POOL_IDLE_TTL
                         && allow_tcp(conn.peer)
                     {
@@ -1466,6 +1535,7 @@ async fn exchange(
                 let sender = if let Some(sender) = existing {
                     sender
                 } else {
+                    let dial_gen = upstream.generation.load(Ordering::Relaxed);
                     // Dial outside the pool mutex so slow upstreams cannot stall concurrent queries.
                     let addresses: Vec<_> =
                         lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
@@ -1491,18 +1561,23 @@ async fn exchange(
                     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut guard = upstream.pool.lock().await;
                     if let Some(existing) = guard.as_mut()
+                        && existing.generation == dial_gen
                         && allow_tcp(existing.peer)
                     {
                         existing.last_used = Instant::now();
                         existing.sender.clone()
-                    } else {
+                    } else if upstream.generation.load(Ordering::Relaxed) == dial_gen {
                         *guard = Some(PooledH2 {
                             id: conn_id,
+                            generation: dial_gen,
                             peer,
                             sender: sender.clone(),
                             _driver: AbortOnDrop(tokio::spawn(connection)),
                             last_used: Instant::now(),
                         });
+                        sender
+                    } else {
+                        tokio::spawn(connection);
                         sender
                     }
                 };

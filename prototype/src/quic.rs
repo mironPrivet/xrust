@@ -499,14 +499,54 @@ pub fn listen(
     )?)
 }
 
-/// A connection from a socket of its own, as Xray dials; `mark` as in `sockopt`.
-pub async fn connect(
+/// A QUIC client endpoint that can rebind its underlying UDP socket on network
+/// change (Wi-Fi <-> LTE handover) to trigger QUIC connection migration.
+#[derive(Clone)]
+pub struct RebindableEndpoint {
+    endpoint: quinn::Endpoint,
+    remote: SocketAddr,
+    mask: UdpMask,
+    mark: u32,
+}
+
+impl RebindableEndpoint {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    /// Binds a fresh UDP socket (preserving `SO_MARK`, `fd_protector`, and any
+    /// configured `UdpMask`) and switches the QUIC endpoint onto it.
+    pub fn rebind(&self) -> Result<()> {
+        let local = match self.remote {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let mark = self.mark;
+        let open = move || {
+            let socket = socket(local)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if mark != 0 {
+                socket2::SockRef::from(&socket).set_mark(mark)?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = mark;
+            Ok(socket)
+        };
+        let wrapped = self.mask.wrap(open()?, Some(self.remote), open)?;
+        self.endpoint.rebind_abstract(wrapped)?;
+        Ok(())
+    }
+}
+
+/// A connection from a socket of its own, returning both the connection and a
+/// handle capable of rebinding the underlying UDP socket on network changes.
+pub async fn connect_with_endpoint(
     address: SocketAddr,
     name: &str,
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
-) -> Result<quinn::Connection> {
+) -> Result<(quinn::Connection, RebindableEndpoint)> {
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -528,8 +568,27 @@ pub async fn connect(
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
-    // The endpoint lives for as long as its connection does.
-    Ok(endpoint.connect_with(config, address, name)?.await?)
+    let connection = endpoint.connect_with(config, address, name)?.await?;
+    let handle = RebindableEndpoint {
+        endpoint,
+        remote: address,
+        mask: mask.clone(),
+        mark,
+    };
+    Ok((connection, handle))
+}
+
+/// A connection from a socket of its own, as Xray dials; `mark` as in `sockopt`.
+pub async fn connect(
+    address: SocketAddr,
+    name: &str,
+    config: quinn::ClientConfig,
+    mask: &UdpMask,
+    mark: u32,
+) -> Result<quinn::Connection> {
+    let (connection, _endpoint) =
+        connect_with_endpoint(address, name, config, mask, mark).await?;
+    Ok(connection)
 }
 
 /// Loss is judged over this many one-second slots.

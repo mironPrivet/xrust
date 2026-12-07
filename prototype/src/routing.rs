@@ -947,6 +947,18 @@ impl Router {
         }
     }
 
+    /// Fast Rebind handler triggered on OS network / route / IP changes or
+    /// explicit `on_network_changed()` calls.
+    pub fn on_network_changed(&self) {
+        let policy = self.policy.read().unwrap();
+        for egress in policy.outbounds.values() {
+            egress.on_network_changed();
+        }
+        if let Some(dns) = &self.dns {
+            dns.on_network_changed();
+        }
+    }
+
     pub fn has_reverse_portals(&self) -> bool {
         self.has_portals
     }

@@ -894,6 +894,7 @@ impl MuxUdpReceiver {
 pub struct MuxPool {
     max_concurrency: usize,
     max_connections: usize,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     workers: Arc<AsyncMutex<Vec<Arc<MuxWorker>>>>,
 }
 
@@ -902,11 +903,14 @@ impl MuxPool {
         Self {
             max_concurrency: max_concurrency.max(1),
             max_connections: CLIENT_MAX_CONNECTIONS,
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             workers: Arc::new(AsyncMutex::new(Vec::new())),
         }
     }
 
     pub fn reset_connections(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut workers) = self.workers.try_lock() {
             for w in workers.drain(..) {
                 w.close();
@@ -919,20 +923,29 @@ impl MuxPool {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Box<dyn Tunnel>>>,
     {
-        {
+        for _ in 0..2 {
+            let current_gen = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+            {
+                let mut workers = self.workers.lock().await;
+                workers.retain(|w| !w.is_closed());
+                if let Some(worker) = workers.iter().find(|w| !w.is_full()) {
+                    return Ok(worker.clone());
+                }
+            }
+            // Dial outside the lock so concurrent sessions are not blocked on network I/O.
+            let stream = dial().await?;
+            let worker = MuxWorker::spawn(stream, self.max_concurrency, self.max_connections);
+            if self.generation.load(std::sync::atomic::Ordering::Relaxed) != current_gen {
+                // Network changed while dialing; discard the stale connection and redial.
+                worker.close();
+                continue;
+            }
             let mut workers = self.workers.lock().await;
             workers.retain(|w| !w.is_closed());
-            if let Some(worker) = workers.iter().find(|w| !w.is_full()) {
-                return Ok(worker.clone());
-            }
+            workers.push(worker.clone());
+            return Ok(worker);
         }
-        // Dial outside the lock so concurrent sessions are not blocked on network I/O.
-        let stream = dial().await?;
-        let worker = MuxWorker::spawn(stream, self.max_concurrency, self.max_connections);
-        let mut workers = self.workers.lock().await;
-        workers.retain(|w| !w.is_closed());
-        workers.push(worker.clone());
-        Ok(worker)
+        bail!("mux connection invalidated by concurrent network change")
     }
 
     pub async fn open_tcp<F, Fut>(&self, target: &Target, dial: F) -> Result<Box<dyn Tunnel>>

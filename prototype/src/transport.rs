@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
@@ -65,7 +65,8 @@ pub enum Transport {
         user_agent: String,
         keepalive: Option<bdp::Keepalive>,
         initial_window: Option<u32>,
-        shared: Arc<Mutex<Option<(SendRequest<Bytes>, Arc<bdp::Received>)>>>,
+        generation: Arc<AtomicU64>,
+        shared: Arc<Mutex<Option<(u64, SendRequest<Bytes>, Arc<bdp::Received>)>>>,
     },
     Xhttp {
         config: Arc<xhttp_config::Config>,
@@ -90,6 +91,7 @@ struct Shared {
     // Drawn once, as Xray draws them for each destination. 0 is no limit.
     concurrency: usize,
     connections: usize,
+    generation: AtomicU64,
     entries: std::sync::Mutex<Vec<Arc<Pooled>>>,
     /// Dials the server again without the router, for a tunnel already running.
     redial: std::sync::Mutex<Option<xhttp_link::Dial>>,
@@ -98,6 +100,7 @@ struct Shared {
 struct Pooled {
     /// Empty while dialling; whoever else picked this connection waits on it.
     link: OnceCell<xhttp_link::Link>,
+    generation: AtomicU64,
     tunnels: AtomicUsize,
     uses_left: AtomicI64,
     requests_left: AtomicI64,
@@ -181,6 +184,7 @@ impl Pool {
             concurrency: xmux.max_concurrency.random(),
             connections: xmux.max_connections.random(),
             xmux,
+            generation: AtomicU64::new(0),
             entries: Default::default(),
             redial: Default::default(),
         }))
@@ -191,8 +195,10 @@ impl Pool {
         let shared = &*self.0;
         let mut entries = shared.entries.lock().unwrap();
         let now = Instant::now();
+        let current_gen = shared.generation.load(Relaxed);
         entries.retain(|entry| {
-            entry.uses_left.load(Relaxed) != 0
+            entry.generation.load(Relaxed) == current_gen
+                && entry.uses_left.load(Relaxed) != 0
                 && entry.requests_left.load(Relaxed) > 0
                 && entry.until.is_none_or(|until| now < until)
         });
@@ -213,6 +219,7 @@ impl Pool {
             let seconds = shared.xmux.h_max_reusable_secs.random() as u64;
             let entry = Arc::new(Pooled {
                 link: OnceCell::new(),
+                generation: AtomicU64::new(current_gen),
                 tunnels: AtomicUsize::new(0),
                 uses_left: AtomicI64::new(if reuses > 0 { reuses - 1 } else { -1 }),
                 requests_left: AtomicI64::new(if requests > 0 { requests } else { i64::MAX }),
@@ -243,7 +250,31 @@ impl Pool {
     }
 
     pub fn clear(&self) {
-        self.0.entries.lock().unwrap().clear();
+        self.0.generation.fetch_add(1, Relaxed);
+        let mut entries = self.0.entries.lock().unwrap();
+        for entry in entries.drain(..) {
+            if let Some(link) = entry.link.get() {
+                link.close_now();
+            }
+        }
+    }
+
+    /// Fast Rebind handler: evicts all TCP/H2/H1 pooled entries immediately,
+    /// while attempting live QUIC socket rebind on pooled HTTP/3 entries
+    /// (closing and evicting them immediately if rebind fails).
+    pub fn on_network_changed(&self) {
+        let next_gen = self.0.generation.fetch_add(1, Relaxed) + 1;
+        let mut entries = self.0.entries.lock().unwrap();
+        entries.retain(|entry| {
+            if let Some(link) = entry.link.get()
+                && link.on_network_changed()
+            {
+                entry.generation.store(next_gen, Relaxed);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn redial_with(&self, dial: xhttp_link::Dial) {
@@ -281,8 +312,40 @@ impl Pool {
 
 impl Transport {
     pub fn reset_connections(&self) {
-        if let Self::Xhttp { pool, .. } = self {
-            pool.clear();
+        match self {
+            Self::Xhttp { pool, idle, .. } => {
+                idle.lock().unwrap().clear();
+                pool.clear();
+            }
+            Self::Grpc {
+                shared, generation, ..
+            } => {
+                generation.fetch_add(1, Relaxed);
+                if let Ok(mut guard) = shared.try_lock() {
+                    *guard = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Fast Rebind handler for network changes: immediately evicts stale TCP
+    /// pools (XHTTP H1/H2, gRPC h2) and attempts QUIC socket rebind on XHTTP H3.
+    pub fn on_network_changed(&self) {
+        match self {
+            Self::Xhttp { pool, idle, .. } => {
+                idle.lock().unwrap().clear();
+                pool.on_network_changed();
+            }
+            Self::Grpc {
+                shared, generation, ..
+            } => {
+                generation.fetch_add(1, Relaxed);
+                if let Ok(mut guard) = shared.try_lock() {
+                    *guard = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -366,6 +429,7 @@ impl Transport {
                     },
                     keepalive,
                     initial_window,
+                    generation: Arc::new(AtomicU64::new(0)),
                     shared: Arc::default(),
                 }
             }
