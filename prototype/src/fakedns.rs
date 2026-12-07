@@ -142,6 +142,43 @@ impl Pool {
         let inner = self.inner.lock().unwrap();
         inner.slots.get(slot)?.clone()
     }
+
+    fn snapshot_mappings(&self) -> Vec<(IpAddr, String)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, domain)| {
+                domain
+                    .as_ref()
+                    .map(|name| (self.slot_to_ip(slot), name.clone()))
+            })
+            .collect()
+    }
+
+    fn insert_preserved(&self, ip: IpAddr, domain: &str) -> bool {
+        let Some(slot) = self.ip_to_slot(ip) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.by_domain.contains_key(domain) {
+            return true;
+        }
+        if slot >= inner.slots.len() {
+            inner.slots.resize_with(slot + 1, || None);
+        }
+        if inner.slots[slot].is_some() {
+            return false;
+        }
+        let owned = domain.to_owned();
+        inner.slots[slot] = Some(owned.clone());
+        inner.by_domain.insert(owned, slot);
+        if slot >= inner.cursor {
+            inner.cursor = (slot + 1) % self.capacity;
+        }
+        true
+    }
 }
 
 pub struct FakeDns {
@@ -150,6 +187,15 @@ pub struct FakeDns {
 
 impl FakeDns {
     pub fn compile(configs: Vec<PoolConfig>) -> Result<Self> {
+        Self::compile_preserving(configs, None)
+    }
+
+    /// Compiles a new FakeDNS pool table and copies over any valid IP -> domain
+    /// mappings from `previous` whose fake IP still falls inside a new pool.
+    pub fn compile_preserving(
+        configs: Vec<PoolConfig>,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
         let configs = if configs.is_empty() {
             vec![
                 PoolConfig {
@@ -168,7 +214,19 @@ impl FakeDns {
             .into_iter()
             .map(Pool::new)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { pools })
+        let next = Self { pools };
+        if let Some(prev) = previous {
+            for old_pool in &prev.pools {
+                for (ip, domain) in old_pool.snapshot_mappings() {
+                    for new_pool in &next.pools {
+                        if new_pool.insert_preserved(ip, &domain) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(next)
     }
 
     /// Allocates fake IP(s) for `domain` matching the requested IP family filter.
@@ -209,5 +267,44 @@ mod tests {
         let ip3 = fdns.resolve("c.example", true, false)[0];
         assert_eq!(ip3, ip1);
         assert_eq!(fdns.lookup(ip1).as_deref(), Some("c.example"));
+    }
+
+    #[test]
+    fn fakedns_compile_preserving_keeps_valid_mappings_and_drops_out_of_range() {
+        let old = FakeDns::compile(vec![PoolConfig {
+            ip_pool: "198.18.0.0/24".into(),
+            pool_size: 8,
+        }])
+        .unwrap();
+        let ip_a = old.resolve("a.example", true, false)[0];
+        let ip_b = old.resolve("b.example", true, false)[0];
+
+        // Expand pool: both mappings must survive at their exact IPs.
+        let expanded = FakeDns::compile_preserving(
+            vec![PoolConfig {
+                ip_pool: "198.18.0.0/22".into(),
+                pool_size: 32,
+            }],
+            Some(&old),
+        )
+        .unwrap();
+        assert_eq!(expanded.lookup(ip_a).as_deref(), Some("a.example"));
+        assert_eq!(expanded.lookup(ip_b).as_deref(), Some("b.example"));
+        // Resolving existing domain returns the preserved IP, and a new domain gets a fresh IP.
+        assert_eq!(expanded.resolve("a.example", true, false)[0], ip_a);
+        let ip_c = expanded.resolve("c.example", true, false)[0];
+        assert_ne!(ip_c, ip_a);
+        assert_ne!(ip_c, ip_b);
+
+        // Disjoint pool: old mappings are cleanly dropped without error.
+        let disjoint = FakeDns::compile_preserving(
+            vec![PoolConfig {
+                ip_pool: "198.19.0.0/24".into(),
+                pool_size: 8,
+            }],
+            Some(&old),
+        )
+        .unwrap();
+        assert_eq!(disjoint.lookup(ip_a), None);
     }
 }

@@ -1658,13 +1658,13 @@ mod tests {
         meter.add(4096, false);
 
         let state = Arc::new(State {
-            inbounds: HashMap::from([(
+            inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
                 Arc::new(RwLock::new(HashMap::from([(user_key(seed_uid), seed_user)]))),
-            )]),
-            ss2022: HashMap::new(),
-            shadowsocks: HashMap::new(),
-            hysteria: HashMap::new(),
+            )])),
+            ss2022: RwLock::default(),
+            shadowsocks: RwLock::default(),
+            hysteria: RwLock::default(),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -1909,13 +1909,13 @@ mod tests {
             serde_json::from_value(json!([{"tag": "DIRECT", "protocol": "freedom"}])).unwrap();
         let router = Router::new(RoutingConfig::default(), outbounds, None, None).unwrap();
         let state = Arc::new(State {
-            inbounds: HashMap::from([(
+            inbounds: RwLock::new(HashMap::from([(
                 "abs-in".to_owned(),
                 Arc::new(RwLock::new(HashMap::new())),
-            )]),
-            ss2022: HashMap::new(),
-            shadowsocks: HashMap::new(),
-            hysteria: HashMap::new(),
+            )])),
+            ss2022: RwLock::default(),
+            shadowsocks: RwLock::default(),
+            hysteria: RwLock::default(),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),

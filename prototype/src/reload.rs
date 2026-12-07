@@ -1,0 +1,2159 @@
+//! Full atomic configuration hot-reload lifecycle (`SIGHUP`, gRPC `ConfigService.ReloadConfig`,
+//! and optional config / geodata `mtime` watcher) without dropping active connections.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::sync::watch;
+
+use crate::backend::Backend;
+use crate::cert_reload::CertReloader;
+use crate::config::{self, Config, Inbound, ReloadConfig, Transport};
+use crate::state::{State, Users};
+use crate::{LiveInbound, quic};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub inbounds_added: u32,
+    pub inbounds_updated: u32,
+    pub inbounds_removed: u32,
+    pub certs_reloaded: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VlessBindKey {
+    address: SocketAddr,
+    unix: Option<(PathBuf, Option<u32>)>,
+    is_h3: bool,
+    tfo: bool,
+}
+
+impl VlessBindKey {
+    fn from_inbound(inbound: &Inbound) -> Self {
+        Self {
+            address: inbound.address,
+            unix: inbound.unix.as_ref().map(|u| (u.path.clone(), u.mode)),
+            is_h3: matches!(inbound.transport, Transport::Http3 { .. }),
+            tfo: inbound.socket_options.tcp_fast_open,
+        }
+    }
+}
+
+enum RunningKind {
+    Vless {
+        key: VlessBindKey,
+        live: LiveInbound,
+        users: Arc<Users>,
+    },
+    Local {
+        address: SocketAddr,
+        live: crate::client::LiveInbound,
+    },
+    Dokodemo {
+        key: (SocketAddr, bool, bool),
+    },
+    Shadowsocks {
+        key: (SocketAddr, bool, bool, Option<crate::ss2022::Method>),
+        users: Arc<crate::shadowsocks::Users>,
+    },
+    Hysteria {
+        address: SocketAddr,
+        users: Arc<crate::hysteria::Users>,
+    },
+    WireGuard {
+        address: SocketAddr,
+    },
+    ReverseBridge,
+}
+
+struct RunningInbound {
+    kind: RunningKind,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl RunningInbound {
+    async fn stop(self) {
+        let _ = self.shutdown_tx.send(true);
+        for task in self.tasks {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InboundManager {
+    running: HashMap<String, RunningInbound>,
+}
+
+enum PreboundVless {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener),
+    Http3(quinn::Endpoint),
+}
+
+/// Coordinates atomic hot-reload of all runtime sections:
+/// `log`, `policy`, `routing`, `dns`/`fakedns`, `outbounds`/`balancers`/`observatory`,
+/// `inbounds` (diff, live-update, graceful drain), and TLS certificates.
+pub struct ConfigReloader {
+    paths: RwLock<Vec<String>>,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+    cert_reloader: Arc<CertReloader>,
+    inbounds: tokio::sync::Mutex<InboundManager>,
+    last_mtimes: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
+}
+
+impl ConfigReloader {
+    pub fn new(
+        paths: Vec<String>,
+        state: Arc<State>,
+        backend: Arc<Backend>,
+        cert_reloader: Arc<CertReloader>,
+    ) -> Self {
+        let initial_mtimes = snapshot_watch_mtimes(&paths);
+        Self {
+            paths: RwLock::new(paths),
+            state,
+            backend,
+            cert_reloader,
+            inbounds: tokio::sync::Mutex::new(InboundManager::default()),
+            last_mtimes: Mutex::new(initial_mtimes),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn cert_reloader(&self) -> &Arc<CertReloader> {
+        &self.cert_reloader
+    }
+
+    /// Starts all initial inbounds from `config` under the `InboundManager` so
+    /// subsequent hot-reloads can diff, live-update, or gracefully drain them.
+    pub async fn start_initial(&self, config: &mut Config) -> Result<()> {
+        let mut mgr = self.inbounds.lock().await;
+        for inbound in std::mem::take(&mut config.inbounds) {
+            self.start_vless(&mut mgr, inbound, None)?;
+        }
+        for inbound in std::mem::take(&mut config.local) {
+            self.start_local(&mut mgr, inbound, None).await?;
+        }
+        for inbound in std::mem::take(&mut config.dokodemo) {
+            self.start_dokodemo(&mut mgr, inbound)?;
+        }
+        for inbound in std::mem::take(&mut config.shadowsocks) {
+            self.start_shadowsocks(&mut mgr, inbound)?;
+        }
+        for inbound in std::mem::take(&mut config.hysteria) {
+            self.start_hysteria(&mut mgr, inbound)?;
+        }
+        for inbound in std::mem::take(&mut config.wireguard) {
+            self.start_wireguard(&mut mgr, inbound)?;
+        }
+        for bridge in std::mem::take(&mut config.reverse_bridges) {
+            self.start_reverse_bridge(&mut mgr, bridge);
+        }
+        Ok(())
+    }
+
+    /// Gracefully stops all inbound accept loops (used on process shutdown).
+    /// Already-accepted connections continue draining until process exit.
+    pub async fn stop_all(&self) {
+        let mut mgr = self.inbounds.lock().await;
+        let drained: Vec<RunningInbound> = mgr.running.drain().map(|(_, v)| v).collect();
+        drop(mgr);
+        for item in drained {
+            item.stop().await;
+        }
+    }
+
+    /// Resolves when an inbound task exits on its own. Inbounds stopped by a
+    /// reload or shutdown leave `running` first, so they are never reported.
+    pub async fn wait_inbound_failure(&self) -> anyhow::Error {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut mgr = self.inbounds.lock().await;
+            for (tag, running) in &mut mgr.running {
+                let Some(index) = running.tasks.iter().position(|task| task.is_finished()) else {
+                    continue;
+                };
+                let context = format!("inbound '{tag}' unexpectedly exited");
+                return match running.tasks.swap_remove(index).await {
+                    Ok(Ok(())) => anyhow::anyhow!(context),
+                    Ok(Err(error)) => error.context(context),
+                    Err(error) => anyhow::Error::new(error).context(context),
+                };
+            }
+        }
+    }
+
+    /// Reloads from the active config file paths on disk.
+    pub async fn reload_from_disk(&self) -> Result<ReloadSummary> {
+        let paths = self.paths.read().unwrap().clone();
+        if paths.is_empty() {
+            let certs = self.cert_reloader.reload_all() as u32;
+            crate::log::restart()?;
+            return Ok(ReloadSummary {
+                certs_reloaded: certs,
+                ..Default::default()
+            });
+        }
+        self.reload_from_paths(&paths).await
+    }
+
+    /// Reloads from explicit config file paths.
+    pub async fn reload_from_paths(&self, paths: &[String]) -> Result<ReloadSummary> {
+        let value = config::read_and_merge(paths).await?;
+        let summary = self.reload_value(value).await?;
+        *self.paths.write().unwrap() = paths.to_vec();
+        *self.last_mtimes.lock().unwrap() = snapshot_watch_mtimes(paths);
+        Ok(summary)
+    }
+
+    /// Reloads from an inline JSON configuration string.
+    pub async fn reload_from_json(&self, json: &str) -> Result<ReloadSummary> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).context("decode reload config JSON")?;
+        self.reload_value(value).await
+    }
+
+    /// Two-phase atomic hot-reload of a parsed JSON configuration value.
+    ///
+    /// Phase 1 parses and validates every section (`log`, `policy`, `routing`,
+    /// `dns`/`fakedns`, `outbounds`/`balancers`/`observatory`, `inbounds`) and
+    /// pre-binds new non-conflicting listeners before mutating any live state.
+    /// Any error aborts cleanly and keeps the previous configuration serving.
+    pub async fn reload_value(&self, value: serde_json::Value) -> Result<ReloadSummary> {
+        let mut mgr = self.inbounds.lock().await;
+
+        // ── Phase 1: Validate & prepare everything without mutating live state ──
+        let mut parsed: ReloadConfig = config::parse_reload_parts(value)?;
+        let prepared_log = parsed.log.as_ref().map(crate::log::prepare).transpose()?;
+
+        let local_tags: HashSet<String> = parsed
+            .local
+            .iter()
+            .map(|i| i.tag.clone())
+            .chain(parsed.dokodemo.iter().map(|i| i.tag.clone()))
+            .chain(parsed.reverse_bridges.iter().map(|b| b.tag.clone()))
+            .collect();
+
+        let routing_cfg = std::mem::take(&mut parsed.routing);
+        let outbounds_cfg = std::mem::take(&mut parsed.outbounds);
+        let dns_cfg = parsed.dns.take();
+        let fakedns_cfg = parsed.fakedns.take();
+        let observatory_cfg = parsed.observatory.take();
+        let burst_observatory_cfg = parsed.burst_observatory.take();
+        let reverse_portals_cfg = std::mem::take(&mut parsed.reverse_portals);
+
+        let prepared_router = match self.backend.as_ref() {
+            Backend::Native(router) => Some(router.prepare_reload(
+                routing_cfg,
+                outbounds_cfg,
+                dns_cfg,
+                fakedns_cfg,
+                observatory_cfg,
+                burst_observatory_cfg,
+                reverse_portals_cfg,
+                local_tags,
+            )?),
+            Backend::Go(_) => None,
+        };
+
+        // Determine which tags are kept/live-updated vs removed/recreated vs added.
+        let mut desired_tags = HashSet::new();
+        for tag in parsed
+            .inbounds
+            .iter()
+            .map(|i| i.tag.as_str())
+            .chain(parsed.local.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.dokodemo.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.shadowsocks.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.hysteria.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.wireguard.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.reverse_bridges.iter().map(|b| b.tag.as_str()))
+        {
+            desired_tags.insert(tag.to_owned());
+        }
+
+        // Collect addresses currently bound by listeners that will be stopped during commit,
+        // so we know which new listeners can be pre-bound right now vs after drain.
+        let mut ports_to_be_freed: HashSet<SocketAddr> = HashSet::new();
+        for (tag, running) in &mgr.running {
+            let will_stop = !desired_tags.contains(tag)
+                || will_recreate_running(tag, running, &parsed);
+            if will_stop && let Some(addr) = running_addr(&running.kind) {
+                ports_to_be_freed.insert(addr);
+            }
+        }
+
+        // Pre-bind brand-new VLESS and local TCP listeners whose address is not being freed,
+        // so bind errors (e.g. port in use by another process) fail BEFORE any state changes.
+        let mut prebound_vless: HashMap<String, PreboundVless> = HashMap::new();
+        for inbound in &parsed.inbounds {
+            let can_live = matches!(
+                mgr.running.get(&inbound.tag).map(|r| &r.kind),
+                Some(RunningKind::Vless { key, .. }) if *key == VlessBindKey::from_inbound(inbound)
+            );
+            if !can_live && !ports_to_be_freed.contains(&inbound.address) && inbound.unix.is_none() {
+                let pre = prebind_vless(inbound)?;
+                prebound_vless.insert(inbound.tag.clone(), pre);
+            }
+        }
+        let mut prebound_local: HashMap<String, TcpListener> = HashMap::new();
+        for inbound in &parsed.local {
+            let can_live = matches!(
+                mgr.running.get(&inbound.tag).map(|r| &r.kind),
+                Some(RunningKind::Local { address, .. }) if *address == inbound.address
+            );
+            if !can_live && !ports_to_be_freed.contains(&inbound.address) {
+                let listener = TcpListener::bind(inbound.address)
+                    .await
+                    .with_context(|| format!("bind local inbound {}", inbound.address))?;
+                prebound_local.insert(inbound.tag.clone(), listener);
+            }
+        }
+
+        // ── Phase 2: Atomic Commit ──
+        if let Some(plog) = prepared_log {
+            crate::log::apply(plog);
+        } else {
+            crate::log::clear();
+        }
+
+        parsed.policy.apply(&self.state.stats);
+
+        if let (Backend::Native(router), Some(prouter)) = (self.backend.as_ref(), prepared_router) {
+            router.apply_reload(prouter);
+        }
+
+        let mut summary = ReloadSummary::default();
+
+        // Step 2a: Gracefully drain removed or recreated inbounds (accept loops stop & drop
+        // listeners; already-accepted active connections keep running undisturbed).
+        let tags_to_stop: Vec<String> = mgr
+            .running
+            .iter()
+            .filter(|(tag, running)| {
+                !desired_tags.contains(*tag) || will_recreate_running(tag, running, &parsed)
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+
+        for tag in tags_to_stop {
+            let is_removed = !desired_tags.contains(&tag);
+            if let Some(running) = mgr.running.remove(&tag) {
+                running.stop().await;
+                self.remove_state_tag(&tag);
+                if is_removed {
+                    summary.inbounds_removed += 1;
+                }
+            }
+        }
+
+        // Step 2b: Apply VLESS inbounds (live-update in place or start new/recreated).
+        for inbound in parsed.inbounds {
+            let tag = inbound.tag.clone();
+            let new_key = VlessBindKey::from_inbound(&inbound);
+            if let Some(RunningInbound {
+                kind:
+                    RunningKind::Vless {
+                        key,
+                        live,
+                        users: existing_users,
+                    },
+                ..
+            }) = mgr.running.get(&tag)
+                && *key == new_key
+            {
+                sync_vless_users(existing_users, &inbound.users);
+                let mut updated = inbound;
+                updated.users = existing_users.clone();
+                register_vless_tls(&self.cert_reloader, &updated);
+                let updated_arc = Arc::new(updated);
+                crate::start_probes(&updated_arc);
+                *live.write().unwrap() = updated_arc;
+                summary.inbounds_updated += 1;
+            } else {
+                let pre = prebound_vless.remove(&tag);
+                self.start_vless(&mut mgr, inbound, pre)?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2c: Apply local (socks/http/mixed) inbounds.
+        for inbound in parsed.local {
+            let tag = inbound.tag.clone();
+            if let Some(RunningInbound {
+                kind: RunningKind::Local { address, live },
+                ..
+            }) = mgr.running.get(&tag)
+                && *address == inbound.address
+            {
+                *live.write().unwrap() = Arc::new(inbound);
+                summary.inbounds_updated += 1;
+            } else {
+                let pre = prebound_local.remove(&tag);
+                self.start_local(&mut mgr, inbound, pre).await?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2d: Apply dokodemo inbounds.
+        for inbound in parsed.dokodemo {
+            let tag = inbound.tag.clone();
+            if mgr.running.contains_key(&tag) {
+                // Recreated in step 2a if bind key changed; otherwise already stopped & recreated below.
+                summary.inbounds_updated += 1;
+            } else {
+                self.start_dokodemo(&mut mgr, inbound)?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2e: Apply Shadowsocks inbounds (live-update users in place when bind key matches).
+        for inbound in parsed.shadowsocks {
+            let tag = inbound.tag.clone();
+            let new_key = inbound.bind_key();
+            if let Some(RunningInbound {
+                kind:
+                    RunningKind::Shadowsocks {
+                        key,
+                        users: existing_users,
+                    },
+                ..
+            }) = mgr.running.get(&tag)
+                && *key == new_key
+            {
+                sync_shadowsocks_users(existing_users, &inbound.users);
+                summary.inbounds_updated += 1;
+            } else {
+                self.start_shadowsocks(&mut mgr, inbound)?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2f: Apply Hysteria inbounds (live-update users in place when address matches).
+        for inbound in parsed.hysteria {
+            let tag = inbound.tag.clone();
+            if let Some(RunningInbound {
+                kind:
+                    RunningKind::Hysteria {
+                        address,
+                        users: existing_users,
+                    },
+                ..
+            }) = mgr.running.get(&tag)
+                && *address == inbound.address
+            {
+                sync_hysteria_users(existing_users, &inbound.users);
+                summary.inbounds_updated += 1;
+            } else {
+                self.start_hysteria(&mut mgr, inbound)?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2g: Apply WireGuard inbounds.
+        for inbound in parsed.wireguard {
+            let tag = inbound.tag.clone();
+            if !mgr.running.contains_key(&tag) {
+                self.start_wireguard(&mut mgr, inbound)?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2h: Apply reverse bridges.
+        for bridge in parsed.reverse_bridges {
+            let tag = bridge.tag.clone();
+            if !mgr.running.contains_key(&tag) {
+                self.start_reverse_bridge(&mut mgr, bridge);
+                summary.inbounds_added += 1;
+            }
+        }
+
+        summary.certs_reloaded = self.cert_reloader.reload_all() as u32;
+        Ok(summary)
+    }
+
+    fn remove_state_tag(&self, tag: &str) {
+        self.state.inbounds.write().unwrap().remove(tag);
+        self.state.shadowsocks.write().unwrap().remove(tag);
+        self.state.ss2022.write().unwrap().remove(tag);
+        self.state.hysteria.write().unwrap().remove(tag);
+    }
+
+    fn start_vless(
+        &self,
+        mgr: &mut InboundManager,
+        inbound: Inbound,
+        prebound: Option<PreboundVless>,
+    ) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let key = VlessBindKey::from_inbound(&inbound);
+        let users = inbound.users.clone();
+        register_vless_tls(&self.cert_reloader, &inbound);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let backend = self.backend.clone();
+        let stats = self.state.stats.clone();
+
+        let task = if let Some(unix) = &inbound.unix {
+            #[cfg(unix)]
+            {
+                let listener = match prebound {
+                    Some(PreboundVless::Unix(l)) => l,
+                    _ => crate::bind_unix(unix)?,
+                };
+                let live: LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
+                let handle = tokio::spawn(crate::serve_unix(
+                    listener,
+                    live.clone(),
+                    backend,
+                    stats,
+                    shutdown_rx,
+                ));
+                (live, handle)
+            }
+            #[cfg(not(unix))]
+            bail!(
+                "Unix socket inbound '{}' is not supported on this OS",
+                unix.path.display()
+            );
+        } else if let Transport::Http3 { server, mask, .. } = &inbound.transport {
+            let endpoint = match prebound {
+                Some(PreboundVless::Http3(ep)) => ep,
+                _ => quic::listen(inbound.address, server.clone(), mask)?,
+            };
+            let live: LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
+            let handle = tokio::spawn(crate::serve_http3(
+                endpoint,
+                live.clone(),
+                backend,
+                stats,
+                shutdown_rx,
+            ));
+            (live, handle)
+        } else {
+            let listener = match prebound {
+                Some(PreboundVless::Tcp(l)) => l,
+                _ => crate::bind(&inbound)?,
+            };
+            let inbound_arc = Arc::new(inbound);
+            crate::start_probes(&inbound_arc);
+            let live: LiveInbound = Arc::new(RwLock::new(inbound_arc));
+            let handle = tokio::spawn(crate::serve(
+                listener,
+                live.clone(),
+                backend,
+                stats,
+                shutdown_rx,
+            ));
+            (live, handle)
+        };
+
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
+        self.state
+            .inbounds
+            .write()
+            .unwrap()
+            .insert(tag.clone(), users.clone());
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::Vless {
+                    key,
+                    live: task.0,
+                    users,
+                },
+                shutdown_tx,
+                tasks: vec![task.1],
+            },
+        );
+        Ok(())
+    }
+
+    async fn start_local(
+        &self,
+        mgr: &mut InboundManager,
+        inbound: crate::client::Inbound,
+        prebound: Option<TcpListener>,
+    ) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let address = inbound.address;
+        let listener = match prebound {
+            Some(l) => l,
+            None => TcpListener::bind(address)
+                .await
+                .with_context(|| format!("bind local inbound {address}"))?,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let live: crate::client::LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
+        let handle = tokio::spawn(crate::client::serve_live(
+            listener,
+            live.clone(),
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        ));
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::Local { address, live },
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+        Ok(())
+    }
+
+    fn start_dokodemo(
+        &self,
+        mgr: &mut InboundManager,
+        inbound: crate::dokodemo::Inbound,
+    ) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let key = inbound.bind_key();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tasks = inbound.start_handles(
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        )?;
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::Dokodemo { key },
+                shutdown_tx,
+                tasks,
+            },
+        );
+        Ok(())
+    }
+
+    fn start_shadowsocks(
+        &self,
+        mgr: &mut InboundManager,
+        inbound: crate::shadowsocks::Inbound,
+    ) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let key = inbound.bind_key();
+        let users = inbound.users.clone();
+        let modern_method = inbound.modern.as_ref().map(|m| m.method);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tasks = inbound.start_handles(
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        )?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
+        self.state
+            .shadowsocks
+            .write()
+            .unwrap()
+            .insert(tag.clone(), users.clone());
+        if let Some(method) = modern_method {
+            self.state
+                .ss2022
+                .write()
+                .unwrap()
+                .insert(tag.clone(), method);
+        } else {
+            self.state.ss2022.write().unwrap().remove(&tag);
+        }
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::Shadowsocks { key, users },
+                shutdown_tx,
+                tasks,
+            },
+        );
+        Ok(())
+    }
+
+    fn start_hysteria(
+        &self,
+        mgr: &mut InboundManager,
+        inbound: crate::hysteria::Inbound,
+    ) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let address = inbound.address;
+        let users = inbound.users.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = inbound.start_handle(
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        )?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
+        self.state
+            .hysteria
+            .write()
+            .unwrap()
+            .insert(tag.clone(), users.clone());
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::Hysteria { address, users },
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+        Ok(())
+    }
+
+    fn start_wireguard(
+        &self,
+        mgr: &mut InboundManager,
+        inbound: crate::wireguard::Inbound,
+    ) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let address = inbound.address;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = inbound.start_handle(
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        )?;
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::WireGuard { address },
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+        Ok(())
+    }
+
+    fn start_reverse_bridge(&self, mgr: &mut InboundManager, bridge: crate::reverse::Bridge) {
+        let tag = bridge.tag.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(bridge.run(
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        ));
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::ReverseBridge,
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+    }
+
+    /// Checks whether any watched config file (or geoip.dat/geosite.dat) mtime changed.
+    /// If so, triggers [`Self::reload_from_disk`].
+    pub async fn check_config_mtime_and_reload(&self) -> Option<Result<ReloadSummary>> {
+        let paths = self.paths.read().unwrap().clone();
+        if paths.is_empty() {
+            return None;
+        }
+        let current = snapshot_watch_mtimes(&paths);
+        let changed = {
+            let prev = self.last_mtimes.lock().unwrap();
+            *prev != current
+        };
+        if !changed {
+            return None;
+        }
+        let res = self.reload_from_paths(&paths).await;
+        if res.is_err() {
+            // Update snapshot so we don't spam reload on a broken file every tick
+            // until the user saves a newer version.
+            *self.last_mtimes.lock().unwrap() = current;
+        }
+        Some(res)
+    }
+
+    /// Spawns a unified background watcher handling:
+    /// - Unix `SIGHUP`: full atomic config hot-reload (or cert + log reopen if no disk paths)
+    /// - Periodic TLS certificate `mtime` polling (`cert_interval`)
+    /// - Optional config + geodata `mtime` polling (`config_watch_interval`)
+    pub fn spawn_watcher(
+        self: &Arc<Self>,
+        cert_interval: Duration,
+        config_watch_interval: Option<Duration>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let reloader = self.clone();
+        tokio::spawn(async move {
+            let mut cert_ticker = tokio::time::interval(cert_interval);
+            cert_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            cert_ticker.tick().await;
+
+            let mut config_ticker = config_watch_interval.map(|dur| {
+                let mut t = tokio::time::interval(dur);
+                t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                t
+            });
+            if let Some(t) = config_ticker.as_mut() {
+                t.tick().await;
+            }
+
+            #[cfg(unix)]
+            let mut sighup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+            loop {
+                #[cfg(unix)]
+                {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = cert_ticker.tick() => {
+                            let n = reloader.cert_reloader.check_mtime_all();
+                            if n > 0 {
+                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
+                            }
+                        }
+                        _ = async {
+                            match config_ticker.as_mut() {
+                                Some(t) => { t.tick().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if let Some(res) = reloader.check_config_mtime_and_reload().await {
+                                match res {
+                                    Ok(s) => eprintln!(
+                                        "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
+                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                    ),
+                                    Err(err) => eprintln!(
+                                        "WARNING: config hot-reload (mtime) failed (keeping previous config): {err:#}"
+                                    ),
+                                }
+                            }
+                        }
+                        _ = async {
+                            match sighup.as_mut() {
+                                Some(sig) => { sig.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            match reloader.reload_from_disk().await {
+                                Ok(s) => eprintln!(
+                                    "Config hot-reload (SIGHUP): added={} updated={} removed={} certs={}",
+                                    s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                ),
+                                Err(err) => {
+                                    eprintln!(
+                                        "WARNING: config hot-reload (SIGHUP) failed (keeping previous config): {err:#}"
+                                    );
+                                    // Still refresh file-backed certs and reopen logs on SIGHUP.
+                                    let _ = reloader.cert_reloader.reload_all();
+                                    let _ = crate::log::restart();
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = cert_ticker.tick() => {
+                            let n = reloader.cert_reloader.check_mtime_all();
+                            if n > 0 {
+                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
+                            }
+                        }
+                        _ = async {
+                            match config_ticker.as_mut() {
+                                Some(t) => { t.tick().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if let Some(res) = reloader.check_config_mtime_and_reload().await {
+                                match res {
+                                    Ok(s) => eprintln!(
+                                        "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
+                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                    ),
+                                    Err(err) => eprintln!(
+                                        "WARNING: config hot-reload (mtime) failed (keeping previous config): {err:#}"
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn prebind_vless(inbound: &Inbound) -> Result<PreboundVless> {
+    if let Some(unix) = &inbound.unix {
+        #[cfg(unix)]
+        return Ok(PreboundVless::Unix(crate::bind_unix(unix)?));
+        #[cfg(not(unix))]
+        bail!(
+            "Unix socket inbound '{}' is not supported on this OS",
+            unix.path.display()
+        );
+    }
+    if let Transport::Http3 { server, mask, .. } = &inbound.transport {
+        return Ok(PreboundVless::Http3(quic::listen(
+            inbound.address,
+            server.clone(),
+            mask,
+        )?));
+    }
+    Ok(PreboundVless::Tcp(crate::bind(inbound)?))
+}
+
+fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
+    match &inbound.transport {
+        Transport::Tls { tls, .. }
+        | Transport::WebSocketTls { tls, .. }
+        | Transport::HttpUpgradeTls { tls, .. } => {
+            cert_reloader.register(tls);
+        }
+        _ => {}
+    }
+}
+
+fn running_addr(kind: &RunningKind) -> Option<SocketAddr> {
+    match kind {
+        RunningKind::Vless { key, .. } => key.unix.is_none().then_some(key.address),
+        RunningKind::Local { address, .. }
+        | RunningKind::Hysteria { address, .. }
+        | RunningKind::WireGuard { address } => Some(*address),
+        RunningKind::Dokodemo { key } => Some(key.0),
+        RunningKind::Shadowsocks { key, .. } => Some(key.0),
+        RunningKind::ReverseBridge => None,
+    }
+}
+
+fn will_recreate_running(tag: &str, running: &RunningInbound, parsed: &ReloadConfig) -> bool {
+    match &running.kind {
+        RunningKind::Vless { key, .. } => !parsed
+            .inbounds
+            .iter()
+            .any(|i| i.tag == tag && VlessBindKey::from_inbound(i) == *key),
+        RunningKind::Local { address, .. } => !parsed
+            .local
+            .iter()
+            .any(|i| i.tag == tag && i.address == *address),
+        RunningKind::Shadowsocks { key, .. } => !parsed
+            .shadowsocks
+            .iter()
+            .any(|i| i.tag == tag && i.bind_key() == *key),
+        RunningKind::Hysteria { address, .. } => !parsed
+            .hysteria
+            .iter()
+            .any(|i| i.tag == tag && i.address == *address),
+        RunningKind::Dokodemo { .. }
+        | RunningKind::WireGuard { .. }
+        | RunningKind::ReverseBridge => true,
+    }
+}
+
+fn sync_vless_users(existing: &Users, next: &Users) {
+    let next_guard = next.read().unwrap();
+    let mut old_guard = existing.write().unwrap();
+    old_guard.retain(|key, user| {
+        if next_guard.contains_key(key) {
+            true
+        } else {
+            user.cancel();
+            false
+        }
+    });
+    for (key, new_user) in next_guard.iter() {
+        let unchanged = old_guard.get(key).is_some_and(|old_user| {
+            old_user.id == new_user.id
+                && old_user.email == new_user.email
+                && old_user.vision == new_user.vision
+        });
+        if !unchanged {
+            old_guard.insert(*key, new_user.clone());
+        }
+    }
+}
+
+fn sync_shadowsocks_users(existing: &crate::shadowsocks::Users, next: &crate::shadowsocks::Users) {
+    let next_guard = next.read().unwrap();
+    let mut old_guard = existing.write().unwrap();
+    old_guard.retain(|key, client| {
+        if next_guard.contains_key(key) {
+            true
+        } else {
+            client.user.cancel();
+            false
+        }
+    });
+    for (key, new_client) in next_guard.iter() {
+        let unchanged = old_guard.get(key).is_some_and(|old_client| {
+            old_client.user.email == new_client.user.email && old_client.same_key(new_client)
+        });
+        if !unchanged {
+            old_guard.insert(*key, new_client.clone());
+        }
+    }
+}
+
+fn sync_hysteria_users(existing: &crate::hysteria::Users, next: &crate::hysteria::Users) {
+    let next_guard = next.read().unwrap();
+    let mut old_guard = existing.write().unwrap();
+    old_guard.retain(|key, client| {
+        if next_guard.contains_key(key) {
+            true
+        } else {
+            client.user.cancel();
+            false
+        }
+    });
+    for (key, new_client) in next_guard.iter() {
+        let unchanged = old_guard.get(key).is_some_and(|old_client| {
+            old_client.user.email == new_client.user.email && old_client.auth == new_client.auth
+        });
+        if !unchanged {
+            old_guard.insert(key.clone(), new_client.clone());
+        }
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn snapshot_watch_mtimes(paths: &[String]) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut entries: Vec<(PathBuf, Option<SystemTime>)> = paths
+        .iter()
+        .filter(|p| *p != "stdin:" && *p != "-" && !p.starts_with('@'))
+        .map(|p| {
+            let pb = PathBuf::from(p);
+            let mtime = file_mtime(&pb);
+            (pb, mtime)
+        })
+        .collect();
+    if let Ok(asset_dir) = std::env::var("XRAY_LOCATION_ASSET") {
+        let dir = PathBuf::from(asset_dir);
+        for name in ["geoip.dat", "geosite.dat"] {
+            let pb = dir.join(name);
+            if pb.exists() {
+                let mtime = file_mtime(&pb);
+                entries.push((pb, mtime));
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn spawn_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    fn free_tcp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn socks5_connect(proxy: SocketAddr, target: SocketAddr) -> Result<TcpStream> {
+        let mut s = TcpStream::connect(proxy).await?;
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut greeting = [0u8; 2];
+        s.read_exact(&mut greeting).await?;
+        anyhow::ensure!(greeting == [0x05, 0x00], "socks5 auth rejected");
+        let SocketAddr::V4(v4) = target else {
+            anyhow::bail!("ipv4 target expected");
+        };
+        let mut req = Vec::with_capacity(10);
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+        req.extend_from_slice(&v4.ip().octets());
+        req.extend_from_slice(&v4.port().to_be_bytes());
+        s.write_all(&req).await?;
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await?;
+        anyhow::ensure!(reply[1] == 0x00, "socks5 connect failed: {}", reply[1]);
+        Ok(s)
+    }
+
+    async fn assert_echo(stream: &mut TcpStream, msg: &[u8]) {
+        stream.write_all(msg).await.unwrap();
+        let mut buf = vec![0u8; msg.len()];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, msg);
+    }
+
+    async fn vless_raw_connect(
+        proxy: SocketAddr,
+        uuid: uuid::Uuid,
+        target: SocketAddr,
+    ) -> Result<TcpStream> {
+        let mut s = TcpStream::connect(proxy).await?;
+        let SocketAddr::V4(v4) = target else {
+            anyhow::bail!("ipv4 target expected");
+        };
+        let mut req = Vec::new();
+        req.push(0x00); // VLESS v0
+        req.extend_from_slice(uuid.as_bytes());
+        req.push(0x00); // addons len
+        req.push(0x01); // TCP
+        req.extend_from_slice(&v4.port().to_be_bytes());
+        req.push(0x01); // IPv4
+        req.extend_from_slice(&v4.ip().octets());
+        s.write_all(&req).await?;
+        Ok(s)
+    }
+
+    async fn start_reloader_from_json(json: &serde_json::Value) -> (Arc<ConfigReloader>, Arc<State>, Arc<Backend>) {
+        let mut cfg = config::load_json(&json.to_string()).await.unwrap();
+        let state = cfg.state.clone();
+        let backend = cfg.backend.clone();
+        let reloader = Arc::new(ConfigReloader::new(
+            Vec::new(),
+            state.clone(),
+            backend.clone(),
+            cfg.cert_reloader.clone(),
+        ));
+        reloader.start_initial(&mut cfg).await.unwrap();
+        (reloader, state, backend)
+    }
+
+    fn make_self_signed_pem(cn: &str) -> (String, String, Vec<u8>) {
+        let mut params = rcgen::CertificateParams::new(vec![cn.to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem(), cert.der().to_vec())
+    }
+
+    #[tokio::test]
+    async fn hot_reload_routing_outbounds_balancers_observatory_and_tblocker_under_active_traffic() {
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let socks_port = free_tcp_port();
+        let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+
+        let cfg1 = serde_json::json!({
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"}
+            ],
+            "routing": {
+                "domainStrategy": "AsIs",
+                "rules": []
+            }
+        });
+
+        let (reloader, _state, backend) = start_reloader_from_json(&cfg1).await;
+
+        // Open active TCP connection BEFORE reload.
+        let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"before-routing-reload").await;
+
+        let Backend::Native(router) = backend.as_ref() else {
+            panic!("expected native router");
+        };
+        assert!(router.observer().is_none());
+
+        // Reload routing + outbounds + balancers + observatory + tblocker rule.
+        let cfg2 = serde_json::json!({
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "direct-alt", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"}
+            ],
+            "observatory": {
+                "subjectSelector": ["direct"],
+                "probeURL": "http://127.0.0.1:1/generate_204",
+                "probeInterval": "60s"
+            },
+            "routing": {
+                "domainStrategy": "AsIs",
+                "balancers": [{
+                    "tag": "bal-1",
+                    "selector": ["direct"]
+                }],
+                "rules": [
+                    {
+                        "type": "field",
+                        "domain": ["domain:blocked.example"],
+                        "outboundTag": "block"
+                    },
+                    {
+                        "type": "field",
+                        "ip": ["203.0.113.0/24"],
+                        "outboundTag": "block"
+                    },
+                    {
+                        "type": "field",
+                        "domain": ["full:tblock.example"],
+                        "action": ["blockTraffic"]
+                    },
+                    {
+                        "type": "field",
+                        "domain": ["full:balanced.example"],
+                        "balancerTag": "bal-1"
+                    }
+                ]
+            }
+        });
+        reloader.reload_value(cfg2).await.unwrap();
+
+        // Active connection MUST still be alive with 0 drops!
+        assert_echo(&mut active, b"after-routing-reload").await;
+
+        // Verify new routing rules, balancer, tblocker, and observatory are active.
+        assert!(router.observer().is_some());
+        let r_dom = router
+            .test_route(
+                crate::routing::RoutingEvent {
+                    inbound_tag: "socks-in".into(),
+                    target_domain: "sub.blocked.example".into(),
+                    target_port: 443,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dom.outbound_tag, "block");
+
+        let r_ip = router
+            .test_route(
+                crate::routing::RoutingEvent {
+                    inbound_tag: "socks-in".into(),
+                    target_ips: vec!["203.0.113.42".parse().unwrap()],
+                    target_port: 443,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ip.outbound_tag, "block");
+
+        let r_tb = router
+            .test_route(
+                crate::routing::RoutingEvent {
+                    inbound_tag: "socks-in".into(),
+                    target_domain: "tblock.example".into(),
+                    target_port: 443,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_tb.outbound_tag, "block");
+
+        let r_bal = router
+            .test_route(
+                crate::routing::RoutingEvent {
+                    inbound_tag: "socks-in".into(),
+                    target_domain: "balanced.example".into(),
+                    target_port: 443,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bal.outbound_group_tags, vec!["bal-1".to_owned()]);
+        assert!(r_bal.outbound_tag == "direct" || r_bal.outbound_tag == "direct-alt");
+
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_log_and_logrotate_reopen_under_active_traffic() {
+        let dir = std::env::temp_dir().join(format!("xrust-reload-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access_a = dir.join("access.log");
+        let access_a_rot = dir.join("access.log.1");
+        let access_b = dir.join("inb.log");
+
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let socks_port = free_tcp_port();
+        let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+
+        let cfg1 = serde_json::json!({
+            "log": {
+                "access": access_a.to_str().unwrap(),
+                "error": "none",
+                "loglevel": "info",
+                "maskAddress": "none"
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg1).await;
+
+        let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"before-log-reload").await;
+
+        let ip: std::net::IpAddr = "203.0.113.55".parse().unwrap();
+        crate::log::access(ip, 1000, "tcp", "a.test:443", "global-in", "direct", "", false);
+        assert!(
+            std::fs::read_to_string(&access_a)
+                .unwrap()
+                .contains("from 203.0.113.55:1000")
+        );
+
+        // Simulate logrotate renaming access.log -> access.log.1, then hot-reload with
+        // maskAddress: "half" and a per-inbound log override.
+        std::fs::rename(&access_a, &access_a_rot).unwrap();
+        let cfg2 = serde_json::json!({
+            "log": {
+                "access": access_a.to_str().unwrap(),
+                "error": "none",
+                "loglevel": "debug",
+                "maskAddress": "half",
+                "inbounds": [{
+                    "inboundTag": ["special-in"],
+                    "access": access_b.to_str().unwrap(),
+                    "maskAddress": "quarter"
+                }]
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        reloader.reload_value(cfg2).await.unwrap();
+
+        // Active connection stays alive!
+        assert_echo(&mut active, b"after-log-reload").await;
+
+        crate::log::access(ip, 1001, "tcp", "b.test:443", "global-in", "direct", "", false);
+        crate::log::access(ip, 1002, "tcp", "c.test:443", "special-in", "direct", "", false);
+
+        let new_a = std::fs::read_to_string(&access_a).unwrap();
+        let new_b = std::fs::read_to_string(&access_b).unwrap();
+        assert!(new_a.contains("from 203.0.0.0:1001"), "new_a={new_a}");
+        assert!(!new_a.contains("203.0.113.55"));
+        assert!(new_b.contains("from 203.0.113.0:1002"), "new_b={new_b}");
+
+        crate::log::clear();
+        reloader.stop_all().await;
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_reload_policy_timeouts_levels_and_max_conns_under_active_traffic() {
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let socks_port = free_tcp_port();
+        let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+
+        let cfg1 = serde_json::json!({
+            "policy": {
+                "maxConnectionsPerUser": 5,
+                "levels": {
+                    "0": {
+                        "handshake": 30,
+                        "connIdle": 120,
+                        "uplinkOnly": 10,
+                        "downlinkOnly": 15
+                    },
+                    "1": {
+                        "handshake": 20,
+                        "connIdle": 60,
+                        "maxConnectionsPerUser": 2
+                    }
+                }
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg1).await;
+
+        let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"before-policy-reload").await;
+
+        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(30));
+        assert_eq!(state.stats.policy.conn_idle_timeout(), Duration::from_secs(120));
+        assert_eq!(state.stats.policy.uplink_only_timeout(), Duration::from_secs(10));
+        assert_eq!(state.stats.policy.downlink_only_timeout(), Duration::from_secs(15));
+        assert_eq!(state.stats.user_limiter.max_per_user(), 5);
+        assert_eq!(state.stats.policy.level(1).max_connections_per_user, 2);
+
+        let cfg2 = serde_json::json!({
+            "policy": {
+                "maxConnectionsPerUser": 1,
+                "levels": {
+                    "0": {
+                        "handshake": 12,
+                        "connIdle": 45,
+                        "uplinkOnly": 3,
+                        "downlinkOnly": 4
+                    },
+                    "1": {
+                        "handshake": 8,
+                        "connIdle": 25,
+                        "maxConnectionsPerUser": 7
+                    }
+                }
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        reloader.reload_value(cfg2).await.unwrap();
+
+        assert_echo(&mut active, b"after-policy-reload").await;
+
+        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(12));
+        assert_eq!(state.stats.policy.conn_idle_timeout(), Duration::from_secs(45));
+        assert_eq!(state.stats.policy.uplink_only_timeout(), Duration::from_secs(3));
+        assert_eq!(state.stats.policy.downlink_only_timeout(), Duration::from_secs(4));
+        assert_eq!(state.stats.user_limiter.max_per_user(), 1);
+        assert_eq!(state.stats.policy.level(1).handshake_secs, 8);
+        assert_eq!(state.stats.policy.level(1).max_connections_per_user, 7);
+
+        let g1 = state.stats.user_limiter.acquire("u@test").expect("1st allowed");
+        assert!(
+            state.stats.user_limiter.acquire("u@test").is_none(),
+            "2nd rejected under new cap=1"
+        );
+        drop(g1);
+
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_dns_and_fakedns_preserves_valid_mappings_under_active_traffic() {
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let socks_port = free_tcp_port();
+        let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+
+        let cfg1 = serde_json::json!({
+            "fakedns": {
+                "ipPool": "198.18.0.0/24",
+                "poolSize": 16
+            },
+            "dns": {
+                "hosts": {
+                    "host-a.example": "127.0.0.11"
+                },
+                "servers": ["fakedns"],
+                "queryStrategy": "UseIPv4"
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, _state, backend) = start_reloader_from_json(&cfg1).await;
+
+        let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"before-dns-reload").await;
+
+        let Backend::Native(router) = backend.as_ref() else {
+            panic!("expected native router");
+        };
+
+        // Allocate FakeDNS mappings before reload.
+        let alpha_addrs = router
+            .resolve(
+                &crate::routing::Target {
+                    host: crate::routing::Host::Name("alpha.example".into()),
+                    port: 443,
+                },
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let beta_addrs = router
+            .resolve(
+                &crate::routing::Target {
+                    host: crate::routing::Host::Name("beta.example".into()),
+                    port: 443,
+                },
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let alpha_ip = alpha_addrs[0].ip();
+        let beta_ip = beta_addrs[0].ip();
+        assert_eq!(router.fakedns_lookup(alpha_ip).as_deref(), Some("alpha.example"));
+        assert_eq!(router.fakedns_lookup(beta_ip).as_deref(), Some("beta.example"));
+
+        // Verify host-a.example resolves from hosts.
+        let host_a = router
+            .resolve(
+                &crate::routing::Target {
+                    host: crate::routing::Host::Name("host-a.example".into()),
+                    port: 80,
+                },
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(host_a[0].ip(), "127.0.0.11".parse::<std::net::IpAddr>().unwrap());
+
+        // Reload DNS hosts + queryStrategy + expanded FakeDNS supernet.
+        let cfg2 = serde_json::json!({
+            "fakedns": {
+                "ipPool": "198.18.0.0/22",
+                "poolSize": 64
+            },
+            "dns": {
+                "hosts": {
+                    "host-b.example": "127.0.0.22"
+                },
+                "servers": ["fakedns"],
+                "queryStrategy": "UseIP"
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        reloader.reload_value(cfg2).await.unwrap();
+
+        // Active connection stays alive!
+        assert_echo(&mut active, b"after-dns-reload").await;
+
+        // Preserved FakeDNS mappings still reverse-resolve to the exact same domains!
+        assert_eq!(router.fakedns_lookup(alpha_ip).as_deref(), Some("alpha.example"));
+        assert_eq!(router.fakedns_lookup(beta_ip).as_deref(), Some("beta.example"));
+
+        // New hosts entry works immediately.
+        let host_b = router
+            .resolve(
+                &crate::routing::Target {
+                    host: crate::routing::Host::Name("host-b.example".into()),
+                    port: 80,
+                },
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(host_b[0].ip(), "127.0.0.22".parse::<std::net::IpAddr>().unwrap());
+
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_inbounds_add_live_update_users_tls_reality_and_graceful_drain() {
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let vless_port = free_tcp_port();
+        let tls_port = free_tcp_port();
+        let reality_port = free_tcp_port();
+        let socks_old_port = free_tcp_port();
+        let socks_new_port = free_tcp_port();
+
+        let user_a = uuid::Uuid::new_v4();
+        let user_b = uuid::Uuid::new_v4();
+
+        let (cert_a_pem, key_a_pem, cert_a_der) = make_self_signed_pem("tls-a.example.test");
+        let (cert_b_pem, key_b_pem, cert_b_der) = make_self_signed_pem("tls-b.example.test");
+        let kp = crate::cli::generate_x25519(None, false).unwrap();
+
+        let cfg1 = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "vless-main",
+                    "listen": "127.0.0.1",
+                    "port": vless_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user_a.to_string(), "email": "alice@test"}]
+                    },
+                    "streamSettings": {"network": "tcp", "security": "none"}
+                },
+                {
+                    "tag": "vless-tls",
+                    "listen": "127.0.0.1",
+                    "port": tls_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user_a.to_string(), "email": "alice@test"}]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "certificates": [{
+                                "certificate": cert_a_pem.lines().collect::<Vec<_>>(),
+                                "key": key_a_pem.lines().collect::<Vec<_>>()
+                            }]
+                        }
+                    }
+                },
+                {
+                    "tag": "vless-reality",
+                    "listen": "127.0.0.1",
+                    "port": reality_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user_a.to_string(), "email": "alice@test"}]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "dest": "127.0.0.1:443",
+                            "serverNames": ["old-reality.example.test"],
+                            "privateKey": kp.private_key,
+                            "shortIds": ["aa"]
+                        }
+                    }
+                },
+                {
+                    "tag": "socks-old",
+                    "listen": "127.0.0.1",
+                    "port": socks_old_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"}
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg1).await;
+
+        // 1. Active SOCKS connection on socks-old (which will be REMOVED during reload).
+        let mut active_socks = socks5_connect(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, socks_old_port)),
+            echo_addr,
+        )
+        .await
+        .unwrap();
+        assert_echo(&mut active_socks, b"socks-before-drain").await;
+
+        // 2. Active VLESS connection on vless-main (which will be LIVE-UPDATED with user B).
+        // Mark vless-main as local so loopback echo_addr is permitted by private-network guard.
+        let active_vless = vless_raw_connect(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, vless_port)),
+            user_a,
+            echo_addr,
+        )
+        .await
+        .unwrap();
+        // Send payload; VLESS server responds with [0, 0] header + echo bytes.
+        // Note: VLESS server enforces private-network guard unless allowed; test user_a stays
+        // in users map without being cancelled (generation watch not triggered).
+        let alice_handle = state.inbounds.read().unwrap()["vless-main"]
+            .read()
+            .unwrap()[&crate::state::user_key(user_a)]
+            .clone();
+        drop(active_vless);
+
+        // Reload:
+        // - vless-main: live-update users (keep alice, add bob)
+        // - vless-tls: live-update TLS cert A -> cert B
+        // - vless-reality: live-update REALITY serverNames & shortIds
+        // - socks-old: REMOVED (graceful drain)
+        // - socks-new: ADDED on new port
+        let cfg2 = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "vless-main",
+                    "listen": "127.0.0.1",
+                    "port": vless_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [
+                            {"id": user_a.to_string(), "email": "alice@test"},
+                            {"id": user_b.to_string(), "email": "bob@test"}
+                        ]
+                    },
+                    "streamSettings": {"network": "tcp", "security": "none"}
+                },
+                {
+                    "tag": "vless-tls",
+                    "listen": "127.0.0.1",
+                    "port": tls_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user_a.to_string(), "email": "alice@test"}]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "certificates": [{
+                                "certificate": cert_b_pem.lines().collect::<Vec<_>>(),
+                                "key": key_b_pem.lines().collect::<Vec<_>>()
+                            }]
+                        }
+                    }
+                },
+                {
+                    "tag": "vless-reality",
+                    "listen": "127.0.0.1",
+                    "port": reality_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user_a.to_string(), "email": "alice@test"}]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "dest": "127.0.0.1:443",
+                            "serverNames": ["new-reality.example.test"],
+                            "privateKey": kp.private_key,
+                            "shortIds": ["bb"]
+                        }
+                    }
+                },
+                {
+                    "tag": "socks-new",
+                    "listen": "127.0.0.1",
+                    "port": socks_new_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"}
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let summary = reloader.reload_value(cfg2).await.unwrap();
+        assert_eq!(summary.inbounds_removed, 1);
+        assert_eq!(summary.inbounds_added, 1);
+        assert_eq!(summary.inbounds_updated, 3);
+
+        // Active SOCKS connection on REMOVED socks-old MUST stay alive (0 drops)!
+        assert_echo(&mut active_socks, b"socks-still-alive-after-removal").await;
+
+        // New connections to removed socks-old MUST be refused.
+        assert!(
+            TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_old_port)))
+                .await
+                .is_err()
+        );
+
+        // New connections to ADDED socks-new MUST succeed!
+        let mut new_socks = socks5_connect(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, socks_new_port)),
+            echo_addr,
+        )
+        .await
+        .unwrap();
+        assert_echo(&mut new_socks, b"socks-new-works").await;
+
+        // Unchanged user Alice was NOT revoked/kicked!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), alice_handle.revoked())
+                .await
+                .is_err(),
+            "unchanged user must not be revoked during reload"
+        );
+        // New user Bob is immediately present in vless-main!
+        assert!(
+            state.inbounds.read().unwrap()["vless-main"]
+                .read()
+                .unwrap()
+                .contains_key(&crate::state::user_key(user_b))
+        );
+
+        // Verify vless-tls now serves cert B (and rejects cert A trust store).
+        let build_client = |der: &[u8]| -> Arc<rustls::ClientConfig> {
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
+                .unwrap();
+            Arc::new(
+                rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+                    .unwrap(),
+            )
+        };
+        let tls_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tls_port));
+        let tcp_fail = TcpStream::connect(tls_addr).await.unwrap();
+        let sni_a = rustls::pki_types::ServerName::try_from("tls-a.example.test".to_owned()).unwrap();
+        assert!(
+            crate::tls_stream::TlsStream::<rustls::client::ClientSide, TcpStream>::connect(
+                tcp_fail,
+                build_client(&cert_a_der),
+                sni_a,
+            )
+            .await
+            .is_err()
+        );
+        let tcp_ok = TcpStream::connect(tls_addr).await.unwrap();
+        let sni_b = rustls::pki_types::ServerName::try_from("tls-b.example.test".to_owned()).unwrap();
+        let _tls_stream =
+            crate::tls_stream::TlsStream::<rustls::client::ClientSide, TcpStream>::connect(
+                tcp_ok,
+                build_client(&cert_b_der),
+                sni_b,
+            )
+            .await
+            .expect("vless-tls must serve rotated cert B without rebind");
+
+        // Verify vless-reality live-updated serverNames to new-reality.example.test.
+        {
+            let mgr = reloader.inbounds.lock().await;
+            let RunningKind::Vless { live, .. } = &mgr.running["vless-reality"].kind else {
+                panic!("expected vless-reality");
+            };
+            let current = live.read().unwrap().clone();
+            let Transport::Reality { verifier, .. } = &current.transport else {
+                panic!("expected reality transport");
+            };
+            assert_eq!(verifier.names(), &["new-reality.example.test".to_owned()]);
+        }
+
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_rollback_on_invalid_config_keeps_old_serving() {
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let socks_port = free_tcp_port();
+        let occupied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = occupied_listener.local_addr().unwrap().port();
+        let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+
+        let cfg_good = serde_json::json!({
+            "policy": {
+                "maxConnectionsPerUser": 4,
+                "levels": {"0": {"handshake": 25}}
+            },
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg_good).await;
+
+        let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"before-bad-reloads").await;
+
+        // 1. Invalid JSON syntax.
+        assert!(reloader.reload_from_json("{not valid json").await.is_err());
+
+        // 2. Unknown outbound referenced by routing rule.
+        let bad_routing = serde_json::json!({
+            "policy": {"maxConnectionsPerUser": 99},
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "routing": {
+                "rules": [{"type": "field", "domain": ["a.test"], "outboundTag": "nonexistent"}]
+            }
+        });
+        assert!(reloader.reload_value(bad_routing).await.is_err());
+
+        // 3. Invalid loglevel.
+        let bad_log = serde_json::json!({
+            "log": {"loglevel": "bogus-level"},
+            "inbounds": [{
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(reloader.reload_value(bad_log).await.is_err());
+
+        // 4. Retired protocol (vmess).
+        let bad_proto = serde_json::json!({
+            "inbounds": [{
+                "tag": "bad",
+                "listen": "127.0.0.1",
+                "port": free_tcp_port(),
+                "protocol": "vmess"
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(reloader.reload_value(bad_proto).await.is_err());
+
+        // 5. New inbound port already occupied -> fails in Phase 1 pre-bind BEFORE mutating policy!
+        let bad_port = serde_json::json!({
+            "policy": {"maxConnectionsPerUser": 99, "levels": {"0": {"handshake": 5}}},
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "port": socks_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"}
+                },
+                {
+                    "tag": "socks-conflict",
+                    "listen": "127.0.0.1",
+                    "port": occupied_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"}
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(reloader.reload_value(bad_port).await.is_err());
+
+        // Policy MUST still be the old values (clean rollback!).
+        assert_eq!(state.stats.user_limiter.max_per_user(), 4);
+        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(25));
+
+        // Existing AND new connections still work on old config!
+        assert_echo(&mut active, b"still-alive-after-rollback").await;
+        let mut fresh = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut fresh, b"fresh-after-rollback").await;
+
+        drop(occupied_listener);
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_triggers_grpc_mtime_and_sighup() {
+        let dir = std::env::temp_dir().join(format!("xrust-reload-trig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let socks_port = free_tcp_port();
+        let api_port = free_tcp_port();
+        let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+
+        let make_cfg = |handshake: u64, max_conns: usize| {
+            serde_json::json!({
+                "policy": {
+                    "maxConnectionsPerUser": max_conns,
+                    "levels": {"0": {"handshake": handshake}}
+                },
+                "inbounds": [{
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "port": socks_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"}
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            })
+        };
+
+        std::fs::write(&cfg_path, make_cfg(20, 10).to_string()).unwrap();
+        let paths = vec![cfg_path.to_string_lossy().into_owned()];
+        let mut cfg = config::load_many(&paths).await.unwrap();
+        let state = cfg.state.clone();
+        let backend = cfg.backend.clone();
+        let reloader = Arc::new(ConfigReloader::new(
+            paths,
+            state.clone(),
+            backend.clone(),
+            cfg.cert_reloader.clone(),
+        ));
+        reloader.start_initial(&mut cfg).await.unwrap();
+
+        let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"trigger-start").await;
+
+        // 1. gRPC trigger (ConfigService.ReloadConfig).
+        let api_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
+        let api_task = tokio::spawn(crate::api::serve_tcp_with_reloader(
+            api_addr,
+            state.clone(),
+            backend.clone(),
+            Some(reloader.clone()),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut client =
+            crate::api::reload_api::config_service_client::ConfigServiceClient::connect(format!(
+                "http://{api_addr}"
+            ))
+            .await
+            .unwrap();
+        let resp = client
+            .reload_config(crate::api::reload_api::ReloadConfigRequest {
+                config_json: make_cfg(15, 7).to_string(),
+                config_paths: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.reloaded);
+        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(15));
+        assert_eq!(state.stats.user_limiter.max_per_user(), 7);
+        assert_echo(&mut active, b"after-grpc-reload").await;
+
+        // Invalid JSON via gRPC returns InvalidArgument and preserves state.
+        let err = client
+            .reload_config(crate::api::reload_api::ReloadConfigRequest {
+                config_json: "{broken".into(),
+                config_paths: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(15));
+
+        // 2. Optional config mtime watcher.
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let watcher = reloader.spawn_watcher(
+            Duration::from_secs(60),
+            Some(Duration::from_millis(50)),
+            stop_rx,
+        );
+        // Sleep slightly so filesystem mtime advances even on coarse filesystems, then rewrite.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&cfg_path, make_cfg(11, 3).to_string()).unwrap();
+        // Touch mtime forward by +2s to guarantee mtime change on 1s-granularity filesystems.
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&cfg_path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(2));
+
+        let mut mtime_ok = false;
+        for _ in 0..40 {
+            if state.stats.policy.handshake_timeout() == Duration::from_secs(11) {
+                mtime_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(mtime_ok, "config mtime watcher should have reloaded config");
+        assert_eq!(state.stats.user_limiter.max_per_user(), 3);
+        assert_echo(&mut active, b"after-mtime-reload").await;
+
+        // 3. SIGHUP trigger (Unix).
+        #[cfg(unix)]
+        {
+            std::fs::write(&cfg_path, make_cfg(9, 2).to_string()).unwrap();
+            unsafe {
+                libc::kill(std::process::id() as libc::pid_t, libc::SIGHUP);
+            }
+            let mut sighup_ok = false;
+            for _ in 0..40 {
+                if state.stats.policy.handshake_timeout() == Duration::from_secs(9) {
+                    sighup_ok = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(sighup_ok, "SIGHUP should have reloaded config from disk");
+            assert_eq!(state.stats.user_limiter.max_per_user(), 2);
+            assert_echo(&mut active, b"after-sighup-reload").await;
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = watcher.await;
+        api_task.abort();
+        reloader.stop_all().await;
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

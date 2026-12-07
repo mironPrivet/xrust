@@ -167,6 +167,7 @@ impl CertReloader {
 
     /// Spawns a background task that reloads certs on `SIGHUP` (Unix) and on periodic
     /// mtime polling every `interval`, stopping cleanly when `shutdown` becomes `true`.
+    #[allow(dead_code)]
     pub fn spawn_watcher(
         self: &Arc<Self>,
         interval: Duration,

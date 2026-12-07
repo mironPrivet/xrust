@@ -1664,7 +1664,7 @@ mod tests {
             { "tag": "direct", "protocol": "freedom" }
         ]))
         .unwrap();
-        let mut router = crate::routing::Router::new_with_reverse(
+        let router = crate::routing::Router::new_with_reverse(
             routing_cfg,
             outbounds,
             None,
@@ -1672,7 +1672,7 @@ mod tests {
             vec![portal.clone()],
         )
         .unwrap();
-        router.local.insert("bridge".into());
+        router.insert_local("bridge".into());
         let backend = Arc::new(Backend::Native(router));
         let traffic = Arc::new(Traffic::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

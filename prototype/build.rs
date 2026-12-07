@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "proto/stats.proto",
                 "proto/router.proto",
                 "proto/log.proto",
+                "proto/reload.proto",
                 "proto/reflection_v1.proto",
                 "proto/reflection_v1alpha.proto",
             ],

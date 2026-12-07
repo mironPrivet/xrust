@@ -38,6 +38,10 @@ pub(crate) mod logger {
     tonic::include_proto!("xray.app.log.command");
 }
 
+pub(crate) mod reload_api {
+    tonic::include_proto!("xrust.app.config.command");
+}
+
 mod reflection_v1 {
     tonic::include_proto!("grpc.reflection.v1");
 }
@@ -50,6 +54,8 @@ use handler::handler_service_server::HandlerServiceServer;
 use handler::{handler_service_server::HandlerService, *};
 use logger::logger_service_server::{LoggerService, LoggerServiceServer};
 use logger::{RestartLoggerRequest, RestartLoggerResponse};
+use reload_api::config_service_server::{ConfigService, ConfigServiceServer};
+use reload_api::{ReloadConfigRequest, ReloadConfigResponse};
 use routing::routing_service_server::RoutingService;
 use routing::routing_service_server::RoutingServiceServer;
 use stats::stats_service_server::StatsServiceServer;
@@ -62,6 +68,7 @@ const REFLECTED_SERVICES: &[&str] = &[
     "xray.app.router.command.RoutingService",
     "xray.app.stats.command.StatsService",
     "xray.app.log.command.LoggerService",
+    "xrust.app.config.command.ConfigService",
     "grpc.reflection.v1.ServerReflection",
     "grpc.reflection.v1alpha.ServerReflection",
 ];
@@ -70,6 +77,7 @@ const REFLECTED_SERVICES: &[&str] = &[
 struct Api {
     state: Arc<State>,
     backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
 }
 
 impl Api {
@@ -224,9 +232,9 @@ impl Api {
         if self.is_removed(tag) {
             return false;
         }
-        self.state.inbounds.contains_key(tag)
-            || self.state.shadowsocks.contains_key(tag)
-            || self.state.hysteria.contains_key(tag)
+        self.state.inbounds.read().unwrap().contains_key(tag)
+            || self.state.shadowsocks.read().unwrap().contains_key(tag)
+            || self.state.hysteria.read().unwrap().contains_key(tag)
     }
 
     fn inbound(&self, tag: &str) -> Result<Arc<Users>, Status> {
@@ -245,6 +253,8 @@ impl Api {
         }
         self.state
             .inbounds
+            .read()
+            .unwrap()
             .get(tag)
             .cloned()
             .ok_or_else(|| Status::not_found("unknown inbound"))
@@ -262,10 +272,9 @@ impl Api {
         if self.is_removed(tag) {
             return None;
         }
-        self.state
-            .shadowsocks
-            .get(tag)
-            .map(|u| (u.clone(), self.state.ss2022.get(tag).copied()))
+        let ss = self.state.shadowsocks.read().unwrap();
+        let ss2022 = self.state.ss2022.read().unwrap();
+        ss.get(tag).map(|u| (u.clone(), ss2022.get(tag).copied()))
     }
 }
 
@@ -275,16 +284,31 @@ fn build_server(api: Api) -> tonic::transport::server::Router {
         .add_service(RoutingServiceServer::new(api.clone()))
         .add_service(StatsServiceServer::new(api.clone()))
         .add_service(LoggerServiceServer::new(api.clone()))
+        .add_service(ConfigServiceServer::new(api.clone()))
         .add_service(reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()))
         .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
 }
 
+#[allow(dead_code)]
 pub async fn serve_tcp(
     address: std::net::SocketAddr,
     state: Arc<State>,
     backend: Arc<Backend>,
 ) -> Result<()> {
-    let api = Api { state, backend };
+    serve_tcp_with_reloader(address, state, backend, None).await
+}
+
+pub async fn serve_tcp_with_reloader(
+    address: std::net::SocketAddr,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
+) -> Result<()> {
+    let api = Api {
+        state,
+        backend,
+        reloader,
+    };
     println!("gRPC API ready on {address}");
     build_server(api).serve(address).await?;
     Ok(())
@@ -297,13 +321,28 @@ pub(crate) async fn serve_tcp_listener(
     backend: Arc<Backend>,
 ) -> Result<()> {
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let api = Api { state, backend };
+    let api = Api {
+        state,
+        backend,
+        reloader: None,
+    };
     build_server(api).serve_with_incoming(incoming).await?;
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(dead_code)]
 pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Result<()> {
+    serve_with_reloader(name, state, backend, None).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn serve_with_reloader(
+    name: String,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
+) -> Result<()> {
     #[cfg(target_os = "android")]
     use std::os::android::net::SocketAddrExt;
     #[cfg(target_os = "linux")]
@@ -315,7 +354,11 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
     let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
     let listener = std::os::unix::net::UnixListener::bind_addr(&address)?;
     listener.set_nonblocking(true)?;
-    let api = Api { state, backend };
+    let api = Api {
+        state,
+        backend,
+        reloader,
+    };
     // Remnanode and the core run under the same UID. Abstract sockets have no
     // filesystem permissions, so reject other UIDs before starting gRPC.
     let uid = unsafe { libc::geteuid() };
@@ -334,7 +377,18 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(dead_code)]
 pub async fn serve(_name: String, _state: Arc<State>, _backend: Arc<Backend>) -> Result<()> {
+    anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub async fn serve_with_reloader(
+    _name: String,
+    _state: Arc<State>,
+    _backend: Arc<Backend>,
+    _reloader: Option<Arc<crate::reload::ConfigReloader>>,
+) -> Result<()> {
     anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
 }
 
@@ -346,6 +400,38 @@ impl LoggerService for Api {
     ) -> Result<Response<RestartLoggerResponse>, Status> {
         crate::log::restart().map_err(|err| Status::internal(err.to_string()))?;
         Ok(Response::new(RestartLoggerResponse {}))
+    }
+}
+
+#[tonic::async_trait]
+impl ConfigService for Api {
+    async fn reload_config(
+        &self,
+        request: Request<ReloadConfigRequest>,
+    ) -> Result<Response<ReloadConfigResponse>, Status> {
+        let reloader = self
+            .reloader
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("config reloader not attached"))?;
+        let req = request.into_inner();
+        let result = if !req.config_json.is_empty() {
+            reloader.reload_from_json(&req.config_json).await
+        } else if !req.config_paths.is_empty() {
+            reloader.reload_from_paths(&req.config_paths).await
+        } else {
+            reloader.reload_from_disk().await
+        };
+        match result {
+            Ok(summary) => Ok(Response::new(ReloadConfigResponse {
+                reloaded: true,
+                message: "ok".to_owned(),
+                inbounds_added: summary.inbounds_added,
+                inbounds_updated: summary.inbounds_updated,
+                inbounds_removed: summary.inbounds_removed,
+                certs_reloaded: summary.certs_reloaded,
+            })),
+            Err(err) => Err(Status::invalid_argument(format!("{err:#}"))),
+        }
     }
 }
 
@@ -1061,19 +1147,19 @@ impl HandlerService for Api {
             return Err(Status::not_found("unknown inbound"));
         }
         let mut existed = false;
-        if let Some(users) = self.state.inbounds.get(&tag) {
+        if let Some(users) = self.state.inbounds.read().unwrap().get(&tag).cloned() {
             for user in users.read().unwrap().values() {
                 user.cancel();
             }
             existed = true;
         }
-        if let Some(users) = self.state.shadowsocks.get(&tag) {
+        if let Some(users) = self.state.shadowsocks.read().unwrap().get(&tag).cloned() {
             for client in users.read().unwrap().values() {
                 client.user.cancel();
             }
             existed = true;
         }
-        if let Some(users) = self.state.hysteria.get(&tag) {
+        if let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned() {
             for client in users.read().unwrap().values() {
                 client.user.cancel();
             }
@@ -1118,7 +1204,7 @@ impl HandlerService for Api {
                 },
             });
         }
-        for tag in self.state.inbounds.keys() {
+        for tag in self.state.inbounds.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
                     tag: tag.clone(),
@@ -1134,28 +1220,31 @@ impl HandlerService for Api {
                 });
             }
         }
-        for tag in self.state.shadowsocks.keys() {
-            if !removed.contains(tag) && seen.insert(tag.clone()) {
-                let kind = if self.state.ss2022.contains_key(tag) {
-                    "xray.proxy.shadowsocks_2022.ServerConfig"
-                } else {
-                    "xray.proxy.shadowsocks.ServerConfig"
-                };
-                inbounds.push(InboundHandlerConfig {
-                    tag: tag.clone(),
-                    receiver_settings: None,
-                    proxy_settings: if is_only_tags {
-                        None
+        {
+            let ss2022 = self.state.ss2022.read().unwrap();
+            for tag in self.state.shadowsocks.read().unwrap().keys() {
+                if !removed.contains(tag) && seen.insert(tag.clone()) {
+                    let kind = if ss2022.contains_key(tag) {
+                        "xray.proxy.shadowsocks_2022.ServerConfig"
                     } else {
-                        Some(TypedMessage {
-                            r#type: kind.to_owned(),
-                            value: Vec::new(),
-                        })
-                    },
-                });
+                        "xray.proxy.shadowsocks.ServerConfig"
+                    };
+                    inbounds.push(InboundHandlerConfig {
+                        tag: tag.clone(),
+                        receiver_settings: None,
+                        proxy_settings: if is_only_tags {
+                            None
+                        } else {
+                            Some(TypedMessage {
+                                r#type: kind.to_owned(),
+                                value: Vec::new(),
+                            })
+                        },
+                    });
+                }
             }
         }
-        for tag in self.state.hysteria.keys() {
+        for tag in self.state.hysteria.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
                     tag: tag.clone(),
@@ -1302,9 +1391,9 @@ impl HandlerService for Api {
             return self.alter_shadowsocks(&users, modern, op);
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.get(&request.tag)
+            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
         {
-            return self.alter_hysteria(users, op);
+            return self.alter_hysteria(&users, op);
         }
         let users = self.inbound(&request.tag)?;
         match op.r#type.as_str() {
@@ -1404,7 +1493,7 @@ impl HandlerService for Api {
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.get(&request.tag)
+            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
         {
             let users = users
                 .read()
@@ -1461,7 +1550,7 @@ impl HandlerService for Api {
         let count = if let Some((users, _)) = self.shadowsocks_inbound(&tag) {
             users.read().unwrap().len()
         } else if !self.is_removed(&tag)
-            && let Some(users) = self.state.hysteria.get(&tag)
+            && let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned()
         {
             users.read().unwrap().len()
         } else {
@@ -1941,10 +2030,13 @@ mod tests {
                 .unwrap();
         let router = Router::new(RoutingConfig::default(), outbounds, None, None).unwrap();
         let state = Arc::new(State {
-            inbounds: HashMap::from([("vless-in".to_owned(), Arc::new(RwLock::new(users)))]),
-            ss2022: HashMap::new(),
-            shadowsocks: HashMap::new(),
-            hysteria: HashMap::new(),
+            inbounds: RwLock::new(HashMap::from([(
+                "vless-in".to_owned(),
+                Arc::new(RwLock::new(users)),
+            )])),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -1954,6 +2046,7 @@ mod tests {
         Api {
             state,
             backend: Arc::new(Backend::Native(router)),
+            reloader: None,
         }
     }
 
@@ -2014,7 +2107,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            api.state.inbounds["vless-in"]
+            api.state.inbounds.read().unwrap()["vless-in"]
                 .read()
                 .unwrap()
                 .contains_key(&user_key(new_user_id))
@@ -2032,7 +2125,8 @@ mod tests {
         .await
         .unwrap();
 
-        let users = api.state.inbounds["vless-in"].read().unwrap();
+        let inbounds = api.state.inbounds.read().unwrap();
+        let users = inbounds["vless-in"].read().unwrap();
         assert!(!users.contains_key(&user_key(old_id)));
         assert_eq!(users[&user_key(rotated_id)].email, "alice");
         assert!(users[&user_key(rotated_id)].vision);
@@ -2062,13 +2156,13 @@ mod tests {
         .unwrap();
         let router = Router::new(routing_cfg, outbounds, None, None).unwrap();
         let state = Arc::new(State {
-            inbounds: HashMap::from([(
+            inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
                 Arc::new(RwLock::new(HashMap::new())),
-            )]),
-            ss2022: HashMap::new(),
-            shadowsocks: HashMap::new(),
-            hysteria: HashMap::new(),
+            )])),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -2084,6 +2178,7 @@ mod tests {
         let api = Api {
             state: state.clone(),
             backend: backend.clone(),
+            reloader: None,
         };
         let server_task = tokio::spawn(async move {
             let _ = build_server(api).serve_with_incoming(incoming).await;
