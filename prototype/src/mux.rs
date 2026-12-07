@@ -315,13 +315,13 @@ async fn dispatch(
     // Xray holds a Mux user online until the carrier closes, not only while a
     // sub-stream runs. Counted from the first sub-stream.
     let mut online = None;
-    const MUX_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
-    let idle = tokio::time::sleep(MUX_IDLE);
+    let mux_idle = context.traffic.policy.conn_idle_timeout();
+    let idle = tokio::time::sleep(mux_idle);
     tokio::pin!(idle);
     loop {
         let read = Frame::read(&mut reader);
         tokio::pin!(read);
-        idle.as_mut().reset(tokio::time::Instant::now() + MUX_IDLE);
+        idle.as_mut().reset(tokio::time::Instant::now() + mux_idle);
         let Frame {
             id,
             status,
@@ -341,7 +341,7 @@ async fn dispatch(
                             sessions.remove(&id);
                         }
                     }
-                    idle.as_mut().reset(tokio::time::Instant::now() + MUX_IDLE);
+                    idle.as_mut().reset(tokio::time::Instant::now() + mux_idle);
                 }
                 _ = &mut idle, if workers.is_empty() => {
                     return Ok(());

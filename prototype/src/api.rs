@@ -2556,4 +2556,200 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn stats_service_online_grpc_formats_and_lifecycle() {
+        let api = test_api(HashMap::new());
+        let stats = api.state.stats.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = api.state.clone();
+        let server_backend = api.backend.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = serve_tcp_listener(listener, server_state, server_backend).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = stats::stats_service_client::StatsServiceClient::new(channel);
+
+        // Offline user -> NotFound (Remnawave expects NotFound for offline users).
+        let err = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(err.message().contains("user>>>alice>>>online not found."));
+
+        let err = client
+            .get_stats_online_ip_list(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let all = client
+            .get_all_online_users(GetAllOnlineUsersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(all.users.is_empty());
+
+        // Open IPv4, IPv4-mapped IPv6 (same canonical IPv4), IPv6, and loopback (excluded).
+        let a_v4_1 = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "alice",
+            "198.51.100.7".parse().unwrap(),
+        );
+        let a_v4_2 = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "alice",
+            "::ffff:198.51.100.7".parse().unwrap(),
+        );
+        let a_v6 = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "alice",
+            "2001:db8::7".parse().unwrap(),
+        );
+        let _loopback = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "bob",
+            "127.0.0.1".parse().unwrap(),
+        );
+        a_v4_1.add(1024, true);
+        a_v6.add(2048, false);
+        _loopback.add(512, true);
+
+        let online_stat = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stat
+            .unwrap();
+        assert_eq!(online_stat.name, "user>>>alice>>>online");
+        assert_eq!(online_stat.value, 2);
+
+        let ip_list = client
+            .get_stats_online_ip_list(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ip_list.name, "user>>>alice>>>online");
+        let mut keys: Vec<_> = ip_list.ips.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["198.51.100.7", "[2001:db8::7]"]);
+
+        let all = client
+            .get_all_online_users(GetAllOnlineUsersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(all.users, ["user>>>alice>>>online"]);
+
+        // Bulk GetUsersStats with include_traffic + reset only reports and resets online users.
+        let bulk = client
+            .get_users_stats(GetUsersStatsRequest {
+                include_traffic: true,
+                reset: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(bulk.users.len(), 1);
+        assert_eq!(bulk.users[0].email, "alice");
+        assert_eq!(bulk.users[0].ips.len(), 2);
+        let traffic = bulk.users[0].traffic.as_ref().unwrap();
+        assert_eq!(traffic.uplink, 1024);
+        assert_eq!(traffic.downlink, 2048);
+
+        // Bob (offline because loopback) must still have untouched traffic counter.
+        let bob_up = client
+            .get_stats(GetStatsRequest {
+                name: "user>>>bob>>>traffic>>>uplink".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stat
+            .unwrap();
+        assert_eq!(bob_up.value, 512);
+
+        // Dropping one of the two IPv4 sessions keeps both IPs online.
+        drop(a_v4_1);
+        let online_stat = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stat
+            .unwrap();
+        assert_eq!(online_stat.value, 2);
+
+        // Dropping the second IPv4 session leaves only IPv6.
+        drop(a_v4_2);
+        let ip_list = client
+            .get_stats_online_ip_list(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            ip_list.ips.keys().cloned().collect::<Vec<_>>(),
+            ["[2001:db8::7]"]
+        );
+
+        // Dropping the last session removes alice immediately.
+        drop(a_v6);
+        let err = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // GetSysStats returns non-zero memory on Linux.
+        let sys = client
+            .get_sys_stats(SysStatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        #[cfg(target_os = "linux")]
+        assert!(sys.alloc > 0 && sys.sys > 0);
+        let _ = sys.uptime;
+
+        server_task.abort();
+    }
 }

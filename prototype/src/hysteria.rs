@@ -472,6 +472,9 @@ async fn connection(
         backend,
         traffic,
     });
+    let _online = session
+        .traffic
+        .track_online(&session.client.user.email, session.peer.ip());
     let mut streams = JoinSet::new();
     let tcp = async {
         loop {

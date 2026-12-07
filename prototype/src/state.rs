@@ -203,11 +203,23 @@ impl RuntimePolicy {
     }
 }
 
+const ONLINE_SHARDS: usize = 16;
+
+fn online_shard(email: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in email.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (ONLINE_SHARDS - 1)
+}
+
 #[derive(Default)]
 pub struct Traffic {
     pub counters: Mutex<HashMap<String, Arc<Counter>>>,
-    /// Addresses with at least one live session, per user email.
-    online: Mutex<HashMap<String, HashMap<IpAddr, OnlineIp>>>,
+    /// Addresses with at least one live session, per user email, sharded by email
+    /// to avoid cross-user lock contention on connect/disconnect bursts.
+    online: [Mutex<HashMap<String, HashMap<IpAddr, OnlineIp>>>; ONLINE_SHARDS],
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
     pub policy: Arc<RuntimePolicy>,
@@ -227,13 +239,16 @@ struct OnlineIp {
 /// while one of these exists for it, however the session ends.
 pub struct OnlineGuard {
     stats: Arc<Traffic>,
+    shard: usize,
     email: String,
     ip: IpAddr,
 }
 
 impl Drop for OnlineGuard {
     fn drop(&mut self) {
-        let mut online = self.stats.online.lock().unwrap_or_else(|e| e.into_inner());
+        let mut online = self.stats.online[self.shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(ips) = online.get_mut(&self.email) else {
             return;
         };
@@ -383,7 +398,8 @@ impl Traffic {
             return None;
         }
         let time = now();
-        let mut online = self.online.lock().unwrap();
+        let shard = online_shard(email);
+        let mut online = self.online[shard].lock().unwrap_or_else(|e| e.into_inner());
         // Looked up first so that a user who is already online costs no allocation.
         if !online.contains_key(email) {
             online.insert(email.to_owned(), HashMap::new());
@@ -397,6 +413,7 @@ impl Traffic {
         drop(online);
         Some(OnlineGuard {
             stats: self.clone(),
+            shard,
             email: email.to_owned(),
             ip,
         })
@@ -416,20 +433,31 @@ impl Traffic {
 
     /// The addresses of one user, `None` when it has no live session.
     pub fn online_ips(&self, email: &str) -> Option<HashMap<String, i64>> {
-        self.online.lock().unwrap().get(email).map(listed)
+        self.online[online_shard(email)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(email)
+            .map(listed)
     }
 
     pub fn online_users(&self) -> Vec<String> {
-        self.online.lock().unwrap().keys().cloned().collect()
+        let mut users = Vec::new();
+        for shard in &self.online {
+            let online = shard.lock().unwrap_or_else(|e| e.into_inner());
+            users.extend(online.keys().cloned());
+        }
+        users
     }
 
     pub fn online(&self) -> HashMap<String, HashMap<String, i64>> {
-        self.online
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(email, ips)| (email.clone(), listed(ips)))
-            .collect()
+        let mut all = HashMap::new();
+        for shard in &self.online {
+            let online = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (email, ips) in online.iter() {
+                all.insert(email.clone(), listed(ips));
+            }
+        }
+        all
     }
 }
 

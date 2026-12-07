@@ -127,11 +127,12 @@ pub async fn relay(
     vision: Option<Uuid>,
 ) -> Result<()> {
     let xudp = target.is_none();
+    let udp_idle = ctx.traffic.policy.conn_idle_timeout().min(UDP_IDLE);
     let (sender, mut replies) = mpsc::channel::<Packet>(32);
     let (input, packets) = mpsc::channel::<Packet>(16);
     let read = async move {
         while let Some(packet) =
-            timeout(UDP_IDLE, read_packet(&mut reader, xudp, &mut target)).await??
+            timeout(udp_idle, read_packet(&mut reader, xudp, &mut target)).await??
         {
             if input.send(packet).await.is_err() {
                 break;
