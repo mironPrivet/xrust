@@ -3,7 +3,7 @@
 # patch-remnawave-xrust.sh
 #
 # Interactive & CLI patcher for Remnawave Panel (v3.x / docs.rw) that adds
-# XRUST v30+ core support to the Monaco config editor and WASM validator:
+# XRUST v34 core support to the Monaco config editor and WASM validator:
 #   1. Built-in tblocker in routing.rules[]:
 #        - action ("blockTraffic", "banIP", "banUser" — string or array)
 #        - ipBanDuration  (e.g. "30m", "1h30m", "1d12h"; units s/m/h/d)
@@ -15,11 +15,21 @@
 #        - log.loglevel alias & log.maskAddress = "none" / ""
 #   3. Root version constraint block:
 #        - version: { min, max }
-#   4. Post-quantum ML-KEM-768 requirement in realitySettings:
+#   4. In-band overload hints section:
+#        - hints: { enabled, bandwidth, interface, maxConnections, ttl, sampleIntervalMs }
+#   5. Post-quantum ML-KEM-768 requirement in realitySettings:
 #        - requireMlkem (boolean, default: false)
-#   5. Per-client speed shaping in policy / policy.levels[N] / VLESS clients:
+#   6. Per-client speed shaping & connection limits in policy / policy.levels[N] / VLESS clients:
 #        - speedLimit, uplinkSpeedLimit, downlinkSpeedLimit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps")
 #        - speedBurst (e.g. "2MB", "4MiB", "16Mbit")
+#        - maxConnectionsPerUser (integer >= 0) & policy.levels alias
+#   7. Native TUN inbound settings & mixed inbound protocol:
+#        - tunFd, address, autoRoute, packetInfo, udpTimeout, maxTcpSessions, maxUdpSessions
+#        - protocol: "mixed"
+#   8. Extra transport / routing extensions:
+#        - sockopt.trustedProxyProtocolSources (CIDR array)
+#        - finalmask.tcp (filter, realm, header/http, header/dns, noise) & finalmask.udp (filter, udphop)
+#        - observatory.probeURL alias & legacy reverse: { bridges, portals }
 #
 # Interactive mode (default when run with no mode flags):
 #   sh patch-remnawave-xrust.sh
@@ -30,8 +40,8 @@
 #   sh patch-remnawave-xrust.sh --entrypoint [CMD...]     # Container entrypoint wrapper (fail-open)
 #   sh patch-remnawave-xrust.sh --build [BASE] [TAG]      # Build a patched Docker image
 #   sh patch-remnawave-xrust.sh --dir <ASSETS_DIR>        # Patch a local frontend/assets directory
-#   sh patch-remnawave-xrust.sh --restore                 # Restore original unpatched files
-#   sh patch-remnawave-xrust.sh --status                  # Check patch status
+#   sh patch-remnawave-xrust.sh --restore [--dir <DIR>]   # Restore original unpatched files
+#   sh patch-remnawave-xrust.sh --status  [--dir <DIR>]   # Check patch status
 #
 # Options:
 #   -c, --container <NAME>   Target Remnawave container (default: auto-detect)
@@ -43,6 +53,7 @@ set -eu
 ASSETS_IN_CONTAINER="${XRUST_ASSETS_DIR:-/opt/app/frontend/assets}"
 ORIG_ENTRYPOINT="${XRUST_ORIG_ENTRYPOINT:-/opt/app/docker-entrypoint.sh}"
 CONTAINER=""
+LOCAL_DIR=""
 MODE="interactive"
 LANG_CODE=""
 ARG1=""
@@ -62,7 +73,7 @@ warn()  { printf "${YELLOW}[xrust-patch]${NC} %s\n" "$*"; }
 err()   { printf "${RED}[xrust-patch] ERROR:${NC} %s\n" "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ==============================================================================
@@ -117,8 +128,11 @@ else
                 ;;
             --dir)
                 [ $# -ge 2 ] || err "Missing argument for $1"
-                MODE="dir"
+                LOCAL_DIR="$2"
                 ARG1="$2"
+                if [ "$MODE" = "interactive" ]; then
+                    MODE="dir"
+                fi
                 shift 2
                 ;;
             --restore|--unpatch)
@@ -147,8 +161,8 @@ t() {
     key="$1"
     if [ "$LANG_CODE" = "ru" ]; then
         case "$key" in
-            banner_title)      printf 'XRUST v30 — Патчер панели Remnawave' ;;
-            banner_sub)        printf 'Поддержка tblocker, log.inbounds[] и version в редакторе и валидаторе' ;;
+            banner_title)      printf 'XRUST v34 — Патчер панели Remnawave' ;;
+            banner_sub)        printf 'Поддержка всех расширений XRUST v34 в редакторе и WASM-валидаторе' ;;
             select_dir_title)  printf 'Выберите директорию с Remnawave Panel (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ — выбор, Enter — подтвердить)' ;;
             manual_dir_opt)    printf 'Ввести путь вручную...' ;;
@@ -183,8 +197,8 @@ t() {
         esac
     else
         case "$key" in
-            banner_title)      printf 'XRUST v30 — Remnawave Panel Patcher' ;;
-            banner_sub)        printf 'Adds tblocker, log.inbounds[] & version support to Monaco editor & WASM validator' ;;
+            banner_title)      printf 'XRUST v34 — Remnawave Panel Patcher' ;;
+            banner_sub)        printf 'Adds full XRUST v34 support to Monaco editor & WASM validator' ;;
             select_dir_title)  printf 'Select Remnawave Panel directory (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ to move, Enter to confirm)' ;;
             manual_dir_opt)    printf 'Enter path manually...' ;;
@@ -494,16 +508,16 @@ if (!mode || !assetsDir) {
     process.exit(1);
 }
 
-const PATCH_MARKER_START = '// === XRUST_PATCH_START v30 ===';
-const PATCH_MARKER_END   = '// === XRUST_PATCH_END v30 ===';
+const PATCH_MARKER_START = '// === XRUST_PATCH_START v34 ===';
+const PATCH_MARKER_END   = '// === XRUST_PATCH_END v34 ===';
 const SCHEMA_MARKER_KEY  = 'x-xrust-patched';
-const SCHEMA_MARKER_VAL  = 'v30';
+const SCHEMA_MARKER_VAL  = 'v34';
 
 const SCHEMA_FILES = ['xray.schema.json', 'xray.schema.cn.json'];
 const WASM_EXEC_FILE = 'wasm_exec.js';
 
 // -----------------------------------------------------------------------------
-// 1. JSON Schema additions for Monaco Editor (XRUST v30)
+// 1. JSON Schema additions for Monaco Editor (XRUST v34)
 // -----------------------------------------------------------------------------
 const XRUST_VERSION_SCHEMA = {
     title: 'VersionObject (XRUST / Xray)',
@@ -699,28 +713,188 @@ const XRUST_REQUIRE_MLKEM_SCHEMA = {
 
 const XRUST_SPEED_LIMIT_SCHEMA = {
     type: 'string',
-    pattern: '^(\\s*|0|[0-9]+(\\.[0-9]+)?\\s*(bit|bits|bps|kbit|kbits|kbps|mbit|mbits|mbps|gbit|gbits|gbps|tbit|tbits|tbps|B|KB|MB|GB|KiB|MiB|GiB)(/s)?)$',
-    description: 'XRUST per-user speed limit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps", or "0" for unlimited).',
-    markdownDescription: '**XRUST per-user speed limit.** Examples: `"50Mbit"`, `"250Mbit"`, `"1Gbit"`, `"100Mbps"`, `"1.5Gbps"`, or `"0"` (unlimited). Enforced across all concurrent connections of a single user.',
+    pattern: '^(\\s*|0|[0-9]+(\\.[0-9]+)?\\s*((B|KB|MB|GB|KiB|MiB|GiB)/s|[KkMmGgTt]?([Bb][Ii][Tt][Ss]?|[Bb][Pp][Ss])(/[Ss])?))$',
+    patternErrorMessage: 'Use speed with unit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps", "10MB/s") or "0" for unlimited',
+    description: 'XRUST per-user speed limit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps", "10MB/s", or "0" for unlimited).',
+    markdownDescription: '**XRUST per-user speed limit.** Examples: `"50Mbit"`, `"250Mbit"`, `"1Gbit"`, `"100Mbps"`, `"1.5Gbps"`, `"10MB/s"`, or `"0"` (unlimited). Enforced across all concurrent connections of a single user.',
 };
 
 const XRUST_SPEED_BURST_SCHEMA = {
     type: 'string',
-    pattern: '^(\\s*|0|[0-9]+(\\.[0-9]+)?\\s*(B|KB|MB|GB|KiB|MiB|GiB|bit|bits|kbit|kbits|mbit|mbits|gbit|gbits)?)$',
+    pattern: '^(\\s*|0|[0-9]+(\\.[0-9]+)?(\\s*([Bb]|[KkMmGg][Ii]?[Bb]|[KkMmGg]?[Bb][Ii][Tt][Ss]?))?)$',
+    patternErrorMessage: 'Use burst size (e.g. "2MB", "4MiB", "16Mbit", "262144") or "0" for automatic',
     description: 'XRUST per-user speed shaper burst size (e.g. "2MB", "4MiB", "16Mbit", or "0" for automatic).',
-    markdownDescription: '**XRUST per-user speed shaper burst size.** Examples: `"2MB"`, `"4MiB"`, `"16Mbit"`, or `"0"` (automatic).',
+    markdownDescription: '**XRUST per-user speed shaper burst size.** Examples: `"2MB"`, `"4MiB"`, `"16Mbit"`, `"262144"`, or `"0"` (automatic).',
+};
+
+const XRUST_MAX_CONN_PER_USER_SCHEMA = {
+    title: 'Max Connections Per User (XRUST)',
+    type: 'integer',
+    minimum: 0,
+    default: 0,
+    description: 'XRUST maximum concurrent connections per user (0 = unlimited).',
+    markdownDescription: '**XRUST maximum concurrent connections per user (`maxConnectionsPerUser`).** `0` disables the limit.',
+};
+
+const XRUST_HINTS_SCHEMA = {
+    title: 'HintsObject (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'XRUST in-band node overload hints (channel bandwidth + CPU/RAM/socket load).',
+    markdownDescription: [
+        '**XRUST in-band overload hints (`hints`).**',
+        '',
+        'Transparently reports node bandwidth and hardware utilization to compatible `xrust`/`crust` clients for load-aware balancing.',
+        '',
+        '```json',
+        '{',
+        '  "hints": {',
+        '    "enabled": true,',
+        '    "bandwidth": "1Gbit",',
+        '    "interface": "eth0",',
+        '    "maxConnections": 4096,',
+        '    "ttl": 15,',
+        '    "sampleIntervalMs": 1000',
+        '  }',
+        '}',
+        '```',
+    ].join('\n'),
+    properties: {
+        enabled: {
+            type: 'boolean',
+            default: true,
+            description: 'Enable in-band overload hints (default: true).',
+        },
+        bandwidth: {
+            type: 'string',
+            pattern: '^(\\s*|[0-9]+(\\.[0-9]+)?(\\s*([Bb]|[Bb][Pp][Ss]|[Bb][Ii][Tt][Ss]?|[Bb][Ii][Tt]/[Ss]|[KkMmGgTt]([Bb][Ii][Tt]|[Bb][Pp][Ss]|[Bb][Ii][Tt]/[Ss])?|[KkMmGg]([Bb]|[Bb][Yy][Tt][Ee][Ss])/[Ss]))?)$',
+            patternErrorMessage: 'Use positive bandwidth (e.g. "1Gbit", "500Mbps", "100Mbit", "125MB/s") or ""',
+            description: 'Configured node link capacity (e.g. "1Gbit", "500Mbps", "100Mbit").',
+        },
+        interface: {
+            type: 'string',
+            description: 'Optional Linux network interface name (e.g. "eth0") for /proc/net/dev sampling.',
+        },
+        maxConnections: {
+            type: 'integer',
+            minimum: 0,
+            default: 4096,
+            description: 'Active connection count corresponding to 100% socket utilization (default: 4096).',
+        },
+        ttl: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 255,
+            default: 15,
+            description: 'Suggested client cache TTL in seconds (1..255; 0 uses default 15).',
+        },
+        sampleIntervalMs: {
+            type: 'integer',
+            minimum: 0,
+            default: 1000,
+            description: 'Background sampling interval in milliseconds (clamped by core to 200..10000, default: 1000).',
+        },
+    },
+};
+
+const XRUST_REVERSE_SCHEMA = {
+    title: 'ReverseObject (XRUST / Xray)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'Reverse proxy bridges and portals configuration.',
+    properties: {
+        bridges: {
+            type: 'array',
+            items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['tag', 'domain'],
+                properties: {
+                    tag: { type: 'string', minLength: 1 },
+                    domain: { type: 'string', minLength: 1 },
+                },
+            },
+        },
+        portals: {
+            type: 'array',
+            items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['tag', 'domain'],
+                properties: {
+                    tag: { type: 'string', minLength: 1 },
+                    domain: { type: 'string', minLength: 1 },
+                },
+            },
+        },
+    },
+};
+
+const XRUST_TUN_EXTRA_PROPS = {
+    tunFd: {
+        type: ['integer', 'null'],
+        minimum: -1,
+        description: 'XRUST caller-supplied TUN file descriptor (>= 0; -1 or null to open /dev/net/tun).',
+    },
+    address: {
+        description: 'XRUST TUN interface CIDR address(es), e.g. "172.19.0.1/30" or ["172.19.0.1/30", "fdfe:dcba:9876::1/126"].',
+        anyOf: [
+            { type: 'string' },
+            { type: 'array', items: { type: 'string', minLength: 1 } },
+        ],
+    },
+    autoRoute: {
+        type: 'boolean',
+        default: false,
+        description: 'XRUST automatic system routing setup for TUN inbound.',
+    },
+    packetInfo: {
+        type: ['boolean', 'null'],
+        description: 'XRUST enable/disable 4-byte TUN packet information header (PI).',
+    },
+    udpTimeout: {
+        type: 'integer',
+        minimum: 0,
+        default: 120,
+        description: 'XRUST TUN UDP session idle timeout in seconds (0 = default 120s).',
+    },
+    maxTcpSessions: {
+        type: 'integer',
+        minimum: 0,
+        default: 4096,
+        description: 'XRUST maximum concurrent TCP sessions in TUN stack (0 = default 4096).',
+    },
+    maxUdpSessions: {
+        type: 'integer',
+        minimum: 0,
+        default: 4096,
+        description: 'XRUST maximum concurrent UDP sessions in TUN stack (0 = default 4096).',
+    },
+};
+
+const XRUST_TRUSTED_PP_SOURCES_SCHEMA = {
+    title: 'Trusted PROXY Protocol Sources (XRUST)',
+    type: 'array',
+    items: { type: 'string', minLength: 1 },
+    description: 'XRUST CIDR allowlist for accepting PROXY protocol headers (e.g. ["127.0.0.1/32", "10.0.0.0/8"]).',
 };
 
 function patchXraySchema(schema) {
     const defs = schema.definitions || {};
 
-    // 1. Root definition: add `version`
+    // 1. Root definition: add `version`, `hints`, `reverse`
     if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#/definitions/')) {
         const rootName = schema.$ref.slice('#/definitions/'.length);
         const rootDef = defs[rootName];
         if (rootDef && rootDef.properties) {
             if (!rootDef.properties.version) {
                 rootDef.properties.version = XRUST_VERSION_SCHEMA;
+            }
+            if (!rootDef.properties.hints) {
+                rootDef.properties.hints = XRUST_HINTS_SCHEMA;
+            }
+            if (!rootDef.properties.reverse) {
+                rootDef.properties.reverse = XRUST_REVERSE_SCHEMA;
             }
         }
     }
@@ -808,9 +982,17 @@ function patchXraySchema(schema) {
         }
     }
 
-    // 5. PolicyObject & LevelPolicyObject: add per-client speed shaping fields
+    // 5. PolicyObject & LevelPolicyObject: add `levels` alias, `maxConnectionsPerUser`, and per-client speed shaping fields
     const policyObj = defs.PolicyObject;
     if (policyObj && policyObj.properties) {
+        if (!policyObj.properties.levels) {
+            policyObj.properties.levels = {
+                type: 'object',
+                description: 'Per-user-level policy map (standard Xray / XRUST key).',
+                additionalProperties: { $ref: '#/definitions/LevelPolicyObject' },
+            };
+        }
+        policyObj.properties.maxConnectionsPerUser = XRUST_MAX_CONN_PER_USER_SCHEMA;
         policyObj.properties.speedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         policyObj.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         policyObj.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
@@ -818,10 +1000,67 @@ function patchXraySchema(schema) {
     }
     const levelPolicyObj = defs.LevelPolicyObject;
     if (levelPolicyObj && levelPolicyObj.properties) {
+        levelPolicyObj.properties.maxConnectionsPerUser = XRUST_MAX_CONN_PER_USER_SCHEMA;
         levelPolicyObj.properties.speedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         levelPolicyObj.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         levelPolicyObj.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         levelPolicyObj.properties.speedBurst = XRUST_SPEED_BURST_SCHEMA;
+    }
+
+    // 6. VLESS Inbound settings (`clients` alias) & VLESS UserObject speed shaping fields
+    if (defs.InboundConfigurationObject && Array.isArray(defs.InboundConfigurationObject.anyOf)) {
+        for (const branch of defs.InboundConfigurationObject.anyOf) {
+            if (!branch || !branch.properties) continue;
+            // VLESS inbound branch
+            if ('decryption' in branch.properties && 'users' in branch.properties && !branch.properties.clients) {
+                branch.properties.clients = JSON.parse(JSON.stringify(branch.properties.users));
+            }
+            // TUN inbound branch: add XRUST native TUN fields
+            if ('mtu' in branch.properties && 'autoSystemRoutingTable' in branch.properties) {
+                for (const [k, v] of Object.entries(XRUST_TUN_EXTRA_PROPS)) {
+                    if (!branch.properties[k]) {
+                        branch.properties[k] = v;
+                    }
+                }
+            }
+        }
+    }
+    if (defs.UserObject && Array.isArray(defs.UserObject.anyOf)) {
+        for (const branch of defs.UserObject.anyOf) {
+            if (branch && branch.properties && 'id' in branch.properties && 'flow' in branch.properties) {
+                branch.properties.speedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+                branch.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+                branch.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+                branch.properties.speedBurst = XRUST_SPEED_BURST_SCHEMA;
+            }
+        }
+    }
+
+    // 7. InboundObject.protocol: add `mixed`
+    if (
+        defs.InboundObject &&
+        defs.InboundObject.properties &&
+        defs.InboundObject.properties.protocol &&
+        Array.isArray(defs.InboundObject.properties.protocol.anyOf)
+    ) {
+        const hasMixed = defs.InboundObject.properties.protocol.anyOf.some((x) => x && x.const === 'mixed');
+        if (!hasMixed) {
+            defs.InboundObject.properties.protocol.anyOf.push({ const: 'mixed' });
+        }
+    }
+
+    // 8. SockoptObject: add `trustedProxyProtocolSources`
+    if (defs.SockoptObject && defs.SockoptObject.properties) {
+        if (!defs.SockoptObject.properties.trustedProxyProtocolSources) {
+            defs.SockoptObject.properties.trustedProxyProtocolSources = XRUST_TRUSTED_PP_SOURCES_SCHEMA;
+        }
+    }
+
+    // 9. ObservatoryObject: add `probeURL` alias (matching Xray/XRUST)
+    if (defs.ObservatoryObject && defs.ObservatoryObject.properties) {
+        if (!defs.ObservatoryObject.properties.probeURL && defs.ObservatoryObject.properties.probeUrl) {
+            defs.ObservatoryObject.properties.probeURL = JSON.parse(JSON.stringify(defs.ObservatoryObject.properties.probeUrl));
+        }
     }
 
     schema[SCHEMA_MARKER_KEY] = SCHEMA_MARKER_VAL;
@@ -842,9 +1081,72 @@ ${PATCH_MARKER_START}
     const VALID_MASK_ADDR = new Set(['', 'none', 'quarter', 'half', 'full']);
     const VALID_INBOUND_LOG_KEYS = new Set(['inboundTag', 'access', 'error', 'loglevel', 'logLevel', 'maskAddress']);
     const VALID_VERSION_KEYS = new Set(['min', 'max']);
+    const VALID_HINTS_KEYS = new Set(['enabled', 'bandwidth', 'interface', 'maxConnections', 'ttl', 'sampleIntervalMs']);
+    const VALID_HINTS_BW_UNITS = new Set([
+        '', 'b', 'bps', 'bit', 'bits', 'bit/s',
+        'k', 'kbit', 'kbps', 'kbit/s',
+        'm', 'mbit', 'mbps', 'mbit/s',
+        'g', 'gbit', 'gbps', 'gbit/s',
+        't', 'tbit', 'tbps', 'tbit/s',
+        'kb/s', 'kbytes/s', 'mb/s', 'mbytes/s', 'gb/s', 'gbytes/s',
+    ]);
+    const VALID_REVERSE_KEYS = new Set(['bridges', 'portals']);
+    const VALID_REVERSE_ENTRY_KEYS = new Set(['tag', 'domain']);
+    const VALID_UDPHOP_MODES = new Set(['intervallocal', 'intervalremote', 'perconnremote']);
+    const XRUST_ONLY_TCP_MASKS = new Set(['filter', 'realm', 'header/http', 'header/dns', 'noise']);
+    const XRUST_ONLY_UDP_MASKS = new Set(['filter', 'udphop']);
 
     function isPlainObject(v) {
         return v !== null && typeof v === 'object' && !Array.isArray(v);
+    }
+
+    function isNonNegInt(v) {
+        return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+    }
+
+    function isValidIpv4(ip) {
+        const parts = ip.split('.');
+        if (parts.length !== 4) return false;
+        for (const p of parts) {
+            if (!/^[0-9]{1,3}$/.test(p)) return false;
+            const n = Number(p);
+            if (n < 0 || n > 255) return false;
+        }
+        return true;
+    }
+
+    function isValidIpv6(ip) {
+        if (!ip || ip.indexOf(':') === -1) return false;
+        if (!/^[0-9a-fA-F:.]+$/.test(ip)) return false;
+        const halves = ip.split('::');
+        if (halves.length > 2) return false;
+        const groups = [];
+        for (const half of halves) {
+            if (!half) continue;
+            for (const g of half.split(':')) {
+                if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return false;
+                groups.push(g);
+            }
+        }
+        return halves.length === 2 ? groups.length < 8 : groups.length === 8;
+    }
+
+    function isValidIpOrCidr(str, requirePrefix) {
+        if (typeof str !== 'string') return false;
+        const s = str.trim();
+        if (!s) return false;
+        const slash = s.indexOf('/');
+        if (slash === -1) {
+            if (requirePrefix) return false;
+            return isValidIpv4(s) || isValidIpv6(s);
+        }
+        const addr = s.slice(0, slash);
+        const prefixStr = s.slice(slash + 1);
+        if (!/^[0-9]{1,3}$/.test(prefixStr)) return false;
+        const prefix = Number(prefixStr);
+        if (isValidIpv4(addr)) return prefix >= 0 && prefix <= 32;
+        if (isValidIpv6(addr)) return prefix >= 0 && prefix <= 128;
+        return false;
     }
 
     function parseStringList(val, fieldName) {
@@ -889,35 +1191,6 @@ ${PATCH_MARKER_START}
         if (!(totalSecs > 0)) {
             return fieldName + ' must be positive';
         }
-        // 4. policy / policy.levels[N] / inbounds[].settings.clients[] speed shaping extensions
-        if (isPlainObject(cfg.policy)) {
-            const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
-            if (topErr) return topErr;
-            if (isPlainObject(cfg.policy.levels)) {
-                for (const lvlKey of Object.keys(cfg.policy.levels)) {
-                    const lvlErr = validateAndStripSpeedFields(
-                        cfg.policy.levels[lvlKey],
-                        'xrust: policy.levels.' + lvlKey,
-                    );
-                    if (lvlErr) return lvlErr;
-                }
-            }
-        }
-        if (Array.isArray(cfg.inbounds)) {
-            for (let i = 0; i < cfg.inbounds.length; i++) {
-                const inb = cfg.inbounds[i];
-                if (isPlainObject(inb) && isPlainObject(inb.settings) && Array.isArray(inb.settings.clients)) {
-                    for (let j = 0; j < inb.settings.clients.length; j++) {
-                        const cErr = validateAndStripSpeedFields(
-                            inb.settings.clients[j],
-                            'xrust: inbounds[' + i + '].settings.clients[' + j + ']',
-                        );
-                        if (cErr) return cErr;
-                    }
-                }
-            }
-        }
-
         return null;
     }
 
@@ -935,35 +1208,175 @@ ${PATCH_MARKER_START}
                 return 'invalid version.' + k + ': ' + JSON.stringify(ver[k]);
             }
         }
-        // 4. policy / policy.levels[N] / inbounds[].settings.clients[] speed shaping extensions
-        if (isPlainObject(cfg.policy)) {
-            const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
-            if (topErr) return topErr;
-            if (isPlainObject(cfg.policy.levels)) {
-                for (const lvlKey of Object.keys(cfg.policy.levels)) {
-                    const lvlErr = validateAndStripSpeedFields(
-                        cfg.policy.levels[lvlKey],
-                        'xrust: policy.levels.' + lvlKey,
-                    );
-                    if (lvlErr) return lvlErr;
+        return null;
+    }
+
+    function validateHints(hints) {
+        if (hints === undefined || hints === null) return null;
+        if (!isPlainObject(hints)) return 'hints must be an object';
+        for (const k of Object.keys(hints)) {
+            if (!VALID_HINTS_KEYS.has(k)) {
+                return 'unknown field "hints.' + k + '"';
+            }
+        }
+        if (hints.enabled !== undefined && typeof hints.enabled !== 'boolean') {
+            return 'hints.enabled must be a boolean';
+        }
+        if (hints.bandwidth !== undefined) {
+            if (typeof hints.bandwidth !== 'string') {
+                return 'hints.bandwidth must be a string';
+            }
+            const s = hints.bandwidth.trim();
+            if (s !== '') {
+                const m = /^([0-9]+(?:\\.[0-9]+)?)\\s*([a-zA-Z/]*)$/.exec(s);
+                if (!m) {
+                    return 'invalid hints.bandwidth: ' + JSON.stringify(hints.bandwidth);
+                }
+                const num = Number(m[1]);
+                if (!Number.isFinite(num) || num <= 0) {
+                    return 'hints.bandwidth must be positive: ' + JSON.stringify(hints.bandwidth);
+                }
+                const unit = m[2].toLowerCase();
+                if (!VALID_HINTS_BW_UNITS.has(unit)) {
+                    return 'unsupported hints.bandwidth unit: ' + JSON.stringify(m[2]);
                 }
             }
         }
-        if (Array.isArray(cfg.inbounds)) {
-            for (let i = 0; i < cfg.inbounds.length; i++) {
-                const inb = cfg.inbounds[i];
-                if (isPlainObject(inb) && isPlainObject(inb.settings) && Array.isArray(inb.settings.clients)) {
-                    for (let j = 0; j < inb.settings.clients.length; j++) {
-                        const cErr = validateAndStripSpeedFields(
-                            inb.settings.clients[j],
-                            'xrust: inbounds[' + i + '].settings.clients[' + j + ']',
-                        );
-                        if (cErr) return cErr;
+        if (hints.interface !== undefined && typeof hints.interface !== 'string') {
+            return 'hints.interface must be a string';
+        }
+        if (hints.maxConnections !== undefined && !isNonNegInt(hints.maxConnections)) {
+            return 'hints.maxConnections must be a non-negative integer';
+        }
+        if (hints.ttl !== undefined) {
+            if (!isNonNegInt(hints.ttl) || hints.ttl > 255) {
+                return 'hints.ttl must be an integer in 0..255';
+            }
+        }
+        if (hints.sampleIntervalMs !== undefined && !isNonNegInt(hints.sampleIntervalMs)) {
+            return 'hints.sampleIntervalMs must be a non-negative integer';
+        }
+        return null;
+    }
+
+    function validateReverse(rev) {
+        if (rev === undefined || rev === null) return null;
+        if (!isPlainObject(rev)) return 'reverse must be an object';
+        for (const k of Object.keys(rev)) {
+            if (!VALID_REVERSE_KEYS.has(k)) {
+                return 'unknown field "reverse.' + k + '"';
+            }
+            if (!Array.isArray(rev[k])) {
+                return 'reverse.' + k + ' must be an array';
+            }
+            for (let i = 0; i < rev[k].length; i++) {
+                const entry = rev[k][i];
+                const prefix = 'reverse.' + k + '[' + i + ']';
+                if (!isPlainObject(entry)) return prefix + ' must be an object';
+                for (const ek of Object.keys(entry)) {
+                    if (!VALID_REVERSE_ENTRY_KEYS.has(ek)) {
+                        return 'unknown field "' + prefix + '.' + ek + '"';
+                    }
+                }
+                if (typeof entry.tag !== 'string' || !entry.tag) {
+                    return prefix + '.tag must be a non-empty string';
+                }
+                if (typeof entry.domain !== 'string' || !entry.domain) {
+                    return prefix + '.domain must be a non-empty string';
+                }
+            }
+        }
+        return null;
+    }
+
+    function validateAndSanitizeTunInbound(inb, prefix) {
+        if (!isPlainObject(inb.settings)) return null;
+        const s = inb.settings;
+        if (s.name !== undefined) {
+            if (typeof s.name !== 'string' || s.name.trim().length > 15 || s.name.indexOf('\\0') !== -1) {
+                return prefix + '.settings.name must be a string <= 15 chars without NUL';
+            }
+        }
+        if (s.mtu !== undefined) {
+            if (!isNonNegInt(s.mtu) || s.mtu > 65535 || (s.mtu !== 0 && s.mtu < 576)) {
+                return prefix + '.settings.mtu must be 0 or 576..65535';
+            }
+        }
+        if (s.tunFd !== undefined && s.tunFd !== null) {
+            if (typeof s.tunFd !== 'number' || !Number.isInteger(s.tunFd) || s.tunFd < -1) {
+                return prefix + '.settings.tunFd must be an integer >= -1 or null';
+            }
+        }
+        if (s.address !== undefined && s.address !== null) {
+            const parsed = parseStringList(s.address, prefix + '.settings.address');
+            if (!parsed.ok) return parsed.error;
+            for (const cidr of parsed.items) {
+                if (!isValidIpOrCidr(cidr, true)) {
+                    return prefix + '.settings.address invalid CIDR: ' + JSON.stringify(cidr);
+                }
+            }
+        }
+        if (s.autoRoute !== undefined && typeof s.autoRoute !== 'boolean') {
+            return prefix + '.settings.autoRoute must be a boolean';
+        }
+        if (s.packetInfo !== undefined && s.packetInfo !== null && typeof s.packetInfo !== 'boolean') {
+            return prefix + '.settings.packetInfo must be a boolean or null';
+        }
+        for (const intKey of ['udpTimeout', 'maxTcpSessions', 'maxUdpSessions', 'userLevel']) {
+            if (s[intKey] !== undefined && !isNonNegInt(s[intKey])) {
+                return prefix + '.settings.' + intKey + ' must be a non-negative integer';
+            }
+        }
+        for (const xrustKey of ['tunFd', 'address', 'autoRoute', 'packetInfo', 'udpTimeout', 'maxTcpSessions', 'maxUdpSessions']) {
+            delete s[xrustKey];
+        }
+        return null;
+    }
+
+    function validateXrustFinalMask(mask, isUdp, prefix) {
+        const t = typeof mask.type === 'string' ? mask.type : '';
+        const s = mask.settings;
+        if (t === 'filter') {
+            if (s !== undefined && s !== null && !isPlainObject(s)) {
+                return prefix + '.settings must be an object';
+            }
+            if (isPlainObject(s)) {
+                for (const key of ['allowedSourceIPs', 'blockedSourceIPs']) {
+                    if (s[key] !== undefined) {
+                        if (!Array.isArray(s[key])) return prefix + '.settings.' + key + ' must be an array';
+                        for (const item of s[key]) {
+                            if (!isValidIpOrCidr(item, false)) {
+                                return prefix + '.settings.' + key + ' invalid IP/CIDR: ' + JSON.stringify(item);
+                            }
+                        }
                     }
                 }
             }
+            return null;
         }
-
+        if (t === 'realm') {
+            if (!isPlainObject(s)) return prefix + '.settings is required for realm mask';
+            if (typeof s.url !== 'string' || !/^realm(\\+http)?:\\/\\/[^@]+@[^/]+\\/.+/.test(s.url.trim())) {
+                return prefix + '.settings.url must be realm://<token>@<host>/<id> or realm+http://<token>@<host>/<id>';
+            }
+            if (s.stunServers !== undefined && !Array.isArray(s.stunServers)) {
+                return prefix + '.settings.stunServers must be an array';
+            }
+            return null;
+        }
+        if (t === 'udphop' && isUdp) {
+            if (!isPlainObject(s)) return prefix + '.settings is required for udphop mask';
+            if (typeof s.mode !== 'string' || !VALID_UDPHOP_MODES.has(s.mode.toLowerCase())) {
+                return prefix + '.settings.mode must be intervalLocal, intervalRemote, or perConnRemote';
+            }
+            return null;
+        }
+        if (t === 'header/http' || t === 'header/dns' || t === 'noise') {
+            if (s !== undefined && s !== null && !isPlainObject(s)) {
+                return prefix + '.settings must be an object';
+            }
+            return null;
+        }
         return null;
     }
 
@@ -1030,9 +1443,18 @@ ${PATCH_MARKER_START}
     function validateAndSanitizeXrust(cfg) {
         if (!isPlainObject(cfg)) return null;
 
-        // 1. version
+        // 1. version, hints, reverse
         const verErr = validateVersion(cfg.version);
         if (verErr) return 'xrust: ' + verErr;
+        if (cfg.version !== undefined) delete cfg.version;
+
+        const hintsErr = validateHints(cfg.hints);
+        if (hintsErr) return 'xrust: ' + hintsErr;
+        if (cfg.hints !== undefined) delete cfg.hints;
+
+        const revErr = validateReverse(cfg.reverse);
+        if (revErr) return 'xrust: ' + revErr;
+        if (cfg.reverse !== undefined) delete cfg.reverse;
 
         // 2. log.inbounds[] and log.maskAddress = "none"
         if (isPlainObject(cfg.log)) {
@@ -1138,8 +1560,8 @@ ${PATCH_MARKER_START}
             }
         }
 
-        // 4. realitySettings.requireMlkem (inbounds, outbounds, xhttp downloadSettings)
-        const sanitizeRealitySettings = (stream, pathPrefix) => {
+        // 4. streamSettings: realitySettings.requireMlkem, sockopt.trustedProxyProtocolSources, xrust finalmask layers
+        const sanitizeStreamSettings = (stream, pathPrefix) => {
             if (!isPlainObject(stream)) return null;
             if (isPlainObject(stream.realitySettings) && stream.realitySettings.requireMlkem !== undefined) {
                 if (typeof stream.realitySettings.requireMlkem !== 'boolean') {
@@ -1147,10 +1569,61 @@ ${PATCH_MARKER_START}
                 }
                 delete stream.realitySettings.requireMlkem;
             }
+            if (isPlainObject(stream.sockopt) && stream.sockopt.trustedProxyProtocolSources !== undefined) {
+                const srcs = stream.sockopt.trustedProxyProtocolSources;
+                if (!Array.isArray(srcs)) {
+                    return 'xrust: ' + pathPrefix + '.sockopt.trustedProxyProtocolSources must be an array';
+                }
+                for (let k = 0; k < srcs.length; k++) {
+                    if (!isValidIpOrCidr(srcs[k], true)) {
+                        return 'xrust: ' + pathPrefix + '.sockopt.trustedProxyProtocolSources[' + k + '] invalid CIDR: ' + JSON.stringify(srcs[k]);
+                    }
+                }
+                delete stream.sockopt.trustedProxyProtocolSources;
+            }
+            if (isPlainObject(stream.finalmask)) {
+                if (Array.isArray(stream.finalmask.tcp)) {
+                    const kept = [];
+                    for (let k = 0; k < stream.finalmask.tcp.length; k++) {
+                        const m = stream.finalmask.tcp[k];
+                        if (isPlainObject(m) && XRUST_ONLY_TCP_MASKS.has(m.type)) {
+                            const mErr = validateXrustFinalMask(m, false, 'xrust: ' + pathPrefix + '.finalmask.tcp[' + k + ']');
+                            if (mErr) return mErr;
+                        } else {
+                            kept.push(m);
+                        }
+                    }
+                    if (kept.length > 0) {
+                        stream.finalmask.tcp = kept;
+                    } else {
+                        delete stream.finalmask.tcp;
+                    }
+                }
+                if (Array.isArray(stream.finalmask.udp)) {
+                    const kept = [];
+                    for (let k = 0; k < stream.finalmask.udp.length; k++) {
+                        const m = stream.finalmask.udp[k];
+                        if (isPlainObject(m) && XRUST_ONLY_UDP_MASKS.has(m.type)) {
+                            const mErr = validateXrustFinalMask(m, true, 'xrust: ' + pathPrefix + '.finalmask.udp[' + k + ']');
+                            if (mErr) return mErr;
+                        } else {
+                            kept.push(m);
+                        }
+                    }
+                    if (kept.length > 0) {
+                        stream.finalmask.udp = kept;
+                    } else {
+                        delete stream.finalmask.udp;
+                    }
+                }
+                if (Object.keys(stream.finalmask).length === 0) {
+                    delete stream.finalmask;
+                }
+            }
             for (const xhttpKey of ['xhttpSettings', 'splithttpSettings']) {
                 const xhttp = stream[xhttpKey];
                 if (isPlainObject(xhttp) && isPlainObject(xhttp.downloadSettings)) {
-                    const dlErr = sanitizeRealitySettings(
+                    const dlErr = sanitizeStreamSettings(
                         xhttp.downloadSettings,
                         pathPrefix + '.' + xhttpKey + '.downloadSettings',
                     );
@@ -1164,7 +1637,7 @@ ${PATCH_MARKER_START}
                 for (let i = 0; i < cfg[section].length; i++) {
                     const entry = cfg[section][i];
                     if (isPlainObject(entry) && isPlainObject(entry.streamSettings)) {
-                        const err = sanitizeRealitySettings(
+                        const err = sanitizeStreamSettings(
                             entry.streamSettings,
                             section + '[' + i + '].streamSettings',
                         );
@@ -1174,14 +1647,27 @@ ${PATCH_MARKER_START}
             }
         }
 
-        // 5. policy / policy.levels[N] / inbounds[].settings.clients[] speed shaping extensions
+        // 5. policy / policy.levels[N] (maxConnectionsPerUser + speed shaping) & inbound clients/users + native TUN
         if (isPlainObject(cfg.policy)) {
+            if (cfg.policy.maxConnectionsPerUser !== undefined) {
+                if (!isNonNegInt(cfg.policy.maxConnectionsPerUser)) {
+                    return 'xrust: policy.maxConnectionsPerUser must be a non-negative integer';
+                }
+                delete cfg.policy.maxConnectionsPerUser;
+            }
             const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
             if (topErr) return topErr;
             if (isPlainObject(cfg.policy.levels)) {
                 for (const lvlKey of Object.keys(cfg.policy.levels)) {
+                    const lvl = cfg.policy.levels[lvlKey];
+                    if (isPlainObject(lvl) && lvl.maxConnectionsPerUser !== undefined) {
+                        if (!isNonNegInt(lvl.maxConnectionsPerUser)) {
+                            return 'xrust: policy.levels.' + lvlKey + '.maxConnectionsPerUser must be a non-negative integer';
+                        }
+                        delete lvl.maxConnectionsPerUser;
+                    }
                     const lvlErr = validateAndStripSpeedFields(
-                        cfg.policy.levels[lvlKey],
+                        lvl,
                         'xrust: policy.levels.' + lvlKey,
                     );
                     if (lvlErr) return lvlErr;
@@ -1191,13 +1677,22 @@ ${PATCH_MARKER_START}
         if (Array.isArray(cfg.inbounds)) {
             for (let i = 0; i < cfg.inbounds.length; i++) {
                 const inb = cfg.inbounds[i];
-                if (isPlainObject(inb) && isPlainObject(inb.settings) && Array.isArray(inb.settings.clients)) {
-                    for (let j = 0; j < inb.settings.clients.length; j++) {
-                        const cErr = validateAndStripSpeedFields(
-                            inb.settings.clients[j],
-                            'xrust: inbounds[' + i + '].settings.clients[' + j + ']',
-                        );
-                        if (cErr) return cErr;
+                if (!isPlainObject(inb)) continue;
+                if (inb.protocol === 'tun') {
+                    const tunErr = validateAndSanitizeTunInbound(inb, 'xrust: inbounds[' + i + ']');
+                    if (tunErr) return tunErr;
+                }
+                if (isPlainObject(inb.settings)) {
+                    for (const listKey of ['clients', 'users']) {
+                        if (Array.isArray(inb.settings[listKey])) {
+                            for (let j = 0; j < inb.settings[listKey].length; j++) {
+                                const cErr = validateAndStripSpeedFields(
+                                    inb.settings[listKey][j],
+                                    'xrust: inbounds[' + i + '].settings.' + listKey + '[' + j + ']',
+                                );
+                                if (cErr) return cErr;
+                            }
+                        }
                     }
                 }
             }
@@ -1325,7 +1820,7 @@ function applyPatch() {
     }
     const bak = ensureBackup(wp);
     let js = fs.readFileSync(bak, 'utf8');
-    const startIdx = js.indexOf(PATCH_MARKER_START);
+    const startIdx = js.search(/\/\/ === XRUST_PATCH_START[^\n]*/);
     if (startIdx !== -1) {
         js = js.slice(0, startIdx).trimEnd();
     }
@@ -1404,7 +1899,7 @@ install_override_in_dir() {
 
     cat > "$override_file" <<EOF
 ${override_marker}
-# Automatically patches fresh Remnawave Panel assets for XRUST v30 on every
+# Automatically patches fresh Remnawave Panel assets for XRUST v34 on every
 # container start and after every 'docker compose pull && docker compose up -d'.
 # Fail-open: if a future Remnawave update breaks patching, stock assets are restored automatically.
 # Rollback: rm -f docker-compose.override.yml && docker compose up -d
@@ -1571,10 +2066,10 @@ case "$MODE" in
         ;;
 
     entrypoint)
-        info "Auto-patching Remnawave Panel assets for XRUST v30 ($ASSETS_IN_CONTAINER)..."
+        info "Auto-patching Remnawave Panel assets for XRUST v34 ($ASSETS_IN_CONTAINER)..."
         if [ -d "$ASSETS_IN_CONTAINER" ]; then
             if run_patcher_local apply "$ASSETS_IN_CONTAINER"; then
-                ok "XRUST v30 panel patch applied."
+                ok "XRUST v34 panel patch applied."
             else
                 warn "XRUST patch failed (possible breaking change in Remnawave). Restoring stock assets and continuing..."
                 run_patcher_local restore "$ASSETS_IN_CONTAINER" >/dev/null 2>&1 || true
@@ -1589,29 +2084,47 @@ case "$MODE" in
         ;;
 
     dir)
-        [ -d "$ARG1" ] || err "Directory not found: $ARG1"
-        info "Patching local assets directory: $ARG1"
-        run_patcher_local apply "$ARG1"
-        ok "Done! Local assets patched for XRUST v30."
+        [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
+        info "Patching local assets directory: $LOCAL_DIR"
+        run_patcher_local apply "$LOCAL_DIR"
+        ok "Done! Local assets patched for XRUST v34."
         ;;
 
     status)
-        detect_container
-        info "Checking patch status in container '$CONTAINER' ($ASSETS_IN_CONTAINER):"
-        if run_patcher_in_container status; then
-            ok "Panel is patched for XRUST v30."
+        if [ -n "$LOCAL_DIR" ]; then
+            [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
+            info "Checking patch status in local directory '$LOCAL_DIR':"
+            if run_patcher_local status "$LOCAL_DIR"; then
+                ok "Local assets are patched for XRUST v34."
+            else
+                warn "Local assets are NOT fully patched."
+                exit 2
+            fi
         else
-            warn "Panel is NOT fully patched."
-            exit 2
+            detect_container
+            info "Checking patch status in container '$CONTAINER' ($ASSETS_IN_CONTAINER):"
+            if run_patcher_in_container status; then
+                ok "Panel is patched for XRUST v34."
+            else
+                warn "Panel is NOT fully patched."
+                exit 2
+            fi
         fi
         ;;
 
     restore)
-        detect_container
-        info "Restoring original unpatched assets in container '$CONTAINER'..."
-        run_patcher_in_container restore
-        reload_panel_api || warn "Could not reload remnawave-api via pm2; restart container to flush static cache."
-        ok "Restored! Hard-refresh your browser (Ctrl+Shift+R)."
+        if [ -n "$LOCAL_DIR" ]; then
+            [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
+            info "Restoring original unpatched assets in local directory '$LOCAL_DIR'..."
+            run_patcher_local restore "$LOCAL_DIR"
+            ok "Restored local assets!"
+        else
+            detect_container
+            info "Restoring original unpatched assets in container '$CONTAINER'..."
+            run_patcher_in_container restore
+            reload_panel_api || warn "Could not reload remnawave-api via pm2; restart container to flush static cache."
+            ok "Restored! Hard-refresh your browser (Ctrl+Shift+R)."
+        fi
         ;;
 
     live)

@@ -104,7 +104,7 @@
 
 ## Патч панели Remnawave
 
-Необязательный шаг — панель сохранит конфиг и так, если нажать **«Всё равно сохранить»**. Патч [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) добавляет поддержку `tblocker`, `log.inbounds[]` и `realitySettings.requireMlkem` в редактор и валидатор панели без перезапуска контейнера и умеет настраивать автопатчинг при обновлениях.
+Необязательный шаг — панель сохранит конфиг и так, если нажать **«Всё равно сохранить»**. Патч [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) добавляет в редактор и WASM-валидатор панели поддержку расширений `xrust` (`tblocker`, `log.inbounds[]`, `version`, `hints`, `realitySettings.requireMlkem`, ограничение скорости и соединений на пользователя `speedLimit`/`speedBurst`/`maxConnectionsPerUser`, нативный `tun`-инбаунд и `mixed`, `sockopt.trustedProxyProtocolSources`, дополнительные маски `finalmask`, `observatory.probeURL` и `reverse`) без перезапуска контейнера и умеет настраивать автопатчинг при обновлениях.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch-remnawave-xrust.sh -o /tmp/patch-remnawave-xrust.sh && sh /tmp/patch-remnawave-xrust.sh; rm -f /tmp/patch-remnawave-xrust.sh
