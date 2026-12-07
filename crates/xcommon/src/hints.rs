@@ -283,7 +283,8 @@ impl NodeHint {
 ///   18-byte `b"\x0a\x10xtls-rprx-vision"` used by stock Xray-core.
 /// - When `hint_cap != 0`, appends field 14 (`0x70`, varint `hint_cap`).
 pub fn encode_request_addons(flow: &str, hint_cap: u8) -> Vec<u8> {
-    let cap = (if flow.is_empty() { 0 } else { 2 + flow.len() }) + if hint_cap == 0 { 0 } else { 2 };
+    let cap =
+        (if flow.is_empty() { 0 } else { 2 + flow.len() }) + if hint_cap == 0 { 0 } else { 2 };
     let mut out = Vec::with_capacity(cap);
     if !flow.is_empty() {
         out.push(((PROTO_FIELD_FLOW as u8) << 3) | 2);
@@ -678,17 +679,29 @@ mod tests {
 
         // Hardware CPU saturation alone triggers high composite & overloaded flag.
         let cpu_hot = NodeHint::from_metrics(Some(0.10), 0.95, 0.20, 0.10, false, 15, 2);
-        assert!(cpu_hot.composite_load >= 170, "got {}", cpu_hot.composite_load);
+        assert!(
+            cpu_hot.composite_load >= 170,
+            "got {}",
+            cpu_hot.composite_load
+        );
         assert!(cpu_hot.is_overloaded());
 
         // Hardware RAM saturation alone triggers high composite & overloaded flag.
         let mem_hot = NodeHint::from_metrics(Some(0.10), 0.15, 0.95, 0.10, false, 15, 3);
-        assert!(mem_hot.composite_load >= 150, "got {}", mem_hot.composite_load);
+        assert!(
+            mem_hot.composite_load >= 150,
+            "got {}",
+            mem_hot.composite_load
+        );
         assert!(mem_hot.is_overloaded());
 
         // Bandwidth saturation alone triggers high composite & overloaded flag.
         let bw_hot = NodeHint::from_metrics(Some(0.95), 0.10, 0.15, 0.10, false, 15, 4);
-        assert!(bw_hot.composite_load >= 190, "got {}", bw_hot.composite_load);
+        assert!(
+            bw_hot.composite_load >= 190,
+            "got {}",
+            bw_hot.composite_load
+        );
         assert!(bw_hot.is_overloaded());
         assert!(bw_hot.has_bandwidth());
 
@@ -720,12 +733,18 @@ mod tests {
         );
 
         // Decay smoothly returns to raw ping.
-        assert_eq!(hint_decay(Duration::from_secs(5), Duration::from_secs(15)), 1.0);
+        assert_eq!(
+            hint_decay(Duration::from_secs(5), Duration::from_secs(15)),
+            1.0
+        );
         assert!(
             (hint_decay(Duration::from_secs(22), Duration::from_secs(15)) - (8.0 / 15.0)).abs()
                 < 1e-6
         );
-        assert_eq!(hint_decay(Duration::from_secs(30), Duration::from_secs(15)), 0.0);
+        assert_eq!(
+            hint_decay(Duration::from_secs(30), Duration::from_secs(15)),
+            0.0
+        );
         assert_eq!(effective_delay_ms(30.0, &hot_a, 0.0), 30.0);
 
         // Draining node is strongly penalized.

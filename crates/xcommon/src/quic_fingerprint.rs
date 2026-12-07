@@ -112,7 +112,20 @@ pub const QUIC_CHROME: QuicProfileSpec = QuicProfileSpec {
     disable_active_migration: false,
     max_datagram_frame_size: Some(65536),
     min_ack_delay_us: None,
-    parameter_order: &[QuicParamId::InitialMaxStreamDataBidiLocal, QuicParamId::InitialMaxStreamDataBidiRemote, QuicParamId::InitialMaxStreamDataUni, QuicParamId::InitialMaxData, QuicParamId::InitialMaxStreamsBidi, QuicParamId::InitialMaxStreamsUni, QuicParamId::MaxIdleTimeout, QuicParamId::MaxUdpPayloadSize, QuicParamId::MaxDatagramFrameSize, QuicParamId::InitialSourceConnectionId, QuicParamId::GreaseQuicBit, QuicParamId::GreaseTransportParameter],
+    parameter_order: &[
+        QuicParamId::InitialMaxStreamDataBidiLocal,
+        QuicParamId::InitialMaxStreamDataBidiRemote,
+        QuicParamId::InitialMaxStreamDataUni,
+        QuicParamId::InitialMaxData,
+        QuicParamId::InitialMaxStreamsBidi,
+        QuicParamId::InitialMaxStreamsUni,
+        QuicParamId::MaxIdleTimeout,
+        QuicParamId::MaxUdpPayloadSize,
+        QuicParamId::MaxDatagramFrameSize,
+        QuicParamId::InitialSourceConnectionId,
+        QuicParamId::GreaseQuicBit,
+        QuicParamId::GreaseTransportParameter,
+    ],
 };
 
 pub const QUIC_FIREFOX: QuicProfileSpec = QuicProfileSpec {
@@ -138,7 +151,19 @@ pub const QUIC_FIREFOX: QuicProfileSpec = QuicProfileSpec {
     disable_active_migration: false,
     max_datagram_frame_size: Some(65535),
     min_ack_delay_us: None,
-    parameter_order: &[QuicParamId::InitialMaxStreamDataBidiLocal, QuicParamId::InitialMaxStreamDataBidiRemote, QuicParamId::InitialMaxStreamDataUni, QuicParamId::InitialMaxData, QuicParamId::InitialMaxStreamsBidi, QuicParamId::InitialMaxStreamsUni, QuicParamId::MaxIdleTimeout, QuicParamId::ActiveConnectionIdLimit, QuicParamId::MaxDatagramFrameSize, QuicParamId::InitialSourceConnectionId, QuicParamId::GreaseQuicBit],
+    parameter_order: &[
+        QuicParamId::InitialMaxStreamDataBidiLocal,
+        QuicParamId::InitialMaxStreamDataBidiRemote,
+        QuicParamId::InitialMaxStreamDataUni,
+        QuicParamId::InitialMaxData,
+        QuicParamId::InitialMaxStreamsBidi,
+        QuicParamId::InitialMaxStreamsUni,
+        QuicParamId::MaxIdleTimeout,
+        QuicParamId::ActiveConnectionIdLimit,
+        QuicParamId::MaxDatagramFrameSize,
+        QuicParamId::InitialSourceConnectionId,
+        QuicParamId::GreaseQuicBit,
+    ],
 };
 
 pub const QUIC_SAFARI: QuicProfileSpec = QuicProfileSpec {
@@ -164,7 +189,20 @@ pub const QUIC_SAFARI: QuicProfileSpec = QuicProfileSpec {
     disable_active_migration: false,
     max_datagram_frame_size: Some(65536),
     min_ack_delay_us: None,
-    parameter_order: &[QuicParamId::MaxIdleTimeout, QuicParamId::MaxUdpPayloadSize, QuicParamId::InitialMaxData, QuicParamId::InitialMaxStreamDataBidiLocal, QuicParamId::InitialMaxStreamDataBidiRemote, QuicParamId::InitialMaxStreamDataUni, QuicParamId::InitialMaxStreamsBidi, QuicParamId::InitialMaxStreamsUni, QuicParamId::ActiveConnectionIdLimit, QuicParamId::InitialSourceConnectionId, QuicParamId::MaxDatagramFrameSize, QuicParamId::GreaseQuicBit],
+    parameter_order: &[
+        QuicParamId::MaxIdleTimeout,
+        QuicParamId::MaxUdpPayloadSize,
+        QuicParamId::InitialMaxData,
+        QuicParamId::InitialMaxStreamDataBidiLocal,
+        QuicParamId::InitialMaxStreamDataBidiRemote,
+        QuicParamId::InitialMaxStreamDataUni,
+        QuicParamId::InitialMaxStreamsBidi,
+        QuicParamId::InitialMaxStreamsUni,
+        QuicParamId::ActiveConnectionIdLimit,
+        QuicParamId::InitialSourceConnectionId,
+        QuicParamId::MaxDatagramFrameSize,
+        QuicParamId::GreaseQuicBit,
+    ],
 };
 
 pub const QUIC_EDGE: QuicProfileSpec = QuicProfileSpec {
@@ -190,7 +228,20 @@ pub const QUIC_EDGE: QuicProfileSpec = QuicProfileSpec {
     disable_active_migration: false,
     max_datagram_frame_size: Some(65536),
     min_ack_delay_us: None,
-    parameter_order: &[QuicParamId::InitialMaxStreamDataBidiLocal, QuicParamId::InitialMaxStreamDataBidiRemote, QuicParamId::InitialMaxStreamDataUni, QuicParamId::InitialMaxData, QuicParamId::InitialMaxStreamsBidi, QuicParamId::InitialMaxStreamsUni, QuicParamId::MaxIdleTimeout, QuicParamId::MaxUdpPayloadSize, QuicParamId::MaxDatagramFrameSize, QuicParamId::InitialSourceConnectionId, QuicParamId::GreaseQuicBit, QuicParamId::GreaseTransportParameter],
+    parameter_order: &[
+        QuicParamId::InitialMaxStreamDataBidiLocal,
+        QuicParamId::InitialMaxStreamDataBidiRemote,
+        QuicParamId::InitialMaxStreamDataUni,
+        QuicParamId::InitialMaxData,
+        QuicParamId::InitialMaxStreamsBidi,
+        QuicParamId::InitialMaxStreamsUni,
+        QuicParamId::MaxIdleTimeout,
+        QuicParamId::MaxUdpPayloadSize,
+        QuicParamId::MaxDatagramFrameSize,
+        QuicParamId::InitialSourceConnectionId,
+        QuicParamId::GreaseQuicBit,
+        QuicParamId::GreaseTransportParameter,
+    ],
 };
 
 impl QuicProfile {
@@ -218,12 +269,26 @@ impl QuicProfile {
     pub fn resolve(name: &str, rand_byte: impl FnOnce() -> u8) -> Option<Self> {
         let lower = name.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "" | "chrome" | "android" | "xrust" | "xray_chrome" | "chrome133" | "hellochrome_133" | "chrome_133" | "chrome131" | "hellochrome_131" | "chrome155" | "hellochrome_155" | "chrome120" | "hellochrome_120" | "chrome_120" => Some(Self::Chrome),
-            "firefox" | "xray_firefox" | "firefox148" | "hellofirefox_148" | "firefox_148" | "firefox120" | "hellofirefox_120" | "firefox_120" => Some(Self::Firefox),
-            "safari" | "ios" | "hellosafari_26_3" | "safari16" | "hellosafari_16_0" | "safari_16_0" | "safari16_0" | "xray_safari" | "ios14" | "helloios_14" | "ios_14" | "ios13" | "helloios_13" | "xray_ios" => Some(Self::Safari),
-            "edge" | "edge85" | "helloedge_85" | "edge_85" | "edge106" | "helloedge_106" | "edge_106" | "xray_edge" | "360" | "360_11" | "hello360_11_0" | "xray_360" | "qq" | "qq11" | "helloqq_11_1" | "xray_qq" => Some(Self::Edge),
+            "" | "chrome" | "android" | "xrust" | "xray_chrome" | "chrome133"
+            | "hellochrome_133" | "chrome_133" | "chrome131" | "hellochrome_131" | "chrome155"
+            | "hellochrome_155" | "chrome120" | "hellochrome_120" | "chrome_120" => {
+                Some(Self::Chrome)
+            }
+            "firefox" | "xray_firefox" | "firefox148" | "hellofirefox_148" | "firefox_148"
+            | "firefox120" | "hellofirefox_120" | "firefox_120" => Some(Self::Firefox),
+            "safari" | "ios" | "hellosafari_26_3" | "safari16" | "hellosafari_16_0"
+            | "safari_16_0" | "safari16_0" | "xray_safari" | "ios14" | "helloios_14" | "ios_14"
+            | "ios13" | "helloios_13" | "xray_ios" => Some(Self::Safari),
+            "edge" | "edge85" | "helloedge_85" | "edge_85" | "edge106" | "helloedge_106"
+            | "edge_106" | "xray_edge" | "360" | "360_11" | "hello360_11_0" | "xray_360" | "qq"
+            | "qq11" | "helloqq_11_1" | "xray_qq" => Some(Self::Edge),
             "random" | "randomized" | "randomizednoalpn" => {
-                const POOL: [QuicProfile; 4] = [QuicProfile::Chrome, QuicProfile::Firefox, QuicProfile::Safari, QuicProfile::Edge];
+                const POOL: [QuicProfile; 4] = [
+                    QuicProfile::Chrome,
+                    QuicProfile::Firefox,
+                    QuicProfile::Safari,
+                    QuicProfile::Edge,
+                ];
                 Some(POOL[(rand_byte() as usize) % POOL.len()])
             }
             _ => None,
@@ -238,12 +303,24 @@ mod tests {
     #[test]
     fn resolve_aliases_and_random() {
         assert_eq!(QuicProfile::resolve("", || 0), Some(QuicProfile::Chrome));
-        assert_eq!(QuicProfile::resolve("chrome", || 0), Some(QuicProfile::Chrome));
-        assert_eq!(QuicProfile::resolve("firefox", || 0), Some(QuicProfile::Firefox));
-        assert_eq!(QuicProfile::resolve("safari", || 0), Some(QuicProfile::Safari));
+        assert_eq!(
+            QuicProfile::resolve("chrome", || 0),
+            Some(QuicProfile::Chrome)
+        );
+        assert_eq!(
+            QuicProfile::resolve("firefox", || 0),
+            Some(QuicProfile::Firefox)
+        );
+        assert_eq!(
+            QuicProfile::resolve("safari", || 0),
+            Some(QuicProfile::Safari)
+        );
         assert_eq!(QuicProfile::resolve("ios", || 0), Some(QuicProfile::Safari));
         assert_eq!(QuicProfile::resolve("edge", || 0), Some(QuicProfile::Edge));
-        assert_eq!(QuicProfile::resolve("random", || 1), Some(QuicProfile::Firefox));
+        assert_eq!(
+            QuicProfile::resolve("random", || 1),
+            Some(QuicProfile::Firefox)
+        );
         assert_eq!(QuicProfile::resolve("unknown-fp", || 0), None);
     }
 
