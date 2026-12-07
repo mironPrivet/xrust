@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -1435,7 +1436,17 @@ def generate_quic_xcommon_rust(spec: dict[str, Any]) -> str:
         "}",
         "",
     ])
-    return "\n".join(lines)
+    return rustfmt_xcommon("\n".join(lines))
+
+
+def rustfmt_xcommon(source: str) -> str:
+    """Format as `cargo fmt` does for crates/xcommon, so the CI fmt gate and
+    `--check` agree on one text."""
+    config = Path(__file__).resolve().parent.parent / "crates/xcommon/rustfmt.toml"
+    return subprocess.run(
+        ["rustfmt", "--edition", "2021", "--config-path", str(config)],
+        input=source, capture_output=True, text=True, check=True,
+    ).stdout
 
 
 def check_quic_xcommon(core_name: str, repo_root: Path, spec: dict[str, Any]) -> list[str]:
