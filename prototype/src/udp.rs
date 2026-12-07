@@ -252,7 +252,9 @@ pub(crate) async fn relay_packets(
         let (socket, meter, active, _) = routes.get_mut(&target).expect("UDP route exists");
         active.store(true, Relaxed);
         for data in frames {
-            meter.add(socket.send(&data).await?, true);
+            let sent = socket.send(&data).await?;
+            meter.add(sent, true);
+            meter.shape(sent, true).await;
         }
     }
 }
@@ -279,7 +281,9 @@ async fn classify(
     }
     if let Some((socket, meter, active, _)) = sockets.get_mut(&target) {
         active.store(true, Relaxed);
-        meter.add(socket.send(&data).await?, true);
+        let sent = socket.send(&data).await?;
+        meter.add(sent, true);
+        meter.shape(sent, true).await;
         return Ok((target, Vec::new(), Detected::default()));
     }
     if let Some(entry) = pending.get_mut(&target) {
@@ -335,11 +339,12 @@ async fn open(
             let route = router
                 .route(&target, "udp", flow, ctx.sniffing, detected)
                 .await?;
-            let meter = Meter::new(
+            let meter = Meter::new_with_id(
                 ctx.traffic.clone(),
                 flow.inbound,
                 Some(&route.tag),
                 flow.email,
+                flow.id,
                 flow.peer.ip(),
             );
             let (sender, abort) = match route.egress.as_ref() {
@@ -549,11 +554,12 @@ async fn open(
                 .open(flow.inbound, flow.id, flow.peer, flow.listener, &target, 2)
                 .await?;
             let (reader, writer) = tokio::io::split(stream);
-            let meter = Meter::new(
+            let meter = Meter::new_with_id(
                 ctx.traffic.clone(),
                 flow.inbound,
                 None,
                 flow.email,
+                flow.id,
                 flow.peer.ip(),
             );
             let abort = tasks.spawn(receive_stream(
@@ -635,6 +641,7 @@ async fn receive_udp(
         };
         active.store(true, Relaxed);
         meter.add(data.len(), false);
+        meter.shape(data.len(), false).await;
         if replies
             .send(Packet {
                 target: target.clone(),
@@ -658,6 +665,7 @@ async fn receive_hysteria(
     while let Some((_, data)) = packets.recv().await {
         active.store(true, Relaxed);
         meter.add(data.len(), false);
+        meter.shape(data.len(), false).await;
         let packet = Packet {
             target: target.clone(),
             data,
@@ -691,6 +699,7 @@ async fn receive_shadowsocks(
         };
         active.store(true, Relaxed);
         meter.add(data.len(), false);
+        meter.shape(data.len(), false).await;
         let packet = Packet {
             target: target.clone(),
             data,
@@ -717,6 +726,7 @@ async fn receive_stream(
     while let Ok(Some(packet)) = read_packet(&mut reader, xudp, &mut default).await {
         active.store(true, Relaxed);
         meter.add(packet.data.len(), false);
+        meter.shape(packet.data.len(), false).await;
         if replies
             .send(Packet {
                 target: target.clone(),

@@ -47,6 +47,7 @@ mod retired;
 mod reverse;
 mod routing;
 mod shadowsocks;
+mod shaper;
 mod sniff;
 mod splice;
 mod ss2022;
@@ -1794,6 +1795,9 @@ async fn vless_session_inner(
         );
         bail!("user connection limit exceeded");
     };
+    traffic
+        .shaper
+        .configure_user(&user_limit_key, user.level, user.speed_limit);
     if !matches!(inbound.transport, Transport::Reality { fallback: None, .. }) {
         ensure!(
             (!vision || user.vision) && (command != 1 || user.vision == vision),
@@ -1931,13 +1935,14 @@ async fn open_metered_tcp(
     detected: &sniff::Detected,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
     let (origin, tag) = backend.open_tcp(flow, target, sniffing, detected).await?;
-    Ok(Metered(
+    Ok(Metered::new(
         origin,
-        Meter::new(
+        Meter::new_with_id(
             traffic,
             flow.inbound,
             tag.as_deref(),
             flow.email,
+            flow.id,
             flow.peer.ip(),
         ),
     ))
@@ -2212,8 +2217,11 @@ fn split_stream<S: Tunnel>(
 }
 
 fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
-    let socket = (&*origin.0 as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
-    Some((splice::clone_socket(socket).ok()?, origin.1.clone()))
+    if origin.meter().is_shaped() {
+        return None;
+    }
+    let socket = (&**origin.inner() as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
+    Some((splice::clone_socket(socket).ok()?, origin.meter().clone()))
 }
 
 /// Forwards what the TLS layer had already read before the socket is spliced.
@@ -2258,7 +2266,7 @@ async fn relay_raw_uplink(
 }
 
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
-    let policy = origin.1.policy().clone();
+    let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();

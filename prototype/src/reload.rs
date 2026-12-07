@@ -379,7 +379,7 @@ impl ConfigReloader {
             }) = mgr.running.get(&tag)
                 && *key == new_key
             {
-                sync_vless_users(existing_users, &inbound.users);
+                sync_vless_users(existing_users, &inbound.users, &self.state.stats);
                 let mut updated = inbound;
                 updated.users = existing_users.clone();
                 register_vless_tls(&self.cert_reloader, &updated);
@@ -972,7 +972,7 @@ fn will_recreate_running(tag: &str, running: &RunningInbound, parsed: &ReloadCon
     }
 }
 
-fn sync_vless_users(existing: &Users, next: &Users) {
+fn sync_vless_users(existing: &Users, next: &Users, stats: &crate::state::Traffic) {
     let next_guard = next.read().unwrap();
     let mut old_guard = existing.write().unwrap();
     old_guard.retain(|key, user| {
@@ -980,18 +980,38 @@ fn sync_vless_users(existing: &Users, next: &Users) {
             true
         } else {
             user.cancel();
+            let shaper_key = if user.email.is_empty() {
+                user.id.to_string()
+            } else {
+                user.email.clone()
+            };
+            stats.shaper.remove_user(&shaper_key);
             false
         }
     });
     for (key, new_user) in next_guard.iter() {
-        let unchanged = old_guard.get(key).is_some_and(|old_user| {
-            old_user.id == new_user.id
-                && old_user.email == new_user.email
-                && old_user.vision == new_user.vision
-        });
-        if !unchanged {
-            old_guard.insert(*key, new_user.clone());
+        if let Some(old_user) = old_guard.get_mut(key)
+            && old_user.id == new_user.id
+            && old_user.email == new_user.email
+            && old_user.vision == new_user.vision
+        {
+            if old_user.level != new_user.level || old_user.speed_limit != new_user.speed_limit {
+                old_user.level = new_user.level;
+                old_user.speed_limit = new_user.speed_limit;
+                let shaper_key = if new_user.email.is_empty() {
+                    new_user.id.to_string()
+                } else {
+                    new_user.email.clone()
+                };
+                stats.shaper.configure_user(
+                    &shaper_key,
+                    new_user.level,
+                    new_user.speed_limit,
+                );
+            }
+            continue;
         }
+        old_guard.insert(*key, new_user.clone());
     }
 }
 
@@ -2155,5 +2175,135 @@ mod tests {
         reloader.stop_all().await;
         echo_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_reload_speed_limit_policy_and_rollback_on_invalid_unit() {
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let vless_port = free_tcp_port();
+        let socks_port = free_tcp_port();
+        let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+        let id = uuid::Uuid::new_v4();
+
+        let make_cfg = |speed0: &str, up1: &str, down1: &str, burst1: &str, user_level: u32, user_override: Option<&str>| {
+            let mut client = serde_json::json!({
+                "id": id.to_string(),
+                "email": "alice@test",
+                "level": user_level
+            });
+            if let Some(ov) = user_override {
+                client["speedLimit"] = serde_json::json!(ov);
+            }
+            serde_json::json!({
+                "policy": {
+                    "levels": {
+                        "0": {
+                            "speedLimit": speed0
+                        },
+                        "1": {
+                            "uplinkSpeedLimit": up1,
+                            "downlinkSpeedLimit": down1,
+                            "speedBurst": burst1
+                        }
+                    }
+                },
+                "inbounds": [
+                    {
+                        "tag": "vless-in",
+                        "listen": "127.0.0.1",
+                        "port": vless_port,
+                        "protocol": "vless",
+                        "settings": {
+                            "decryption": "none",
+                            "clients": [client]
+                        },
+                        "streamSettings": {"network": "tcp", "security": "none"}
+                    },
+                    {
+                        "tag": "socks-in",
+                        "listen": "127.0.0.1",
+                        "port": socks_port,
+                        "protocol": "socks",
+                        "settings": {"auth": "noauth"}
+                    }
+                ],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            })
+        };
+
+        let cfg1 = make_cfg("50Mbit", "250Mbps", "1Gbit", "2MiB", 0, None);
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg1).await;
+        assert!(state.stats.shaper.is_enabled());
+        assert_eq!(state.stats.policy.level(0).speed_limit.uplink_bps, 6_250_000);
+        assert_eq!(state.stats.policy.level(0).speed_limit.downlink_bps, 6_250_000);
+        assert_eq!(state.stats.policy.level(1).speed_limit.uplink_bps, 31_250_000);
+        assert_eq!(state.stats.policy.level(1).speed_limit.downlink_bps, 125_000_000);
+        assert_eq!(state.stats.policy.level(1).speed_limit.burst_bytes, 2 * 1024 * 1024);
+
+        // Keep a handle to alice's User to verify hot-reload does not revoke active sessions.
+        let alice_handle = state.inbounds.read().unwrap()["vless-in"]
+            .read()
+            .unwrap()[&crate::state::user_key(id)]
+            .clone();
+        let bucket = state.stats.shaper.bucket_for("alice@test").unwrap();
+        assert_eq!(bucket.downlink.rate_bps(), 6_250_000);
+
+        let mut active = socks5_connect(socks_addr, echo_addr).await.unwrap();
+        assert_echo(&mut active, b"before-speed-reload").await;
+
+        // Invalid speed unit must fail Phase 1 and leave active policy untouched.
+        assert!(
+            reloader
+                .reload_from_json(
+                    &make_cfg("50MegabitsInvalid", "10Mbit", "10Mbit", "1MB", 0, None).to_string()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(state.stats.policy.level(0).speed_limit.downlink_bps, 6_250_000);
+        assert_echo(&mut active, b"after-failed-speed-reload").await;
+
+        // Valid hot-reload updates policy AND alice's level (0 -> 1) in place without revoking alice.
+        reloader
+            .reload_from_json(
+                &make_cfg("250Mbit", "100Mbit", "1.5Gbps", "4MiB", 1, None).to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.stats.policy.level(0).speed_limit.downlink_bps, 31_250_000);
+        assert_eq!(state.stats.policy.level(1).speed_limit.downlink_bps, 187_500_000);
+        assert_eq!(bucket.uplink.rate_bps(), 12_500_000);
+        assert_eq!(bucket.downlink.rate_bps(), 187_500_000);
+        assert_echo(&mut active, b"after-valid-speed-reload").await;
+
+        // Per-user override on VLESS client takes precedence over policy.levels[1].
+        reloader
+            .reload_from_json(
+                &make_cfg("250Mbit", "100Mbit", "1.5Gbps", "4MiB", 1, Some("80Mbit")).to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bucket.uplink.rate_bps(), 10_000_000);
+        assert_eq!(bucket.downlink.rate_bps(), 10_000_000);
+
+        // Verify alice's session was never revoked across live user updates.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), alice_handle.revoked())
+                .await
+                .is_err(),
+            "updating user level/speedLimit must not revoke active sessions"
+        );
+
+        // Reloading back to unlimited ("0") disables shaping cleanly.
+        reloader
+            .reload_from_json(&make_cfg("0", "0", "0", "0", 0, None).to_string())
+            .await
+            .unwrap();
+        assert!(!state.stats.shaper.is_enabled());
+        assert_eq!(bucket.downlink.rate_bps(), 0);
+        assert_echo(&mut active, b"after-unlimited-reload").await;
+
+        reloader.stop_all().await;
+        echo_task.abort();
     }
 }
