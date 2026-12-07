@@ -2255,4 +2255,499 @@ mod tests {
             (1, 0, Duration::from_millis(30), Duration::from_millis(60))
         );
     }
+
+    #[test]
+    fn reactive_eviction_and_hysteresis_prevent_flapping() {
+        let tracker = ReactiveTracker::new();
+        let max_interval = Duration::from_secs(60);
+        let t0 = Instant::now();
+
+        // Seed healthy baseline.
+        tracker.record_probe_success_at("x-1", Duration::from_millis(30), t0);
+        assert!(!tracker.is_evicted("x-1"));
+
+        // Dial/probe failure immediately evicts the node and schedules a 500ms recovery probe.
+        tracker.record_failure_at("x-1", t0, max_interval);
+        assert!(tracker.is_evicted("x-1"));
+        assert!(tracker.has_evicted());
+        let first_due = tracker
+            .next_probe_deadline(t0, &["x-1".into()])
+            .expect("recovery deadline");
+        assert_eq!(first_due, t0 + RECOVERY_INITIAL_BACKOFF);
+
+        // 1st recovery probe succeeds: hysteresis keeps node evicted until threshold (2) is met!
+        let t1 = t0 + RECOVERY_INITIAL_BACKOFF;
+        tracker.record_probe_success_at("x-1", Duration::from_millis(32), t1);
+        assert!(
+            tracker.is_evicted("x-1"),
+            "single probe success must not un-evict (hysteresis)"
+        );
+
+        // Flapping: next recovery probe fails -> recovery_successes resets, backoff doubles to 1s.
+        let t2 = t1 + RECOVERY_INITIAL_BACKOFF;
+        tracker.record_failure_at("x-1", t2, max_interval);
+        assert!(tracker.is_evicted("x-1"));
+        let backoff_due = tracker
+            .next_probe_deadline(t2, &["x-1".into()])
+            .expect("backed-off deadline");
+        assert_eq!(backoff_due, t2 + Duration::from_secs(1));
+
+        // Two consecutive recovery probe successes smoothly restore the node.
+        let t3 = t2 + Duration::from_secs(1);
+        tracker.record_probe_success_at("x-1", Duration::from_millis(28), t3);
+        assert!(tracker.is_evicted("x-1"));
+        let t4 = t3 + RECOVERY_INITIAL_BACKOFF;
+        tracker.record_probe_success_at("x-1", Duration::from_millis(29), t4);
+        assert!(!tracker.is_evicted("x-1"));
+        assert!(!tracker.has_evicted());
+    }
+
+    #[test]
+    fn adaptive_rtt_spike_switches_immediately_in_observatory_and_burst() {
+        // 1. Observatory + leastPing: sudden probe RTT spike and dial RTT spike.
+        let cfg = serde_json::from_value(serde_json::json!({"subjectSelector": ["x-"]})).unwrap();
+        let obs = Observatory::new(cfg, &["x-1".into(), "x-2".into()]);
+        obs.record("x-1".into(), Ok(Duration::from_millis(30)));
+        obs.record("x-2".into(), Ok(Duration::from_millis(60)));
+        let wrapped = Observer::Observatory(obs);
+        let lp = balancer("leastPing", "");
+        assert_eq!(lp.pick(Some(&wrapped), None).as_deref(), Some("x-1"));
+
+        // Normal dial jitter (20ms -> 35ms) does NOT trigger a false spike.
+        wrapped.record_dial_success("x-1", Duration::from_millis(20));
+        wrapped.record_dial_success("x-1", Duration::from_millis(35));
+        assert_eq!(wrapped.spike_penalty("x-1"), Duration::ZERO);
+        assert_eq!(lp.pick(Some(&wrapped), None).as_deref(), Some("x-1"));
+
+        // Sudden dial RTT spike (20ms -> 250ms) immediately penalizes x-1 -> switches to x-2!
+        wrapped.record_dial_success("x-1", Duration::from_millis(250));
+        assert!(wrapped.spike_penalty("x-1") >= Duration::from_millis(200));
+        assert_eq!(lp.pick(Some(&wrapped), None).as_deref(), Some("x-2"));
+
+        // 2. BurstObservatory + leastLoad: 9 healthy 30ms samples would normally dilute a
+        //    single 300ms spike to ~57ms average, but reactive spike detection switches at once!
+        let bcfg: BurstObservatoryConfig = serde_json::from_value(serde_json::json!({
+            "subjectSelector": ["x-"],
+            "pingConfig": {"sampling": 10, "interval": "60s"}
+        }))
+        .unwrap();
+        let burst = BurstObservatory::new(bcfg, &["x-1".into(), "x-2".into()]).unwrap();
+        for _ in 0..9 {
+            burst.record("x-1".into(), Some(Duration::from_millis(30)));
+            burst.record("x-2".into(), Some(Duration::from_millis(60)));
+        }
+        let burst_obs = Observer::Burst(burst);
+        let ll = LeastLoad::compile(serde_json::json!({"expected": 1})).unwrap();
+        let tags = vec!["x-1".to_string(), "x-2".to_string()];
+        assert_eq!(ll.pick(&tags, Some(&burst_obs), None), Some("x-1"));
+
+        // Single 300ms probe spike on x-1 immediately switches leastLoad to x-2!
+        let Observer::Burst(ref b) = burst_obs else {
+            unreachable!()
+        };
+        b.record("x-1".into(), Some(Duration::from_millis(300)));
+        assert!(burst_obs.spike_penalty("x-1") >= Duration::from_millis(250));
+        assert_eq!(ll.pick(&tags, Some(&burst_obs), None), Some("x-2"));
+
+        // Two healthy probes clear the reactive spike penalty with hysteresis.
+        b.record("x-1".into(), Some(Duration::from_millis(30)));
+        assert!(
+            !burst_obs.spike_penalty("x-1").is_zero(),
+            "1 healthy probe should not clear spike penalty yet"
+        );
+        b.record("x-1".into(), Some(Duration::from_millis(30)));
+        assert_eq!(burst_obs.spike_penalty("x-1"), Duration::ZERO);
+
+        // Single failure on BurstObservatory immediately evicts x-1 (does not wait 10 rounds!).
+        burst_obs.record_dial_failure("x-1");
+        assert!(burst_obs.is_evicted("x-1"));
+        assert_eq!(ll.pick(&tags, Some(&burst_obs), None), Some("x-2"));
+    }
+
+    #[test]
+    fn spike_penalty_decays_linearly_over_window() {
+        let tracker = ReactiveTracker::new();
+        let t0 = Instant::now();
+        tracker.record_probe_success_at("n1", Duration::from_millis(20), t0);
+        tracker.record_probe_success_at("n1", Duration::from_millis(220), t0);
+        let p0 = tracker.spike_penalty_at("n1", t0);
+        assert_eq!(p0, Duration::from_millis(200));
+        let p_half = tracker.spike_penalty_at("n1", t0 + SPIKE_DECAY_WINDOW / 2);
+        assert!(
+            p_half >= Duration::from_millis(95) && p_half <= Duration::from_millis(105),
+            "expected ~100ms at half window, got {p_half:?}"
+        );
+        assert_eq!(
+            tracker.spike_penalty_at("n1", t0 + SPIKE_DECAY_WINDOW),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn pick_excluding_and_reactive_round_robin() {
+        let obs = observed(&[("x-1", Some(20)), ("x-2", Some(50))]);
+        let lp = balancer("leastPing", "other");
+        assert_eq!(
+            lp.pick_excluding(Some(&obs), None, &["x-1".into()])
+                .as_deref(),
+            Some("x-2")
+        );
+        assert_eq!(
+            lp.pick_excluding(Some(&obs), None, &["x-1".into(), "x-2".into()])
+                .as_deref(),
+            Some("other")
+        );
+
+        // RoundRobin prefers non-evicted nodes even without a fallbackTag.
+        let rr = balancer("roundRobin", "");
+        obs.record_dial_failure("x-1");
+        assert_eq!(rr.pick(Some(&obs), None).as_deref(), Some("x-2"));
+        assert_eq!(rr.pick(Some(&obs), None).as_deref(), Some("x-2"));
+    }
+
+    async fn spawn_test_echo() -> (std::net::SocketAddr, tokio::task::AbortHandle) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task.abort_handle())
+    }
+
+    async fn spawn_test_http_204() -> (std::net::SocketAddr, tokio::task::AbortHandle) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        (addr, task.abort_handle())
+    }
+
+    async fn spawn_test_vless_node(
+        bind_addr: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<crate::hints::NodeLoadSampler>,
+        tokio::task::AbortHandle,
+    ) {
+        const UUID: &str = "11111111-2222-3333-4444-555555555555";
+        let listener = tokio::net::TcpListener::bind(bind_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_json = serde_json::json!({
+            "hints": {"enabled": true, "bandwidth": "1Gbit", "maxConnections": 1000, "ttl": 15},
+            "inbounds": [{
+                "tag": "vless-in",
+                "listen": "127.0.0.1",
+                "port": addr.port(),
+                "protocol": "vless",
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": UUID, "email": "bal@test"}]
+                },
+                "streamSettings": {"network": "tcp", "security": "none"}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+        })
+        .to_string();
+        let mut cfg = crate::config::load_json(&server_json).await.unwrap();
+        if let Some(Backend::Native(router)) = Arc::get_mut(&mut cfg.backend) {
+            router.insert_local("vless-in".into());
+        }
+        let inbound = Arc::new(cfg.inbounds.into_iter().next().unwrap());
+        let backend = cfg.backend.clone();
+        let traffic = cfg.state.stats.clone();
+        let sampler = traffic.load_sampler.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept().await {
+                let (inbound, backend, traffic) =
+                    (inbound.clone(), backend.clone(), traffic.clone());
+                tokio::spawn(async move {
+                    let _ = crate::vless_session(
+                        stream, peer, addr, &inbound, &backend, traffic, None,
+                    )
+                    .await;
+                });
+            }
+        });
+        (addr, sampler, task.abort_handle())
+    }
+
+    fn test_flow() -> crate::backend::Flow<'static> {
+        let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        crate::backend::Flow {
+            inbound: "local",
+            email: "bal@test",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: addr,
+            listener: addr,
+        }
+    }
+
+    async fn echo_through(
+        backend: &Backend,
+        echo_addr: std::net::SocketAddr,
+        payload: &[u8],
+    ) -> String {
+        let target = Target::socket(echo_addr);
+        let (mut stream, tag) = backend
+            .open_tcp(
+                test_flow(),
+                &target,
+                &crate::sniff::Sniffing::default(),
+                &crate::sniff::Detected::default(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(payload).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = vec![0u8; payload.len()];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, payload);
+        tag.unwrap()
+    }
+
+    #[tokio::test]
+    async fn e2e_server_crash_fails_over_in_subsecond_without_waiting_for_probe() {
+        const UUID: &str = "11111111-2222-3333-4444-555555555555";
+        let (echo_addr, echo_abort) = spawn_test_echo().await;
+        let (addr_a, _sampler_a, abort_a) =
+            spawn_test_vless_node("127.0.0.1:0".parse().unwrap()).await;
+        let (addr_b, _sampler_b, abort_b) =
+            spawn_test_vless_node("127.0.0.1:0".parse().unwrap()).await;
+
+        let client_json = serde_json::json!({
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 1080, "protocol": "socks", "settings": {}}],
+            "observatory": {
+                "subjectSelector": ["node-"],
+                "probeUrl": "http://127.0.0.1:1/",
+                "probeInterval": "60s"
+            },
+            "outbounds": [
+                {
+                    "tag": "node-a",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "127.0.0.1", "port": addr_a.port(),
+                        "users": [{"id": UUID, "encryption": "none"}]}]},
+                    "streamSettings": {"network": "tcp", "security": "none"}
+                },
+                {
+                    "tag": "node-b",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "127.0.0.1", "port": addr_b.port(),
+                        "users": [{"id": UUID, "encryption": "none"}]}]},
+                    "streamSettings": {"network": "tcp", "security": "none"}
+                }
+            ],
+            "routing": {
+                "balancers": [{"tag": "best", "selector": ["node-"], "strategy": {"type": "leastPing"}}],
+                "rules": [{"type": "field", "network": "tcp", "balancerTag": "best"}]
+            }
+        })
+        .to_string();
+
+        let cfg = crate::config::load_json(&client_json).await.unwrap();
+        let backend = cfg.backend;
+        let Backend::Native(router) = backend.as_ref() else {
+            panic!("native router");
+        };
+        let observer = router.observer().unwrap();
+        let Observer::Observatory(obs) = observer.as_ref() else {
+            panic!("observatory");
+        };
+        obs.record("node-a".into(), Ok(Duration::from_millis(20)));
+        obs.record("node-b".into(), Ok(Duration::from_millis(60)));
+
+        // Healthy baseline: node-a wins.
+        assert_eq!(echo_through(&backend, echo_addr, b"before-crash").await, "node-a");
+
+        // Crash node-a!
+        abort_a.abort();
+        // Give tokio a moment to drop the listener socket so connect gets immediate ECONNREFUSED.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // First new connection after crash fails over seamlessly to node-b in sub-second!
+        let started = Instant::now();
+        let picked = echo_through(&backend, echo_addr, b"instant-failover").await;
+        let failover_time = started.elapsed();
+        assert_eq!(picked, "node-b");
+        assert!(
+            failover_time < Duration::from_millis(500),
+            "expected sub-second failover, took {failover_time:?}"
+        );
+        assert!(observer.is_evicted("node-a"));
+
+        // Subsequent connections go directly to node-b.
+        assert_eq!(echo_through(&backend, echo_addr, b"stay-on-b").await, "node-b");
+
+        echo_abort.abort();
+        abort_b.abort();
+    }
+
+    #[tokio::test]
+    async fn e2e_burst_observatory_least_load_accelerated_recovery_and_overload() {
+        const UUID: &str = "11111111-2222-3333-4444-555555555555";
+        let (echo_addr, echo_abort) = spawn_test_echo().await;
+        let (probe_addr, probe_abort) = spawn_test_http_204().await;
+        let (addr_a, sampler_a, abort_a) =
+            spawn_test_vless_node("127.0.0.1:0".parse().unwrap()).await;
+        let (addr_b, sampler_b, abort_b) =
+            spawn_test_vless_node("127.0.0.1:0".parse().unwrap()).await;
+
+        // Russia-profile compatible JSON shape: leastLoad + burstObservatory + hints.
+        let client_json = serde_json::json!({
+            "hints": {"enabled": true},
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 1080, "protocol": "socks", "settings": {}}],
+            "burstObservatory": {
+                "subjectSelector": ["node-"],
+                "pingConfig": {
+                    "destination": format!("http://127.0.0.1:{}/generate_204", probe_addr.port()),
+                    "interval": "60s",
+                    "sampling": 5,
+                    "timeout": "2s",
+                    "httpMethod": "HEAD"
+                }
+            },
+            "outbounds": [
+                {
+                    "tag": "node-a",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "127.0.0.1", "port": addr_a.port(),
+                        "users": [{"id": UUID, "encryption": "none"}]}]},
+                    "streamSettings": {"network": "tcp", "security": "none"}
+                },
+                {
+                    "tag": "node-b",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "127.0.0.1", "port": addr_b.port(),
+                        "users": [{"id": UUID, "encryption": "none"}]}]},
+                    "streamSettings": {"network": "tcp", "security": "none"}
+                }
+            ],
+            "routing": {
+                "balancers": [{
+                    "tag": "russia-bal",
+                    "selector": ["node-"],
+                    "fallbackTag": "node-b",
+                    "strategy": {
+                        "type": "leastLoad",
+                        "settings": {
+                            "expected": 1,
+                            "maxRTT": "1s",
+                            "baselines": ["500ms"],
+                            "tolerance": 0.25,
+                            "costs": [{"regexp": false, "match": "node-a", "value": 1.0}]
+                        }
+                    }
+                }],
+                "rules": [{"type": "field", "network": "tcp", "balancerTag": "russia-bal"}]
+            }
+        })
+        .to_string();
+
+        let cfg = crate::config::load_json(&client_json).await.unwrap();
+        let backend = cfg.backend;
+        let Backend::Native(router) = backend.as_ref() else {
+            panic!("native router");
+        };
+        let observer = router.observer().unwrap();
+        let Observer::Burst(burst) = observer.as_ref() else {
+            panic!("burstObservatory");
+        };
+        // Seed initial ping history (node-a faster than node-b).
+        for _ in 0..3 {
+            burst.record("node-a".into(), Some(Duration::from_millis(25)));
+            burst.record("node-b".into(), Some(Duration::from_millis(60)));
+        }
+
+        // Start background observe_supervise with 60s regular interval.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let obs_task = tokio::spawn(observe_supervise(
+            backend.clone(),
+            None,
+            None,
+            shutdown_rx,
+        ));
+        // Let initial full probe round finish cleanly.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // 1. Evict node-a as if a transient failure occurred -> traffic immediately shifts to node-b.
+        observer.record_dial_failure("node-a");
+        assert!(observer.is_evicted("node-a"));
+        assert_eq!(echo_through(&backend, echo_addr, b"evicted-a").await, "node-b");
+
+        // 2. Accelerated recovery probes (500ms + 500ms hysteresis) restore node-a in < 3s
+        //    despite the 60s burstObservatory interval!
+        let recovery_start = Instant::now();
+        let mut recovered = false;
+        while recovery_start.elapsed() < Duration::from_secs(4) {
+            if !observer.is_evicted("node-a") {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            recovered,
+            "node-a should recover via accelerated probes well before 60s interval"
+        );
+        assert!(
+            recovery_start.elapsed() >= Duration::from_millis(800),
+            "hysteresis requires 2 recovery probes (~1s), recovered too fast in {:?}",
+            recovery_start.elapsed()
+        );
+
+        // 3. Overload hint from node-a shifts leastLoad traffic to healthy node-b.
+        sampler_a.set_override(Some(crate::hints::NodeHint::from_metrics(
+            Some(0.95),
+            0.92,
+            0.88,
+            0.40,
+            false,
+            15,
+            1,
+        )));
+        sampler_b.set_override(Some(crate::hints::NodeHint::from_metrics(
+            Some(0.05),
+            0.05,
+            0.05,
+            0.05,
+            false,
+            15,
+            1,
+        )));
+        // Deliver hint from node-a via direct dial, then verify balancer picks node-b.
+        let egress_a = router.egress("node-a").unwrap();
+        let mut stream_a = dial(router, &egress_a, &Target::socket(echo_addr), &[])
+            .await
+            .unwrap();
+        stream_a.write_all(b"hi").await.unwrap();
+        let mut r = [0u8; 2];
+        stream_a.read_exact(&mut r).await.unwrap();
+        assert_eq!(echo_through(&backend, echo_addr, b"overload-shift").await, "node-b");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), obs_task).await;
+        echo_abort.abort();
+        probe_abort.abort();
+        abort_a.abort();
+        abort_b.abort();
+    }
 }
