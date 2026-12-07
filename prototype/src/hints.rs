@@ -324,7 +324,7 @@ pub struct CachedHint {
 /// Client-side thread-safe cache of per-outbound-tag [`NodeHint`]s with TTL decay.
 ///
 /// Designed as a clean, lock-light interface consumed by `balancer.rs`,
-/// `observatory` / `burstObservatory`, and reactive balancing (TASK-2.7).
+/// `observatory` / `burstObservatory`, and reactive balancing.
 #[derive(Default)]
 pub struct HintCache {
     entries: RwLock<HashMap<String, CachedHint>>,
