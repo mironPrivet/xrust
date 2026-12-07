@@ -28,7 +28,9 @@
 //! byte-identical copy at `crates/xcommon`. Edit only the canonical copy,
 //! then run `python3 crates/xcommon/sync.py --write` from xrust and commit in
 //! both repositories. `python3 crates/xcommon/sync.py --check` (from either
-//! repository) exits non-zero on any difference. Repository paths default to
+//! repository) exits non-zero on any difference; it needs both checkouts,
+//! so CI in either repository cannot run it: run it before every build or
+//! rollout of either core. Repository paths default to
 //! `/mnt/data/rwvpn/xrust/XRUST` and `/home/miron/crust/src`; override them
 //! with `--xrust` / `--crust` or `XRUST_DIR` / `CRUST_DIR`.
 

@@ -8,6 +8,9 @@ The canonical crate is xrust/XRUST/crates/xcommon. crust carries a verbatim
 copy at crates/xcommon; edit only the canonical copy. Repository roots come
 from --xrust/--crust, else XRUST_DIR/CRUST_DIR, else the defaults below.
 Build output (target/, Cargo.lock, __pycache__) is not compared.
+
+sync.py --check needs both checkouts, so single-repo CI cannot run it:
+run it before every build/rollout that ships either core.
 """
 
 import argparse
@@ -76,7 +79,10 @@ def main() -> int:
         (dst / p).unlink()
     for p in files(src):
         (dst / p).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src / p, dst / p)
+        # Contents only: the source filesystem may report every file as
+        # executable, and git would record that mode in crust.
+        shutil.copyfile(src / p, dst / p)
+        os.chmod(dst / p, 0o644)
     left = diff(src, dst)
     for p in left:
         print(p)
