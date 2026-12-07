@@ -36,6 +36,24 @@
     "alps_codepoints": {
       "0x4469": "application_settings_legacy",
       "0x44cd": "application_settings_new"
+    },
+    "quic_transport_param_ids": {
+      "0x0001": "max_idle_timeout",
+      "0x0003": "max_udp_payload_size",
+      "0x0004": "initial_max_data",
+      "0x0005": "initial_max_stream_data_bidi_local",
+      "0x0006": "initial_max_stream_data_bidi_remote",
+      "0x0007": "initial_max_stream_data_uni",
+      "0x0008": "initial_max_streams_bidi",
+      "0x0009": "initial_max_streams_uni",
+      "0x000a": "ack_delay_exponent",
+      "0x000b": "max_ack_delay",
+      "0x000c": "disable_active_migration",
+      "0x000e": "active_connection_id_limit",
+      "0x000f": "initial_source_connection_id",
+      "0x0020": "max_datagram_frame_size",
+      "0x2ab2": "grease_quic_bit",
+      "0xff04de1a": "min_ack_delay"
     }
   },
   "profiles": [
@@ -158,6 +176,48 @@
         "enabled": true,
         "min_unpadded": 256,
         "target_len": 512
+      },
+      "quic": {
+        "version": "0x00000001",
+        "alpn": [
+          "h3"
+        ],
+        "initial_padding_len": 1250,
+        "grease": {
+          "quic_bit": true,
+          "transport_parameter": true
+        },
+        "shuffle_transport_parameters": true,
+        "transport_parameters": {
+          "max_idle_timeout_ms": 30000,
+          "max_udp_payload_size": 1472,
+          "initial_max_data": 15728640,
+          "initial_max_stream_data_bidi_local": 6291456,
+          "initial_max_stream_data_bidi_remote": 6291456,
+          "initial_max_stream_data_uni": 6291456,
+          "initial_max_streams_bidi": 100,
+          "initial_max_streams_uni": 103,
+          "ack_delay_exponent": 3,
+          "max_ack_delay_ms": 25,
+          "active_connection_id_limit": 2,
+          "disable_active_migration": false,
+          "max_datagram_frame_size": 65536,
+          "min_ack_delay_us": null
+        },
+        "parameter_order": [
+          "initial_max_stream_data_bidi_local",
+          "initial_max_stream_data_bidi_remote",
+          "initial_max_stream_data_uni",
+          "initial_max_data",
+          "initial_max_streams_bidi",
+          "initial_max_streams_uni",
+          "max_idle_timeout",
+          "max_udp_payload_size",
+          "max_datagram_frame_size",
+          "initial_source_connection_id",
+          "grease_quic_bit",
+          "grease_transport_parameter"
+        ]
       }
     },
     {
@@ -270,7 +330,48 @@
         "0x0203"
       ],
       "record_size_limit": "0x4001",
-      "padding": null
+      "padding": null,
+      "quic": {
+        "version": "0x00000001",
+        "alpn": [
+          "h3"
+        ],
+        "initial_padding_len": 1200,
+        "grease": {
+          "quic_bit": true,
+          "transport_parameter": false
+        },
+        "shuffle_transport_parameters": false,
+        "transport_parameters": {
+          "max_idle_timeout_ms": 30000,
+          "max_udp_payload_size": 65527,
+          "initial_max_data": 10485760,
+          "initial_max_stream_data_bidi_local": 1048576,
+          "initial_max_stream_data_bidi_remote": 1048576,
+          "initial_max_stream_data_uni": 1048576,
+          "initial_max_streams_bidi": 16,
+          "initial_max_streams_uni": 16,
+          "ack_delay_exponent": 3,
+          "max_ack_delay_ms": 25,
+          "active_connection_id_limit": 8,
+          "disable_active_migration": false,
+          "max_datagram_frame_size": 65535,
+          "min_ack_delay_us": null
+        },
+        "parameter_order": [
+          "initial_max_stream_data_bidi_local",
+          "initial_max_stream_data_bidi_remote",
+          "initial_max_stream_data_uni",
+          "initial_max_data",
+          "initial_max_streams_bidi",
+          "initial_max_streams_uni",
+          "max_idle_timeout",
+          "active_connection_id_limit",
+          "max_datagram_frame_size",
+          "initial_source_connection_id",
+          "grease_quic_bit"
+        ]
+      }
     },
     {
       "id": "Safari",
@@ -379,6 +480,48 @@
         "enabled": true,
         "min_unpadded": 256,
         "target_len": 512
+      },
+      "quic": {
+        "version": "0x00000001",
+        "alpn": [
+          "h3"
+        ],
+        "initial_padding_len": 1200,
+        "grease": {
+          "quic_bit": true,
+          "transport_parameter": false
+        },
+        "shuffle_transport_parameters": false,
+        "transport_parameters": {
+          "max_idle_timeout_ms": 30000,
+          "max_udp_payload_size": 1452,
+          "initial_max_data": 16777216,
+          "initial_max_stream_data_bidi_local": 2097152,
+          "initial_max_stream_data_bidi_remote": 2097152,
+          "initial_max_stream_data_uni": 2097152,
+          "initial_max_streams_bidi": 100,
+          "initial_max_streams_uni": 100,
+          "ack_delay_exponent": 3,
+          "max_ack_delay_ms": 25,
+          "active_connection_id_limit": 4,
+          "disable_active_migration": false,
+          "max_datagram_frame_size": 65536,
+          "min_ack_delay_us": null
+        },
+        "parameter_order": [
+          "max_idle_timeout",
+          "max_udp_payload_size",
+          "initial_max_data",
+          "initial_max_stream_data_bidi_local",
+          "initial_max_stream_data_bidi_remote",
+          "initial_max_stream_data_uni",
+          "initial_max_streams_bidi",
+          "initial_max_streams_uni",
+          "active_connection_id_limit",
+          "initial_source_connection_id",
+          "max_datagram_frame_size",
+          "grease_quic_bit"
+        ]
       }
     },
     {
@@ -496,6 +639,48 @@
         "enabled": true,
         "min_unpadded": 256,
         "target_len": 512
+      },
+      "quic": {
+        "version": "0x00000001",
+        "alpn": [
+          "h3"
+        ],
+        "initial_padding_len": 1250,
+        "grease": {
+          "quic_bit": true,
+          "transport_parameter": true
+        },
+        "shuffle_transport_parameters": true,
+        "transport_parameters": {
+          "max_idle_timeout_ms": 30000,
+          "max_udp_payload_size": 1472,
+          "initial_max_data": 15728640,
+          "initial_max_stream_data_bidi_local": 6291456,
+          "initial_max_stream_data_bidi_remote": 6291456,
+          "initial_max_stream_data_uni": 6291456,
+          "initial_max_streams_bidi": 100,
+          "initial_max_streams_uni": 103,
+          "ack_delay_exponent": 3,
+          "max_ack_delay_ms": 25,
+          "active_connection_id_limit": 2,
+          "disable_active_migration": false,
+          "max_datagram_frame_size": 65536,
+          "min_ack_delay_us": null
+        },
+        "parameter_order": [
+          "initial_max_stream_data_bidi_local",
+          "initial_max_stream_data_bidi_remote",
+          "initial_max_stream_data_uni",
+          "initial_max_data",
+          "initial_max_streams_bidi",
+          "initial_max_streams_uni",
+          "max_idle_timeout",
+          "max_udp_payload_size",
+          "max_datagram_frame_size",
+          "initial_source_connection_id",
+          "grease_quic_bit",
+          "grease_transport_parameter"
+        ]
       }
     },
     {

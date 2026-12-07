@@ -1,9 +1,9 @@
 # Unified Browser Fingerprint Profiles (`XRUST` & `CRUST`)
 
-`profiles.json` is the single source of truth for all TLS / REALITY ClientHello browser fingerprints shared by:
+`profiles.json` is the single source of truth for all TLS / REALITY ClientHello and QUIC / HTTP/3 browser fingerprints shared by:
 
-- **XRUST** (`/mnt/data/rwvpn/xrust/XRUST`): `prototype/src/egress.rs` + `reality-rs/rustls/src/client/{config.rs,hs.rs}`
-- **CRUST** (`/home/miron/crust/src`): `crates/meow-transport/src/reality_hello.rs`
+- **XRUST** (`/mnt/data/rwvpn/xrust/XRUST`): `prototype/src/egress.rs` + `reality-rs/rustls/src/client/{config.rs,hs.rs}` + `crates/xcommon/src/quic_fingerprint.rs`
+- **CRUST** (`/home/miron/crust/src`): `crates/meow-transport/src/reality_hello.rs` + `crates/xcommon/src/quic_fingerprint.rs`
 
 Default names (`chrome`, `firefox`, `safari`, `ios`, `edge`, `random`, `""`) always resolve to the **latest** custom browser captures (all with `X25519MLKEM768`). Older Xray/uTLS fingerprints (including non-ML-KEM profiles) are only selected when explicitly named.
 
@@ -16,7 +16,9 @@ python3 fingerprints/sync_fingerprints.py --check
 # 2. Generate ready-to-use Rust profile tables/snippets from profiles.json
 python3 fingerprints/sync_fingerprints.py --generate-rust crust
 python3 fingerprints/sync_fingerprints.py --generate-rust xrust
+python3 fingerprints/sync_fingerprints.py --generate-rust quic
 python3 fingerprints/sync_fingerprints.py --generate-rust both
+python3 fingerprints/sync_fingerprints.py --write-quic
 
 # 3. Print a Markdown summary table of all profiles & aliases (for README.md)
 python3 fingerprints/sync_fingerprints.py --summary
