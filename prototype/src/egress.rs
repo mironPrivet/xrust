@@ -1977,6 +1977,7 @@ impl VlessProxy {
                 authority,
                 user_agent,
                 keepalive,
+                initial_window,
                 shared,
             } => {
                 let (sender, arrived) = {
@@ -1996,7 +1997,8 @@ impl VlessProxy {
                         Some(alive) => alive,
                         None => {
                             let io = self.secured(router).await?;
-                            let (sender, arrived) = transport::connect_grpc(io, *keepalive).await?;
+                            let (sender, arrived) =
+                                transport::connect_grpc(io, *keepalive, *initial_window).await?;
                             *shared = Some((sender.clone(), arrived.clone()));
                             (sender, arrived)
                         }

@@ -5,7 +5,7 @@
 
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use h2::{Ping, PingPong};
@@ -72,6 +72,19 @@ pub struct Received {
     bytes: AtomicU64,
     waiting: AtomicBool,
     arrived: Notify,
+    active_streams: AtomicUsize,
+    stream_activity: Notify,
+}
+
+/// Counts one open stream on a connection until dropped.
+pub struct StreamGuard {
+    received: Arc<Received>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.received.active_streams.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Received {
@@ -81,57 +94,93 @@ impl Received {
             self.arrived.notify_one();
         }
     }
+
+    pub fn track_stream(self: &Arc<Self>) -> Arc<StreamGuard> {
+        if self.active_streams.fetch_add(1, Relaxed) == 0 {
+            self.stream_activity.notify_waiters();
+        }
+        Arc::new(StreamGuard {
+            received: self.clone(),
+        })
+    }
 }
 
 /// When to check a quiet connection, and how long to wait for the answer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keepalive {
     pub idle: Duration,
     pub timeout: Duration,
+    pub permit_without_stream: bool,
 }
 
-/// Pings while data flows and publishes each larger window. The connection must be
-/// polled elsewhere for the pings to travel.
+/// Pings while data flows and publishes each larger window when `adaptive` is true.
+/// The connection must be polled elsewhere for the pings to travel.
 ///
 /// With `keepalive`, returns once a quiet connection stops answering; without it the
-/// function returns once `LIMIT` is reached or when the connection or `grown` ends.
+/// function returns once `LIMIT` is reached (or immediately when `!adaptive`), or when
+/// the connection or `grown` ends.
 pub async fn run(
     mut ping_pong: PingPong,
     received: Arc<Received>,
     window: u32,
     grown: watch::Sender<u32>,
     keepalive: Option<Keepalive>,
+    adaptive: bool,
 ) {
-    let mut estimator = Estimator::new(window);
-    let mut seen = 0;
+    let mut estimator = Estimator::new(if adaptive { window } else { LIMIT });
+    let mut seen = received.bytes.load(Relaxed);
     loop {
-        if estimator.window == LIMIT && keepalive.is_none() {
+        let can_grow = adaptive && estimator.window < LIMIT;
+        if !can_grow && keepalive.is_none() {
             return;
         }
         // One ping at a time, and only after new data: an idle connection stays quiet
         // unless it is to be checked.
         let arrived = async {
-            while received.bytes.load(Relaxed) == seen || estimator.window == LIMIT {
+            loop {
+                let cur = received.bytes.load(Relaxed);
+                if cur != seen {
+                    return cur;
+                }
                 let notified = received.arrived.notified();
                 received.waiting.store(true, Relaxed);
-                if received.bytes.load(Relaxed) != seen && estimator.window != LIMIT {
+                let cur = received.bytes.load(Relaxed);
+                if cur != seen {
                     received.waiting.store(false, Relaxed);
-                    break;
+                    return cur;
                 }
                 notified.await;
-                if estimator.window == LIMIT {
-                    seen = received.bytes.load(Relaxed);
-                }
             }
         };
         let quiet = async {
-            match keepalive {
-                Some(keepalive) => tokio::time::sleep(keepalive.idle).await,
-                None => std::future::pending().await,
+            let Some(ka) = keepalive else {
+                return std::future::pending().await;
+            };
+            loop {
+                if !ka.permit_without_stream && received.active_streams.load(Relaxed) == 0 {
+                    let notified = received.stream_activity.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if received.active_streams.load(Relaxed) == 0 {
+                        notified.await;
+                        continue;
+                    }
+                }
+                tokio::time::sleep(ka.idle).await;
+                if ka.permit_without_stream || received.active_streams.load(Relaxed) > 0 {
+                    return;
+                }
             }
         };
         let measuring = tokio::select! {
-            () = arrived => true,
+            cur = arrived => {
+                if !can_grow {
+                    // Data arrived while window is maxed or fixed: reset the idle timer.
+                    seen = cur;
+                    continue;
+                }
+                true
+            }
             () = quiet => false,
         };
         let before = seen;
@@ -198,11 +247,65 @@ mod tests {
         let keepalive = Keepalive {
             idle: Duration::from_millis(20),
             timeout: Duration::from_millis(50),
+            permit_without_stream: true,
         };
-        let dead = run(ping_pong, Arc::default(), 1 << 20, grown, Some(keepalive));
+        let dead = run(
+            ping_pong,
+            Arc::default(),
+            1 << 20,
+            grown,
+            Some(keepalive),
+            true,
+        );
         tokio::select! {
             () = dead => {}
             _ = connection => panic!("the connection ended by itself"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("still waiting"),
+        }
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn permit_without_stream_false_waits_for_an_active_stream() {
+        let (client, mut peer) = tokio::io::duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut sink = [0; 1024];
+            while peer.read(&mut sink).await.is_ok_and(|size| size != 0) {}
+        });
+        let (_sender, mut connection) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(client)
+            .await
+            .unwrap();
+        let ping_pong = connection.ping_pong().unwrap();
+        let received = Arc::new(Received::default());
+        let (grown, _window) = watch::channel(1 << 20);
+        let keepalive = Keepalive {
+            idle: Duration::from_millis(25),
+            timeout: Duration::from_millis(40),
+            permit_without_stream: false,
+        };
+        let dead = run(
+            ping_pong,
+            received.clone(),
+            1 << 20,
+            grown,
+            Some(keepalive),
+            true,
+        );
+        tokio::pin!(dead);
+        // Without any open stream, no keepalive ping fires so the connection stays alive.
+        tokio::select! {
+            () = &mut dead => panic!("timed out without any active stream"),
+            _ = &mut connection => panic!("the connection ended by itself"),
+            () = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+        // Once a stream opens, the unanswered keepalive ping closes the dead connection.
+        let _guard = received.track_stream();
+        tokio::select! {
+            () = &mut dead => {}
+            _ = &mut connection => panic!("the connection ended by itself"),
             () = tokio::time::sleep(Duration::from_secs(5)) => panic!("still waiting"),
         }
         peer.abort();

@@ -44,28 +44,7 @@ pub struct WsSettings {
     _early_data_header_name: String,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GrpcSettings {
-    #[serde(default)]
-    service_name: String,
-    #[serde(default)]
-    authority: String,
-    #[serde(default)]
-    multi_mode: bool,
-    // Xray spells these in snake case.
-    #[serde(default, rename = "idle_timeout")]
-    idle_timeout: u64,
-    #[serde(default, rename = "health_check_timeout")]
-    health_check_timeout: u64,
-    #[serde(default, rename = "user_agent")]
-    user_agent: String,
-    // Windows follow the measured path; a quiet connection is checked either way.
-    #[serde(default, rename = "permit_without_stream")]
-    _permit_without_stream: bool,
-    #[serde(default, rename = "initial_windows_size")]
-    _initial_windows_size: u32,
-}
+pub use crate::grpc::Settings as GrpcSettings;
 
 #[derive(Clone)]
 pub enum Transport {
@@ -85,6 +64,7 @@ pub enum Transport {
         authority: String,
         user_agent: String,
         keepalive: Option<bdp::Keepalive>,
+        initial_window: Option<u32>,
         shared: Arc<Mutex<Option<(SendRequest<Bytes>, Arc<bdp::Received>)>>>,
     },
     Xhttp {
@@ -371,24 +351,21 @@ impl Transport {
             }
             "grpc" => {
                 let settings = grpc.unwrap_or_default();
+                settings.validate()?;
                 let (single, multi) = grpc::paths(&settings.service_name);
+                let keepalive = settings.client_keepalive();
+                let initial_window = settings.initial_window_size();
                 Self::Grpc {
                     path: if settings.multi_mode { multi } else { single },
                     multi: settings.multi_mode,
-                    authority: or_default(settings.authority),
+                    authority: grpc::format_authority(&or_default(settings.authority)),
                     user_agent: if settings.user_agent.is_empty() {
                         "grpc-go/1.76.0".into()
                     } else {
                         settings.user_agent
                     },
-                    // grpc-go: off without idle_timeout, 20 s for the answer by default.
-                    keepalive: (settings.idle_timeout != 0).then(|| bdp::Keepalive {
-                        idle: Duration::from_secs(settings.idle_timeout),
-                        timeout: Duration::from_secs(match settings.health_check_timeout {
-                            0 => 20,
-                            seconds => seconds,
-                        }),
-                    }),
+                    keepalive,
+                    initial_window,
                     shared: Arc::default(),
                 }
             }
@@ -460,34 +437,39 @@ where
     let keepalive = keep_alive.map(|idle| bdp::Keepalive {
         idle,
         timeout: PING_TIMEOUT,
+        permit_without_stream: true,
     });
-    connect_adaptive(io, xhttp_builder(), XHTTP_WINDOW, keepalive).await
+    connect_adaptive(io, xhttp_builder(), XHTTP_WINDOW, keepalive, true).await
 }
 
 /// As `connect_adaptive`, for gRPC.
 pub async fn connect_grpc<S>(
     io: S,
     keepalive: Option<bdp::Keepalive>,
+    initial_window: Option<u32>,
 ) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let base = initial_window.unwrap_or(GRPC_WINDOW);
+    let adaptive = initial_window.is_none();
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(GRPC_WINDOW)
-        .initial_connection_window_size(4 * GRPC_WINDOW)
+        .initial_window_size(base)
+        .initial_connection_window_size(base.saturating_mul(4).min(i32::MAX as u32))
         .max_send_buffer_size(64 * 1024)
         .enable_push(false);
-    connect_adaptive(io, builder, GRPC_WINDOW, keepalive).await
+    connect_adaptive(io, builder, base, keepalive, adaptive).await
 }
 
 /// A client connection whose receive windows start at `base` and follow the
-/// bandwidth-delay product.
+/// bandwidth-delay product when `adaptive` is true.
 async fn connect_adaptive<S>(
     io: S,
     builder: h2::client::Builder,
     base: u32,
     keepalive: Option<bdp::Keepalive>,
+    adaptive: bool,
 ) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -501,13 +483,13 @@ where
         let estimate = async {
             match ping_pong {
                 Some(ping_pong) => {
-                    bdp::run(ping_pong, measured, base, grown, keepalive).await
+                    bdp::run(ping_pong, measured, base, grown, keepalive, adaptive).await
                 }
                 None => std::future::pending().await,
             }
         };
         tokio::pin!(estimate);
-        let (mut growing, mut estimating) = (true, true);
+        let (mut growing, mut estimating) = (adaptive, true);
         // As in `grpc::serve`: a window waiting for the previous SETTINGS ACK.
         let mut unsent = None;
         loop {
@@ -536,7 +518,10 @@ where
                         continue;
                     }
                     let size = *window.borrow_and_update();
-                    connection.set_target_window_size(size + 3 * base);
+                    connection.set_target_window_size(
+                        size.saturating_add(3u32.saturating_mul(base))
+                            .min(i32::MAX as u32),
+                    );
                     unsent = Some(size);
                 }
             }
@@ -545,7 +530,7 @@ where
     Ok((sender, received))
 }
 
-/// Opens a gRPC `Tun` call directly over the HTTP/2 stream.
+/// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream.
 pub async fn grpc_tunnel(
     sender: SendRequest<Bytes>,
     arrived: Arc<bdp::Received>,
@@ -553,8 +538,9 @@ pub async fn grpc_tunnel(
     authority: &str,
     path: &str,
     user_agent: &str,
-    _multi: bool,
+    multi: bool,
 ) -> Result<grpc::Stream> {
+    let authority = grpc::format_authority(authority);
     let request = Request::post(format!("{scheme}://{authority}{path}"))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
@@ -562,7 +548,7 @@ pub async fn grpc_tunnel(
         .body(())?;
     let mut sender = sender.ready().await?;
     let (response, send) = sender.send_request(request, false)?;
-    Ok(grpc::Stream::client(response, send, arrived))
+    Ok(grpc::Stream::client(response, send, arrived, multi))
 }
 
 pub fn xhttp_builder() -> h2::client::Builder {
@@ -712,15 +698,29 @@ mod tests {
     #[test]
     fn subscription_extras_load() {
         let grpc: GrpcSettings = serde_json::from_value(serde_json::json!({
-            "serviceName": "s", "multiMode": false, "idle_timeout": 60,
-            "health_check_timeout": 20, "permit_without_stream": true,
-            "initial_windows_size": 0, "user_agent": "x"}))
+            "serviceName": "s", "multiMode": true, "authority": "auth.test",
+            "idle_timeout": 60, "health_check_timeout": 20,
+            "permit_without_stream": true, "initial_windows_size": 262144,
+            "user_agent": "x"}))
         .unwrap();
         let transport = Transport::compile("grpc", "h", None, Some(grpc), None, None).unwrap();
-        assert!(
-            matches!(transport, Transport::Grpc { keepalive: Some(keepalive), .. }
-            if keepalive.idle == Duration::from_secs(60))
-        );
+        assert!(matches!(
+            transport,
+            Transport::Grpc {
+                path,
+                multi: true,
+                authority,
+                user_agent,
+                keepalive: Some(keepalive),
+                initial_window: Some(262_144),
+                ..
+            } if path == "/s/TunMulti"
+                && authority == "auth.test"
+                && user_agent == "x"
+                && keepalive.idle == Duration::from_secs(60)
+                && keepalive.timeout == Duration::from_secs(20)
+                && keepalive.permit_without_stream
+        ));
         let xhttp = serde_json::json!({
             "path": "/x", "mode": "auto", "noGRPCHeader": false, "xPaddingBytes": "100-1000",
             "scMaxEachPostBytes": 1000000, "extra": {"xmux": {"maxConcurrency": 1}}});
@@ -744,5 +744,74 @@ mod tests {
         assert!(lease.spent());
         drop(lease);
         assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_grpc_keepalive_closes_unresponsive_peer_respecting_permit_without_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn silent_peer(mut peer: tokio::io::DuplexStream) {
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut sink = [0u8; 1024];
+            while peer.read(&mut sink).await.is_ok_and(|n| n != 0) {}
+        }
+
+        // 1. permit_without_stream = true: closes idle connection even with 0 streams.
+        let (client_io, peer_io) = tokio::io::duplex(1 << 16);
+        let peer_task = tokio::spawn(silent_peer(peer_io));
+        let keepalive = Some(bdp::Keepalive {
+            idle: Duration::from_millis(25),
+            timeout: Duration::from_millis(50),
+            permit_without_stream: true,
+        });
+        let (sender, _arrived) = connect_grpc(client_io, keepalive, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sender.clone().ready().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("dead gRPC client connection should close after health_check_timeout");
+        peer_task.abort();
+
+        // 2. permit_without_stream = false: stays alive while idle, closes once a stream opens.
+        let (client_io, peer_io) = tokio::io::duplex(1 << 16);
+        let peer_task = tokio::spawn(silent_peer(peer_io));
+        let keepalive = Some(bdp::Keepalive {
+            idle: Duration::from_millis(25),
+            timeout: Duration::from_millis(50),
+            permit_without_stream: false,
+        });
+        let (sender, arrived) = connect_grpc(client_io, keepalive, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            sender.clone().ready().await.is_ok(),
+            "connection with permit_without_stream=false must stay open with 0 streams"
+        );
+        let _stream = grpc_tunnel(
+            sender.clone(),
+            arrived,
+            "http",
+            "example.test",
+            "/s/Tun",
+            "grpc-go/1.76.0",
+            false,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sender.clone().ready().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("active gRPC stream on dead peer should trigger keepalive close");
+        peer_task.abort();
     }
 }
