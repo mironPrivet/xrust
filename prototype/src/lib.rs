@@ -6,6 +6,8 @@ mod bbr;
 mod bdp;
 mod cert_reload;
 mod cli;
+mod cli_api;
+mod cli_tls;
 mod client;
 #[cfg(test)]
 mod client_profile_tests;
@@ -184,7 +186,35 @@ mod remnanode_api_socket_tests {
                 dump: false,
             }
         );
-        assert_eq!(parse_cli(s(&["help"])).unwrap(), CliAction::Help);
+        assert_eq!(parse_cli(s(&["help"])).unwrap(), CliAction::Help(None));
+        assert_eq!(
+            parse_cli(s(&["help", "api"])).unwrap(),
+            CliAction::Help(Some("api".into()))
+        );
+        assert_eq!(
+            parse_cli(s(&["api", "statssys"])).unwrap(),
+            CliAction::Api(s(&["statssys"]))
+        );
+        assert_eq!(
+            parse_cli(s(&["tls", "cert", "--ca"])).unwrap(),
+            CliAction::Tls(s(&["cert", "--ca"]))
+        );
+        assert_eq!(
+            parse_cli(s(&["mlkem768"])).unwrap(),
+            CliAction::Mlkem768(vec![])
+        );
+        assert_eq!(
+            parse_cli(s(&["ed25519"])).unwrap(),
+            CliAction::Ed25519(vec![])
+        );
+        assert_eq!(
+            parse_cli(s(&["base64", "encode", "-"])).unwrap(),
+            CliAction::Base64(s(&["encode", "-"]))
+        );
+        assert_eq!(
+            parse_cli(s(&["convert", "json", "stdin:"])).unwrap(),
+            CliAction::Convert(s(&["json", "stdin:"]))
+        );
         assert_eq!(
             parse_cli(s(&["uuid", "-i", "example"])).unwrap(),
             CliAction::Uuid(s(&["-i", "example"]))
@@ -219,11 +249,17 @@ pub static malloc_conf: &[u8] =
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Version,
-    Help,
+    Help(Option<String>),
+    Api(Vec<String>),
+    Tls(Vec<String>),
     Uuid(Vec<String>),
     X25519 { args: Vec<String>, std_encoding: bool },
+    Ed25519(Vec<String>),
     Mldsa65(Vec<String>),
+    Mlkem768(Vec<String>),
     VlessEnc,
+    Base64(Vec<String>),
+    Convert(Vec<String>),
     Run {
         paths: Vec<String>,
         test_only: bool,
@@ -238,7 +274,18 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     };
     match first.as_str() {
         "version" | "-version" | "--version" | "-v" => return Ok(CliAction::Version),
-        "help" | "-h" | "--help" => return Ok(CliAction::Help),
+        "help" | "-h" | "--help" => {
+            args.next();
+            return Ok(CliAction::Help(args.next()));
+        }
+        "api" => {
+            args.next();
+            return Ok(CliAction::Api(args.collect()));
+        }
+        "tls" => {
+            args.next();
+            return Ok(CliAction::Tls(args.collect()));
+        }
         "uuid" => {
             args.next();
             return Ok(CliAction::Uuid(args.collect()));
@@ -257,12 +304,28 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
                 std_encoding: true,
             });
         }
+        "ed25519" => {
+            args.next();
+            return Ok(CliAction::Ed25519(args.collect()));
+        }
         "mldsa65" => {
             args.next();
             return Ok(CliAction::Mldsa65(args.collect()));
         }
+        "mlkem768" => {
+            args.next();
+            return Ok(CliAction::Mlkem768(args.collect()));
+        }
         "vlessenc" => {
             return Ok(CliAction::VlessEnc);
+        }
+        "base64" => {
+            args.next();
+            return Ok(CliAction::Base64(args.collect()));
+        }
+        "convert" => {
+            args.next();
+            return Ok(CliAction::Convert(args.collect()));
         }
         "run" => {
             args.next();
@@ -340,14 +403,20 @@ pub async fn run_cli() -> Result<()> {
             println!("A native Rust implementation of Xray-core.");
             return Ok(());
         }
-        CliAction::Help => {
-            cli::print_help();
+        CliAction::Help(topic) => {
+            cli::print_help_for(topic.as_deref());
             return Ok(());
         }
+        CliAction::Api(args) => return cli_api::run_api(&args).await,
+        CliAction::Tls(args) => return cli_tls::run_tls(&args).await,
         CliAction::Uuid(args) => return cli::run_uuid(&args),
         CliAction::X25519 { args, std_encoding } => return cli::run_x25519(&args, std_encoding),
+        CliAction::Ed25519(args) => return cli::run_ed25519(&args),
         CliAction::Mldsa65(args) => return cli::run_mldsa65(&args),
+        CliAction::Mlkem768(args) => return cli::run_mlkem768(&args),
         CliAction::VlessEnc => return cli::run_vlessenc(),
+        CliAction::Base64(args) => return cli::run_base64(&args),
+        CliAction::Convert(args) => return cli::run_convert(&args),
         CliAction::Run {
             paths,
             test_only,

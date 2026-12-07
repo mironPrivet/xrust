@@ -22,19 +22,19 @@ use crate::go_router::TORRENT_OUTBOUND;
 use crate::routing::{Outbound, RoutingEvent, RuleConfig, StringList};
 use crate::state::{DynamicInbound, State, User as Client, Users, VISION, read_counter, user_key};
 
-mod handler {
+pub(crate) mod handler {
     tonic::include_proto!("xray.app.proxyman.command");
 }
 
-mod stats {
+pub(crate) mod stats {
     tonic::include_proto!("xray.app.stats.command");
 }
 
-mod routing {
+pub(crate) mod routing {
     tonic::include_proto!("xray.app.router.command");
 }
 
-mod logger {
+pub(crate) mod logger {
     tonic::include_proto!("xray.app.log.command");
 }
 
@@ -287,6 +287,18 @@ pub async fn serve_tcp(
     let api = Api { state, backend };
     println!("gRPC API ready on {address}");
     build_server(api).serve(address).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_tcp_listener(
+    listener: tokio::net::TcpListener,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+) -> Result<()> {
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let api = Api { state, backend };
+    build_server(api).serve_with_incoming(incoming).await?;
     Ok(())
 }
 

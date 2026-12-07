@@ -307,6 +307,37 @@ impl<Side: SideData, Io> TlsStream<Side, Io> {
             .map(|group| group.name())
     }
 
+    pub fn protocol_version(&self) -> Option<rustls::enums::ProtocolVersion> {
+        self.conn.protocol_version()
+    }
+
+    pub fn negotiated_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        self.conn.negotiated_cipher_suite()
+    }
+
+    pub fn alpn_protocol(&self) -> Option<&str> {
+        self.conn
+            .alpn_protocol()
+            .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
+    }
+
+    pub fn peer_certificates(&self) -> Vec<Vec<u8>> {
+        let Some(identity) = self.conn.peer_identity() else {
+            return Vec::new();
+        };
+        match &**identity {
+            rustls::crypto::Identity::X509(cert) => {
+                let mut out = Vec::with_capacity(1 + cert.intermediates.len());
+                out.push(cert.end_entity.as_ref().to_vec());
+                for inter in &cert.intermediates {
+                    out.push(inter.as_ref().to_vec());
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     pub fn direct_write_switch(&self) -> Option<DirectWrite> {
         (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {

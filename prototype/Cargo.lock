@@ -2583,6 +2583,7 @@ dependencies = [
  "ipnet",
  "libc",
  "md5",
+ "pem",
  "prost",
  "protoc-bin-vendored",
  "quinn",
@@ -2597,6 +2598,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tikv-jemallocator",
+ "time",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
@@ -2605,6 +2607,7 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "uuid",
+ "x509-parser",
  "xcommon",
 ]
 
