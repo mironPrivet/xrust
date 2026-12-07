@@ -28,3 +28,9 @@ bursts of tokens, so that a late timer does not lose rate.
 `Controller::on_packet_sent`, `on_packet_acked`, `on_packet_lost` and
 `on_event_end` report which packets of the data space went which way. BBR
 (`prototype/src/bbr.rs`) samples bandwidth per packet and cannot do without.
+
+`TransportParamFingerprint` (`src/config/transport.rs`,
+`src/transport_parameters.rs`, `src/connection/mod.rs`) lets a client QUIC
+endpoint apply browser-specific transport parameter sets, ordering/shuffling,
+GREASE flags, RFC 9368 `version_information`, and Initial packet padding from
+`fingerprints/profiles.json`.

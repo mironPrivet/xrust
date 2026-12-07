@@ -12,6 +12,29 @@ use crate::{
     connection::qlog::QlogSink,
 };
 
+/// PATCHED: Browser QUIC transport parameter fingerprint overrides for client Initial packets.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportParamFingerprint {
+    pub initial_packet_size: Option<u16>,
+    pub initial_max_stream_data_bidi_local: Option<VarInt>,
+    pub initial_max_stream_data_bidi_remote: Option<VarInt>,
+    pub initial_max_stream_data_uni: Option<VarInt>,
+    pub max_udp_payload_size: Option<VarInt>,
+    pub ack_delay_exponent: Option<VarInt>,
+    pub max_ack_delay: Option<VarInt>,
+    pub active_connection_id_limit: Option<VarInt>,
+    pub disable_active_migration: Option<bool>,
+    pub max_datagram_frame_size: Option<Option<VarInt>>,
+    pub grease_quic_bit: Option<bool>,
+    pub grease_transport_parameter: bool,
+    pub min_ack_delay: Option<Option<VarInt>>,
+    pub version_information: Option<(u32, Vec<u32>)>,
+    pub shuffle_order: bool,
+    /// Wire transport parameter IDs in desired emission order (`None` = GREASE transport param).
+    pub param_order: Option<Vec<Option<u64>>>,
+}
+
 /// Parameters governing the core QUIC state machine
 ///
 /// Default values should be suitable for most internet applications. Applications protocols which
@@ -56,9 +79,21 @@ pub struct TransportConfig {
     pub(crate) enable_segmentation_offload: bool,
 
     pub(crate) qlog_sink: QlogSink,
+
+    // PATCHED: Optional browser QUIC transport parameter fingerprint.
+    pub(crate) transport_param_fingerprint: Option<TransportParamFingerprint>,
 }
 
 impl TransportConfig {
+    /// PATCHED: Configure browser QUIC transport parameter fingerprint overrides.
+    pub fn transport_param_fingerprint(
+        &mut self,
+        value: Option<TransportParamFingerprint>,
+    ) -> &mut Self {
+        self.transport_param_fingerprint = value;
+        self
+    }
+
     /// Maximum number of incoming bidirectional streams that may be open concurrently
     ///
     /// Must be nonzero for the peer to open any bidirectional streams.
@@ -402,6 +437,8 @@ impl Default for TransportConfig {
             enable_segmentation_offload: true,
 
             qlog_sink: QlogSink::default(),
+
+            transport_param_fingerprint: None,
         }
     }
 }
@@ -435,6 +472,7 @@ impl fmt::Debug for TransportConfig {
             congestion_controller_factory: _,
             enable_segmentation_offload,
             qlog_sink,
+            transport_param_fingerprint,
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
 
@@ -463,7 +501,8 @@ impl fmt::Debug for TransportConfig {
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
-            .field("enable_segmentation_offload", enable_segmentation_offload);
+            .field("enable_segmentation_offload", enable_segmentation_offload)
+            .field("transport_param_fingerprint", transport_param_fingerprint);
         if cfg!(feature = "qlog") {
             s.field("qlog_stream", &qlog_sink.is_enabled());
         }

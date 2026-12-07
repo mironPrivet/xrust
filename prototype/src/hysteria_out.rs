@@ -32,6 +32,7 @@ pub struct Settings {
     pub auth: String,
     pub crypto: Arc<QuicClientConfig>,
     pub params: Params,
+    pub profile: &'static xcommon::quic_fp::QuicProfile,
     pub mask: UdpMask,
     pub mark: u32,
     pub strategy: crate::address::Strategy,
@@ -67,7 +68,7 @@ impl Outbound {
     pub fn new(settings: Settings) -> Result<Self> {
         ensure!(!settings.auth.is_empty(), "Hysteria outbound without auth");
         // Reported now rather than at the first connection.
-        transport(&settings.params, Arc::default())?;
+        transport(&settings.params, settings.profile, Arc::default())?;
         Ok(Self(Arc::new(Shared {
             settings,
             connection: tokio::sync::Mutex::default(),
@@ -133,7 +134,11 @@ impl Outbound {
     }
 }
 
-fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportConfig> {
+fn transport(
+    params: &Params,
+    profile: &xcommon::quic_fp::QuicProfile,
+    rate: Arc<AtomicU64>,
+) -> Result<quinn::TransportConfig> {
     let defaults = quic::Defaults {
         stream_window: 8 << 20,
         connection_window: 20 << 20,
@@ -141,7 +146,9 @@ fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportCo
         keep_alive: 0,
         streams: 100,
     };
-    params.transport(&defaults, params.congestion(Congestion::Brutal)?, rate)
+    let mut cfg = params.transport(&defaults, params.congestion(Congestion::Brutal)?, rate)?;
+    quic::apply_profile(&mut cfg, profile, params)?;
+    Ok(cfg)
 }
 
 /// What Brutal sends at: bounded by what the server says it can receive.
@@ -160,7 +167,11 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
     let address = *addresses.first().context("no address for the server")?;
     let rate = Arc::new(AtomicU64::new(0));
     let mut config = quinn::ClientConfig::new(settings.crypto.clone());
-    config.transport_config(Arc::new(transport(&settings.params, rate.clone())?));
+    config.transport_config(Arc::new(transport(
+        &settings.params,
+        settings.profile,
+        rate.clone(),
+    )?));
     let quic = quic::connect(
         address,
         &settings.name,
@@ -170,8 +181,9 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
     )
     .await?;
 
+    let send_grease = settings.profile.h3.send_grease && !settings.params.disable_chrome_parrot;
     let (mut driver, mut http) = h3::client::builder()
-        .send_grease(false)
+        .send_grease(send_grease)
         .build(h3_quinn::Connection::new(quic.clone()))
         .await?;
     tokio::spawn(async move {

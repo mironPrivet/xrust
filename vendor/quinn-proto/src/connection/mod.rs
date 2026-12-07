@@ -476,6 +476,17 @@ impl Connection {
         let mut segment_size = usize::from(self.path.current_mtu());
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
+        // PATCHED: Browser QUIC Initial packet padding target (RFC 9000 min 1200).
+        let initial_pad_size = if self.side.is_client() {
+            self.config
+                .transport_param_fingerprint
+                .as_ref()
+                .and_then(|fp| fp.initial_packet_size)
+                .map(|s| s.max(MIN_INITIAL_SIZE).min(self.path.current_mtu()))
+                .unwrap_or(min_mtu)
+        } else {
+            min_mtu
+        };
 
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
@@ -644,7 +655,7 @@ impl Connection {
                 // Finish current packet
                 if let Some(mut builder) = builder_storage.take() {
                     if pad_datagram {
-                        builder.pad_to(min_mtu);
+                        builder.pad_to(initial_pad_size);
                     }
 
                     if num_datagrams > 1 || pad_datagram_to_mtu {
@@ -919,7 +930,7 @@ impl Connection {
         // Finish the last packet
         if let Some(mut builder) = builder_storage {
             if pad_datagram {
-                builder.pad_to(min_mtu);
+                builder.pad_to(initial_pad_size);
             }
 
             // If this datagram is a loss probe and `segment_size` is larger than `min_mtu`,

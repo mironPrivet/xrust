@@ -1145,6 +1145,7 @@ fn hysteria(
         .parse()
         .map(Host::Ip)
         .unwrap_or_else(|_| Host::Name(settings.address.clone()));
+    let quic_profile = crate::quic::resolve_profile(&tls.fingerprint)?;
     crate::hysteria_out::Outbound::new(crate::hysteria_out::Settings {
         server: Target {
             host,
@@ -1152,12 +1153,13 @@ fn hysteria(
         },
         name: tls.server_name.unwrap_or(settings.address),
         auth: stream.hysteria_settings.auth,
-        crypto: crate::quic::client_crypto(
+        crypto: crate::quic::client_crypto_alpn(
             parse_pins(&tls.pinned_peer_cert_sha256)?,
             system_certificates,
-            b"h3",
+            quic_profile.alpn,
         )?,
         params: finalmask.quic_params.unwrap_or_default(),
+        profile: quic_profile,
         mask: crate::udpmask::UdpMask::compile(&finalmask.udp, true)?,
         mark: stream.sockopt.mark,
         strategy: stream.sockopt.domain_strategy,
@@ -1179,6 +1181,8 @@ pub struct VlessProxy {
     fragment: Option<Arc<crate::finalmask::Fragment>>,
     /// Set when the transport speaks HTTP/3.
     quic: Option<quinn::ClientConfig>,
+    /// Whether HTTP/3 GREASE frames/settings are enabled for `quic`.
+    quic_h3_grease: bool,
     udp_mask: crate::udpmask::UdpMask,
     mux: Option<crate::mux::MuxClient>,
     encryption: Option<Arc<crate::vless_enc::ClientInstance>>,
@@ -1479,6 +1483,7 @@ impl VlessProxy {
             "Vision works only over a raw transport"
         );
         let mut plain_http1 = false;
+        let mut tls_fingerprint = String::new();
         let mut security = match stream.security.as_str() {
             "" | "none" => {
                 // Plain XHTTP has no handshake to negotiate in: `alpn` alone
@@ -1512,6 +1517,7 @@ impl VlessProxy {
                     .tls_settings
                     .context("missing TLS settings for VLESS cascade")?;
                 pins = parse_pins(&tls.pinned_peer_cert_sha256)?;
+                tls_fingerprint = tls.fingerprint.clone();
                 tls.compile(&server.address)?
             }
             "reality" => {
@@ -1550,6 +1556,7 @@ impl VlessProxy {
         let finalmask = stream.finalmask.unwrap_or_default();
         let mut finalmask = finalmask;
         let mut udp_mask = Default::default();
+        let mut quic_h3_grease = false;
         let quic = match &security {
             VlessSecurity::Tls {
                 reality: false,
@@ -1560,10 +1567,10 @@ impl VlessProxy {
             {
                 udp_mask =
                     crate::udpmask::UdpMask::compile(&std::mem::take(&mut finalmask.udp), true)?;
-                Some(h3_client(
-                    pins,
-                    &finalmask.quic_params.clone().unwrap_or_default(),
-                )?)
+                let quic_params = finalmask.quic_params.clone().unwrap_or_default();
+                let quic_profile = crate::quic::resolve_profile(&tls_fingerprint)?;
+                quic_h3_grease = quic_profile.h3.send_grease && !quic_params.disable_chrome_parrot;
+                Some(h3_client(pins, &quic_params, quic_profile)?)
             }
             _ => None,
         };
@@ -1595,6 +1602,7 @@ impl VlessProxy {
             plain_http1,
             download,
             quic,
+            quic_h3_grease,
             udp_mask,
             transport,
             endpoint: Endpoint {
@@ -1809,7 +1817,9 @@ impl VlessProxy {
             )
             .await;
             match attempt {
-                Ok(Ok(connection)) => return xhttp_link::h3(connection).await,
+                Ok(Ok(connection)) => {
+                    return xhttp_link::h3(connection, self.quic_h3_grease).await;
+                }
                 Ok(Err(error)) => failure = Some(error),
                 Err(elapsed) => failure = Some(elapsed.into()),
             }
@@ -2517,7 +2527,11 @@ fn parse_pins(text: &str) -> Result<Vec<[u8; 32]>> {
 }
 
 /// Xray's H3 client: BBR, no idle drop for five minutes, a ping every ten seconds.
-fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn::ClientConfig> {
+fn h3_client(
+    pins: Vec<[u8; 32]>,
+    params: &crate::quic::Params,
+    profile: &'static xcommon::quic_fp::QuicProfile,
+) -> Result<quinn::ClientConfig> {
     let congestion = params.congestion(Congestion::Bbr)?;
     ensure!(
         congestion != Congestion::Brutal,
@@ -2531,8 +2545,9 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
         streams: 100,
     };
     let rate = Arc::new(AtomicU64::new(params.up()?));
-    let transport = params.transport(&defaults, congestion, rate)?;
-    let crypto = crate::quic::client_crypto(pins, system_certificates, b"h3")?;
+    let mut transport = params.transport(&defaults, congestion, rate)?;
+    crate::quic::apply_profile(&mut transport, profile, params)?;
+    let crypto = crate::quic::client_crypto_alpn(pins, system_certificates, profile.alpn)?;
     let mut config = quinn::ClientConfig::new(crypto);
     config.transport_config(Arc::new(transport));
     Ok(config)

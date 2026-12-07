@@ -382,9 +382,9 @@ async fn h1_post(dial: Dial, idle: Idle, mut request: Request<Outgoing>) -> Resu
 }
 
 /// Runs HTTP/3 on a QUIC connection already made.
-pub async fn h3(connection: quinn::Connection) -> Result<Link> {
+pub async fn h3(connection: quinn::Connection, send_grease: bool) -> Result<Link> {
     let (mut driver, sender) = h3::client::builder()
-        .send_grease(false)
+        .send_grease(send_grease)
         .build(h3_quinn::Connection::new(connection.clone()))
         .await?;
     tokio::spawn(async move {

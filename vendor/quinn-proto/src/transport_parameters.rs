@@ -110,6 +110,10 @@ macro_rules! make_struct {
             /// This field is initialized only for outgoing `TransportParameters` instances and
             /// is set to `None` for `TransportParameters` received from a peer.
             pub(crate) write_order: Option<[u8; TransportParameterId::SUPPORTED.len()]>,
+
+            // PATCHED: Optional RFC 9368 version_information (0x11) and custom subset/order.
+            pub(crate) version_information: Option<(u32, [u32; 4], usize)>,
+            pub(crate) custom_write_order: Option<([u8; TransportParameterId::SUPPORTED.len()], usize)>,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -133,6 +137,8 @@ macro_rules! make_struct {
                     preferred_address: None,
                     grease_transport_parameter: None,
                     write_order: None,
+                    version_information: None,
+                    custom_write_order: None,
                 }
             }
         }
@@ -150,7 +156,7 @@ impl TransportParameters {
         server_config: Option<&ServerConfig>,
         rng: &mut impl Rng,
     ) -> Self {
-        Self {
+        let mut params = Self {
             initial_src_cid: Some(initial_src_cid),
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
@@ -181,7 +187,85 @@ impl TransportParameters {
                 order
             }),
             ..Self::default()
+        };
+
+        // PATCHED: Apply browser QUIC transport parameter fingerprint on client side.
+        if server_config.is_none() {
+            if let Some(fp) = &config.transport_param_fingerprint {
+                if let Some(v) = fp.initial_max_stream_data_bidi_local {
+                    params.initial_max_stream_data_bidi_local = v;
+                }
+                if let Some(v) = fp.initial_max_stream_data_bidi_remote {
+                    params.initial_max_stream_data_bidi_remote = v;
+                }
+                if let Some(v) = fp.initial_max_stream_data_uni {
+                    params.initial_max_stream_data_uni = v;
+                }
+                if let Some(v) = fp.max_udp_payload_size {
+                    params.max_udp_payload_size = v;
+                }
+                if let Some(v) = fp.ack_delay_exponent {
+                    params.ack_delay_exponent = v;
+                }
+                if let Some(v) = fp.max_ack_delay {
+                    params.max_ack_delay = v;
+                }
+                if let Some(v) = fp.active_connection_id_limit {
+                    params.active_connection_id_limit = v;
+                }
+                if let Some(v) = fp.disable_active_migration {
+                    params.disable_active_migration = v;
+                }
+                if let Some(v) = fp.max_datagram_frame_size {
+                    params.max_datagram_frame_size = v;
+                }
+                if let Some(v) = fp.grease_quic_bit {
+                    params.grease_quic_bit = v;
+                }
+                if let Some(v) = fp.min_ack_delay {
+                    params.min_ack_delay = v;
+                }
+                params.grease_transport_parameter = fp
+                    .grease_transport_parameter
+                    .then(|| ReservedTransportParameter::random(rng));
+                if let Some((chosen, avail)) = &fp.version_information {
+                    let mut buf = [0u32; 4];
+                    let n = avail.len().min(buf.len());
+                    buf[..n].copy_from_slice(&avail[..n]);
+                    params.version_information = Some((*chosen, buf, n));
+                }
+                if let Some(order) = &fp.param_order {
+                    let mut indices = [0u8; TransportParameterId::SUPPORTED.len()];
+                    let mut len = 0usize;
+                    for item in order {
+                        let target = match item {
+                            None => Some(TransportParameterId::ReservedTransportParameter),
+                            Some(wire_id) => TransportParameterId::try_from(*wire_id).ok(),
+                        };
+                        if let Some(tp_id) = target {
+                            if let Some(pos) = TransportParameterId::SUPPORTED
+                                .iter()
+                                .position(|&candidate| candidate == tp_id)
+                            {
+                                let idx = pos as u8;
+                                if !indices[..len].contains(&idx) && len < indices.len() {
+                                    indices[len] = idx;
+                                    len += 1;
+                                }
+                            }
+                        }
+                    }
+                    if fp.shuffle_order {
+                        indices[..len].shuffle(rng);
+                    }
+                    params.custom_write_order = Some((indices, len));
+                } else if !fp.shuffle_order {
+                    params.write_order = Some(std::array::from_fn(|i| i as u8));
+                }
+            }
         }
+
+        params
     }
 
     /// Check that these parameters are legal when resuming from
@@ -307,11 +391,14 @@ impl From<UnexpectedEnd> for Error {
 impl TransportParameters {
     /// Encode `TransportParameters` into buffer
     pub fn write<W: BufMut>(&self, w: &mut W) {
-        for idx in self
-            .write_order
-            .as_ref()
-            .unwrap_or(&std::array::from_fn(|i| i as u8))
-        {
+        let default_order: [u8; TransportParameterId::SUPPORTED.len()] =
+            std::array::from_fn(|i| i as u8);
+        let order_slice: &[u8] = if let Some((ref custom, len)) = self.custom_write_order {
+            &custom[..len]
+        } else {
+            self.write_order.as_ref().unwrap_or(&default_order)
+        };
+        for idx in order_slice {
             let id = TransportParameterId::SUPPORTED[*idx as usize];
             match id {
                 TransportParameterId::ReservedTransportParameter => {
@@ -378,6 +465,16 @@ impl TransportParameters {
                         w.write_var(id as u64);
                         w.write_var(x.size() as u64);
                         w.write(x);
+                    }
+                }
+                TransportParameterId::VersionInformation => {
+                    if let Some((chosen, avail, len)) = self.version_information {
+                        w.write_var(id as u64);
+                        w.write_var(((1 + len) * 4) as u64);
+                        w.put_u32(chosen);
+                        for &ver in &avail[..len] {
+                            w.put_u32(ver);
+                        }
                     }
                 }
                 id => {
@@ -633,6 +730,9 @@ pub(crate) enum TransportParameterId {
     InitialSourceConnectionId = 0x0F,
     RetrySourceConnectionId = 0x10,
 
+    // https://www.rfc-editor.org/rfc/rfc9368.html#section-3
+    VersionInformation = 0x11,
+
     // Smallest possible ID of reserved transport parameter https://datatracker.ietf.org/doc/html/rfc9000#section-22.3
     ReservedTransportParameter = 0x1B,
 
@@ -648,7 +748,7 @@ pub(crate) enum TransportParameterId {
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 21] = [
+    const SUPPORTED: [Self; 22] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -668,6 +768,7 @@ impl TransportParameterId {
         Self::OriginalDestinationConnectionId,
         Self::InitialSourceConnectionId,
         Self::RetrySourceConnectionId,
+        Self::VersionInformation,
         Self::GreaseQuicBit,
         Self::MinAckDelayDraft07,
     ];
@@ -707,6 +808,7 @@ impl TryFrom<u64> for TransportParameterId {
             }
             id if Self::InitialSourceConnectionId == id => Self::InitialSourceConnectionId,
             id if Self::RetrySourceConnectionId == id => Self::RetrySourceConnectionId,
+            id if Self::VersionInformation == id => Self::VersionInformation,
             id if Self::GreaseQuicBit == id => Self::GreaseQuicBit,
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
             _ => return Err(()),

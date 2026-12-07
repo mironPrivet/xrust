@@ -12,6 +12,7 @@
 //! | [`vless_enc`] | VLESS Encryption record framing, `ParsePadding`, `CreatPadding`, Go `RandBetween` | VLESS Encryption in both |
 //! | [`gecko`] | Gecko (Salamander + handshake fragmentation) frame format and sizes | xrust `udpmask.rs`; crust `hysteria2/obfs.rs` |
 //! | [`finalmask`] | `finalmask` TCP masks (sans-IO session) and UDP layers, with their settings | xrust `finalmask/`, `udpmask.rs`; crust `meow-transport` `finalmask`, `hysteria2` |
+//! | [`quic_fp`] | Generated QUIC Initial / HTTP/3 browser fingerprint profiles (`profiles.json`) | xrust `quic.rs`, `xhttp_link.rs`, `hysteria_out.rs`; crust `xhttp_h3.rs`, `hysteria2/` |
 //!
 //! Rules for what goes in:
 //!
@@ -44,4 +45,5 @@ pub mod blake3_ctx;
 pub mod finalmask;
 pub mod gecko;
 pub mod ip_set;
+pub mod quic_fp;
 pub mod vless_enc;

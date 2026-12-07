@@ -1089,6 +1089,23 @@ def generate_crust_rust(spec: dict[str, Any]) -> str:
         lines.append(f"    shuffle: {'true' if p['shuffle_extensions'] else 'false'},")
         lines.append("};")
         lines.append("")
+    lines.append("")
+    lines.append("### QUIC / HTTP/3 Browser Profiles")
+    lines.append("")
+    lines.append("| Profile | Version | ALPN | Initial Pad | Max Data | Stream Bidi (L/R) | GREASE Bit/TP | Shuffle | H3 GREASE |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for p in quic_profiles_from_spec(spec):
+        q = p["quic"]
+        alpn = ",".join(q["alpn"])
+        gb = "Yes" if q["grease_quic_bit"] else "No"
+        gtp = "Yes" if q["grease_transport_parameter"] else "No"
+        shuf = "Yes" if q["shuffle_transport_params"] else "No"
+        h3g = "Yes" if q["h3"]["send_grease"] else "No"
+        lines.append(
+            f"| `{p['id']}` ({p['label']}) | `{q['version']}` | `{alpn}` | {q['initial_packet_size']} B | "
+            f"{q['initial_max_data']} | {q['initial_max_stream_data_bidi_local']}/{q['initial_max_stream_data_bidi_remote']} | "
+            f"{gb}/{gtp} | {shuf} | {h3g} |"
+        )
     return "\n".join(lines)
 
 
@@ -1145,7 +1162,370 @@ def generate_xrust_rust(spec: dict[str, Any]) -> str:
         lines.append(f"//   cert_comp:     &[{', '.join(str(x) for x in p['cert_compression'])}]")
         lines.append(f"//   alps:          {p['alps']}")
         lines.append(f"//   grease_ech:    {p['grease_ech']}")
+    lines.append("")
+    lines.append("### QUIC / HTTP/3 Browser Profiles")
+    lines.append("")
+    lines.append("| Profile | Version | ALPN | Initial Pad | Max Data | Stream Bidi (L/R) | GREASE Bit/TP | Shuffle | H3 GREASE |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for p in quic_profiles_from_spec(spec):
+        q = p["quic"]
+        alpn = ",".join(q["alpn"])
+        gb = "Yes" if q["grease_quic_bit"] else "No"
+        gtp = "Yes" if q["grease_transport_parameter"] else "No"
+        shuf = "Yes" if q["shuffle_transport_params"] else "No"
+        h3g = "Yes" if q["h3"]["send_grease"] else "No"
+        lines.append(
+            f"| `{p['id']}` ({p['label']}) | `{q['version']}` | `{alpn}` | {q['initial_packet_size']} B | "
+            f"{q['initial_max_data']} | {q['initial_max_stream_data_bidi_local']}/{q['initial_max_stream_data_bidi_remote']} | "
+            f"{gb}/{gtp} | {shuf} | {h3g} |"
+        )
     return "\n".join(lines)
+
+
+# =============================================================================
+# QUIC / HTTP/3 SHARED CRATE GENERATOR & CHECKER (crates/xcommon/src/quic_fp.rs)
+# =============================================================================
+
+QUIC_PARAM_RUST_VARIANT: dict[str, str] = {
+    "max_idle_timeout": "MaxIdleTimeout",
+    "max_udp_payload_size": "MaxUdpPayloadSize",
+    "initial_max_data": "InitialMaxData",
+    "initial_max_stream_data_bidi_local": "InitialMaxStreamDataBidiLocal",
+    "initial_max_stream_data_bidi_remote": "InitialMaxStreamDataBidiRemote",
+    "initial_max_stream_data_uni": "InitialMaxStreamDataUni",
+    "initial_max_streams_bidi": "InitialMaxStreamsBidi",
+    "initial_max_streams_uni": "InitialMaxStreamsUni",
+    "ack_delay_exponent": "AckDelayExponent",
+    "max_ack_delay": "MaxAckDelay",
+    "disable_active_migration": "DisableActiveMigration",
+    "active_connection_id_limit": "ActiveConnectionIdLimit",
+    "initial_source_connection_id": "InitialSourceConnectionId",
+    "version_information": "VersionInformation",
+    "max_datagram_frame_size": "MaxDatagramFrameSize",
+    "grease_quic_bit": "GreaseQuicBit",
+    "min_ack_delay_draft07": "MinAckDelayDraft07",
+    "grease_transport_parameter": "GreaseTransportParameter",
+}
+
+
+def quic_profiles_from_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    return [p for p in spec["profiles"] if p.get("quic") is not None]
+
+
+def validate_quic_spec(spec: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    qprofiles = quic_profiles_from_spec(spec)
+    ids = {p["id"] for p in qprofiles}
+    for required in ("Chrome", "Firefox", "Safari", "Edge"):
+        if required not in ids:
+            errors.append(f"profiles.json missing quic section for required profile {required!r}")
+    for p in qprofiles:
+        q = p["quic"]
+        pid = p["id"]
+        if not q.get("alpn"):
+            errors.append(f"{pid}.quic: alpn must be non-empty")
+        if int(q.get("initial_packet_size", 0)) < 1200:
+            errors.append(f"{pid}.quic: initial_packet_size must be >= 1200")
+        if int(q.get("max_udp_payload_size", 0)) < 1200:
+            errors.append(f"{pid}.quic: max_udp_payload_size must be >= 1200")
+        if int(q.get("active_connection_id_limit", 0)) < 2:
+            errors.append(f"{pid}.quic: active_connection_id_limit must be >= 2")
+        for param in q.get("transport_param_order", []):
+            if param not in QUIC_PARAM_RUST_VARIANT:
+                errors.append(f"{pid}.quic: unknown transport_param_order entry {param!r}")
+    return errors
+
+
+def _quic_family_id(profile_id: str, quic_ids: set[str]) -> str:
+    if profile_id in quic_ids:
+        return profile_id
+    low = profile_id.lower()
+    if "firefox" in low:
+        return "Firefox"
+    if "safari" in low or "ios" in low:
+        return "Safari"
+    if "edge" in low:
+        return "Edge"
+    return "Chrome"
+
+
+def generate_quic_xcommon_rust(spec: dict[str, Any]) -> str:
+    qprofiles = quic_profiles_from_spec(spec)
+    quic_ids = {p["id"] for p in qprofiles}
+
+    lines: list[str] = [
+        "// @generated by fingerprints/sync_fingerprints.py --generate-rust quic",
+        "// DO NOT EDIT BY HAND — edit fingerprints/profiles.json and re-run the generator.",
+        "",
+        "//! Canonical QUIC Initial / HTTP/3 browser fingerprint profiles shared by",
+        "//! `xrust` (`quinn`) and `crust` (`quiche`).",
+        "",
+        "/// Browser QUIC / HTTP/3 fingerprint identifier.",
+        "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]",
+        "pub enum QuicProfileId {",
+        "    #[default]",
+    ]
+    for p in qprofiles:
+        lines.append(f"    /// {p['label']}")
+        lines.append(f"    {p['id']},")
+    lines.extend([
+        "}",
+        "",
+        "/// QUIC transport parameter wire identifier.",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]",
+        "pub enum QuicTransportParamId {",
+        "    MaxIdleTimeout,",
+        "    MaxUdpPayloadSize,",
+        "    InitialMaxData,",
+        "    InitialMaxStreamDataBidiLocal,",
+        "    InitialMaxStreamDataBidiRemote,",
+        "    InitialMaxStreamDataUni,",
+        "    InitialMaxStreamsBidi,",
+        "    InitialMaxStreamsUni,",
+        "    AckDelayExponent,",
+        "    MaxAckDelay,",
+        "    DisableActiveMigration,",
+        "    ActiveConnectionIdLimit,",
+        "    InitialSourceConnectionId,",
+        "    VersionInformation,",
+        "    MaxDatagramFrameSize,",
+        "    GreaseQuicBit,",
+        "    MinAckDelayDraft07,",
+        "    GreaseTransportParameter,",
+        "}",
+        "",
+        "impl QuicTransportParamId {",
+        "    /// RFC 9000 / extension wire codepoint (`None` for random GREASE `31*N + 27`).",
+        "    pub const fn wire_id(self) -> Option<u64> {",
+        "        match self {",
+        "            Self::MaxIdleTimeout => Some(0x0001),",
+        "            Self::MaxUdpPayloadSize => Some(0x0003),",
+        "            Self::InitialMaxData => Some(0x0004),",
+        "            Self::InitialMaxStreamDataBidiLocal => Some(0x0005),",
+        "            Self::InitialMaxStreamDataBidiRemote => Some(0x0006),",
+        "            Self::InitialMaxStreamDataUni => Some(0x0007),",
+        "            Self::InitialMaxStreamsBidi => Some(0x0008),",
+        "            Self::InitialMaxStreamsUni => Some(0x0009),",
+        "            Self::AckDelayExponent => Some(0x000a),",
+        "            Self::MaxAckDelay => Some(0x000b),",
+        "            Self::DisableActiveMigration => Some(0x000c),",
+        "            Self::ActiveConnectionIdLimit => Some(0x000e),",
+        "            Self::InitialSourceConnectionId => Some(0x000f),",
+        "            Self::VersionInformation => Some(0x0011),",
+        "            Self::MaxDatagramFrameSize => Some(0x0020),",
+        "            Self::GreaseQuicBit => Some(0x2ab2),",
+        "            Self::MinAckDelayDraft07 => Some(0xff04de1a),",
+        "            Self::GreaseTransportParameter => None,",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "/// HTTP/3 SETTINGS and GREASE behavior for a browser profile.",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+        "pub struct H3Profile {",
+        "    pub send_grease: bool,",
+        "    pub qpack_max_table_capacity: u64,",
+        "    pub qpack_blocked_streams: u64,",
+        "    pub max_field_section_size: u64,",
+        "}",
+        "",
+        "/// QUIC Initial / HTTP/3 transport parameter profile.",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+        "pub struct QuicProfile {",
+        "    pub id: QuicProfileId,",
+        "    pub name: &'static str,",
+        "    pub version: u32,",
+        "    pub supported_versions: &'static [u32],",
+        "    pub alpn: &'static [&'static [u8]],",
+        "    pub initial_packet_size: u16,",
+        "    pub max_udp_payload_size: u16,",
+        "    pub max_idle_timeout_ms: u64,",
+        "    pub initial_max_data: u64,",
+        "    pub initial_max_stream_data_bidi_local: u64,",
+        "    pub initial_max_stream_data_bidi_remote: u64,",
+        "    pub initial_max_stream_data_uni: u64,",
+        "    pub initial_max_streams_bidi: u64,",
+        "    pub initial_max_streams_uni: u64,",
+        "    pub ack_delay_exponent: u8,",
+        "    pub max_ack_delay_ms: u64,",
+        "    pub active_connection_id_limit: u64,",
+        "    pub disable_active_migration: bool,",
+        "    pub max_datagram_frame_size: Option<u64>,",
+        "    pub grease_quic_bit: bool,",
+        "    pub grease_transport_parameter: bool,",
+        "    pub min_ack_delay_us: Option<u64>,",
+        "    pub shuffle_transport_params: bool,",
+        "    pub transport_param_order: &'static [QuicTransportParamId],",
+        "    pub h3: H3Profile,",
+        "}",
+        "",
+    ])
+
+    for p in qprofiles:
+        q = p["quic"]
+        const_name = f"QUIC_{p['id'].upper()}"
+        ver = f"0x{int(q['version'], 0):08x}"
+        sup_vers = ", ".join(f"0x{int(v, 0):08x}" for v in q["supported_versions"])
+        alpn = ", ".join(f'b"{a}"' for a in q["alpn"])
+        dgram = "None" if q["max_datagram_frame_size"] is None else f"Some({q['max_datagram_frame_size']})"
+        min_ack = "None" if q["min_ack_delay_us"] is None else f"Some({q['min_ack_delay_us']})"
+        h3 = q["h3"]
+        lines.append(f"pub const {const_name}: QuicProfile = QuicProfile {{")
+        lines.append(f"    id: QuicProfileId::{p['id']},")
+        lines.append(f"    name: \"{p['label']}\",")
+        lines.append(f"    version: {ver},")
+        lines.append(f"    supported_versions: &[{sup_vers}],")
+        lines.append(f"    alpn: &[{alpn}],")
+        lines.append(f"    initial_packet_size: {q['initial_packet_size']},")
+        lines.append(f"    max_udp_payload_size: {q['max_udp_payload_size']},")
+        lines.append(f"    max_idle_timeout_ms: {q['max_idle_timeout_ms']},")
+        lines.append(f"    initial_max_data: {q['initial_max_data']},")
+        lines.append(f"    initial_max_stream_data_bidi_local: {q['initial_max_stream_data_bidi_local']},")
+        lines.append(f"    initial_max_stream_data_bidi_remote: {q['initial_max_stream_data_bidi_remote']},")
+        lines.append(f"    initial_max_stream_data_uni: {q['initial_max_stream_data_uni']},")
+        lines.append(f"    initial_max_streams_bidi: {q['initial_max_streams_bidi']},")
+        lines.append(f"    initial_max_streams_uni: {q['initial_max_streams_uni']},")
+        lines.append(f"    ack_delay_exponent: {q['ack_delay_exponent']},")
+        lines.append(f"    max_ack_delay_ms: {q['max_ack_delay_ms']},")
+        lines.append(f"    active_connection_id_limit: {q['active_connection_id_limit']},")
+        lines.append(f"    disable_active_migration: {'true' if q['disable_active_migration'] else 'false'},")
+        lines.append(f"    max_datagram_frame_size: {dgram},")
+        lines.append(f"    grease_quic_bit: {'true' if q['grease_quic_bit'] else 'false'},")
+        lines.append(f"    grease_transport_parameter: {'true' if q['grease_transport_parameter'] else 'false'},")
+        lines.append(f"    min_ack_delay_us: {min_ack},")
+        lines.append(f"    shuffle_transport_params: {'true' if q['shuffle_transport_params'] else 'false'},")
+        lines.append("    transport_param_order: &[")
+        for param in q["transport_param_order"]:
+            lines.append(f"        QuicTransportParamId::{QUIC_PARAM_RUST_VARIANT[param]},")
+        lines.append("    ],")
+        lines.append("    h3: H3Profile {")
+        lines.append(f"        send_grease: {'true' if h3['send_grease'] else 'false'},")
+        lines.append(f"        qpack_max_table_capacity: {h3['qpack_max_table_capacity']},")
+        lines.append(f"        qpack_blocked_streams: {h3['qpack_blocked_streams']},")
+        lines.append(f"        max_field_section_size: {h3['max_field_section_size']},")
+        lines.append("    },")
+        lines.append("};")
+        lines.append("")
+
+    # Build alias map for all profiles -> QuicProfileId
+    aliases_by_qid: dict[str, list[str]] = {p["id"]: [] for p in qprofiles}
+    for p in spec["profiles"]:
+        target_qid = _quic_family_id(p["id"], quic_ids)
+        for alias in p["aliases"]:
+            if alias not in aliases_by_qid[target_qid]:
+                aliases_by_qid[target_qid].append(alias)
+
+    all_consts = ", ".join(f"&QUIC_{p['id'].upper()}" for p in qprofiles)
+    pool_ids = [pid for pid in spec["random_pool"] if pid in quic_ids]
+    rpats = " | ".join(f'"{a}"' for a in spec["random_aliases"])
+
+    lines.extend([
+        "pub const ALL_QUIC_PROFILES: &[&QuicProfile] =",
+        f"    &[{all_consts}];",
+        "",
+        "impl QuicProfile {",
+        "    pub const fn from_id(id: QuicProfileId) -> &'static Self {",
+        "        match id {",
+    ])
+    for p in qprofiles:
+        lines.append(f"            QuicProfileId::{p['id']} => &QUIC_{p['id'].upper()},")
+    lines.extend([
+        "        }",
+        "    }",
+        "",
+        "    /// Resolve a configured `fingerprint` / `client-fingerprint` name to a QUIC profile.",
+        "    ///",
+        "    /// Returns `None` for unrecognized names so callers can reject invalid config",
+        "    /// or fall back to [`Self::resolve_or_default`].",
+        "    pub fn resolve(fingerprint: &str, rand_byte: impl FnOnce() -> u8) -> Option<&'static Self> {",
+        "        let lower = fingerprint.trim().to_ascii_lowercase();",
+        "        let id = match lower.as_str() {",
+    ])
+    for p in qprofiles:
+        alist = aliases_by_qid[p["id"]]
+        if alist:
+            lines.append("            #[rustfmt::skip]")
+            pats = " | ".join(f'"{a}"' for a in alist)
+            lines.append(f"            {pats} => QuicProfileId::{p['id']},")
+    lines.extend([
+        f"            {rpats} => {{",
+        "                const CHOICES: &[QuicProfileId] = &[",
+    ])
+    for pid in pool_ids:
+        lines.append(f"                    QuicProfileId::{pid},")
+    lines.extend([
+        "                ];",
+        "                CHOICES[(rand_byte() as usize) % CHOICES.len()]",
+        "            }",
+        "            _ => return None,",
+        "        };",
+        "        Some(Self::from_id(id))",
+        "    }",
+        "",
+        "    /// Resolve a fingerprint name, falling back to the default (`Chrome`) profile.",
+        "    pub fn resolve_or_default(fingerprint: &str, rand_byte: impl FnOnce() -> u8) -> &'static Self {",
+        "        Self::resolve(fingerprint, rand_byte).unwrap_or(&QUIC_CHROME)",
+        "    }",
+        "}",
+        "",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use super::*;",
+        "",
+        "    #[test]",
+        "    fn all_browser_profiles_meet_rfc9000_invariants() {",
+        "        assert_eq!(ALL_QUIC_PROFILES.len(), 4);",
+        "        for p in ALL_QUIC_PROFILES {",
+        "            assert_eq!(p.version, 0x0000_0001);",
+        "            assert!(!p.alpn.is_empty());",
+        "            assert!(p.initial_packet_size >= 1200);",
+        "            assert!(p.max_udp_payload_size >= 1200);",
+        "            assert!(p.active_connection_id_limit >= 2);",
+        "            assert!(p.initial_max_data >= p.initial_max_stream_data_bidi_local);",
+        "            assert!(p.initial_max_data >= p.initial_max_stream_data_bidi_remote);",
+        "            assert!(p.initial_max_data >= p.initial_max_stream_data_uni);",
+        "            assert!(!p.transport_param_order.is_empty());",
+        "        }",
+        "    }",
+        "",
+        "    #[test]",
+        "    fn resolves_aliases_and_random_pool() {",
+        "        let cases = [",
+        "            (\"\", 0, QuicProfileId::Chrome),",
+        "            (\"chrome\", 0, QuicProfileId::Chrome),",
+        "            (\"firefox\", 0, QuicProfileId::Firefox),",
+        "            (\"safari\", 0, QuicProfileId::Safari),",
+        "            (\"ios\", 0, QuicProfileId::Safari),",
+        "            (\"edge\", 0, QuicProfileId::Edge),",
+        "            (\"random\", 1, QuicProfileId::Firefox),",
+        "            (\"random\", 2, QuicProfileId::Safari),",
+        "            (\"random\", 3, QuicProfileId::Edge),",
+        "        ];",
+        "        for (name, byte, expected) in cases {",
+        "            assert_eq!(QuicProfile::resolve(name, || byte).unwrap().id, expected);",
+        "        }",
+        "        assert!(QuicProfile::resolve(\"nonexistent\", || 0).is_none());",
+        "    }",
+        "}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def check_quic_xcommon(core_name: str, repo_root: Path, spec: dict[str, Any]) -> list[str]:
+    errors = validate_quic_spec(spec)
+    target = repo_root / "crates" / "xcommon" / "src" / "quic_fp.rs"
+    if not target.exists():
+        errors.append(f"{core_name}: missing generated QUIC profile module {target}")
+        return errors
+    expected = generate_quic_xcommon_rust(spec)
+    actual = target.read_text(encoding="utf-8")
+    if actual != expected:
+        errors.append(
+            f"{core_name}: crates/xcommon/src/quic_fp.rs is out of sync with profiles.json "
+            "(run: python3 fingerprints/sync_fingerprints.py --generate-rust quic > crates/xcommon/src/quic_fp.rs)"
+        )
+    return errors
 
 
 # =============================================================================
@@ -1187,6 +1567,23 @@ def generate_summary(spec: dict[str, Any]) -> str:
         lines.append(
             f"| {aliases} | {p['label']} | `{p['id']}` | {mlkem} | {len(p['cipher_suites'])} | {grease} | {shuffle} |"
         )
+    lines.append("")
+    lines.append("### QUIC / HTTP/3 Browser Profiles")
+    lines.append("")
+    lines.append("| Profile | Version | ALPN | Initial Pad | Max Data | Stream Bidi (L/R) | GREASE Bit/TP | Shuffle | H3 GREASE |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for p in quic_profiles_from_spec(spec):
+        q = p["quic"]
+        alpn = ",".join(q["alpn"])
+        gb = "Yes" if q["grease_quic_bit"] else "No"
+        gtp = "Yes" if q["grease_transport_parameter"] else "No"
+        shuf = "Yes" if q["shuffle_transport_params"] else "No"
+        h3g = "Yes" if q["h3"]["send_grease"] else "No"
+        lines.append(
+            f"| `{p['id']}` ({p['label']}) | `{q['version']}` | `{alpn}` | {q['initial_packet_size']} B | "
+            f"{q['initial_max_data']} | {q['initial_max_stream_data_bidi_local']}/{q['initial_max_stream_data_bidi_remote']} | "
+            f"{gb}/{gtp} | {shuf} | {h3g} |"
+        )
     return "\n".join(lines)
 
 
@@ -1208,7 +1605,7 @@ def main() -> int:
         "--generate-rust",
         nargs="?",
         const="both",
-        choices=["crust", "xrust", "both"],
+        choices=["crust", "xrust", "quic", "both"],
         help="Generate Rust profile tables/snippets from profiles.json",
     )
     group.add_argument("--summary", action="store_true", help="Print Markdown summary table of all profiles & aliases")
@@ -1221,18 +1618,23 @@ def main() -> int:
         return 0
 
     if args.generate_rust:
+        if args.generate_rust == "quic":
+            sys.stdout.write(generate_quic_xcommon_rust(spec))
+            return 0
         if args.generate_rust in ("crust", "both"):
             print(generate_crust_rust(spec))
         if args.generate_rust in ("xrust", "both"):
             print(generate_xrust_rust(spec))
+        if args.generate_rust == "both":
+            print(generate_quic_xcommon_rust(spec))
         return 0
 
     if args.check:
         crust_actual = parse_crust(args.crust)
         xrust_actual = parse_xrust(args.xrust)
 
-        crust_errors = check_core("crust", spec, crust_actual)
-        xrust_errors = check_core("xrust", spec, xrust_actual)
+        crust_errors = check_core("crust", spec, crust_actual) + check_quic_xcommon("crust", args.crust, spec)
+        xrust_errors = check_core("xrust", spec, xrust_actual) + check_quic_xcommon("xrust", args.xrust, spec)
 
         print(f"Checked {len(spec['profiles'])} profiles against:")
         print(f"  spec:  {args.spec}")
