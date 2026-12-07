@@ -247,22 +247,52 @@ impl Inbound {
         quic::server_config(self.certificates.clone(), b"h3", transport)
     }
 
+    #[allow(dead_code)]
     pub fn start(
         self,
         services: &mut JoinSet<Result<()>>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
     ) -> Result<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = self.start_handle(backend, traffic, rx)?;
+        services.spawn(async move {
+            let _keep_tx = tx;
+            handle.await?
+        });
+        Ok(())
+    }
+
+    pub fn start_handle(
+        self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         let endpoint = quic::listen(
             self.address,
             self.server_config(Arc::default())?,
             &self.udp_mask,
         )?;
         let inbound = Arc::new(self);
-        services.spawn(async move {
+        Ok(tokio::spawn(async move {
             println!("Hysteria listener ready on {}", endpoint.local_addr()?);
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-            while let Some(incoming) = endpoint.accept().await {
+            loop {
+                let incoming = tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    next = endpoint.accept() => {
+                        let Some(incoming) = next else {
+                            break;
+                        };
+                        incoming
+                    }
+                };
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     incoming.refuse();
                     continue;
@@ -280,8 +310,7 @@ impl Inbound {
                 });
             }
             bail!("Hysteria endpoint closed")
-        });
-        Ok(())
+        }))
     }
 }
 

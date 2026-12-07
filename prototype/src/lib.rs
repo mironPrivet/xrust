@@ -39,6 +39,7 @@ mod proxy_protocol;
 mod quic;
 #[cfg(test)]
 mod reality_handshake_tests;
+mod reload;
 mod retired;
 mod reverse;
 mod routing;
@@ -87,8 +88,6 @@ use uuid::Uuid;
 use vless::{VISION_FLOW, read_target_allow_zero_port};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Xray's default `handshake` policy: how long a client may take with its request.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INBOUND_CONNECTIONS: usize = 32_768;
 const LISTEN_BACKLOG: i32 = 65_535;
 
@@ -150,6 +149,7 @@ mod remnanode_api_socket_tests {
                 paths: vec!["a.json".into()],
                 test_only: false,
                 dump: false,
+                watch_secs: None,
             }
         );
         assert_eq!(
@@ -158,6 +158,7 @@ mod remnanode_api_socket_tests {
                 paths: vec!["a.json".into()],
                 test_only: true,
                 dump: false,
+                watch_secs: None,
             }
         );
         assert_eq!(
@@ -166,6 +167,7 @@ mod remnanode_api_socket_tests {
                 paths: vec!["a.json".into()],
                 test_only: true,
                 dump: false,
+                watch_secs: None,
             }
         );
         assert_eq!(
@@ -174,6 +176,7 @@ mod remnanode_api_socket_tests {
                 paths: vec!["a.json".into(), "b.json".into()],
                 test_only: false,
                 dump: false,
+                watch_secs: None,
             }
         );
         assert_eq!(
@@ -182,6 +185,16 @@ mod remnanode_api_socket_tests {
                 paths: vec!["a.json".into()],
                 test_only: false,
                 dump: false,
+                watch_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-c", "a.json", "--watch=5"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.json".into()],
+                test_only: false,
+                dump: false,
+                watch_secs: Some(5),
             }
         );
         assert_eq!(parse_cli(s(&["help"])).unwrap(), CliAction::Help);
@@ -228,6 +241,7 @@ enum CliAction {
         paths: Vec<String>,
         test_only: bool,
         dump: bool,
+        watch_secs: Option<u64>,
     },
 }
 
@@ -271,12 +285,22 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     }
     let mut test_only = false;
     let mut dump = false;
+    let mut watch_secs: Option<u64> = None;
     let mut paths: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-test" | "--test") {
             test_only = true;
         } else if matches!(arg.as_str(), "-dump" | "--dump") {
             dump = true;
+        } else if matches!(arg.as_str(), "-watch" | "--watch") {
+            watch_secs = Some(5);
+        } else if let Some(value) = arg
+            .strip_prefix("-watch=")
+            .or_else(|| arg.strip_prefix("--watch="))
+        {
+            let secs: u64 = value.parse().context("invalid --watch interval")?;
+            ensure!(secs > 0, "--watch interval must be positive");
+            watch_secs = Some(secs);
         } else if matches!(arg.as_str(), "-c" | "-config" | "--config") {
             let value = args.next().context("missing config path")?;
             paths.push(value);
@@ -327,11 +351,12 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         paths,
         test_only,
         dump,
+        watch_secs,
     })
 }
 
 pub async fn run_cli() -> Result<()> {
-    let (paths, test_only, dump) = match parse_cli(std::env::args().skip(1))? {
+    let (paths, test_only, dump, watch_secs) = match parse_cli(std::env::args().skip(1))? {
         CliAction::Version => {
             println!(
                 "XRUST Core {} (Xray-core compatible, Rust native core)",
@@ -352,7 +377,8 @@ pub async fn run_cli() -> Result<()> {
             paths,
             test_only,
             dump,
-        } => (paths, test_only, dump),
+            watch_secs,
+        } => (paths, test_only, dump, watch_secs),
     };
     if dump {
         println!("{}", config::dump_merged(&paths).await?);
@@ -370,113 +396,53 @@ pub async fn run_cli() -> Result<()> {
     config.state.stats.start_clock();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let _cert_watcher =
-        config
-            .cert_reloader
-            .spawn_watcher(Duration::from_secs(30), shutdown_rx.clone());
+    let config_watch_interval = watch_secs
+        .or_else(|| {
+            std::env::var("XRUST_CONFIG_WATCH_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s > 0)
+        })
+        .map(Duration::from_secs);
+    let reloader = Arc::new(reload::ConfigReloader::new(
+        paths,
+        config.state.clone(),
+        config.backend.clone(),
+        config.cert_reloader.clone(),
+    ));
+    reloader.start_initial(&mut config).await?;
+    let _reload_watcher = reloader.spawn_watcher(
+        Duration::from_secs(30),
+        config_watch_interval,
+        shutdown_rx.clone(),
+    );
     let mut services = JoinSet::new();
-    for inbound in config.inbounds {
-        let backend = config.backend.clone();
-        let stats = config.state.stats.clone();
-        let shutdown = shutdown_rx.clone();
-        if let Some(unix) = &inbound.unix {
-            #[cfg(unix)]
-            {
-                let listener = bind_unix(unix)?;
-                services.spawn(serve_unix(
-                    listener,
-                    Arc::new(inbound),
-                    backend,
-                    stats,
-                    shutdown,
-                ));
-                continue;
-            }
-            #[cfg(not(unix))]
-            bail!(
-                "Unix socket inbound '{}' is not supported on this OS",
-                unix.path.display()
-            );
-        }
-        if let config::Transport::Http3 { server, mask, .. } = &inbound.transport {
-            let endpoint = quic::listen(inbound.address, server.clone(), mask)?;
-            services.spawn(serve_http3(
-                endpoint,
-                Arc::new(inbound),
-                backend,
-                stats,
-                shutdown,
-            ));
-            continue;
-        }
-        let listener = bind(&inbound)?;
-        let inbound = Arc::new(inbound);
-        start_probes(&inbound);
-        services.spawn(serve(listener, inbound, backend, stats, shutdown));
-    }
-    for inbound in config.local {
-        let listener = TcpListener::bind(inbound.address).await?;
-        services.spawn(client::serve(
-            listener,
-            Arc::new(inbound),
+    if matches!(config.backend.as_ref(), Backend::Native(_)) {
+        services.spawn(balancer::observe_supervise(
             config.backend.clone(),
-            config.state.stats.clone(),
-        ));
-    }
-    for inbound in config.dokodemo {
-        inbound.start(
-            &mut services,
-            config.backend.clone(),
-            config.state.stats.clone(),
-        )?;
-    }
-    for inbound in config.hysteria {
-        inbound.start(
-            &mut services,
-            config.backend.clone(),
-            config.state.stats.clone(),
-        )?;
-    }
-    for inbound in config.shadowsocks {
-        inbound.start(
-            &mut services,
-            config.backend.clone(),
-            config.state.stats.clone(),
-        )?;
-    }
-    for inbound in config.wireguard {
-        inbound.start(
-            &mut services,
-            config.backend.clone(),
-            config.state.stats.clone(),
-        )?;
-    }
-    for bridge in config.reverse_bridges {
-        services.spawn(bridge.run(
-            config.backend.clone(),
-            config.state.stats.clone(),
+            None,
+            None,
             shutdown_rx.clone(),
         ));
-    }
-    if matches!(config.backend.as_ref(), Backend::Native(router) if router.observer().is_some()) {
-        services.spawn(balancer::observe(config.backend.clone()));
     }
     let api_socket = remnanode_api_socket(
         config.api_socket.take(),
         std::env::var("XTLS_API_SOCKET_PATH").ok(),
     );
     if let Some(name) = api_socket {
-        services.spawn(api::serve(
+        services.spawn(api::serve_with_reloader(
             name,
             config.state.clone(),
             config.backend.clone(),
+            Some(reloader.clone()),
         ));
     }
     if let Some(address) = config.api_tcp {
-        services.spawn(api::serve_tcp(
+        services.spawn(api::serve_tcp_with_reloader(
             address,
             config.state.clone(),
             config.backend.clone(),
+            Some(reloader.clone()),
         ));
     }
     if let Some(metrics_addr) = config.metrics_listen {
@@ -499,12 +465,15 @@ pub async fn run_cli() -> Result<()> {
         }
         result = monitor => bail!("routing companion exited ({})", result?),
         result = services.join_next() => {
-            result.context("no services running")???;
-            bail!("service unexpectedly exited");
+            if let Some(res) = result {
+                res??;
+                bail!("service unexpectedly exited");
+            }
         }
     }
     {
         let _ = shutdown_tx.send(true);
+        reloader.stop_all().await;
         let drain_secs = std::env::var("XRUST_DRAIN_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -553,7 +522,7 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
-fn bind(inbound: &Inbound) -> Result<TcpListener> {
+pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
     let mut address = inbound.address;
     if address.is_ipv4() && address.ip().is_unspecified() {
         address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()));
@@ -592,7 +561,7 @@ fn bind(inbound: &Inbound) -> Result<TcpListener> {
 }
 
 #[cfg(unix)]
-fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
+pub(crate) fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     // A socket left behind by an earlier run refuses connections.
     if std::fs::symlink_metadata(&unix.path).is_ok_and(|file| file.file_type().is_socket())
@@ -608,18 +577,22 @@ fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
     Ok(listener)
 }
 
+pub(crate) type LiveInbound = Arc<std::sync::RwLock<Arc<Inbound>>>;
+
 #[cfg(unix)]
-async fn serve_unix(
+pub(crate) async fn serve_unix(
     listener: UnixListener,
-    inbound: Arc<Inbound>,
+    live: LiveInbound,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    let counters = traffic
-        .metrics
-        .inbound_counters(&inbound.tag, inbound.transport.label());
+    let (tag, label) = {
+        let cur = live.read().unwrap();
+        (cur.tag.clone(), cur.transport.label())
+    };
+    let counters = traffic.metrics.inbound_counters(&tag, label);
     println!("VLESS listener ready on {:?}", listener.local_addr()?);
     loop {
         let socket = tokio::select! {
@@ -644,12 +617,8 @@ async fn serve_unix(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let (inbound, backend, traffic, counters) = (
-            inbound.clone(),
-            backend.clone(),
-            traffic.clone(),
-            counters.clone(),
-        );
+        let inbound = live.read().unwrap().clone();
+        let (backend, traffic, counters) = (backend.clone(), traffic.clone(), counters.clone());
         tokio::spawn(async move {
             let _slot = slot;
             let _active = traffic.metrics.track_connection(&counters);
@@ -681,18 +650,20 @@ async fn unix_session(
 }
 
 /// XHTTP over HTTP/3.
-async fn serve_http3(
+pub(crate) async fn serve_http3(
     endpoint: quinn::Endpoint,
-    inbound: Arc<Inbound>,
+    live: LiveInbound,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     println!("HTTP/3 listener ready on {}", endpoint.local_addr()?);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    let counters = traffic
-        .metrics
-        .inbound_counters(&inbound.tag, inbound.transport.label());
+    let (tag, label) = {
+        let cur = live.read().unwrap();
+        (cur.tag.clone(), cur.transport.label())
+    };
+    let counters = traffic.metrics.inbound_counters(&tag, label);
     let listener = canonical_address(endpoint.local_addr()?);
     loop {
         let incoming = tokio::select! {
@@ -713,12 +684,8 @@ async fn serve_http3(
             incoming.refuse();
             continue;
         };
-        let (inbound, backend, traffic, counters) = (
-            inbound.clone(),
-            backend.clone(),
-            traffic.clone(),
-            counters.clone(),
-        );
+        let inbound = live.read().unwrap().clone();
+        let (backend, traffic, counters) = (backend.clone(), traffic.clone(), counters.clone());
         tokio::spawn(async move {
             let _slot = slot;
             let _active = traffic.metrics.track_connection(&counters);
@@ -970,17 +937,19 @@ async fn raw_session(
     .await
 }
 
-async fn serve(
+pub(crate) async fn serve(
     listener: TcpListener,
-    inbound: Arc<Inbound>,
+    live: LiveInbound,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    let counters = traffic
-        .metrics
-        .inbound_counters(&inbound.tag, inbound.transport.label());
+    let (tag, label) = {
+        let cur = live.read().unwrap();
+        (cur.tag.clone(), cur.transport.label())
+    };
+    let counters = traffic.metrics.inbound_counters(&tag, label);
     println!("VLESS listener ready on {}", listener.local_addr()?);
     loop {
         let (socket, peer) = tokio::select! {
@@ -999,7 +968,7 @@ async fn serve(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let inbound = inbound.clone();
+        let inbound = live.read().unwrap().clone();
         let backend = backend.clone();
         let traffic = traffic.clone();
         let counters = counters.clone();
@@ -1539,7 +1508,7 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
 }
 
 /// Learns every target's post-handshake records before the first client asks.
-fn start_probes(inbound: &Arc<Inbound>) {
+pub(crate) fn start_probes(inbound: &Arc<Inbound>) {
     let Transport::Reality {
         verifier,
         fallback: Some(_),
@@ -1680,19 +1649,17 @@ mod reality_unix_target_tests {
 /// Xray's handshake deadline does not fire early on XHTTP/gRPC streams (so late
 /// headers still work), but we still bound abandoned streams by `connIdle` (300 s)
 /// so unauthenticated idle streams cannot leak tasks forever.
-fn request_timeout(transport: &Transport) -> Option<Duration> {
-    const STREAM_IDLE_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
+fn request_timeout(transport: &Transport, policy: &state::RuntimePolicy) -> Option<Duration> {
+    let stream_idle = policy.conn_idle_timeout();
     match transport {
-        Transport::Xhttp(_) | Transport::Grpc(_) | Transport::Http3 { .. } => {
-            Some(STREAM_IDLE_HEADER_TIMEOUT)
-        }
+        Transport::Xhttp(_) | Transport::Grpc(_) | Transport::Http3 { .. } => Some(stream_idle),
         Transport::Tls { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => {
-            Some(STREAM_IDLE_HEADER_TIMEOUT)
+            Some(stream_idle)
         }
         Transport::Reality { xhttp, grpc, .. } if xhttp.is_some() || grpc.is_some() => {
-            Some(STREAM_IDLE_HEADER_TIMEOUT)
+            Some(stream_idle)
         }
-        _ => Some(HANDSHAKE_TIMEOUT),
+        _ => Some(policy.handshake_timeout()),
     }
 }
 
@@ -1706,7 +1673,8 @@ async fn vless_session(
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     if let Some(decryption) = &inbound.decryption {
-        let deadline = request_timeout(&inbound.transport).map(|limit| Instant::now() + limit);
+        let deadline =
+            request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
         let encrypted = before(deadline, decryption.handshake(stream)).await??;
         return vless_session_inner(encrypted, peer, listener, inbound, backend, traffic, None)
             .await;
@@ -1724,7 +1692,8 @@ async fn vless_session_inner(
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     // One deadline for the whole request, the target included.
-    let deadline = request_timeout(&inbound.transport).map(|limit| Instant::now() + limit);
+    let deadline =
+        request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
     let (id, vision, command) = before(deadline, request_header(&mut stream)).await??;
     let user = inbound
         .users
@@ -2209,6 +2178,7 @@ async fn relay_raw_uplink(
 }
 
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
+    let policy = origin.1.policy().clone();
     let progress = half_close::Progress::default();
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();
@@ -2224,7 +2194,14 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
         write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
-    half_close::join(uplink, downlink, progress).await
+    half_close::join_with_timeouts(
+        uplink,
+        downlink,
+        progress,
+        policy.downlink_only_timeout(),
+        policy.uplink_only_timeout(),
+    )
+    .await
 }
 
 async fn relay_vision_downlink(

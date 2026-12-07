@@ -175,21 +175,40 @@ where
     U: Future<Output = Result<(), E>>,
     D: Future<Output = Result<(), E>>,
 {
+    join_with_timeouts(uplink, downlink, progress, IDLE_AFTER_FIN, IDLE_AFTER_FIN).await
+}
+
+pub async fn join_with_timeouts<E, U, D>(
+    uplink: U,
+    downlink: D,
+    progress: Progress,
+    downlink_only_timeout: Duration,
+    uplink_only_timeout: Duration,
+) -> Result<(), E>
+where
+    E: From<io::Error>,
+    U: Future<Output = Result<(), E>>,
+    D: Future<Output = Result<(), E>>,
+{
     tokio::pin!(uplink);
     tokio::pin!(downlink);
     tokio::select! {
-        result = &mut uplink => { result?; wait_for_remaining(downlink.as_mut(), progress).await }
-        result = &mut downlink => { result?; wait_for_remaining(uplink.as_mut(), progress).await }
+        result = &mut uplink => { result?; wait_for_remaining(downlink.as_mut(), progress, downlink_only_timeout).await }
+        result = &mut downlink => { result?; wait_for_remaining(uplink.as_mut(), progress, uplink_only_timeout).await }
     }
 }
 
-async fn wait_for_remaining<E, F>(mut remaining: Pin<&mut F>, progress: Progress) -> Result<(), E>
+async fn wait_for_remaining<E, F>(
+    mut remaining: Pin<&mut F>,
+    progress: Progress,
+    idle_limit: Duration,
+) -> Result<(), E>
 where
     E: From<io::Error>,
     F: Future<Output = Result<(), E>>,
 {
     let mut observed = progress.load();
-    let mut deadline = Instant::now() + IDLE_AFTER_FIN;
+    let mut deadline = Instant::now() + idle_limit;
     loop {
         tokio::select! {
             result = &mut remaining => return result,
@@ -197,11 +216,14 @@ where
                 let current = progress.load();
                 if current != observed {
                     observed = current;
-                    deadline = Instant::now() + IDLE_AFTER_FIN;
+                    deadline = Instant::now() + idle_limit;
                 } else {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "remaining TCP direction was idle for 120 seconds after FIN",
+                        format!(
+                            "remaining TCP direction was idle for {} seconds after FIN",
+                            idle_limit.as_secs()
+                        ),
                     ).into());
                 }
             }

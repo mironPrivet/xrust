@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::{api, backend::Backend, balancer, client, config, quic, state, tblocker};
+use crate::{api, backend::Backend, balancer, config, reload, state, tblocker};
 
 /// Returns the core version string.
 pub fn version() -> &'static str {
@@ -30,6 +29,7 @@ pub struct Instance {
     stats: Arc<state::Traffic>,
     backend: Arc<Backend>,
     observatory_refresh: Arc<tokio::sync::Notify>,
+    reloader: Arc<reload::ConfigReloader>,
 }
 
 type ReadyPayload = (
@@ -38,6 +38,7 @@ type ReadyPayload = (
     Arc<state::Traffic>,
     Arc<Backend>,
     Arc<tokio::sync::Notify>,
+    Arc<reload::ConfigReloader>,
 );
 
 impl Instance {
@@ -49,13 +50,18 @@ impl Instance {
         let running = Arc::new(AtomicBool::new(true));
         let running_bg = running.clone();
 
+        #[cfg(debug_assertions)]
+        const EMBED_STACK_SIZE: usize = 4 * 1024 * 1024;
+        #[cfg(not(debug_assertions))]
+        const EMBED_STACK_SIZE: usize = 1024 * 1024;
+
         let thread = std::thread::Builder::new()
             .name("xrust-embed".into())
-            .stack_size(1024 * 1024)
+            .stack_size(EMBED_STACK_SIZE)
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
-                    .thread_stack_size(1024 * 1024)
+                    .thread_stack_size(EMBED_STACK_SIZE)
                     .enable_all()
                     .build()
                 {
@@ -68,7 +74,7 @@ impl Instance {
                 };
                 let handle = runtime.handle().clone();
                 runtime.block_on(async move {
-                    let cfg = match config::load_json(&json).await {
+                    let mut cfg = match config::load_json(&json).await {
                         Ok(cfg) => cfg,
                         Err(err) => {
                             running_bg.store(false, Ordering::Release);
@@ -82,115 +88,30 @@ impl Instance {
                     let observatory_refresh = Arc::new(tokio::sync::Notify::new());
 
                     let mut services = JoinSet::new();
-                    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    let (watch_shutdown_tx, watch_shutdown_rx) =
+                        tokio::sync::watch::channel(false);
+                    let reloader = Arc::new(reload::ConfigReloader::new(
+                        Vec::new(),
+                        cfg.state.clone(),
+                        cfg.backend.clone(),
+                        cfg.cert_reloader.clone(),
+                    ));
                     let start_res: Result<()> = async {
-                        for inbound in cfg.inbounds {
-                            let backend = cfg.backend.clone();
-                            let stats = cfg.state.stats.clone();
-                            let shutdown = shutdown_rx.clone();
-                            if let Some(unix) = &inbound.unix {
-                                #[cfg(unix)]
-                                {
-                                    let listener = crate::bind_unix(unix)?;
-                                    services.spawn(crate::serve_unix(
-                                        listener,
-                                        Arc::new(inbound),
-                                        backend,
-                                        stats,
-                                        shutdown,
-                                    ));
-                                    continue;
-                                }
-                                #[cfg(not(unix))]
-                                bail!(
-                                    "Unix socket inbound '{}' is not supported on this OS",
-                                    unix.path.display()
-                                );
-                            }
-                            if let config::Transport::Http3 { server, mask, .. } =
-                                &inbound.transport
-                            {
-                                let endpoint =
-                                    quic::listen(inbound.address, server.clone(), mask)?;
-                                services.spawn(crate::serve_http3(
-                                    endpoint,
-                                    Arc::new(inbound),
-                                    backend,
-                                    stats,
-                                    shutdown,
-                                ));
-                                continue;
-                            }
-                            let listener = crate::bind(&inbound)?;
-                            let inbound = Arc::new(inbound);
-                            crate::start_probes(&inbound);
-                            services.spawn(crate::serve(
-                                listener, inbound, backend, stats, shutdown,
-                            ));
-                        }
-                        for inbound in cfg.local {
-                            let listener = TcpListener::bind(inbound.address)
-                                .await
-                                .with_context(|| {
-                                    format!("bind local inbound {}", inbound.address)
-                                })?;
-                            services.spawn(client::serve(
-                                listener,
-                                Arc::new(inbound),
-                                cfg.backend.clone(),
-                                cfg.state.stats.clone(),
-                            ));
-                        }
-                        for inbound in cfg.dokodemo {
-                            inbound.start(
-                                &mut services,
-                                cfg.backend.clone(),
-                                cfg.state.stats.clone(),
-                            )?;
-                        }
-                        for inbound in cfg.hysteria {
-                            inbound.start(
-                                &mut services,
-                                cfg.backend.clone(),
-                                cfg.state.stats.clone(),
-                            )?;
-                        }
-                        for inbound in cfg.shadowsocks {
-                            inbound.start(
-                                &mut services,
-                                cfg.backend.clone(),
-                                cfg.state.stats.clone(),
-                            )?;
-                        }
-                        for inbound in cfg.wireguard {
-                            inbound.start(
-                                &mut services,
-                                cfg.backend.clone(),
-                                cfg.state.stats.clone(),
-                            )?;
-                        }
-                        for bridge in cfg.reverse_bridges {
-                            services.spawn(bridge.run(
-                                cfg.backend.clone(),
-                                cfg.state.stats.clone(),
-                                shutdown_rx.clone(),
-                            ));
-                        }
-                        if matches!(
-                            cfg.backend.as_ref(),
-                            Backend::Native(router) if router.observer().is_some()
-                        ) {
-                            services.spawn(balancer::observe_with_controls(
+                        Box::pin(reloader.start_initial(&mut cfg)).await?;
+                        if matches!(cfg.backend.as_ref(), Backend::Native(_)) {
+                            services.spawn(balancer::observe_supervise(
                                 cfg.backend.clone(),
                                 Some(cfg.state.stats.clone()),
                                 Some(observatory_refresh.clone()),
+                                watch_shutdown_rx.clone(),
                             ));
                         }
                         if let Some(address) = cfg.api_tcp {
-                            services.spawn(api::serve_tcp(
+                            services.spawn(api::serve_tcp_with_reloader(
                                 address,
                                 cfg.state.clone(),
                                 cfg.backend.clone(),
+                                Some(reloader.clone()),
                             ));
                         }
                         Ok(())
@@ -198,6 +119,8 @@ impl Instance {
                     .await;
 
                     if let Err(err) = start_res {
+                        let _ = watch_shutdown_tx.send(true);
+                        reloader.stop_all().await;
                         services.abort_all();
                         running_bg.store(false, Ordering::Release);
                         let _ = ready_tx.send(Err(err));
@@ -214,9 +137,12 @@ impl Instance {
                             stats,
                             backend,
                             observatory_refresh,
+                            reloader.clone(),
                         )))
                         .is_err()
                     {
+                        let _ = watch_shutdown_tx.send(true);
+                        reloader.stop_all().await;
                         services.abort_all();
                         running_bg.store(false, Ordering::Release);
                         return;
@@ -226,6 +152,8 @@ impl Instance {
                         _ = shutdown_rx => {}
                         _ = services.join_next() => {}
                     }
+                    let _ = watch_shutdown_tx.send(true);
+                    reloader.stop_all().await;
                     services.abort_all();
                     running_bg.store(false, Ordering::Release);
                 });
@@ -233,7 +161,7 @@ impl Instance {
             .context("spawn xrust runtime thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh))) => Ok(Self {
+            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh, reloader))) => Ok(Self {
                 shutdown: Some(shutdown),
                 thread: Some(thread),
                 handle,
@@ -241,6 +169,7 @@ impl Instance {
                 stats,
                 backend,
                 observatory_refresh,
+                reloader,
             }),
             Ok(Err(err)) => {
                 let _ = thread.join();
@@ -251,6 +180,16 @@ impl Instance {
                 bail!("xrust runtime thread exited before reporting readiness")
             }
         }
+    }
+
+    /// Atomically hot-reloads this embedded instance with a new JSON configuration
+    /// without dropping active connections.
+    pub fn reload_json(&self, json: &str) -> Result<()> {
+        let reloader = self.reloader.clone();
+        let json = json.to_owned();
+        self.handle
+            .block_on(async move { reloader.reload_from_json(&json).await })?;
+        Ok(())
     }
 
     /// Returns a handle to this instance's Tokio runtime so host bridges (e.g. TUN)

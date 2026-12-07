@@ -115,33 +115,60 @@ impl Inbound {
         })
     }
 
+    pub(crate) fn bind_key(&self) -> (SocketAddr, bool, bool) {
+        (self.address, self.tcp, self.udp)
+    }
+
+    #[allow(dead_code)]
     pub fn start(
         self,
         services: &mut tokio::task::JoinSet<Result<()>>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
     ) -> Result<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx = Arc::new(tx);
+        for task in self.start_handles(backend, traffic, rx)? {
+            let keep_tx = tx.clone();
+            services.spawn(async move {
+                let _keep_tx = keep_tx;
+                task.await?
+            });
+        }
+        Ok(())
+    }
+
+    pub fn start_handles(
+        self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
         let inbound = Arc::new(self);
+        let mut handles = Vec::new();
         if inbound.tcp {
             let std_listener = std::net::TcpListener::bind(inbound.address)
                 .with_context(|| format!("bind dokodemo-door TCP {}", inbound.address))?;
             std_listener.set_nonblocking(true)?;
             let listener = TcpListener::from_std(std_listener)?;
-            services.spawn(serve_tcp(
+            handles.push(tokio::spawn(serve_tcp(
                 listener,
                 inbound.clone(),
                 backend.clone(),
                 traffic.clone(),
-            ));
+                shutdown.clone(),
+            )));
         }
         if inbound.udp {
             let std_sock = std::net::UdpSocket::bind(inbound.address)
                 .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
             std_sock.set_nonblocking(true)?;
             let socket = Arc::new(UdpSocket::from_std(std_sock)?);
-            services.spawn(serve_udp(socket, inbound, backend, traffic));
+            handles.push(tokio::spawn(serve_udp(
+                socket, inbound, backend, traffic, shutdown,
+            )));
         }
-        Ok(())
+        Ok(handles)
     }
 
     fn resolve_target(&self, socket: &TcpStream) -> Result<Target> {
@@ -240,10 +267,19 @@ async fn serve_tcp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     loop {
-        let (socket, peer) = accept_tcp(&listener).await?;
+        let (socket, peer) = tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            accepted = accept_tcp(&listener) => accepted?,
+        };
         let peer = canonical_address(peer);
         if crate::tblocker::registry().is_ip_banned(peer.ip()) {
             continue;
@@ -325,6 +361,7 @@ async fn serve_udp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let Some(target_host) = inbound.target_host.clone() else {
         return Ok(());
@@ -344,6 +381,11 @@ async fn serve_udp(
 
     loop {
         tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
             _ = sweep.tick() => {
                 let now = Instant::now();
                 sessions.retain(|_, s| now.duration_since(s.last_active) < UDP_IDLE && !s.task.is_finished());

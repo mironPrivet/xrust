@@ -226,20 +226,69 @@ struct MetricsConfig {
     listen: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicyConfig {
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PolicyConfig {
     #[serde(default)]
-    max_connections_per_user: usize,
+    pub max_connections_per_user: usize,
     #[serde(default)]
-    levels: HashMap<String, PolicyLevelConfig>,
+    pub levels: HashMap<String, PolicyLevelConfig>,
+    #[serde(default, rename = "system")]
+    pub _system: Option<PolicySystemConfig>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicyLevelConfig {
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PolicySystemConfig {
+    #[serde(default, rename = "statsInboundUplink")]
+    pub _stats_inbound_uplink: bool,
+    #[serde(default, rename = "statsInboundDownlink")]
+    pub _stats_inbound_downlink: bool,
+    #[serde(default, rename = "statsOutboundUplink")]
+    pub _stats_outbound_uplink: bool,
+    #[serde(default, rename = "statsOutboundDownlink")]
+    pub _stats_outbound_downlink: bool,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PolicyLevelConfig {
     #[serde(default)]
-    max_connections_per_user: usize,
+    pub handshake: Option<u64>,
+    #[serde(default)]
+    pub conn_idle: Option<u64>,
+    #[serde(default)]
+    pub uplink_only: Option<u64>,
+    #[serde(default)]
+    pub downlink_only: Option<u64>,
+    #[serde(default)]
+    pub max_connections_per_user: usize,
+    #[serde(default, rename = "bufferSize")]
+    pub _buffer_size: Option<usize>,
+    #[serde(default, rename = "statsUserUplink")]
+    pub _stats_user_uplink: bool,
+    #[serde(default, rename = "statsUserDownlink")]
+    pub _stats_user_downlink: bool,
+    #[serde(default, rename = "statsUserOnline")]
+    pub _stats_user_online: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledPolicy {
+    pub default_level: crate::state::LevelPolicy,
+    pub levels: HashMap<u32, crate::state::LevelPolicy>,
+    pub max_connections_per_user: usize,
+}
+
+impl CompiledPolicy {
+    pub fn apply(&self, stats: &Traffic) {
+        stats
+            .policy
+            .apply(self.default_level.clone(), self.levels.clone());
+        stats
+            .user_limiter
+            .set_max_per_user(self.max_connections_per_user);
+    }
 }
 
 #[derive(Deserialize)]
@@ -830,7 +879,7 @@ pub async fn dump_merged(arguments: &[String]) -> Result<String> {
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
-async fn read_and_merge(arguments: &[String]) -> Result<serde_json::Value> {
+pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::Value> {
     ensure!(!arguments.is_empty(), "supply a config file");
     let mut merged: Option<serde_json::Value> = None;
     for argument in arguments {
@@ -1088,6 +1137,261 @@ fn refuse_retired(profile: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct ReloadConfig {
+    pub log: Option<crate::log::LogConfig>,
+    pub policy: CompiledPolicy,
+    pub inbounds: Vec<Inbound>,
+    pub shadowsocks: Vec<crate::shadowsocks::Inbound>,
+    pub hysteria: Vec<crate::hysteria::Inbound>,
+    pub wireguard: Vec<crate::wireguard::Inbound>,
+    pub local: Vec<crate::client::Inbound>,
+    pub dokodemo: Vec<crate::dokodemo::Inbound>,
+    pub reverse_bridges: Vec<crate::reverse::Bridge>,
+    pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
+    pub routing: RoutingConfig,
+    pub outbounds: Vec<Outbound>,
+    pub dns: Option<crate::dns::Config>,
+    pub fakedns: Option<crate::fakedns::FakeDnsConfig>,
+    pub observatory: Option<crate::balancer::ObservatoryConfig>,
+    pub burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
+}
+
+/// Parses and validates an Xray/XRUST JSON profile for hot-reload without
+/// mutating global logger, router, or listener state.
+pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
+    strip_nulls(&mut value);
+    refuse_retired(&value)?;
+    let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
+    if let Some(version) = &profile.version {
+        version.check(env!("CARGO_PKG_VERSION"))?;
+    }
+    let mut inbounds = Vec::new();
+    let mut shadowsocks = Vec::new();
+    let mut hysteria = Vec::new();
+    let mut wireguard = Vec::new();
+    let mut local = Vec::new();
+    let mut dokodemo = Vec::new();
+    let api_tag = profile
+        .api
+        .as_ref()
+        .map(|a| a.tag.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    for value in profile.inbounds {
+        match value["protocol"].as_str() {
+            Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {}
+            Some("dokodemo-door" | "tunnel")
+                if api_tag
+                    .as_deref()
+                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) => {}
+            Some("vless") => {
+                inbounds.push(parse_vless_inbound(value, &inbounds)?);
+            }
+            Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
+            Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
+            Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("dokodemo-door" | "tunnel") => {
+                dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
+            }
+            Some(other) => match crate::retired::named(other) {
+                Some(name) => bail!("{}", crate::retired::message(name)),
+                None => bail!("unsupported inbound protocol {other}"),
+            },
+            None => bail!("inbound without a protocol"),
+        }
+    }
+    let (reverse_bridges, reverse_portals) = if let Some(rev) = profile.reverse {
+        let bridges = rev
+            .bridges
+            .into_iter()
+            .map(crate::reverse::Bridge::new)
+            .collect::<Result<Vec<_>>>()?;
+        let portals = rev
+            .portals
+            .into_iter()
+            .map(crate::reverse::Portal::new)
+            .collect::<Result<Vec<_>>>()?;
+        (bridges, portals)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    ensure!(
+        !inbounds.is_empty()
+            || !shadowsocks.is_empty()
+            || !hysteria.is_empty()
+            || !wireguard.is_empty()
+            || !local.is_empty()
+            || !dokodemo.is_empty()
+            || !reverse_bridges.is_empty(),
+        "no proxy inbounds"
+    );
+    let mut tags = std::collections::HashSet::new();
+    for tag in inbounds
+        .iter()
+        .map(|inbound| &inbound.tag)
+        .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
+        .chain(local.iter().map(|inbound| &inbound.tag))
+        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
+        .chain(hysteria.iter().map(|inbound| &inbound.tag))
+        .chain(wireguard.iter().map(|inbound| &inbound.tag))
+        .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
+    {
+        ensure!(tags.insert(tag), "duplicate inbound tag");
+    }
+    let policy = compile_policy(profile.policy.as_ref())?;
+    let mut routing_val = profile.routing;
+    if let Some(tag) = api_tag.as_deref()
+        && let Some(rules) = routing_val.get_mut("rules").and_then(|v| v.as_array_mut())
+    {
+        rules.retain(|rule| rule.get("outboundTag").and_then(|v| v.as_str()) != Some(tag));
+    }
+    let routing = if routing_val.is_null() {
+        RoutingConfig::default()
+    } else {
+        serde_json::from_value(routing_val).context("unsupported native routing rule")?
+    };
+    let outbounds = serde_json::from_value(profile.outbounds)?;
+    let dns = profile
+        .dns
+        .map(serde_json::from_value)
+        .transpose()
+        .context("unsupported native DNS settings")?;
+    ensure!(
+        profile.observatory.is_none() || profile.burst_observatory.is_none(),
+        "observatory and burstObservatory cannot both be configured"
+    );
+    Ok(ReloadConfig {
+        log: profile.log,
+        policy,
+        inbounds,
+        shadowsocks,
+        hysteria,
+        wireguard,
+        local,
+        dokodemo,
+        reverse_bridges,
+        reverse_portals,
+        routing,
+        outbounds,
+        dns,
+        fakedns: profile.fakedns,
+        observatory: profile.observatory,
+        burst_observatory: profile.burst_observatory,
+    })
+}
+
+fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
+    let config: VlessInbound =
+        serde_json::from_value(value).context("unsupported VLESS inbound")?;
+    let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
+    let default_flow = config.settings.flow;
+    ensure!(
+        matches!(default_flow.as_str(), "" | VISION),
+        "unsupported inbound flow"
+    );
+    let (address, unix) = listen_address(config.listen.as_deref(), config.port)?;
+    let mut stream = config.stream_settings;
+    let transport = stream.transport(address)?;
+    let mut users = HashMap::new();
+    for client in config.settings.clients {
+        ensure!(client.level == 0, "unsupported client level");
+        let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
+        let flow = if client.flow.is_empty() {
+            &default_flow
+        } else {
+            &client.flow
+        };
+        ensure!(
+            !matches!(
+                transport,
+                Transport::WebSocket(_)
+                    | Transport::WebSocketTls { .. }
+                    | Transport::HttpUpgrade(_)
+                    | Transport::HttpUpgradeTls { .. }
+                    | Transport::Grpc(_)
+                    | Transport::Raw
+                    | Transport::Xhttp(_)
+                    | Transport::Http3 { .. }
+                    | Transport::Tls { xhttp: Some(_), .. }
+                    | Transport::Tls { grpc: Some(_), .. }
+                    | Transport::Reality { xhttp: Some(_), .. }
+                    | Transport::Reality { grpc: Some(_), .. }
+            ) || flow.is_empty(),
+            "Vision requires a TLS or REALITY TCP inbound"
+        );
+        ensure!(
+            users
+                .insert(user_key(id), User::new(client.email, flow)?.with_id(id))
+                .is_none(),
+            "duplicate client UUID"
+        );
+    }
+    ensure!(
+        unix.is_none()
+            || matches!(
+                transport,
+                Transport::Xhttp(_)
+                    | Transport::Grpc(_)
+                    | Transport::WebSocket(_)
+                    | Transport::HttpUpgrade(_)
+            ),
+        "a unix socket inbound carries a cleartext transport"
+    );
+    ensure!(
+        !existing.iter().any(|old: &Inbound| old.tag == config.tag
+            || unix.is_none() && old.unix.is_none() && old.address == address
+                // One port may serve TCP and QUIC at once.
+                && matches!(old.transport, Transport::Http3 { .. })
+                    == matches!(transport, Transport::Http3 { .. })),
+        "duplicate or invalid inbound"
+    );
+    let fallbacks = config
+        .settings
+        .fallbacks
+        .into_iter()
+        .map(Fallback::compile)
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        decryption.is_none() || fallbacks.is_empty(),
+        "VLESS settings: fallbacks cannot be used together with decryption"
+    );
+    ensure!(
+        fallbacks.is_empty()
+            || matches!(
+                transport,
+                Transport::Tls { xhttp: None, grpc: None, .. }
+                    | Transport::Reality { xhttp: None, grpc: None, .. }
+            )
+            // Xray ignores the list on other transports.
+            || matches!(transport, Transport::Tls { .. }),
+        "fallbacks require a TLS or REALITY TCP inbound"
+    );
+    let fragment = stream
+        .finalmask
+        .take()
+        .map(crate::finalmask::FinalMask::compile)
+        .transpose()?
+        .flatten();
+    ensure!(
+        fragment.as_ref().is_none_or(|f| !f.requires_tls())
+            || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
+        "finalmask tlshello fragmentation requires a TLS or REALITY inbound"
+    );
+    Ok(Inbound {
+        tag: config.tag,
+        address,
+        unix,
+        fallbacks,
+        fragment,
+        transport,
+        users: Arc::new(RwLock::new(users)),
+        socket_options: stream.sockopt,
+        sniffing: config.sniffing.unwrap_or_default(),
+        decryption,
+    })
+}
+
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
     let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
@@ -1317,7 +1621,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         ensure!(tags.insert(tag), "duplicate inbound tag");
     }
     let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
-    let max_conns_per_user = resolve_max_conns_per_user(profile.policy.as_ref())?;
+    let compiled_policy = compile_policy(profile.policy.as_ref())?;
     if let Some(path) = companion_path {
         ensure!(
             shadowsocks.is_empty(),
@@ -1340,11 +1644,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some(child),
         );
         config.metrics_listen = metrics_listen;
-        config
-            .state
-            .stats
-            .user_limiter
-            .set_max_per_user(max_conns_per_user);
+        compiled_policy.apply(&config.state.stats);
         Ok(config)
     } else {
         let mut routing_val = profile.routing;
@@ -1380,29 +1680,29 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         } else if let Some(burst) = profile.burst_observatory {
             router.observe_burst(burst)?;
         }
-        router.local = local
-            .iter()
-            .map(|inbound| inbound.tag.clone())
-            .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
-            .chain(reverse_bridges.iter().map(|bridge| bridge.tag.clone()))
-            .collect();
+        router.set_local(
+            local
+                .iter()
+                .map(|inbound| inbound.tag.clone())
+                .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
+                .chain(reverse_bridges.iter().map(|bridge| bridge.tag.clone()))
+                .collect(),
+        );
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
         config.metrics_listen = metrics_listen;
-        config
-            .state
-            .stats
-            .user_limiter
-            .set_max_per_user(max_conns_per_user);
+        compiled_policy.apply(&config.state.stats);
         config.local = local;
         config.dokodemo = dokodemo;
         config.reverse_bridges = reverse_bridges;
         // The API manages their accounts like any inbound's.
-        let state = Arc::get_mut(&mut config.state).expect("state is not shared yet");
-        state.hysteria = hysteria
-            .iter()
-            .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
-            .collect();
+        {
+            let mut hysteria_map = config.state.hysteria.write().unwrap();
+            *hysteria_map = hysteria
+                .iter()
+                .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
+                .collect();
+        }
         config.hysteria = hysteria;
         config.wireguard = wireguard;
         Ok(config)
@@ -1780,6 +2080,47 @@ fn resolve_metrics_listen(metrics: Option<&MetricsConfig>) -> Result<Option<Sock
     }
 }
 
+pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPolicy> {
+    let mut levels = HashMap::new();
+    let mut default_level = crate::state::LevelPolicy::default();
+    if let Some(policy) = policy {
+        for (key, cfg) in &policy.levels {
+            let level_id: u32 = key
+                .parse()
+                .with_context(|| format!("invalid policy level key {key:?}"))?;
+            let mut lp = crate::state::LevelPolicy::default();
+            if let Some(v) = cfg.handshake {
+                ensure!(v > 0, "policy.levels.{key}.handshake must be positive");
+                lp.handshake_secs = v;
+            }
+            if let Some(v) = cfg.conn_idle {
+                ensure!(v > 0, "policy.levels.{key}.connIdle must be positive");
+                lp.conn_idle_secs = v;
+            }
+            if let Some(v) = cfg.uplink_only {
+                ensure!(v > 0, "policy.levels.{key}.uplinkOnly must be positive");
+                lp.uplink_only_secs = v;
+            }
+            if let Some(v) = cfg.downlink_only {
+                ensure!(v > 0, "policy.levels.{key}.downlinkOnly must be positive");
+                lp.downlink_only_secs = v;
+            }
+            lp.max_connections_per_user = cfg.max_connections_per_user;
+            if level_id == 0 {
+                default_level = lp.clone();
+            }
+            levels.insert(level_id, lp);
+        }
+    }
+    let max_connections_per_user = resolve_max_conns_per_user(policy)?;
+    default_level.max_connections_per_user = max_connections_per_user;
+    Ok(CompiledPolicy {
+        default_level,
+        levels,
+        max_connections_per_user,
+    })
+}
+
 fn resolve_max_conns_per_user(policy: Option<&PolicyConfig>) -> Result<usize> {
     if let Ok(raw) = std::env::var("XRUST_MAX_CONNS_PER_USER") {
         let trimmed = raw.trim();
@@ -1821,19 +2162,25 @@ fn assemble(
         }
     }
     let state = State {
-        ss2022: shadowsocks
-            .iter()
-            .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.method)))
-            .collect(),
-        inbounds: inbounds
-            .iter()
-            .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
-            .collect(),
-        shadowsocks: shadowsocks
-            .iter()
-            .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
-            .collect(),
-        hysteria: HashMap::new(),
+        ss2022: RwLock::new(
+            shadowsocks
+                .iter()
+                .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.method)))
+                .collect(),
+        ),
+        inbounds: RwLock::new(
+            inbounds
+                .iter()
+                .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
+                .collect(),
+        ),
+        shadowsocks: RwLock::new(
+            shadowsocks
+                .iter()
+                .map(|inbound| (inbound.tag.clone(), inbound.users.clone()))
+                .collect(),
+        ),
+        hysteria: RwLock::new(HashMap::new()),
         dynamic_inbounds: std::sync::RwLock::new(HashMap::new()),
         removed_inbounds: std::sync::RwLock::new(std::collections::HashSet::new()),
         mutations: tokio::sync::Mutex::new(()),

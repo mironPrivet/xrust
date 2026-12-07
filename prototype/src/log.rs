@@ -178,7 +178,15 @@ fn parse_mask(text: &str) -> Result<MaskAddress> {
     }
 }
 
-pub fn init(config: &LogConfig) -> Result<()> {
+pub struct PreparedLog {
+    logger: Logger,
+    config: LogConfig,
+    any_access: bool,
+}
+
+/// Validates a `LogConfig` and opens all configured log file sinks without
+/// mutating global logger state yet. Pair with [`apply`] for atomic reload.
+pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
     let mut files = HashMap::new();
     let level = parse_level(&config.loglevel)?;
     let mask = parse_mask(&config.mask_address)?;
@@ -242,13 +250,33 @@ pub fn init(config: &LogConfig) -> Result<()> {
         || inbounds
             .values()
             .any(|cfg| !matches!(*cfg.access, Sink::Disabled));
-    *LOGGER.write().unwrap() = Some(Logger {
-        global,
-        inbounds,
-        dns_log: config.dns_log,
-    });
-    *LAST_CONFIG.write().unwrap() = Some(config.clone());
-    ACCESS_ENABLED.store(any_access, Ordering::Release);
+    Ok(PreparedLog {
+        logger: Logger {
+            global,
+            inbounds,
+            dns_log: config.dns_log,
+        },
+        config: config.clone(),
+        any_access,
+    })
+}
+
+/// Atomically installs a previously prepared logger configuration.
+pub fn apply(prepared: PreparedLog) {
+    *LOGGER.write().unwrap() = Some(prepared.logger);
+    *LAST_CONFIG.write().unwrap() = Some(prepared.config);
+    ACCESS_ENABLED.store(prepared.any_access, Ordering::Release);
+}
+
+/// Resets the global logger back to unconfigured defaults (stderr warnings only).
+pub fn clear() {
+    *LOGGER.write().unwrap() = None;
+    *LAST_CONFIG.write().unwrap() = None;
+    ACCESS_ENABLED.store(false, Ordering::Release);
+}
+
+pub fn init(config: &LogConfig) -> Result<()> {
+    apply(prepare(config)?);
     Ok(())
 }
 

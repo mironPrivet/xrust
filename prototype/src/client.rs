@@ -143,16 +143,45 @@ impl Inbound {
     }
 }
 
+pub type LiveInbound = Arc<std::sync::RwLock<Arc<Inbound>>>;
+
+#[allow(dead_code)]
 pub async fn serve(
     listener: TcpListener,
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_live(
+        listener,
+        Arc::new(std::sync::RwLock::new(inbound)),
+        backend,
+        traffic,
+        rx,
+    )
+    .await
+}
+
+pub async fn serve_live(
+    listener: TcpListener,
+    live: LiveInbound,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     println!("local proxy ready on {}", listener.local_addr()?);
     let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     loop {
-        let (socket, peer) = accept_tcp(&listener).await?;
+        let (socket, peer) = tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            accepted = accept_tcp(&listener) => accepted?,
+        };
         let peer = canonical_address(peer);
         if crate::tblocker::registry().is_ip_banned(peer.ip()) {
             continue;
@@ -160,7 +189,8 @@ pub async fn serve(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        let inbound = live.read().unwrap().clone();
+        let (backend, traffic) = (backend.clone(), traffic.clone());
         tokio::spawn(async move {
             let _slot = slot;
             if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {

@@ -45,10 +45,10 @@ fn direct_router_with_redirect(redirect: Option<&str>) -> Router {
         { "tag": "direct", "protocol": "freedom", "settings": settings }
     ]))
     .unwrap();
-    let mut router =
+    let router =
         Router::new_with_reverse(RoutingConfig::default(), outbounds, None, None, Vec::new())
             .unwrap();
-    router.local.insert("wg-in".to_owned());
+    router.insert_local("wg-in".to_owned());
     router
 }
 

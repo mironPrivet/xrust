@@ -1004,20 +1004,35 @@ impl Inbound {
         })
     }
 
+    #[allow(dead_code)]
     pub fn start(
         self,
         services: &mut JoinSet<Result<()>>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
     ) -> Result<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = self.start_handle(backend, traffic, rx)?;
+        services.spawn(async move {
+            let _keep_tx = tx;
+            handle.await?
+        });
+        Ok(())
+    }
+
+    pub fn start_handle(
+        self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         let socket = bind_inbound_udp(self.address)?;
         let local_addr = socket.local_addr()?;
         let inbound = Arc::new(self);
-        services.spawn(async move {
+        Ok(tokio::spawn(async move {
             println!("WireGuard listener ready on {local_addr}");
-            run_inbound_actor(inbound, socket, backend, traffic).await
-        });
-        Ok(())
+            run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
+        }))
     }
 }
 
@@ -1070,6 +1085,7 @@ async fn run_inbound_actor(
     socket: UdpSocket,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let listener_addr = canonical_address(socket.local_addr()?);
     let epoch = Instant::now();
@@ -1176,6 +1192,11 @@ async fn run_inbound_actor(
 
         tokio::select! {
             biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
             Some(reply) = udp_reply_rx.recv() => {
                 send_inbound_udp_reply(reply, &mut peers, &socket).await;
                 while let Ok(reply) = udp_reply_rx.try_recv() {

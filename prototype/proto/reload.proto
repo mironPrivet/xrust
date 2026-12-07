@@ -1,0 +1,20 @@
+syntax = "proto3";
+package xrust.app.config.command;
+
+message ReloadConfigRequest {
+  string config_json = 1;
+  repeated string config_paths = 2;
+}
+
+message ReloadConfigResponse {
+  bool reloaded = 1;
+  string message = 2;
+  uint32 inbounds_added = 3;
+  uint32 inbounds_updated = 4;
+  uint32 inbounds_removed = 5;
+  uint32 certs_reloaded = 6;
+}
+
+service ConfigService {
+  rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse) {}
+}

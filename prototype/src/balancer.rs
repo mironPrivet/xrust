@@ -812,7 +812,56 @@ impl Observatory {
     }
 }
 
+/// Supervises observatory probing across hot-reloads: whenever the router swaps
+/// its `Observer` (added, modified, or removed), the probe loop restarts cleanly.
+pub async fn observe_supervise(
+    backend: Arc<Backend>,
+    traffic: Option<Arc<crate::state::Traffic>>,
+    refresh: Option<Arc<tokio::sync::Notify>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let Backend::Native(router) = backend.as_ref() else {
+        return Ok(());
+    };
+    let changed = router.observer_changed();
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        if let Some(observer) = router.observer() {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = &mut notified => {
+                    // Observer configuration was hot-reloaded; loop to pick up the new one.
+                }
+                res = run_observer_loop(backend.clone(), observer, traffic.clone(), refresh.clone()) => {
+                    if let Err(err) = res {
+                        eprintln!("observatory loop ended: {err:#}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = &mut notified => {}
+            }
+        }
+    }
+}
+
 /// Probes the observed outbounds for as long as the core runs.
+#[allow(dead_code)]
 pub async fn observe(backend: Arc<Backend>) -> Result<()> {
     observe_with_controls(backend, None, None).await
 }
@@ -826,6 +875,18 @@ pub async fn observe_with_controls(
         bail!("observatory needs native routing");
     };
     let observer = router.observer().context("no observatory")?;
+    run_observer_loop(backend, observer, traffic, refresh).await
+}
+
+async fn run_observer_loop(
+    backend: Arc<Backend>,
+    observer: Arc<Observer>,
+    traffic: Option<Arc<crate::state::Traffic>>,
+    refresh: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+    let Backend::Native(router) = backend.as_ref() else {
+        bail!("observatory needs native routing");
+    };
     if observer.tags().is_empty() {
         eprintln!("observatory: no outbound matches subjectSelector");
         std::future::pending::<()>().await;
@@ -861,7 +922,7 @@ pub async fn observe_with_controls(
         }
     };
 
-    match observer {
+    match observer.as_ref() {
         Observer::Observatory(observatory) => loop {
             if observatory.concurrent {
                 let mut probes = JoinSet::new();
@@ -900,21 +961,14 @@ pub async fn observe_with_controls(
             let mut probes = JoinSet::new();
             for tag in burst.tags.clone() {
                 let backend = backend.clone();
+                let dest = burst.destination.clone();
+                let method = burst.http_method.clone();
+                let probe_timeout = burst.timeout;
                 probes.spawn(async move {
                     let Backend::Native(router) = backend.as_ref() else {
                         return (tag, Err(anyhow::anyhow!("no native router")));
                     };
-                    let Some(Observer::Burst(burst)) = router.observer() else {
-                        return (tag, Err(anyhow::anyhow!("no burst observatory")));
-                    };
-                    let result = probe(
-                        router,
-                        Some(&tag),
-                        &burst.destination,
-                        &burst.http_method,
-                        burst.timeout,
-                    )
-                    .await;
+                    let result = probe(router, Some(&tag), &dest, &method, probe_timeout).await;
                     (tag, result)
                 });
             }

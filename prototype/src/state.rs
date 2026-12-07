@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
@@ -83,16 +83,104 @@ pub struct DynamicInbound {
 }
 
 pub struct State {
-    pub inbounds: HashMap<String, Arc<Users>>,
+    pub inbounds: RwLock<HashMap<String, Arc<Users>>>,
     /// The method of each Shadowsocks 2022 inbound.
-    pub ss2022: HashMap<String, crate::ss2022::Method>,
-    pub shadowsocks: HashMap<String, Arc<crate::shadowsocks::Users>>,
-    pub hysteria: HashMap<String, Arc<crate::hysteria::Users>>,
+    pub ss2022: RwLock<HashMap<String, crate::ss2022::Method>>,
+    pub shadowsocks: RwLock<HashMap<String, Arc<crate::shadowsocks::Users>>>,
+    pub hysteria: RwLock<HashMap<String, Arc<crate::hysteria::Users>>>,
     pub dynamic_inbounds: RwLock<HashMap<String, DynamicInbound>>,
     pub removed_inbounds: RwLock<HashSet<String>>,
     pub mutations: tokio::sync::Mutex<()>,
     pub stats: Arc<Traffic>,
     pub started: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LevelPolicy {
+    pub handshake_secs: u64,
+    pub conn_idle_secs: u64,
+    pub uplink_only_secs: u64,
+    pub downlink_only_secs: u64,
+    pub max_connections_per_user: usize,
+}
+
+impl Default for LevelPolicy {
+    fn default() -> Self {
+        Self {
+            handshake_secs: 60,
+            conn_idle_secs: 300,
+            uplink_only_secs: 120,
+            downlink_only_secs: 120,
+            max_connections_per_user: 0,
+        }
+    }
+}
+
+/// Atomically hot-reloadable runtime policy (timeouts, per-level overrides, limits).
+pub struct RuntimePolicy {
+    handshake_secs: AtomicU64,
+    conn_idle_secs: AtomicU64,
+    uplink_only_secs: AtomicU64,
+    downlink_only_secs: AtomicU64,
+    levels: RwLock<HashMap<u32, LevelPolicy>>,
+}
+
+impl Default for RuntimePolicy {
+    fn default() -> Self {
+        let def = LevelPolicy::default();
+        Self {
+            handshake_secs: AtomicU64::new(def.handshake_secs),
+            conn_idle_secs: AtomicU64::new(def.conn_idle_secs),
+            uplink_only_secs: AtomicU64::new(def.uplink_only_secs),
+            downlink_only_secs: AtomicU64::new(def.downlink_only_secs),
+            levels: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl RuntimePolicy {
+    pub fn apply(&self, default_level: LevelPolicy, levels: HashMap<u32, LevelPolicy>) {
+        self.handshake_secs
+            .store(default_level.handshake_secs.max(1), Ordering::Release);
+        self.conn_idle_secs
+            .store(default_level.conn_idle_secs.max(1), Ordering::Release);
+        self.uplink_only_secs
+            .store(default_level.uplink_only_secs.max(1), Ordering::Release);
+        self.downlink_only_secs
+            .store(default_level.downlink_only_secs.max(1), Ordering::Release);
+        *self.levels.write().unwrap() = levels;
+    }
+
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.handshake_secs.load(Ordering::Acquire))
+    }
+
+    pub fn conn_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.conn_idle_secs.load(Ordering::Acquire))
+    }
+
+    pub fn uplink_only_timeout(&self) -> Duration {
+        Duration::from_secs(self.uplink_only_secs.load(Ordering::Acquire))
+    }
+
+    pub fn downlink_only_timeout(&self) -> Duration {
+        Duration::from_secs(self.downlink_only_secs.load(Ordering::Acquire))
+    }
+
+    pub fn level(&self, level: u32) -> LevelPolicy {
+        self.levels
+            .read()
+            .unwrap()
+            .get(&level)
+            .cloned()
+            .unwrap_or(LevelPolicy {
+                handshake_secs: self.handshake_secs.load(Ordering::Acquire),
+                conn_idle_secs: self.conn_idle_secs.load(Ordering::Acquire),
+                uplink_only_secs: self.uplink_only_secs.load(Ordering::Acquire),
+                downlink_only_secs: self.downlink_only_secs.load(Ordering::Acquire),
+                max_connections_per_user: 0,
+            })
+    }
 }
 
 #[derive(Default)]
@@ -102,6 +190,7 @@ pub struct Traffic {
     clock: AtomicI64,
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
+    pub policy: Arc<RuntimePolicy>,
 }
 
 /// Per-user active connection limiter with RAII release guards.
@@ -364,6 +453,10 @@ impl Meter {
             next_touch: AtomicI64::new(time + ONLINE_UPDATE_INTERVAL),
             shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
         }))
+    }
+
+    pub fn policy(&self) -> &Arc<RuntimePolicy> {
+        &self.0.stats.policy
     }
 
     pub fn add(&self, size: usize, uplink: bool) {
