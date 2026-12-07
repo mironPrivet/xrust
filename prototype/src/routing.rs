@@ -941,6 +941,8 @@ pub struct Route {
     pub target: Target,
     pub egress: Arc<Egress>,
     pub addresses: Vec<SocketAddr>,
+    /// Balancer tag that selected this route, if any (used for reactive failover).
+    pub balancer: Option<String>,
 }
 
 impl Router {
@@ -1629,6 +1631,94 @@ impl Router {
         self.policy.read().unwrap().outbounds.get(tag).cloned()
     }
 
+    fn is_proxy_egress(egress: &Egress) -> bool {
+        matches!(
+            egress,
+            Egress::Vless(_)
+                | Egress::Shadowsocks(_)
+                | Egress::Hysteria(_)
+                | Egress::Socks(_)
+                | Egress::Http(_)
+                | Egress::WireGuard(_)
+        )
+    }
+
+    /// Reports a real-traffic dial/handshake/timeout failure on a proxy outbound so the
+    /// observer can immediately evict it and start accelerated recovery probing.
+    pub fn report_dial_failure(&self, tag: &str, egress: &Egress) {
+        if !Self::is_proxy_egress(egress) {
+            return;
+        }
+        let observer = self.policy.read().unwrap().observer.clone();
+        if let Some(observer) = observer
+            && observer.tracks(tag)
+        {
+            observer.record_dial_failure(tag);
+        }
+    }
+
+    /// Reports a successful proxy dial/handshake duration for adaptive RTT spike detection.
+    pub fn report_dial_success(&self, tag: &str, egress: &Egress, elapsed: std::time::Duration) {
+        if !Self::is_proxy_egress(egress) {
+            return;
+        }
+        let observer = self.policy.read().unwrap().observer.clone();
+        if let Some(observer) = observer
+            && observer.tracks(tag)
+        {
+            observer.record_dial_success(tag, elapsed);
+        }
+    }
+
+    /// Returns true if `balancer_tag` has at least one outbound outside `excluded`.
+    pub fn has_balancer_alternative(&self, balancer_tag: &str, excluded: &[String]) -> bool {
+        let policy = self.policy.read().unwrap();
+        policy
+            .balancers
+            .get(balancer_tag)
+            .is_some_and(|b| b.has_alternative(excluded))
+    }
+
+    /// Picks an alternative outbound from `balancer_tag`, excluding already-tried tags.
+    pub async fn pick_balancer_retry(
+        &self,
+        balancer_tag: &str,
+        target: &Target,
+        inbound: &str,
+        excluded: &[String],
+    ) -> Option<(String, Arc<Egress>, Vec<SocketAddr>)> {
+        let (tag, egress, open) = {
+            let policy = self.policy.read().unwrap();
+            let balancer = policy.balancers.get(balancer_tag)?;
+            let tag = balancer.pick_excluding(
+                policy.observer.as_deref(),
+                self.active_hints(),
+                excluded,
+            )?;
+            if excluded.iter().any(|e| e == &tag) {
+                return None;
+            }
+            let egress = policy.outbounds.get(&tag)?.clone();
+            let open = self.allow.is_some() || policy.local.contains(inbound);
+            (tag, egress, open)
+        };
+        let mut addresses = Vec::new();
+        if let Egress::Direct(direct) = egress.as_ref()
+            && direct.dialer_proxy().is_none()
+        {
+            addresses = direct.addresses(self, target, open).await.ok()?;
+            addresses.retain(|address| {
+                self.allow
+                    .as_ref()
+                    .is_none_or(|allow| allow.contains(address))
+            });
+            if addresses.is_empty() {
+                return None;
+            }
+        }
+        Some((tag, egress, addresses))
+    }
+
     pub async fn route(
         &self,
         target: &Target,
@@ -1679,7 +1769,7 @@ impl Router {
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         let mut loopback_hops = 0u8;
-        let (tag, egress, action) = loop {
+        let (tag, egress, action, balancer) = loop {
             let query = Query {
                 domain_lower: domain_lower.as_deref(),
                 dst_port: route_target.port,
@@ -1693,8 +1783,12 @@ impl Router {
                 user: flow.email,
                 protocol: detected.protocol,
             };
-            let resolve_matched = |policy: &Policy, matched_rule_idx: Option<usize>| -> Result<(String, Arc<Egress>, Option<crate::tblocker::RuleAction>)> {
+            let resolve_matched = |policy: &Policy, matched_rule_idx: Option<usize>| -> Result<(String, Arc<Egress>, Option<crate::tblocker::RuleAction>, Option<String>)> {
                 let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
+                let balancer_tag = match rule.map(|r| &r.tag) {
+                    Some(Destination::Balancer(b)) => Some(b.clone()),
+                    _ => None,
+                };
                 let tag = self.destination(policy, rule);
                 let action = rule.and_then(|rule| rule.action.clone());
                 if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
@@ -1716,10 +1810,10 @@ impl Router {
                         .context("outbound unavailable")?
                         .clone()
                 };
-                Ok((tag.into_owned(), egress, action))
+                Ok((tag.into_owned(), egress, action, balancer_tag))
             };
             let resolve_before = self.policy.read().unwrap().resolve_before;
-            let (tag, egress, action) = if resolve_before && initial_ip.is_none() {
+            let (tag, egress, action, balancer) = if resolve_before && initial_ip.is_none() {
                 let first_pass = {
                     let policy = self.policy.read().unwrap();
                     let trie_hit = policy.trie_hit(&query);
@@ -1790,7 +1884,7 @@ impl Router {
                 current_inbound = Cow::Owned(next_inbound.clone());
                 continue;
             }
-            break (tag, egress, action);
+            break (tag, egress, action, balancer);
         };
         let mut blocked = matches!(egress.as_ref(), Egress::Block)
             || (matches!(egress.as_ref(), Egress::BlockHttp) && network != "tcp");
@@ -1862,6 +1956,7 @@ impl Router {
             target: connect_target.clone(),
             egress,
             addresses,
+            balancer,
         })
     }
 

@@ -44,15 +44,96 @@ impl Backend {
         // Xray's dialer gives TCP alone 16 s; this covers the whole way out, so a
         // lost SYN or DNS packet is retried instead of failing the session.
         const CONNECT: Duration = Duration::from_secs(16);
+        // When a balancer has healthy alternatives, bound each individual attempt so
+        // a blackholed server fails over quickly instead of stalling the whole 16 s budget.
+        const BALANCER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+        const MAX_BALANCER_RETRIES: usize = 2;
         timeout(CONNECT, async {
             match self {
                 Self::Native(router) => {
                     let route = router
                         .route(target, "tcp", flow, sniffing, detected)
                         .await?;
-                    let stream =
-                        dial(router, &route.egress, &route.target, &route.addresses).await?;
-                    Ok((stream, Some(route.tag)))
+                    let mut tried = vec![route.tag.clone()];
+                    let has_alt = route
+                        .balancer
+                        .as_deref()
+                        .is_some_and(|b| router.has_balancer_alternative(b, &tried));
+                    let started = tokio::time::Instant::now();
+                    let first_res = if has_alt {
+                        match timeout(
+                            BALANCER_ATTEMPT_TIMEOUT,
+                            dial(router, &route.egress, &route.target, &route.addresses),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => Err(anyhow::anyhow!(
+                                "balanced outbound {:?} dial timed out",
+                                route.tag
+                            )),
+                        }
+                    } else {
+                        dial(router, &route.egress, &route.target, &route.addresses).await
+                    };
+                    match first_res {
+                        Ok(stream) => {
+                            router.report_dial_success(&route.tag, &route.egress, started.elapsed());
+                            Ok((stream, Some(route.tag)))
+                        }
+                        Err(first_err) => {
+                            router.report_dial_failure(&route.tag, &route.egress);
+                            if let Some(balancer_tag) = route.balancer.as_deref() {
+                                for _ in 0..MAX_BALANCER_RETRIES {
+                                    let Some((alt_tag, alt_egress, alt_addrs)) = router
+                                        .pick_balancer_retry(
+                                            balancer_tag,
+                                            &route.target,
+                                            flow.inbound,
+                                            &tried,
+                                        )
+                                        .await
+                                    else {
+                                        break;
+                                    };
+                                    tried.push(alt_tag.clone());
+                                    let more_alts =
+                                        router.has_balancer_alternative(balancer_tag, &tried);
+                                    let attempt_started = tokio::time::Instant::now();
+                                    let attempt_res = if more_alts {
+                                        match timeout(
+                                            BALANCER_ATTEMPT_TIMEOUT,
+                                            dial(router, &alt_egress, &route.target, &alt_addrs),
+                                        )
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(_) => Err(anyhow::anyhow!(
+                                                "balanced outbound {:?} dial timed out",
+                                                alt_tag
+                                            )),
+                                        }
+                                    } else {
+                                        dial(router, &alt_egress, &route.target, &alt_addrs).await
+                                    };
+                                    match attempt_res {
+                                        Ok(stream) => {
+                                            router.report_dial_success(
+                                                &alt_tag,
+                                                &alt_egress,
+                                                attempt_started.elapsed(),
+                                            );
+                                            return Ok((stream, Some(alt_tag)));
+                                        }
+                                        Err(_) => {
+                                            router.report_dial_failure(&alt_tag, &alt_egress);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(first_err)
+                        }
+                    }
                 }
                 Self::Go(router) => {
                     let stream = router

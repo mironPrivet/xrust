@@ -348,7 +348,9 @@ async fn open(
                 flow.id,
                 flow.peer.ip(),
             );
-            let (sender, abort) = match route.egress.as_ref() {
+            let dial_started = tokio::time::Instant::now();
+            let opened: Result<(Sender, tokio::task::AbortHandle)> = async {
+                Ok(match route.egress.as_ref() {
                 Egress::Direct(direct) => {
                     let addr = *route.addresses.first().context("no UDP destination")?;
                     let socket = Arc::new(direct.udp_socket(addr).await?);
@@ -549,6 +551,18 @@ async fn open(
                     (Sender::ReverseMux(mux_sender, route.target), abort)
                 }
                 _ => bail!("outbound does not support UDP"),
+            })
+            }
+            .await;
+            let (sender, abort) = match opened {
+                Ok(ok) => {
+                    router.report_dial_success(&route.tag, &route.egress, dial_started.elapsed());
+                    ok
+                }
+                Err(err) => {
+                    router.report_dial_failure(&route.tag, &route.egress);
+                    return Err(err);
+                }
             };
             Ok((sender, meter, active, abort))
         }
