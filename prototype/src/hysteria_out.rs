@@ -32,6 +32,7 @@ pub struct Settings {
     pub auth: String,
     pub crypto: Arc<QuicClientConfig>,
     pub params: Params,
+    pub fingerprint: Option<xcommon::quic_fingerprint::QuicProfile>,
     pub mask: UdpMask,
     pub mark: u32,
     pub strategy: crate::address::Strategy,
@@ -67,7 +68,7 @@ impl Outbound {
     pub fn new(settings: Settings) -> Result<Self> {
         ensure!(!settings.auth.is_empty(), "Hysteria outbound without auth");
         // Reported now rather than at the first connection.
-        transport(&settings.params, Arc::default())?;
+        transport(&settings.params, Arc::default(), settings.fingerprint)?;
         Ok(Self(Arc::new(Shared {
             settings,
             connection: tokio::sync::Mutex::default(),
@@ -133,7 +134,11 @@ impl Outbound {
     }
 }
 
-fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportConfig> {
+fn transport(
+    params: &Params,
+    rate: Arc<AtomicU64>,
+    fingerprint: Option<xcommon::quic_fingerprint::QuicProfile>,
+) -> Result<quinn::TransportConfig> {
     let defaults = quic::Defaults {
         stream_window: 8 << 20,
         connection_window: 20 << 20,
@@ -141,7 +146,12 @@ fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportCo
         keep_alive: 0,
         streams: 100,
     };
-    params.transport(&defaults, params.congestion(Congestion::Brutal)?, rate)
+    params.transport_with_profile(
+        &defaults,
+        params.congestion(Congestion::Brutal)?,
+        rate,
+        fingerprint,
+    )
 }
 
 /// What Brutal sends at: bounded by what the server says it can receive.
@@ -160,7 +170,11 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
     let address = *addresses.first().context("no address for the server")?;
     let rate = Arc::new(AtomicU64::new(0));
     let mut config = quinn::ClientConfig::new(settings.crypto.clone());
-    config.transport_config(Arc::new(transport(&settings.params, rate.clone())?));
+    config.transport_config(Arc::new(transport(
+        &settings.params,
+        rate.clone(),
+        settings.fingerprint,
+    )?));
     let quic = quic::connect(
         address,
         &settings.name,

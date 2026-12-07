@@ -1145,6 +1145,12 @@ fn hysteria(
         .parse()
         .map(Host::Ip)
         .unwrap_or_else(|_| Host::Name(settings.address.clone()));
+    let quic_params = finalmask.quic_params.unwrap_or_default();
+    let quic_profile =
+        crate::quic::resolve_quic_profile(&tls.fingerprint, quic_params.disable_chrome_parrot)?;
+    let alpn = quic_profile
+        .and_then(|p| p.spec().alpn.first().copied())
+        .unwrap_or(b"h3");
     crate::hysteria_out::Outbound::new(crate::hysteria_out::Settings {
         server: Target {
             host,
@@ -1155,9 +1161,10 @@ fn hysteria(
         crypto: crate::quic::client_crypto(
             parse_pins(&tls.pinned_peer_cert_sha256)?,
             system_certificates,
-            b"h3",
+            alpn,
         )?,
-        params: finalmask.quic_params.unwrap_or_default(),
+        params: quic_params,
+        fingerprint: quic_profile,
         mask: crate::udpmask::UdpMask::compile(&finalmask.udp, true)?,
         mark: stream.sockopt.mark,
         strategy: stream.sockopt.domain_strategy,
@@ -1482,6 +1489,7 @@ impl VlessProxy {
             "Vision works only over a raw transport"
         );
         let mut plain_http1 = false;
+        let mut tls_fingerprint = String::new();
         let mut security = match stream.security.as_str() {
             "" | "none" => {
                 // Plain XHTTP has no handshake to negotiate in: `alpn` alone
@@ -1515,6 +1523,7 @@ impl VlessProxy {
                     .tls_settings
                     .context("missing TLS settings for VLESS cascade")?;
                 pins = parse_pins(&tls.pinned_peer_cert_sha256)?;
+                tls_fingerprint = tls.fingerprint.clone();
                 tls.compile(&server.address)?
             }
             "reality" => {
@@ -1566,6 +1575,7 @@ impl VlessProxy {
                 Some(h3_client(
                     pins,
                     &finalmask.quic_params.clone().unwrap_or_default(),
+                    &tls_fingerprint,
                 )?)
             }
             _ => None,
@@ -2550,7 +2560,11 @@ fn parse_pins(text: &str) -> Result<Vec<[u8; 32]>> {
 }
 
 /// Xray's H3 client: BBR, no idle drop for five minutes, a ping every ten seconds.
-fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn::ClientConfig> {
+fn h3_client(
+    pins: Vec<[u8; 32]>,
+    params: &crate::quic::Params,
+    fingerprint: &str,
+) -> Result<quinn::ClientConfig> {
     let congestion = params.congestion(Congestion::Bbr)?;
     ensure!(
         congestion != Congestion::Brutal,
@@ -2564,8 +2578,12 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
         streams: 100,
     };
     let rate = Arc::new(AtomicU64::new(params.up()?));
-    let transport = params.transport(&defaults, congestion, rate)?;
-    let crypto = crate::quic::client_crypto(pins, system_certificates, b"h3")?;
+    let profile = crate::quic::resolve_quic_profile(fingerprint, params.disable_chrome_parrot)?;
+    let transport = params.transport_with_profile(&defaults, congestion, rate, profile)?;
+    let alpn = profile
+        .and_then(|p| p.spec().alpn.first().copied())
+        .unwrap_or(b"h3");
+    let crypto = crate::quic::client_crypto(pins, system_certificates, alpn)?;
     let mut config = quinn::ClientConfig::new(crypto);
     config.transport_config(Arc::new(transport));
     Ok(config)
