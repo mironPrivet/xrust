@@ -405,11 +405,6 @@ pub async fn h3_with_endpoint(
     })
 }
 
-/// Runs HTTP/3 on a QUIC connection already made.
-pub async fn h3(connection: quinn::Connection) -> Result<Link> {
-    h3_with_endpoint(connection, None).await
-}
-
 impl Link {
     /// A pooled connection that can still take a request.
     pub async fn ready(self) -> Option<Self> {

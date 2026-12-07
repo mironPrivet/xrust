@@ -445,7 +445,17 @@ mod tests {
         // Verify local SOCKS5 port is actually listening.
         let _conn = std::net::TcpStream::connect(("127.0.0.1", port))?;
         let _ = inst.query_stats(false);
+        // Verify immediate (0 ms) Fast Rebind hooks (Rust API + global + C-ABI FFI).
+        let start = std::time::Instant::now();
+        inst.on_network_changed();
+        assert!(on_network_changed() >= 1);
+        assert!(xrust_on_network_changed() >= 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "manual on_network_changed must be immediate"
+        );
         inst.stop();
+        assert_eq!(xrust_on_network_changed(), 0);
         set_fd_protector(None);
         Ok(())
     }

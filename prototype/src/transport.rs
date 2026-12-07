@@ -878,4 +878,172 @@ mod tests {
         .expect("active gRPC stream on dead peer should trigger keepalive close");
         peer_task.abort();
     }
+
+    #[tokio::test]
+    async fn xhttp_and_grpc_pools_evict_immediately_on_network_changed() {
+        // 1. XHTTP/xmux H2 pool eviction + fast rebuild.
+        let xhttp = Transport::compile(
+            "xhttp",
+            "example.test",
+            None,
+            None,
+            Some(serde_json::json!({"path": "/x", "extra": {"xmux": {"maxConnections": 2}}})),
+            None,
+        )
+        .unwrap();
+        let Transport::Xhttp { pool, idle, .. } = &xhttp else {
+            unreachable!()
+        };
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, lease) = pool.get(|| h2_link(&peers)).await.unwrap();
+        drop(lease);
+        assert_eq!(pool.len(), 1);
+
+        let start = Instant::now();
+        xhttp.on_network_changed();
+        assert_eq!(pool.len(), 0, "XHTTP H2 pool must evict immediately");
+        assert!(idle.lock().unwrap().is_empty());
+
+        // Fast rebuild succeeds in milliseconds.
+        let (_, lease2) = pool.get(|| h2_link(&peers)).await.unwrap();
+        drop(lease2);
+        assert_eq!(pool.len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // 2. gRPC/h2 shared pool eviction + generation bump.
+        let grpc_settings: GrpcSettings =
+            serde_json::from_value(serde_json::json!({"serviceName": "s"})).unwrap();
+        let grpc_transport =
+            Transport::compile("grpc", "example.test", None, Some(grpc_settings), None, None)
+                .unwrap();
+        let Transport::Grpc {
+            shared, generation, ..
+        } = &grpc_transport
+        else {
+            unreachable!()
+        };
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (sender, received) = connect_grpc(client_io, None, None).await.unwrap();
+        let gen_before = generation.load(Relaxed);
+        *shared.lock().await = Some((gen_before, sender, received));
+        assert!(shared.lock().await.is_some());
+
+        grpc_transport.on_network_changed();
+        assert_eq!(generation.load(Relaxed), gen_before + 1);
+        assert!(
+            shared.lock().await.is_none(),
+            "gRPC shared h2 connection must be evicted immediately"
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn xhttp_h3_pool_rebinds_quic_socket_on_network_changed() {
+        use crate::quic;
+        use crate::udpmask::UdpMask;
+
+        let key = rcgen::generate_simple_self_signed(vec!["h3.test".into()]).unwrap();
+        let certificates = quic::Certificates::new(
+            quic::Certificate {
+                certificate: Some(key.cert.pem().lines().map(str::to_owned).collect()),
+                certificate_file: None,
+                key: Some(
+                    key.signing_key
+                        .serialize_pem()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                key_file: None,
+                ocsp_stapling: 0,
+                one_time_loading: true,
+            },
+            false,
+        )
+        .unwrap();
+        let server_cfg =
+            quic::server_config(Arc::new(certificates), b"h3", quinn::TransportConfig::default())
+                .unwrap();
+        let server = quic::listen("127.0.0.1:0".parse().unwrap(), server_cfg, &UdpMask::default())
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let mut h3_srv: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .build(h3_quinn::Connection::new(conn))
+                    .await
+                    .unwrap();
+            while let Ok(Some(resolver)) = h3_srv.accept().await {
+                tokio::spawn(async move {
+                    if let Ok((_req, mut stream)) = resolver.resolve_request().await {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.send_data(Bytes::from_static(b"ok")).await;
+                        let _ = stream.finish().await;
+                    }
+                });
+            }
+        });
+
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
+        let crypto = quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )
+        .unwrap();
+        let client_cfg = quinn::ClientConfig::new(crypto);
+
+        let pool = pool(serde_json::json!({"maxConnections": 1}));
+        let ep_slot = Arc::new(std::sync::Mutex::new(None::<quic::RebindableEndpoint>));
+        let ep_slot_dial = ep_slot.clone();
+        let (link, lease) = pool
+            .get(|| {
+                let client_cfg = client_cfg.clone();
+                let ep_slot_dial = ep_slot_dial.clone();
+                async move {
+                    let (conn, ep) = quic::connect_with_endpoint(
+                        server_addr,
+                        "h3.test",
+                        client_cfg,
+                        &UdpMask::default(),
+                        0,
+                    )
+                    .await?;
+                    *ep_slot_dial.lock().unwrap() = Some(ep.clone());
+                    xhttp_link::h3_with_endpoint(conn, Some(ep)).await
+                }
+            })
+            .await
+            .unwrap();
+        drop(lease);
+        let addr_before = ep_slot.lock().unwrap().as_ref().unwrap().local_addr().unwrap();
+
+        // Trigger network change: H3 link should rebind its UDP socket live and stay pooled.
+        let start = Instant::now();
+        pool.on_network_changed();
+        assert_eq!(pool.len(), 1, "rebound H3 connection should stay pooled");
+        let addr_after = ep_slot.lock().unwrap().as_ref().unwrap().local_addr().unwrap();
+        assert_ne!(
+            addr_before.port(),
+            addr_after.port(),
+            "H3 QUIC endpoint must bind a fresh UDP port on network change"
+        );
+
+        // Verify H3 request over the migrated connection succeeds in milliseconds.
+        let req = Request::get("https://h3.test/ping").body(()).unwrap();
+        let (answer, _) = link.open(req, false).await.unwrap();
+        let mut download = answer.await.unwrap();
+        let body = download.next().await.unwrap().unwrap();
+        assert_eq!(&body[..], b"ok");
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        server_task.abort();
+    }
 }

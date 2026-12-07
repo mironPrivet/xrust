@@ -604,3 +604,109 @@ async fn interop_go_xray_outbound_to_xrust_inbound() {
     services.abort_all();
     let _ = tokio::fs::remove_file(cfg_path).await;
 }
+
+#[tokio::test]
+async fn wireguard_outbound_rebind_switches_socket_and_resumes_fast() {
+    let (server_priv, server_pub) = generate_keypair().unwrap();
+    let (client_priv, client_pub) = generate_keypair().unwrap();
+    let psk = [0x33u8; 32];
+
+    let (echo_addr, echo_task) = start_tcp_echo().await;
+    let wg_port = free_udp_port();
+
+    let inbound = Inbound::parse(serde_json::json!({
+        "tag": "wg-in",
+        "listen": "127.0.0.1",
+        "port": wg_port,
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": b64(&server_priv),
+            "address": ["10.77.0.1/24"],
+            "mtu": 1420,
+            "peers": [{
+                "publicKey": b64(&client_pub),
+                "preSharedKey": b64(&psk),
+                "allowedIPs": ["10.77.0.2/32"]
+            }]
+        }
+    }))
+    .unwrap();
+
+    let server_router = direct_router_with_redirect(Some(&echo_addr.to_string()));
+    let mut services = JoinSet::new();
+    inbound
+        .start(
+            &mut services,
+            Arc::new(Backend::Native(server_router)),
+            Arc::new(Traffic::default()),
+        )
+        .unwrap();
+
+    let outbound = Outbound::parse(serde_json::json!({
+        "secretKey": b64(&client_priv),
+        "address": ["10.77.0.2/32"],
+        "mtu": 1420,
+        "peers": [{
+            "publicKey": b64(&server_pub),
+            "preSharedKey": b64(&psk),
+            "allowedIPs": ["0.0.0.0/0"],
+            "endpoint": format!("127.0.0.1:{wg_port}")
+        }]
+    }))
+    .unwrap();
+
+    let client_router = direct_router();
+    let target = Target {
+        host: Host::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))),
+        port: echo_addr.port(),
+    };
+
+    // Establish initial tunnel and send TCP traffic.
+    let mut s1 = outbound.open_tcp(&client_router, &target).await.unwrap();
+    s1.write_all(b"wg-before").await.unwrap();
+    let mut got = [0u8; 9];
+    timeout(Duration::from_secs(3), s1.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"wg-before");
+    drop(s1);
+
+    let before_addr = outbound.local_addr().expect("WG outbound should be bound");
+    assert_eq!(outbound.rebind_count(), 0);
+
+    // Trigger Fast Rebind: UDP socket rebinds and immediately sends keepalive + re-handshake.
+    let start = std::time::Instant::now();
+    outbound.rebind();
+    timeout(Duration::from_secs(1), async {
+        while outbound.rebind_count() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("WG outbound must process Rebind promptly");
+
+    let after_addr = outbound.local_addr().expect("WG outbound should be rebound");
+    assert_ne!(
+        before_addr.port(),
+        after_addr.port(),
+        "WireGuard outbound must bind a fresh UDP port on rebind"
+    );
+
+    // New TCP traffic over the rebound tunnel recovers in milliseconds.
+    let mut s2 = outbound.open_tcp(&client_router, &target).await.unwrap();
+    s2.write_all(b"wg-rebind").await.unwrap();
+    timeout(Duration::from_secs(2), s2.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"wg-rebind");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "WireGuard recovery took {:?}",
+        start.elapsed()
+    );
+
+    services.abort_all();
+    echo_task.abort();
+}

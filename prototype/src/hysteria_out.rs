@@ -471,4 +471,151 @@ mod tests {
         assert_eq!(brutal_rate(Congestion::ForceBrutal, 100, 40), 100);
         assert_eq!(brutal_rate(Congestion::Bbr, 100, 40), 0);
     }
+
+    #[tokio::test]
+    async fn hysteria_outbound_rebinds_and_resets_quic_cleanly() -> Result<()> {
+        use std::net::SocketAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::task::JoinSet;
+
+        // 1. Local TCP echo target.
+        let echo = TcpListener::bind("127.0.0.1:0").await?;
+        let echo_addr = echo.local_addr()?;
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Self-signed TLS cert & local Hysteria 2 inbound.
+        let key = rcgen::generate_simple_self_signed(vec!["hy.test".into()])?;
+        let cert_pem: Vec<String> = key.cert.pem().lines().map(str::to_owned).collect();
+        let key_pem: Vec<String> = key
+            .signing_key
+            .serialize_pem()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
+        let crypto = quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )?;
+
+        let udp_probe = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let hy_port = udp_probe.local_addr()?.port();
+        drop(udp_probe);
+
+        let inbound = crate::hysteria::Inbound::parse(serde_json::json!({
+            "tag": "hy-in",
+            "listen": "127.0.0.1",
+            "port": hy_port,
+            "protocol": "hysteria",
+            "settings": {
+                "version": 2,
+                "clients": [{"auth": "secret-pass", "email": "u@test"}]
+            },
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {
+                    "certificates": [{
+                        "certificate": cert_pem,
+                        "key": key_pem
+                    }]
+                }
+            }
+        }))?;
+
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"}
+        ]))?;
+        let server_router = Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            Some(vec![echo_addr]),
+            None,
+        )?;
+        let client_outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([
+                {"tag": "direct", "protocol": "freedom"}
+            ]))?;
+        let router = Router::new(
+            crate::routing::RoutingConfig::default(),
+            client_outbounds,
+            None,
+            None,
+        )?;
+        let backend = Arc::new(crate::backend::Backend::Native(server_router));
+        let stats = Arc::new(crate::state::Traffic::default());
+        let mut services = JoinSet::new();
+        inbound.start(&mut services, backend, stats)?;
+
+        let outbound = Outbound::new(Settings {
+            server: Target::socket(SocketAddr::from(([127, 0, 0, 1], hy_port))),
+            name: "hy.test".into(),
+            auth: "secret-pass".into(),
+            crypto,
+            params: Params::default(),
+            fingerprint: None,
+            mask: UdpMask::default(),
+            mark: 0,
+            strategy: crate::address::Strategy::default(),
+        })?;
+
+        // Initial TCP stream over Hysteria 2.
+        let mut s1 = outbound.tcp(&router, &Target::socket(echo_addr)).await?;
+        s1.write_all(b"before").await?;
+        let mut buf = [0u8; 6];
+        s1.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"before");
+        drop(s1);
+
+        let addr_before = outbound
+            .current_local_addr()
+            .expect("hysteria connection should be pooled");
+
+        // Trigger network change: QUIC socket rebinds live to a new UDP port.
+        let start = std::time::Instant::now();
+        outbound.on_network_changed();
+        let addr_after = outbound
+            .current_local_addr()
+            .expect("rebound hysteria connection should remain pooled");
+        assert_ne!(
+            addr_before.port(),
+            addr_after.port(),
+            "Hysteria 2 QUIC endpoint must switch to a new UDP port on network change"
+        );
+
+        // Traffic over the migrated QUIC connection recovers in milliseconds.
+        let mut s2 = outbound.tcp(&router, &Target::socket(echo_addr)).await?;
+        s2.write_all(b"rebind").await?;
+        s2.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"rebind");
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        drop(s2);
+
+        // Hard reset immediately evicts and next stream reconnects cleanly.
+        let start_reset = std::time::Instant::now();
+        outbound.reset_connections();
+        assert!(outbound.current_local_addr().is_none());
+        let mut s3 = outbound.tcp(&router, &Target::socket(echo_addr)).await?;
+        s3.write_all(b"newcon").await?;
+        s3.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"newcon");
+        assert!(start_reset.elapsed() < std::time::Duration::from_millis(500));
+
+        services.abort_all();
+        echo_task.abort();
+        Ok(())
+    }
 }

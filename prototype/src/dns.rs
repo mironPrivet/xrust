@@ -2982,6 +2982,70 @@ mod doq_tests {
     }
 
     #[tokio::test]
+    async fn doq_on_network_changed_rebinds_and_flushes_cache_fast() -> Result<()> {
+        let (server_cfg, client_cfg, _certified) = test_doq_configs(false)?;
+        let ip = Ipv4Addr::new(10, 42, 9, 1);
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg,
+            None,
+            move |_, _| (Some(ip), None),
+        )?;
+
+        let mut resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic+local://127.0.0.1:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: false,
+                query_strategy: Strategy::UseIPv4,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        resolver.doq = Some(client_cfg);
+
+        // First query establishes DoQ connection and populates cache.
+        assert_eq!(
+            resolver
+                .lookup("fastrebind.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(srv.state.streams.load(Ordering::Relaxed), 1);
+
+        // Cached lookup hits cache (no extra stream).
+        assert_eq!(
+            resolver
+                .lookup("fastrebind.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(srv.state.streams.load(Ordering::Relaxed), 1);
+
+        // Network change flushes DNS cache and rebinds DoQ UDP socket live.
+        let start = Instant::now();
+        resolver.on_network_changed();
+        assert_eq!(
+            resolver
+                .lookup("fastrebind.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(
+            srv.state.streams.load(Ordering::Relaxed),
+            2,
+            "cache must be flushed so query hits DoQ upstream again"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "DoQ recovery after network change must complete in milliseconds"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires external internet access to public DoQ server"]
     async fn doq_live_public_adguard_smoke() -> Result<()> {
         let resolver = Resolver::compile(
