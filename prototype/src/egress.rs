@@ -31,7 +31,7 @@ use crate::quic::Congestion;
 use crate::routing::{Host, Router, Target, validate_domain};
 use crate::tls_stream::TlsStream;
 use crate::transport::{self, GrpcSettings, Transport, WsSettings};
-use crate::vless::{VISION_FLOW, put_target};
+use crate::vless::put_target;
 use crate::xhttp_client;
 use crate::xhttp_link::{self, Link, Version};
 
@@ -253,7 +253,9 @@ impl Egress {
                 };
                 Self::Socks(SocksProxy::from_config(server)?)
             }
-            "vless" => Self::Vless(VlessProxy::compile(settings, stream, mux)?),
+            "vless" => {
+                Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
+            }
             "shadowsocks" => Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?),
             "hysteria" => Self::Hysteria(hysteria(settings, stream)?),
             "wireguard" => Self::WireGuard(crate::wireguard::Outbound::parse(settings)?),
@@ -1173,6 +1175,8 @@ fn hysteria(
 
 #[derive(Clone)]
 pub struct VlessProxy {
+    /// Outbound tag from configuration (used to key per-node In-Band Hints).
+    pub tag: String,
     /// XHTTP without TLS speaks HTTP/1.1 rather than h2c.
     plain_http1: bool,
     /// The server XHTTP downloads from, when it is not this one.
@@ -1605,6 +1609,7 @@ impl VlessProxy {
             None => None,
         };
         Ok(Self {
+            tag: String::new(),
             plain_http1,
             download,
             quic,
@@ -1651,6 +1656,11 @@ impl VlessProxy {
         Ok(download)
     }
 
+    fn with_tag(mut self, tag: String) -> Self {
+        self.tag = tag;
+        self
+    }
+
     #[cfg(test)]
     pub fn tls_client(&self) -> Option<Arc<ClientConfig>> {
         match &self.security {
@@ -1671,17 +1681,22 @@ impl VlessProxy {
             port: 666,
         };
         let (stream, header) = self.open(router, &mux_target, 3).await?;
+        let hint_sink = router.hint_sink(&self.tag);
         Ok(match stream {
-            VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::new(s)),
+            VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
             VlessStream::Tls(s) if self.vision => {
-                Box::new(crate::backend::vision_cascade(s, self.id, header))
+                Box::new(crate::backend::vision_cascade(s, self.id, header, hint_sink))
             }
             VlessStream::TlsBoxed(s) if self.vision => {
-                Box::new(crate::backend::vision_cascade(s, self.id, header))
+                Box::new(crate::backend::vision_cascade(s, self.id, header, hint_sink))
             }
-            VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::new(s)),
-            VlessStream::TlsBoxed(s) => Box::new(crate::backend::RelayTcp::new(s)),
-            VlessStream::Wrapped(s) => Box::new(crate::backend::RelayTcp::new(s)),
+            VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
+            VlessStream::TlsBoxed(s) => {
+                Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
+            }
+            VlessStream::Wrapped(s) => {
+                Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
+            }
         })
     }
 
@@ -1696,12 +1711,15 @@ impl VlessProxy {
         let mut stream = self.connect(router).await?;
         let mut request = vec![0];
         request.extend(self.id.as_bytes());
-        if self.vision {
-            request.push(VISION_FLOW.len() as u8);
-            request.extend_from_slice(VISION_FLOW);
+        let flow = if self.vision { crate::state::VISION } else { "" };
+        let hint_cap = if router.hints_enabled() {
+            crate::hints::CAP_V1
         } else {
-            request.push(0);
-        }
+            0
+        };
+        let addons = crate::hints::encode_request_addons(flow, hint_cap);
+        request.push(addons.len() as u8);
+        request.extend_from_slice(&addons);
         request.push(command);
         if command != 3 {
             put_target(&mut request, target);

@@ -254,16 +254,30 @@ pub const TORRENT_OUTBOUND: &str = "RW_TB_OUTBOUND_BLOCK";
 
 // For UDP, Xray can send the response header after the first packet. Wait on the
 // receive side, independently of the writer.
+#[allow(dead_code)]
 pub async fn read_response(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<()> {
+    let _ = read_response_hint(stream).await?;
+    Ok(())
+}
+
+/// Reads a VLESS v0 response header (`[version=0, addons_len, addons...]`) and
+/// extracts any embedded [`crate::hints::NodeHint`] from Protobuf field 15.
+///
+/// Standard Xray servers send `[0, 0]`, returning `Ok(None)`.
+pub async fn read_response_hint(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<Option<crate::hints::NodeHint>> {
     ensure!(
         stream.read_u8().await? == 0,
-        "invalid routing companion response"
+        "invalid VLESS response version"
     );
-    let mut addons = vec![0; usize::from(stream.read_u8().await?)];
+    let len = usize::from(stream.read_u8().await?);
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut addons = vec![0; len];
     stream.read_exact(&mut addons).await?;
-    ensure!(
-        addons.is_empty(),
-        "unexpected routing companion response addons"
-    );
-    Ok(())
+    let hint = crate::hints::decode_response_addons(&addons)
+        .map_err(|err| anyhow::anyhow!("invalid VLESS response addons: {err}"))?;
+    Ok(hint)
 }

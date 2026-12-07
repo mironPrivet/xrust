@@ -832,6 +832,8 @@ pub struct Router {
     dns: Option<Arc<Resolver>>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
     observer: Option<Observer>,
+    hints: Arc<crate::hints::HintCache>,
+    hints_enabled: bool,
     routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
     has_portals: bool,
 }
@@ -1062,6 +1064,8 @@ impl Router {
         Ok(Self {
             local: HashSet::new(),
             observer: None,
+            hints: Arc::new(crate::hints::HintCache::new()),
+            hints_enabled: true,
             policy: RwLock::new(Policy {
                 balancers,
                 rules,
@@ -1173,7 +1177,7 @@ impl Router {
         match rule.map(|rule| &rule.tag) {
             Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_str()),
             Some(Destination::Balancer(tag)) => policy.balancers[tag]
-                .pick(self.observer.as_ref())
+                .pick(self.observer.as_ref(), self.active_hints())
                 .map(Cow::Owned)
                 .unwrap_or_else(|| Cow::Borrowed(self.default.as_str())),
             Some(Destination::Block) => Cow::Borrowed("block"),
@@ -1189,7 +1193,7 @@ impl Router {
             .with_context(|| format!("unknown balancer {tag:?}"))?;
         Ok((
             balancer.override_target(),
-            balancer.principle_targets(self.observer.as_ref()),
+            balancer.principle_targets(self.observer.as_ref(), self.active_hints()),
         ))
     }
 
@@ -1456,6 +1460,26 @@ impl Router {
 
     pub fn observer(&self) -> Option<&Observer> {
         self.observer.as_ref()
+    }
+
+    pub fn hints(&self) -> &Arc<crate::hints::HintCache> {
+        &self.hints
+    }
+
+    pub fn hints_enabled(&self) -> bool {
+        self.hints_enabled
+    }
+
+    pub fn set_hints_enabled(&mut self, enabled: bool) {
+        self.hints_enabled = enabled;
+    }
+
+    pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
+        self.hints_enabled.then_some(self.hints.as_ref())
+    }
+
+    pub fn hint_sink(&self, tag: &str) -> Option<(Arc<crate::hints::HintCache>, String)> {
+        (self.hints_enabled && !tag.is_empty()).then(|| (self.hints.clone(), tag.to_owned()))
     }
 
     pub fn egress(&self, tag: &str) -> Option<Arc<Egress>> {

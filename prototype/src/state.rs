@@ -102,6 +102,7 @@ pub struct Traffic {
     clock: AtomicI64,
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
+    pub load_sampler: Arc<crate::hints::NodeLoadSampler>,
 }
 
 /// Per-user active connection limiter with RAII release guards.
@@ -205,6 +206,7 @@ impl Traffic {
 
     pub fn start_clock(self: &Arc<Self>) {
         self.clock.store(now(), Relaxed);
+        self.load_sampler.start(self.metrics.clone());
         let stats = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));

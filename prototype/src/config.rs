@@ -269,6 +269,8 @@ struct Profile {
     burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
     #[serde(default)]
     reverse: Option<crate::reverse::ReverseConfig>,
+    #[serde(default)]
+    hints: Option<crate::hints::HintsConfig>,
 }
 
 #[derive(Deserialize)]
@@ -1460,7 +1462,10 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .map(serde_json::from_value)
             .transpose()
             .context("unsupported native DNS settings")?;
+        let hints_cfg = profile.hints.unwrap_or_default();
+        let load_sampler = Arc::new(crate::hints::NodeLoadSampler::new(&hints_cfg)?);
         let mut router = Router::new_with_reverse(routing, outbounds, None, dns, reverse_portals)?;
+        router.set_hints_enabled(hints_cfg.enabled);
         if let Some(fakedns_cfg) = profile.fakedns {
             let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
             router.set_fakedns(fakedns);
@@ -1483,6 +1488,11 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
         config.metrics_listen = metrics_listen;
+        if let Some(state) = Arc::get_mut(&mut config.state)
+            && let Some(stats) = Arc::get_mut(&mut state.stats)
+        {
+            stats.load_sampler = load_sampler;
+        }
         config
             .state
             .stats

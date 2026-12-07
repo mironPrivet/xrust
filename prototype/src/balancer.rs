@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use crate::backend::{Backend, Tunnel, dial};
+use crate::hints::HintCache;
 use crate::routing::{Host, Router, StringList, Target};
 use crate::tls_stream::TlsStream;
 
@@ -276,7 +277,12 @@ impl LeastLoad {
         count
     }
 
-    fn pick<'a>(&self, tags: &'a [String], observer: Option<&Observer>) -> Option<&'a str> {
+    fn pick<'a>(
+        &self,
+        tags: &'a [String],
+        observer: Option<&Observer>,
+        hints: Option<&HintCache>,
+    ) -> Option<&'a str> {
         let observer = observer?;
         struct Node<'a> {
             tag: &'a str,
@@ -306,20 +312,24 @@ impl LeastLoad {
                 {
                     continue;
                 }
+                let eff_avg = hints.map_or(hp.average, |h| h.effective_delay(tag, hp.average));
+                let overload_extra = eff_avg.saturating_sub(hp.average);
+                let eff_dev = hp.deviation.saturating_add(overload_extra);
                 nodes.push(Node {
                     tag,
                     count_all: hp.all,
                     count_fail: hp.fail,
-                    rtt_average: hp.average,
-                    rtt_deviation_cost: self.apply_cost(tag, hp.deviation),
+                    rtt_average: eff_avg,
+                    rtt_deviation_cost: self.apply_cost(tag, eff_dev),
                 });
             } else {
+                let eff_delay = hints.map_or(health.delay, |h| h.effective_delay(tag, health.delay));
                 nodes.push(Node {
                     tag,
                     count_all: 1,
                     count_fail: 1,
-                    rtt_average: health.delay,
-                    rtt_deviation_cost: self.apply_cost(tag, health.delay),
+                    rtt_average: eff_delay,
+                    rtt_deviation_cost: self.apply_cost(tag, eff_delay),
                 });
             }
         }
@@ -391,24 +401,28 @@ impl Balancer {
         *self.override_target.write().unwrap() = target.filter(|t| !t.is_empty());
     }
 
-    pub fn principle_targets(&self, observer: Option<&Observer>) -> Vec<String> {
+    pub fn principle_targets(
+        &self,
+        observer: Option<&Observer>,
+        hints: Option<&HintCache>,
+    ) -> Vec<String> {
         if let Some(target) = self.override_target() {
             return vec![target];
         }
-        self.pick_inner(observer)
+        self.pick_inner(observer, hints)
             .map(|tag| vec![tag.to_owned()])
             .unwrap_or_default()
     }
 
     /// `None` leaves the choice to the default outbound.
-    pub fn pick(&self, observer: Option<&Observer>) -> Option<String> {
+    pub fn pick(&self, observer: Option<&Observer>, hints: Option<&HintCache>) -> Option<String> {
         if let Some(target) = self.override_target() {
             return Some(target);
         }
-        self.pick_inner(observer).map(str::to_owned)
+        self.pick_inner(observer, hints).map(str::to_owned)
     }
 
-    fn pick_inner(&self, observer: Option<&Observer>) -> Option<&str> {
+    fn pick_inner(&self, observer: Option<&Observer>, hints: Option<&HintCache>) -> Option<&str> {
         let status = |tag: &String| observer.and_then(|observer| observer.status(tag));
         let picked = match &self.strategy {
             Strategy::LeastPing => self
@@ -416,11 +430,16 @@ impl Balancer {
                 .iter()
                 .filter_map(|tag| {
                     let health = status(tag)?;
-                    health.alive.then_some((health.delay, tag.as_str()))
+                    if !health.alive {
+                        return None;
+                    }
+                    let effective =
+                        hints.map_or(health.delay, |h| h.effective_delay(tag, health.delay));
+                    Some((effective, tag.as_str()))
                 })
                 .min_by_key(|(delay, _)| *delay)
                 .map(|(_, tag)| tag),
-            Strategy::LeastLoad(settings) => settings.pick(&self.tags, observer),
+            Strategy::LeastLoad(settings) => settings.pick(&self.tags, observer, hints),
             Strategy::Random | Strategy::RoundRobin => {
                 // Dead outbounds are skipped only when there is somewhere to fall back.
                 let alive: Vec<&String> = self
@@ -431,6 +450,17 @@ impl Balancer {
                             || !matches!(status(tag), Some(health) if !health.alive)
                     })
                     .collect();
+                // Prefer non-overloaded, non-draining nodes when healthy alternatives exist.
+                let pool: Vec<&String> = if let Some(hints) = hints {
+                    let healthy: Vec<&String> = alive
+                        .iter()
+                        .copied()
+                        .filter(|tag| !hints.is_overloaded_or_draining(tag))
+                        .collect();
+                    if healthy.is_empty() { alive } else { healthy }
+                } else {
+                    alive
+                };
                 let index = match &self.strategy {
                     Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
                     _ => {
@@ -439,8 +469,7 @@ impl Balancer {
                         usize::from_ne_bytes(random)
                     }
                 };
-                alive
-                    .get(index.checked_rem(alive.len())?)
+                pool.get(index.checked_rem(pool.len())?)
                     .copied()
                     .map(String::as_str)
             }
@@ -676,7 +705,7 @@ impl BurstObservatory {
             .map(|rtts| rtts.stats(now))
     }
 
-    fn record(&self, tag: String, sample: Option<Duration>) {
+    pub(crate) fn record(&self, tag: String, sample: Option<Duration>) {
         let now = Instant::now();
         let mut results = self.results.write().unwrap();
         let rtts = results
@@ -804,7 +833,7 @@ impl Observatory {
             })
     }
 
-    fn record(&self, tag: String, result: Result<Duration>) {
+    pub(crate) fn record(&self, tag: String, result: Result<Duration>) {
         if let Err(error) = &result {
             eprintln!("outbound {tag} failed its probe: {error:#}");
         }
@@ -1100,29 +1129,38 @@ mod tests {
         let observatory = observed(&[("x-1", Some(90)), ("x-2", Some(20))]);
         assert_eq!(
             balancer("leastPing", "other")
-                .pick(Some(&observatory))
+                .pick(Some(&observatory), None)
                 .as_deref(),
             Some("x-2")
         );
         let observatory = observed(&[("x-1", None), ("x-2", None)]);
         assert_eq!(
             balancer("leastPing", "other")
-                .pick(Some(&observatory))
+                .pick(Some(&observatory), None)
                 .as_deref(),
             Some("other")
         );
-        assert_eq!(balancer("leastPing", "").pick(Some(&observatory)), None);
+        assert_eq!(
+            balancer("leastPing", "").pick(Some(&observatory), None),
+            None
+        );
     }
 
     #[test]
     fn round_robin_skips_the_dead_only_with_a_fallback() {
         let observatory = observed(&[("x-1", None)]);
         let with = balancer("roundRobin", "other");
-        assert_eq!(with.pick(Some(&observatory)).as_deref(), Some("x-2"));
-        assert_eq!(with.pick(Some(&observatory)).as_deref(), Some("x-2"));
+        assert_eq!(with.pick(Some(&observatory), None).as_deref(), Some("x-2"));
+        assert_eq!(with.pick(Some(&observatory), None).as_deref(), Some("x-2"));
         let without = balancer("roundRobin", "");
-        assert_eq!(without.pick(Some(&observatory)).as_deref(), Some("x-1"));
-        assert_eq!(without.pick(Some(&observatory)).as_deref(), Some("x-2"));
+        assert_eq!(
+            without.pick(Some(&observatory), None).as_deref(),
+            Some("x-1")
+        );
+        assert_eq!(
+            without.pick(Some(&observatory), None).as_deref(),
+            Some("x-2")
+        );
     }
 
     #[test]
@@ -1230,7 +1268,7 @@ mod tests {
                 },
             ),
         ]);
-        assert_eq!(ll.pick(Some(&obs)).as_deref(), Some("steady-1"));
+        assert_eq!(ll.pick(Some(&obs), None).as_deref(), Some("steady-1"));
     }
 
     #[test]
@@ -1401,14 +1439,108 @@ mod tests {
             "maxRTT": "800ms"
         }))
         .unwrap();
-        assert_eq!(ll_no_cost.pick(&outbounds, Some(&obs)), Some("a"));
+        assert_eq!(ll_no_cost.pick(&outbounds, Some(&obs), None), Some("a"));
 
         let ll_with_cost = LeastLoad::compile(serde_json::json!({
             "costs": [{"match": "a", "value": 9}],
             "expected": 1
         }))
         .unwrap();
-        assert_eq!(ll_with_cost.pick(&outbounds[..2], Some(&obs)), Some("b"));
+        assert_eq!(
+            ll_with_cost.pick(&outbounds[..2], Some(&obs), None),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn least_ping_combines_ping_with_in_band_hints() {
+        use crate::hints::NodeHint;
+
+        let observatory = observed(&[("x-1", Some(30)), ("x-2", Some(60))]);
+        let b = balancer("leastPing", "");
+        let hints = HintCache::new();
+
+        // Without hints, lower ping (x-1, 30ms) wins.
+        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-1"));
+
+        // Light load on both: lower ping (x-1) still wins!
+        hints.record(
+            "x-1",
+            NodeHint::from_metrics(Some(0.15), 0.15, 0.15, 0.10, false, 15, 1),
+        );
+        hints.record(
+            "x-2",
+            NodeHint::from_metrics(Some(0.10), 0.10, 0.10, 0.10, false, 15, 1),
+        );
+        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-1"));
+
+        // Hardware overload (CPU/RAM) on x-1 shifts selection to x-2 despite higher ping.
+        hints.record(
+            "x-1",
+            NodeHint::from_metrics(Some(0.10), 0.94, 0.85, 0.20, false, 15, 2),
+        );
+        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+
+        // Bandwidth overload on x-1 also shifts selection to x-2.
+        hints.record(
+            "x-1",
+            NodeHint::from_metrics(Some(0.95), 0.10, 0.15, 0.10, false, 15, 3),
+        );
+        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+
+        // RoundRobin avoids overloaded x-1 when healthy x-2 is available.
+        let rr = balancer("roundRobin", "");
+        assert_eq!(rr.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+        assert_eq!(rr.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+    }
+
+    #[test]
+    fn least_load_combines_ping_with_in_band_hints() {
+        use crate::hints::NodeHint;
+
+        let outbounds = vec!["a".to_string(), "b".to_string()];
+        let obs = burst_observed(&[
+            (
+                "a",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(30),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(30),
+                        deviation: Duration::from_millis(5),
+                    }),
+                },
+            ),
+            (
+                "b",
+                OutboundHealth {
+                    alive: true,
+                    delay: Duration::from_millis(60),
+                    health_ping: Some(HealthStats {
+                        all: 4,
+                        fail: 0,
+                        average: Duration::from_millis(60),
+                        deviation: Duration::from_millis(10),
+                    }),
+                },
+            ),
+        ]);
+        let ll = LeastLoad::compile(serde_json::json!({ "expected": 1 })).unwrap();
+        let hints = HintCache::new();
+        assert_eq!(ll.pick(&outbounds, Some(&obs), Some(&hints)), Some("a"));
+
+        // Overloaded node "a" loses to healthy node "b".
+        hints.record(
+            "a",
+            NodeHint::from_metrics(Some(0.92), 0.20, 0.20, 0.10, false, 15, 1),
+        );
+        hints.record(
+            "b",
+            NodeHint::from_metrics(Some(0.10), 0.10, 0.10, 0.10, false, 15, 1),
+        );
+        assert_eq!(ll.pick(&outbounds, Some(&obs), Some(&hints)), Some("b"));
     }
 
     #[test]
