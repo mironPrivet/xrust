@@ -4,12 +4,11 @@
 //!   `delay`/`delays`, and `maxSplit`.
 //! - Stacked `Vec<TcpMask>` pipelines (arbitrary ordering and combinations).
 //! - Standard TCP masks: `fragment`, `noise`, `header-custom`, `header/http`, `header/dns`,
-//!   `filter`, `sudoku`, `realm`, `xmc`.
+//!   `filter`, `sudoku`, `realm`, `xmc`. All but `fragment` live in the crate shared with
+//!   crust (`xcommon::finalmask`); this module keeps the I/O: the `fragment` writer and the
+//!   async stream around a `TcpSession`.
 
-pub mod realm;
-pub mod sudoku;
-pub mod udp_codecs;
-pub mod xmc;
+mod crypto;
 
 use std::io;
 use std::net::IpAddr;
@@ -19,12 +18,11 @@ use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::rand;
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use xcommon::finalmask::tcp::{TcpMask, TcpMasks, TcpSession};
+
+pub use crypto::CRYPTO;
 
 use crate::xhttp_config::Range;
 
@@ -84,204 +82,14 @@ pub struct FragmentMask {
     max_split: Range,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NoiseSettings {
-    #[serde(default)]
-    noise: Vec<NoiseItemRaw>,
-    #[serde(default)]
-    _reset: Range,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NoiseItemRaw {
-    #[serde(default)]
-    rand: Range,
-    #[serde(default)]
-    rand_range: Option<Range>,
-    #[serde(default, rename = "type")]
-    kind: String,
-    #[serde(default)]
-    packet: serde_json::Value,
-    #[serde(default)]
-    delay: Range,
-}
-
-#[derive(Clone, Debug)]
-pub struct NoiseItem {
-    pub rand_len: Range,
-    pub rand_byte_min: u8,
-    pub rand_byte_max: u8,
-    pub static_bytes: Vec<u8>,
-    pub delay: Range,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HeaderCustomSettings {
-    #[serde(default)]
-    clients: Vec<Vec<CustomTcpItemRaw>>,
-    #[serde(default)]
-    servers: Vec<Vec<CustomTcpItemRaw>>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CustomTcpItemRaw {
-    #[serde(default)]
-    delay: Range,
-    #[serde(default)]
-    rand: usize,
-    #[serde(default)]
-    rand_range: Option<Range>,
-    #[serde(default, rename = "type")]
-    kind: String,
-    #[serde(default)]
-    packet: serde_json::Value,
-}
-
-#[derive(Clone, Debug)]
-pub struct CustomTcpItem {
-    pub delay: Range,
-    pub rand_len: usize,
-    pub rand_byte_min: u8,
-    pub rand_byte_max: u8,
-    pub static_bytes: Vec<u8>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HeaderHttpSettings {
-    #[serde(default)]
-    host: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    method: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HeaderDnsSettings {
-    #[serde(default)]
-    domain: String,
-}
-
-#[derive(Default, Deserialize)]
-struct FilterSettings {
-    #[serde(default, rename = "blockedSourceIPs")]
-    blocked_source_ips: Vec<String>,
-    #[serde(default, rename = "allowedSourceIPs")]
-    allowed_source_ips: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct FilterMask {
-    pub blocked: Vec<IpNet>,
-    pub allowed: Vec<IpNet>,
-}
-
-impl FilterMask {
-    pub fn permits(&self, ip: IpAddr) -> bool {
-        if self.blocked.iter().any(|net| net.contains(&ip)) {
-            return false;
-        }
-        if !self.allowed.is_empty() && !self.allowed.iter().any(|net| net.contains(&ip)) {
-            return false;
-        }
-        true
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum TcpMask {
-    Fragment(FragmentMask),
-    Noise(Vec<NoiseItem>),
-    HeaderCustom {
-        clients: Vec<Vec<CustomTcpItem>>,
-        servers: Vec<Vec<CustomTcpItem>>,
-    },
-    HeaderHttp {
-        preamble: Vec<u8>,
-    },
-    HeaderDns {
-        preamble: Vec<u8>,
-    },
-    Filter(FilterMask),
-    Sudoku(sudoku::SudokuConfig),
-    Realm(realm::RealmConfig),
-    Xmc(xmc::XmcConfig),
-}
-
-/// Compiled `finalmask.tcp` pipeline supporting stacked masks.
-/// Kept as `Fragment` name so existing callers (`config.rs`, `egress.rs`, `tls_stream.rs`, `lib.rs`)
-/// remain clean while gaining full pipeline support.
+/// Compiled `finalmask.tcp` pipeline supporting stacked masks: the `fragment`
+/// entries, applied here to what finally goes to the socket, and the others,
+/// in the shared session. Kept as `Fragment` so its callers (`config.rs`,
+/// `egress.rs`, `tls_stream.rs`, `lib.rs`) stay as they were.
 #[derive(Clone, Debug)]
 pub struct Fragment {
-    pub masks: Vec<TcpMask>,
-}
-
-pub(crate) fn parse_ip_net(text: &str) -> Result<IpNet> {
-    if let Ok(net) = text.parse::<IpNet>() {
-        return Ok(net);
-    }
-    let ip: IpAddr = text
-        .parse()
-        .with_context(|| format!("invalid IP/CIDR in finalmask filter: {text:?}"))?;
-    Ok(IpNet::from(ip))
-}
-
-pub(crate) fn parse_packet_bytes(kind: &str, value: &serde_json::Value) -> Result<Vec<u8>> {
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    match kind.to_ascii_lowercase().as_str() {
-        "" | "array" => {
-            if let Some(s) = value.as_str() {
-                return Ok(s.as_bytes().to_vec());
-            }
-            let arr = value
-                .as_array()
-                .context("expected byte array for finalmask packet")?;
-            let mut out = Vec::with_capacity(arr.len());
-            for v in arr {
-                let n = v.as_u64().context("packet array elements must be bytes")?;
-                ensure!(n <= 255, "packet byte out of range");
-                out.push(n as u8);
-            }
-            Ok(out)
-        }
-        "str" => Ok(value
-            .as_str()
-            .context("packet type=str expects a JSON string")?
-            .as_bytes()
-            .to_vec()),
-        "hex" => {
-            let s = value
-                .as_str()
-                .context("packet type=hex expects a JSON string")?
-                .trim();
-            ensure!(s.len() % 2 == 0, "hex packet must have even length");
-            let mut out = Vec::with_capacity(s.len() / 2);
-            for i in (0..s.len()).step_by(2) {
-                out.push(u8::from_str_radix(&s[i..i + 2], 16)?);
-            }
-            Ok(out)
-        }
-        "base64" => {
-            let s = value
-                .as_str()
-                .context("packet type=base64 expects a JSON string")?
-                .trim();
-            STANDARD
-                .decode(s)
-                .or_else(|_| URL_SAFE_NO_PAD.decode(s))
-                .context("invalid base64 packet in finalmask")
-        }
-        "rand" => Ok(Vec::new()),
-        other => bail!("unsupported finalmask packet type {other:?}"),
-    }
+    pub fragments: Vec<FragmentMask>,
+    pub masks: TcpMasks,
 }
 
 fn parse_packets_spec(packets: &str) -> Result<PacketTarget> {
@@ -312,217 +120,43 @@ fn parse_packets_spec(packets: &str) -> Result<PacketTarget> {
     Ok(PacketTarget::Range { from, to })
 }
 
-fn build_dns_preamble(domain: &str) -> Vec<u8> {
-    let dom = if domain.is_empty() {
-        "www.example.com"
-    } else {
-        domain
-    };
-    let mut query = Vec::with_capacity(64);
-    query.extend_from_slice(&[0x00, 0x00]); // length placeholder
-    query.extend_from_slice(&[
-        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
-    for label in dom.trim_end_matches('.').split('.') {
-        if !label.is_empty() && label.len() <= 63 {
-            query.push(label.len() as u8);
-            query.extend_from_slice(label.as_bytes());
-        }
-    }
-    query.push(0);
-    query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A IN
-    let len = (query.len() - 2) as u16;
-    query[..2].copy_from_slice(&len.to_be_bytes());
-    query
-}
-
-pub(crate) fn fill_random_bytes(len: usize, min_b: u8, max_b: u8) -> Vec<u8> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![0u8; len];
-    let _ = rand::fill(&mut out);
-    if min_b > 0 || max_b < 255 {
-        let lo = min_b.min(max_b) as u16;
-        let hi = min_b.max(max_b) as u16;
-        let span = (hi - lo) + 1;
-        for b in &mut out {
-            *b = (lo + (u16::from(*b) % span)) as u8;
-        }
-    }
-    out
-}
-
 impl FinalMask {
     pub fn compile(self) -> Result<Option<Fragment>> {
         ensure!(self.udp.is_empty(), "UDP finalmask needs a QUIC transport");
         if self.tcp.is_empty() {
             return Ok(None);
         }
-        let mut masks = Vec::with_capacity(self.tcp.len());
+        let mut fragments = Vec::new();
+        let mut masks = Vec::new();
         for mask in self.tcp {
-            let compiled = match mask.kind.as_str() {
-                "fragment" => {
-                    let settings: FragmentSettings = serde_json::from_value(mask.settings)
-                        .context("unsupported fragment settings")?;
-                    let target = parse_packets_spec(&settings.packets)?;
-                    let or_single =
-                        |list: Vec<Range>, one| if list.is_empty() { vec![one] } else { list };
-                    let lengths = or_single(settings.lengths, settings.length);
-                    ensure!(
-                        lengths.last().is_some_and(|last| last.from > 0),
-                        "fragment length cannot be 0"
-                    );
-                    TcpMask::Fragment(FragmentMask {
-                        target,
-                        lengths,
-                        delays: or_single(settings.delays, settings.delay),
-                        max_split: settings.max_split,
-                    })
-                }
-                "noise" => {
-                    let settings: NoiseSettings = serde_json::from_value(mask.settings)
-                        .context("unsupported noise settings")?;
-                    let mut items = Vec::with_capacity(settings.noise.len());
-                    for raw in settings.noise {
-                        let static_bytes = parse_packet_bytes(&raw.kind, &raw.packet)?;
-                        ensure!(
-                            static_bytes.is_empty() || raw.rand.to == 0,
-                            "noise item cannot set both packet and rand"
-                        );
-                        let (min_b, max_b) = match raw.rand_range {
-                            Some(r) => {
-                                ensure!(r.from <= 255 && r.to <= 255, "invalid noise randRange");
-                                (r.from as u8, r.to as u8)
-                            }
-                            None => (0, 255),
-                        };
-                        items.push(NoiseItem {
-                            rand_len: raw.rand,
-                            rand_byte_min: min_b,
-                            rand_byte_max: max_b,
-                            static_bytes,
-                            delay: raw.delay,
-                        });
-                    }
-                    TcpMask::Noise(items)
-                }
-                "header-custom" => {
-                    let settings: HeaderCustomSettings = serde_json::from_value(mask.settings)
-                        .context("unsupported header-custom settings")?;
-                    let convert =
-                        |seqs: Vec<Vec<CustomTcpItemRaw>>| -> Result<Vec<Vec<CustomTcpItem>>> {
-                            seqs.into_iter()
-                                .map(|seq| {
-                                    seq.into_iter()
-                                        .map(|raw| {
-                                            let static_bytes =
-                                                parse_packet_bytes(&raw.kind, &raw.packet)?;
-                                            let (min_b, max_b) = match raw.rand_range {
-                                                Some(r) => {
-                                                    ensure!(
-                                                        r.from <= 255 && r.to <= 255,
-                                                        "invalid header-custom randRange"
-                                                    );
-                                                    (r.from as u8, r.to as u8)
-                                                }
-                                                None => (0, 255),
-                                            };
-                                            Ok(CustomTcpItem {
-                                                delay: raw.delay,
-                                                rand_len: raw.rand,
-                                                rand_byte_min: min_b,
-                                                rand_byte_max: max_b,
-                                                static_bytes,
-                                            })
-                                        })
-                                        .collect()
-                                })
-                                .collect()
-                        };
-                    TcpMask::HeaderCustom {
-                        clients: convert(settings.clients)?,
-                        servers: convert(settings.servers)?,
-                    }
-                }
-                "header/http" => {
-                    let settings: HeaderHttpSettings = if mask.settings.is_null() {
-                        HeaderHttpSettings::default()
-                    } else {
-                        serde_json::from_value(mask.settings)
-                            .context("unsupported header/http settings")?
-                    };
-                    let method = if settings.method.is_empty() {
-                        "GET"
-                    } else {
-                        &settings.method
-                    };
-                    let path = if settings.path.is_empty() {
-                        "/"
-                    } else {
-                        &settings.path
-                    };
-                    let host = if settings.host.is_empty() {
-                        "www.example.com"
-                    } else {
-                        &settings.host
-                    };
-                    let preamble = format!(
-                        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n"
-                    )
-                    .into_bytes();
-                    TcpMask::HeaderHttp { preamble }
-                }
-                "header/dns" => {
-                    let settings: HeaderDnsSettings = if mask.settings.is_null() {
-                        HeaderDnsSettings::default()
-                    } else {
-                        serde_json::from_value(mask.settings)
-                            .context("unsupported header/dns settings")?
-                    };
-                    TcpMask::HeaderDns {
-                        preamble: build_dns_preamble(&settings.domain),
-                    }
-                }
-                "filter" => {
-                    let settings: FilterSettings = serde_json::from_value(mask.settings)
-                        .context("unsupported filter settings")?;
-                    let blocked = settings
-                        .blocked_source_ips
-                        .iter()
-                        .map(|s| parse_ip_net(s))
-                        .collect::<Result<Vec<_>>>()?;
-                    let allowed = settings
-                        .allowed_source_ips
-                        .iter()
-                        .map(|s| parse_ip_net(s))
-                        .collect::<Result<Vec<_>>>()?;
-                    TcpMask::Filter(FilterMask { blocked, allowed })
-                }
-                "sudoku" => {
-                    let settings: sudoku::SudokuSettings = if mask.settings.is_null() {
-                        sudoku::SudokuSettings::default()
-                    } else {
-                        serde_json::from_value(mask.settings)
-                            .context("unsupported sudoku settings")?
-                    };
-                    TcpMask::Sudoku(sudoku::SudokuConfig::from_settings(settings)?)
-                }
-                "realm" => {
-                    let settings: realm::RealmSettings = serde_json::from_value(mask.settings)
-                        .context("unsupported realm settings")?;
-                    TcpMask::Realm(realm::RealmConfig::from_settings(settings)?)
-                }
-                "xmc" => {
-                    let settings: xmc::XmcSettings = serde_json::from_value(mask.settings)
-                        .context("unsupported xmc settings")?;
-                    TcpMask::Xmc(xmc::XmcConfig::from_settings(settings, true)?)
-                }
-                other => bail!("unsupported finalmask type {other}"),
-            };
-            masks.push(compiled);
+            if mask.kind == "fragment" {
+                let settings: FragmentSettings = serde_json::from_value(mask.settings)
+                    .context("unsupported fragment settings")?;
+                let target = parse_packets_spec(&settings.packets)?;
+                let or_single =
+                    |list: Vec<Range>, one| if list.is_empty() { vec![one] } else { list };
+                let lengths = or_single(settings.lengths, settings.length);
+                ensure!(
+                    lengths.last().is_some_and(|last| last.from > 0),
+                    "fragment length cannot be 0"
+                );
+                fragments.push(FragmentMask {
+                    target,
+                    lengths,
+                    delays: or_single(settings.delays, settings.delay),
+                    max_split: settings.max_split,
+                });
+                continue;
+            }
+            match TcpMask::compile(CRYPTO, &mask.kind, &mask.settings)? {
+                Some(compiled) => masks.push(compiled),
+                None => bail!("unsupported finalmask type {}", mask.kind),
+            }
         }
-        Ok(Some(Fragment { masks }))
+        Ok(Some(Fragment {
+            fragments,
+            masks: TcpMasks::new(CRYPTO, masks),
+        }))
     }
 }
 
@@ -635,137 +269,42 @@ impl FragmentMask {
 impl Fragment {
     /// Returns true if any mask in this pipeline only applies to TLS/REALITY handshakes.
     pub fn requires_tls(&self) -> bool {
-        self.masks.iter().any(|m| {
-            matches!(
-                m,
-                TcpMask::Fragment(FragmentMask {
-                    target: PacketTarget::TlsHello,
-                    ..
-                })
-            )
-        })
+        self.fragments
+            .iter()
+            .any(|f| f.target == PacketTarget::TlsHello)
     }
 
     /// Returns true if the pipeline needs a stream-level `MaskedTcpStream` wrapper
     /// (for multi-packet fragmentation `"M-N"` / `""`, bidirectional masks like `sudoku`/`realm`/`xmc`,
-    /// or stacked masks).
+    /// preambles, or stacked masks).
     pub fn needs_stream_wrapper(&self) -> bool {
-        self.masks.len() > 1
-            || self.masks.iter().any(|m| {
-                !matches!(
-                    m,
-                    TcpMask::Fragment(FragmentMask {
-                        target: PacketTarget::TlsHello,
-                        ..
-                    }) | TcpMask::Filter(_)
-                )
-            })
+        self.fragments.len() + self.masks.masks().len() > 1
+            || self.masks.needs_session()
+            || self
+                .fragments
+                .iter()
+                .any(|f| f.target != PacketTarget::TlsHello)
     }
 
     /// Checks whether all `Filter` masks in the pipeline permit `peer_ip`.
     pub fn permits_peer(&self, peer_ip: IpAddr) -> bool {
-        self.masks.iter().all(|m| match m {
-            TcpMask::Filter(f) => f.permits(peer_ip),
-            _ => true,
-        })
+        self.masks.permits_peer(peer_ip)
     }
 
-    /// Emits any preamble masks (`noise`, `header-custom`, `header/http`, `header/dns`, `realm`)
-    /// onto `socket` before the first application payload.
-    pub async fn emit_preambles(
-        &self,
-        socket: &mut (impl AsyncWrite + Unpin),
-        is_server: bool,
-    ) -> io::Result<()> {
-        for mask in &self.masks {
-            match mask {
-                TcpMask::Noise(items) => {
-                    for item in items {
-                        let bytes = if !item.static_bytes.is_empty() {
-                            item.static_bytes.clone()
-                        } else {
-                            let len = item.rand_len.random();
-                            fill_random_bytes(len, item.rand_byte_min, item.rand_byte_max)
-                        };
-                        if !bytes.is_empty() {
-                            socket.write_all(&bytes).await?;
-                            socket.flush().await?;
-                        }
-                        if item.delay.to > 0 {
-                            tokio::time::sleep(Duration::from_millis(item.delay.random() as u64))
-                                .await;
-                        }
-                    }
-                }
-                TcpMask::HeaderCustom { clients, servers } => {
-                    let seqs = if is_server { servers } else { clients };
-                    for seq in seqs {
-                        for item in seq {
-                            let bytes = if !item.static_bytes.is_empty() {
-                                item.static_bytes.clone()
-                            } else {
-                                fill_random_bytes(
-                                    item.rand_len,
-                                    item.rand_byte_min,
-                                    item.rand_byte_max,
-                                )
-                            };
-                            if !bytes.is_empty() {
-                                socket.write_all(&bytes).await?;
-                                socket.flush().await?;
-                            }
-                            if item.delay.to > 0 {
-                                tokio::time::sleep(Duration::from_millis(
-                                    item.delay.random() as u64,
-                                ))
-                                .await;
-                            }
-                        }
-                    }
-                }
-                TcpMask::HeaderHttp { preamble } | TcpMask::HeaderDns { preamble } => {
-                    if !is_server && !preamble.is_empty() {
-                        socket.write_all(preamble).await?;
-                        socket.flush().await?;
-                    }
-                }
-                TcpMask::Realm(cfg) => {
-                    let ty = if is_server {
-                        realm::PunchPacketType::Ack
-                    } else {
-                        realm::PunchPacketType::Hello
-                    };
-                    let pkt = cfg
-                        .encode_tcp_punch(ty)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    socket.write_all(&pkt).await?;
-                    socket.flush().await?;
-                }
-                TcpMask::Fragment(_) | TcpMask::Filter(_) | TcpMask::Sudoku(_) | TcpMask::Xmc(_) => {
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes the first bytes of a connection through the compiled TCP finalmask pipeline.
+    /// Writes the first bytes of a connection through the `fragment` masks. Used
+    /// when no stream wrapper is needed, so there is no preamble or codec.
     pub async fn write(
         &self,
         socket: &mut (impl AsyncWrite + Unpin),
         first: &[u8],
     ) -> io::Result<()> {
-        self.emit_preambles(socket, false).await?;
-        for mask in &self.masks {
-            if let TcpMask::Fragment(frag) = mask {
-                if frag.applies_to_write(1) {
-                    return match frag.target {
-                        PacketTarget::TlsHello => frag.write_tls_hello(socket, first).await,
-                        PacketTarget::All | PacketTarget::Range { .. } => {
-                            frag.write_raw_fragmented(socket, first).await
-                        }
-                    };
+        if let Some(frag) = self.fragments.iter().find(|f| f.applies_to_write(1)) {
+            return match frag.target {
+                PacketTarget::TlsHello => frag.write_tls_hello(socket, first).await,
+                PacketTarget::All | PacketTarget::Range { .. } => {
+                    frag.write_raw_fragmented(socket, first).await
                 }
-            }
+            };
         }
         socket.write_all(first).await?;
         socket.flush().await
@@ -778,56 +317,14 @@ impl Fragment {
         inner: S,
         is_server: bool,
     ) -> MaskedTcpStream<S> {
-        let mut codecs = Vec::new();
-        for mask in &self.masks {
-            match mask {
-                TcpMask::Sudoku(cfg) => {
-                    codecs.push(StreamCodec::Sudoku(cfg.new_tcp_state(is_server)));
-                }
-                TcpMask::Realm(cfg) => {
-                    codecs.push(StreamCodec::Realm(realm::RealmTcpState::new(
-                        cfg.clone(),
-                        is_server,
-                    )));
-                }
-                TcpMask::Xmc(cfg) => {
-                    if let Ok(state) = xmc::XmcTcpState::new(cfg.clone(), is_server) {
-                        codecs.push(StreamCodec::Xmc(state));
-                    }
-                }
-                TcpMask::HeaderCustom { clients, servers } => {
-                    let expected_in = if is_server { clients } else { servers };
-                    let expected_len: usize = expected_in
-                        .iter()
-                        .flat_map(|seq| seq.iter())
-                        .map(|item| {
-                            if !item.static_bytes.is_empty() {
-                                item.static_bytes.len()
-                            } else {
-                                item.rand_len
-                            }
-                        })
-                        .sum();
-                    if expected_len > 0 {
-                        codecs.push(StreamCodec::StripPrefix {
-                            remaining: expected_len,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
         MaskedTcpStream {
             inner,
             pipeline: self.clone(),
-            is_server,
-            preamble_sent: false,
+            session: self.masks.session(is_server),
             write_count: 0,
             queue: Vec::new(),
             sleep: None,
             pending_write_len: None,
-            codecs,
             read_decoded: Vec::new(),
             read_pos: 0,
             read_scratch: vec![0u8; 16 * 1024],
@@ -835,28 +332,18 @@ impl Fragment {
     }
 }
 
-#[derive(Debug)]
-enum StreamCodec {
-    Sudoku(sudoku::SudokuTcpState),
-    Realm(realm::RealmTcpState),
-    Xmc(xmc::XmcTcpState),
-    StripPrefix { remaining: usize },
-}
-
 /// Stream wrapper applying a stacked `finalmask.tcp` pipeline across reads and writes.
 pub struct MaskedTcpStream<S> {
     inner: S,
     pipeline: Arc<Fragment>,
-    is_server: bool,
-    preamble_sent: bool,
+    /// Preambles and codecs of the non-`fragment` masks.
+    session: TcpSession,
     write_count: usize,
     /// Queued `(chunk, offset, delay_after)` segments waiting to be flushed to `inner`.
     queue: Vec<(Vec<u8>, usize, Duration)>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Length of the in-flight `poll_write` buffer currently draining from `queue`.
     pending_write_len: Option<usize>,
-    /// Bidirectional stream codecs (applied in forward order on write, reverse order on read).
-    codecs: Vec<StreamCodec>,
     read_decoded: Vec<u8>,
     read_pos: usize,
     read_scratch: Vec<u8>,
@@ -869,7 +356,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for MaskedTcpStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.codecs.is_empty() {
+        if !this.session.transforms_reads() {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
@@ -892,134 +379,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for MaskedTcpStream<S> {
             if n == 0 {
                 return Poll::Ready(Ok(()));
             }
-
-            // Decode through codecs in reverse order (outermost wire layer first).
-            let mut cur = this.read_scratch[..n].to_vec();
-            for codec in this.codecs.iter_mut().rev() {
-                let mut next = Vec::with_capacity(cur.len());
-                let res = match codec {
-                    StreamCodec::Sudoku(s) => s.decode_read(&cur, &mut next),
-                    StreamCodec::Realm(r) => r.decode_read(&cur, &mut next),
-                    StreamCodec::Xmc(x) => x.decode_read(&cur, &mut next),
-                    StreamCodec::StripPrefix { remaining } => {
-                        if *remaining == 0 {
-                            next.extend_from_slice(&cur);
-                        } else if cur.len() <= *remaining {
-                            *remaining -= cur.len();
-                        } else {
-                            next.extend_from_slice(&cur[*remaining..]);
-                            *remaining = 0;
-                        }
-                        Ok(())
-                    }
-                };
-                if let Err(err) = res {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        err.to_string(),
-                    )));
-                }
-                cur = next;
-                if cur.is_empty() {
-                    break;
-                }
-            }
-            if !cur.is_empty() {
-                this.read_decoded.extend_from_slice(&cur);
-            }
+            this.session
+                .decode(&this.read_scratch[..n], &mut this.read_decoded)?;
         }
     }
 }
 
 impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
-    fn enqueue_preambles(&mut self) -> io::Result<()> {
-        if self.preamble_sent {
-            return Ok(());
-        }
-        self.preamble_sent = true;
-        for mask in &self.pipeline.masks {
-            match mask {
-                TcpMask::Noise(items) => {
-                    for item in items {
-                        let bytes = if !item.static_bytes.is_empty() {
-                            item.static_bytes.clone()
-                        } else {
-                            fill_random_bytes(
-                                item.rand_len.random(),
-                                item.rand_byte_min,
-                                item.rand_byte_max,
-                            )
-                        };
-                        let delay = if item.delay.to > 0 {
-                            Duration::from_millis(item.delay.random() as u64)
-                        } else {
-                            Duration::ZERO
-                        };
-                        if !bytes.is_empty() || !delay.is_zero() {
-                            self.queue.push((bytes, 0, delay));
-                        }
-                    }
-                }
-                TcpMask::HeaderCustom { clients, servers } => {
-                    let seqs = if self.is_server { servers } else { clients };
-                    for seq in seqs {
-                        for item in seq {
-                            let bytes = if !item.static_bytes.is_empty() {
-                                item.static_bytes.clone()
-                            } else {
-                                fill_random_bytes(
-                                    item.rand_len,
-                                    item.rand_byte_min,
-                                    item.rand_byte_max,
-                                )
-                            };
-                            let delay = if item.delay.to > 0 {
-                                Duration::from_millis(item.delay.random() as u64)
-                            } else {
-                                Duration::ZERO
-                            };
-                            if !bytes.is_empty() || !delay.is_zero() {
-                                self.queue.push((bytes, 0, delay));
-                            }
-                        }
-                    }
-                }
-                TcpMask::HeaderHttp { preamble } | TcpMask::HeaderDns { preamble } => {
-                    if !self.is_server && !preamble.is_empty() {
-                        self.queue.push((preamble.clone(), 0, Duration::ZERO));
-                    }
-                }
-                TcpMask::Fragment(_)
-                | TcpMask::Filter(_)
-                | TcpMask::Sudoku(_)
-                | TcpMask::Realm(_)
-                | TcpMask::Xmc(_) => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn encode_payload(&mut self, buf: &[u8]) -> io::Result<Vec<u8>> {
-        let mut data = buf.to_vec();
-        for codec in &mut self.codecs {
-            data = match codec {
-                StreamCodec::Sudoku(s) => s.encode_write(&data),
-                StreamCodec::Realm(r) => {
-                    let mut out = Vec::new();
-                    if let Some(punch) = r
-                        .take_outgoing_punch()
-                        .map_err(|e| io::Error::other(e.to_string()))?
-                    {
-                        out.extend_from_slice(&punch);
-                    }
-                    out.extend_from_slice(&data);
-                    out
-                }
-                StreamCodec::Xmc(x) => x.encode_write(&data),
-                StreamCodec::StripPrefix { .. } => data,
-            };
-        }
-        Ok(data)
+    fn enqueue_preambles(&mut self) {
+        let preamble = self.session.take_preamble();
+        self.queue
+            .extend(preamble.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
     }
 
     fn poll_drain(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1065,52 +435,50 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_drain(cx))?;
-        self.enqueue_preambles()?;
+        self.enqueue_preambles();
         self.write_count += 1;
         let count = self.write_count;
 
-        let encoded = if self.codecs.is_empty() {
-            None
+        let encoded = if self.session.has_codecs() {
+            Some(self.session.encode(buf)?)
         } else {
-            Some(self.encode_payload(buf)?)
+            None
         };
         let wire_buf: &[u8] = encoded.as_deref().unwrap_or(buf);
 
         let mut handled = false;
-        let masks = self.pipeline.masks.clone();
-        for mask in &masks {
-            if let TcpMask::Fragment(frag) = mask {
-                if frag.applies_to_write(count) {
-                    match frag.target {
-                        PacketTarget::TlsHello => {
-                            if let Some((records, rest)) = frag.records(wire_buf) {
-                                if frag.delays.len() == 1 && frag.delays[0].to == 0 {
-                                    self.queue.push((records.concat(), 0, Duration::ZERO));
-                                } else {
-                                    for (idx, rec) in records.into_iter().enumerate() {
-                                        let dr = frag.delays[idx.min(frag.delays.len() - 1)];
-                                        let d = if dr.to > 0 {
-                                            Duration::from_millis(dr.random() as u64)
-                                        } else {
-                                            Duration::ZERO
-                                        };
-                                        self.queue.push((rec, 0, d));
-                                    }
+        let pipeline = self.pipeline.clone();
+        for frag in &pipeline.fragments {
+            if frag.applies_to_write(count) {
+                match frag.target {
+                    PacketTarget::TlsHello => {
+                        if let Some((records, rest)) = frag.records(wire_buf) {
+                            if frag.delays.len() == 1 && frag.delays[0].to == 0 {
+                                self.queue.push((records.concat(), 0, Duration::ZERO));
+                            } else {
+                                for (idx, rec) in records.into_iter().enumerate() {
+                                    let dr = frag.delays[idx.min(frag.delays.len() - 1)];
+                                    let d = if dr.to > 0 {
+                                        Duration::from_millis(dr.random() as u64)
+                                    } else {
+                                        Duration::ZERO
+                                    };
+                                    self.queue.push((rec, 0, d));
                                 }
-                                if !rest.is_empty() {
-                                    self.queue.push((rest.to_vec(), 0, Duration::ZERO));
-                                }
-                                handled = true;
-                                break;
                             }
-                        }
-                        PacketTarget::All | PacketTarget::Range { .. } => {
-                            for (chunk, delay) in frag.split_raw(wire_buf) {
-                                self.queue.push((chunk.to_vec(), 0, delay));
+                            if !rest.is_empty() {
+                                self.queue.push((rest.to_vec(), 0, Duration::ZERO));
                             }
                             handled = true;
                             break;
                         }
+                    }
+                    PacketTarget::All | PacketTarget::Range { .. } => {
+                        for (chunk, delay) in frag.split_raw(wire_buf) {
+                            self.queue.push((chunk.to_vec(), 0, delay));
+                        }
+                        handled = true;
+                        break;
                     }
                 }
             }
@@ -1147,6 +515,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+    use xcommon::finalmask::{realm, xmc};
 
     fn fragment(settings: serde_json::Value) -> Fragment {
         let mask: FinalMask = serde_json::from_value(
@@ -1160,9 +529,7 @@ mod tests {
     fn splits_the_first_record_within_the_limits() {
         let pipeline = fragment(serde_json::json!(
             {"packets": "tlshello", "length": "100-200", "delay": "10-20", "maxSplit": "3-6"}));
-        let TcpMask::Fragment(ref frag) = pipeline.masks[0] else {
-            panic!("expected fragment mask");
-        };
+        let frag = &pipeline.fragments[0];
         let body: Vec<u8> = (0..1000).map(|i| i as u8).collect();
         let mut first = vec![22, 3, 1, 3, 232];
         first.extend(&body);
@@ -1187,9 +554,7 @@ mod tests {
     #[test]
     fn packets_range_and_validation() {
         let f = fragment(serde_json::json!({"packets": "1-3", "length": "10-20"}));
-        let TcpMask::Fragment(ref fm) = f.masks[0] else {
-            panic!();
-        };
+        let fm = &f.fragments[0];
         assert_eq!(fm.target, PacketTarget::Range { from: 1, to: 3 });
         assert!(fm.applies_to_write(1));
         assert!(fm.applies_to_write(2));
@@ -1224,7 +589,7 @@ mod tests {
         }))
         .unwrap();
         let pipeline = Arc::new(mask.compile().unwrap().unwrap());
-        assert_eq!(pipeline.masks.len(), 4);
+        assert_eq!(pipeline.fragments.len() + pipeline.masks.masks().len(), 4);
         assert!(pipeline.permits_peer("127.0.0.1".parse().unwrap()));
         assert!(!pipeline.permits_peer("10.0.0.1".parse().unwrap()));
 
@@ -1266,12 +631,26 @@ mod tests {
         }))
         .unwrap();
         let pipeline = Arc::new(mask.compile().unwrap().unwrap());
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let mut client = pipeline.wrap(client_io, false);
+        client.write_all(b"PAYLOAD").await.unwrap();
+        client.shutdown().await.unwrap();
         let mut out = Vec::new();
-        pipeline.write(&mut out, b"PAYLOAD").await.unwrap();
+        server_io.read_to_end(&mut out).await.unwrap();
         let dns_len = u16::from_be_bytes([out[0], out[1]]) as usize;
         assert!(dns_len > 12);
         assert_eq!(&out[2 + dns_len..2 + dns_len + 4], &[0xde, 0xad, 0xbe, 0xef]);
         assert_eq!(&out[2 + dns_len + 4..], b"PAYLOAD");
+
+        // And the server takes both off again.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let mut client = pipeline.wrap(client_io, false);
+        let mut server = pipeline.wrap(server_io, true);
+        client.write_all(b"PAYLOAD").await.unwrap();
+        client.flush().await.unwrap();
+        let mut got = [0u8; 7];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"PAYLOAD");
     }
 
     #[tokio::test]
@@ -1332,7 +711,7 @@ mod tests {
         }))
         .unwrap();
         let pipeline = Arc::new(mask.compile().unwrap().unwrap());
-        let TcpMask::Realm(ref cfg) = pipeline.masks[0] else {
+        let TcpMask::Realm(ref cfg) = pipeline.masks.masks()[0] else {
             panic!("expected realm mask");
         };
         assert_eq!(cfg.scheme, "https");
@@ -1342,8 +721,9 @@ mod tests {
         assert_eq!(cfg.id, "room-42");
 
         // Direct Go-compatible punch packet encode/decode
-        let wire = realm::encode_punch_packet(realm::PunchPacketType::Hello, &cfg.meta).unwrap();
-        let decoded = realm::decode_punch_packet(&wire, &cfg.meta).unwrap();
+        let wire = realm::encode_punch_packet(CRYPTO, realm::PunchPacketType::Hello, &cfg.meta)
+            .unwrap();
+        let decoded = realm::decode_punch_packet(CRYPTO, &wire, &cfg.meta).unwrap();
         assert_eq!(decoded.packet_type, realm::PunchPacketType::Hello);
 
         // Bidirectional TCP loopback roundtrip
@@ -1373,8 +753,8 @@ mod tests {
         // Test AES-128-CFB8 directly
         let key = [0x42u8; 16];
         let iv = [0x24u8; 16];
-        let mut enc = xmc::Aes128Cfb8::new_encrypt(&key, &iv);
-        let mut dec = xmc::Aes128Cfb8::new_decrypt(&key, &iv);
+        let mut enc = xmc::Aes128Cfb8::new_encrypt(CRYPTO, &key, &iv);
+        let mut dec = xmc::Aes128Cfb8::new_decrypt(CRYPTO, &key, &iv);
         let mut data = b"Minecraft 26.1.2 protocol 775 CFB8 stream test!".to_vec();
         let orig = data.clone();
         enc.apply(&mut data);
