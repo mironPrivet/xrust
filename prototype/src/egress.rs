@@ -1191,6 +1191,7 @@ enum VlessSecurity {
         config: Arc<ClientConfig>,
         name: ServerName<'static>,
         reality: bool,
+        require_mlkem: bool,
         /// `alpn` as written.
         alpn: Vec<String>,
         ech_resolver: Option<Arc<EchResolver>>,
@@ -1339,6 +1340,8 @@ struct CascadeReality {
     show: bool,
     #[serde(default)]
     mldsa65_verify: String,
+    #[serde(default)]
+    require_mlkem: bool,
     // TLS options that REALITY does not use.
     #[serde(default, rename = "allowInsecure")]
     _allow_insecure: bool,
@@ -1719,6 +1722,29 @@ impl VlessProxy {
         Ok(socket)
     }
 
+    fn check_mlkem<S>(&self, stream: &TlsStream<ClientSide, S>) -> Result<()> {
+        if let VlessSecurity::Tls {
+            require_mlkem: true,
+            ..
+        } = &self.security
+        {
+            ensure!(
+                stream.negotiated_key_exchange_group()
+                    == Some(rustls::crypto::kx::NamedGroup::X25519MLKEM768),
+                "REALITY server did not negotiate X25519MLKEM768 (requireMlkem is enabled)"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn handshake_for_test<S>(&self, socket: S) -> Result<TlsStream<ClientSide, S>>
+    where
+        S: Tunnel + 'static,
+    {
+        self.handshake(socket).await
+    }
+
     /// Runs a TLS/REALITY handshake over `socket`.
     async fn handshake<S>(&self, socket: S) -> Result<TlsStream<ClientSide, S>>
     where
@@ -1737,9 +1763,12 @@ impl VlessProxy {
             Some(resolver) => resolver.resolve_config(config).await?,
             None => config.clone(),
         };
-        TlsStream::connect_masked(socket, tls_config, name.clone(), self.fragment.as_deref())
-            .await
-            .map_err(anyhow::Error::from)
+        let stream =
+            TlsStream::connect_masked(socket, tls_config, name.clone(), self.fragment.as_deref())
+                .await
+                .map_err(anyhow::Error::from)?;
+        self.check_mlkem(&stream)?;
+        Ok(stream)
     }
 
     /// The TCP connection with its security layer, boxed for a transport.
@@ -1940,11 +1969,12 @@ impl VlessProxy {
                                     };
                                     let wrapped: Box<dyn Tunnel> =
                                         Box::new(mask.wrap(socket, false));
-                                    VlessStream::TlsBoxed(
+                                    let stream =
                                         TlsStream::connect(wrapped, tls_config, name.clone())
                                             .await
-                                            .map_err(anyhow::Error::from)?,
-                                    )
+                                            .map_err(anyhow::Error::from)?;
+                                    self.check_mlkem(&stream)?;
+                                    VlessStream::TlsBoxed(stream)
                                 } else {
                                     VlessStream::Tls(self.handshake(socket).await?)
                                 }
@@ -2095,6 +2125,7 @@ impl CascadeTls {
             config: Arc::new(tls),
             name,
             reality: false,
+            require_mlkem: false,
             alpn: self.alpn,
             ech_resolver,
         })
@@ -2592,6 +2623,13 @@ impl CascadeReality {
     fn compile(self) -> Result<VlessSecurity> {
         let profile = parse_client_hello_profile(&self.fingerprint, true)?
             .unwrap_or(ClientHelloProfile::Chrome);
+        if self.require_mlkem {
+            ensure!(
+                profile.offers_mlkem(),
+                "REALITY fingerprint {:?} does not support ML-KEM-768 (requireMlkem is enabled)",
+                self.fingerprint
+            );
+        }
         let _ = self.show;
         let mldsa65_verify = if self.mldsa65_verify.is_empty() {
             None
@@ -2632,6 +2670,7 @@ impl CascadeReality {
             config: Arc::new(cfg),
             name,
             reality: true,
+            require_mlkem: self.require_mlkem,
             alpn: Vec::new(),
             ech_resolver: None,
         })
@@ -3026,6 +3065,97 @@ mod send_through_tests {
             ClientHelloProfile::Edge85,
         ] {
             assert!(!legacy.offers_mlkem());
+        }
+    }
+
+    #[test]
+    fn reality_require_mlkem_enforces_mlkem_fingerprints_on_outbound() {
+        let build = |fp: &str, require_mlkem: Option<bool>| -> Result<VlessProxy> {
+            let mut reality = serde_json::json!({
+                "serverName": "example.test",
+                "shortId": "01",
+                "fingerprint": fp,
+                "publicKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+            });
+            if let Some(flag) = require_mlkem {
+                reality["requireMlkem"] = serde_json::json!(flag);
+            }
+            let outbound = serde_json::from_value(serde_json::json!({
+                "tag": "p",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{
+                    "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"}]}]},
+                "streamSettings": {"network": "raw", "security": "reality", "realitySettings": reality}
+            }))
+            .unwrap();
+            let Egress::Vless(proxy) = Egress::compile(outbound)? else {
+                panic!("expected VLESS outbound");
+            };
+            Ok(proxy)
+        };
+
+        // Omitted defaults to requireMlkem = false, allowing legacy non-ML-KEM fingerprints.
+        let default_legacy = build("chrome120", None).unwrap();
+        assert!(matches!(
+            default_legacy.security,
+            VlessSecurity::Tls {
+                reality: true,
+                require_mlkem: false,
+                ..
+            }
+        ));
+        assert!(build("safari16", Some(false)).is_ok());
+
+        // requireMlkem = true rejects all legacy non-ML-KEM fingerprints.
+        for non_pq in [
+            "chrome120",
+            "firefox120",
+            "safari16",
+            "ios14",
+            "edge85",
+            "edge106",
+            "360",
+            "qq",
+        ] {
+            let err = build(non_pq, Some(true))
+                .err()
+                .unwrap_or_else(|| panic!("expected {non_pq} to fail when requireMlkem=true"));
+            assert!(
+                err.to_string().contains("ML-KEM-768"),
+                "unexpected error for {non_pq}: {err}"
+            );
+        }
+
+        // requireMlkem = true accepts all ML-KEM-capable fingerprints (including empty and random).
+        for pq in [
+            "",
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "edge",
+            "xray_chrome",
+            "xray_firefox",
+            "random",
+            "randomized",
+            "randomizednoalpn",
+        ] {
+            let proxy = build(pq, Some(true))
+                .unwrap_or_else(|e| panic!("expected {pq:?} to succeed with requireMlkem=true: {e}"));
+            assert!(matches!(
+                proxy.security,
+                VlessSecurity::Tls {
+                    reality: true,
+                    require_mlkem: true,
+                    ..
+                }
+            ));
+        }
+
+        // Repeated random selections always choose ML-KEM-capable profiles.
+        for _ in 0..32 {
+            let p = parse_client_hello_profile("random", true).unwrap().unwrap();
+            assert!(p.offers_mlkem());
         }
     }
 

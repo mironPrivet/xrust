@@ -581,6 +581,8 @@ struct RealitySettings {
     mldsa65_seed: String,
     #[serde(default)]
     limit_fallback_download: crate::fallback_limit::Limit,
+    #[serde(default)]
+    require_mlkem: bool,
     // What a client of this inbound would be given; unused by the server.
     #[serde(default, rename = "spiderX")]
     _spider_x: String,
@@ -727,6 +729,7 @@ mod reality_target_tests {
             [255; 3],
             Duration::from_secs(30),
             None,
+            false,
         )
         .unwrap();
         assert!(empty_allowed.matches(None));
@@ -741,6 +744,7 @@ mod reality_target_tests {
             [255; 3],
             Duration::from_secs(30),
             None,
+            false,
         )
         .unwrap();
         assert!(domain_only.matches(Some("Example.COM")));
@@ -758,15 +762,91 @@ impl ServerCredentialResolver for NoFallbackCredential {
     }
 }
 
+const MLKEM768_X25519_GROUP: u16 = 0x11ec;
+const MLKEM768_X25519_CLIENT_SHARE_LEN: usize = 1184 + 32;
+
+fn is_valid_mlkem768_share(share: Option<&[u8]>) -> bool {
+    share.is_some_and(|bytes| bytes.len() == MLKEM768_X25519_CLIENT_SHARE_LEN)
+}
+
+/// Returns `true` if an encoded TLS ClientHello handshake message offers a valid
+/// `X25519MLKEM768` (`0x11ec`, 1216-byte) entry in its `key_share` (`0x0033`) extension.
+pub(crate) fn client_hello_has_mlkem768_share(handshake: &[u8]) -> bool {
+    fn take<'a>(buf: &'a [u8], offset: &mut usize, len: usize) -> Option<&'a [u8]> {
+        let end = offset.checked_add(len)?;
+        let slice = buf.get(*offset..end)?;
+        *offset = end;
+        Some(slice)
+    }
+    fn read_u16(buf: &[u8], offset: &mut usize) -> Option<u16> {
+        let bytes = take(buf, offset, 2)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    let parse = || -> Option<bool> {
+        if handshake.len() < 4 || handshake[0] != 1 {
+            return Some(false);
+        }
+        let body_len = (usize::from(handshake[1]) << 16)
+            | (usize::from(handshake[2]) << 8)
+            | usize::from(handshake[3]);
+        let body = handshake.get(4..4usize.checked_add(body_len)?)?;
+
+        let mut offset = 0usize;
+        let _ = take(body, &mut offset, 2 + 32)?; // legacy_version + random
+        let session_id_len = usize::from(*take(body, &mut offset, 1)?.first()?);
+        let _ = take(body, &mut offset, session_id_len)?;
+        let cipher_suites_len = usize::from(read_u16(body, &mut offset)?);
+        let _ = take(body, &mut offset, cipher_suites_len)?;
+        let compression_len = usize::from(*take(body, &mut offset, 1)?.first()?);
+        let _ = take(body, &mut offset, compression_len)?;
+        if offset == body.len() {
+            return Some(false);
+        }
+        let extensions_len = usize::from(read_u16(body, &mut offset)?);
+        let extensions = take(body, &mut offset, extensions_len)?;
+
+        let mut ext_off = 0usize;
+        while ext_off < extensions.len() {
+            let ext_type = read_u16(extensions, &mut ext_off)?;
+            let ext_len = usize::from(read_u16(extensions, &mut ext_off)?);
+            let ext_data = take(extensions, &mut ext_off, ext_len)?;
+            if ext_type == 0x0033 {
+                let mut ks_off = 0usize;
+                let shares_len = usize::from(read_u16(ext_data, &mut ks_off)?);
+                let shares = take(ext_data, &mut ks_off, shares_len)?;
+                let mut s_off = 0usize;
+                while s_off < shares.len() {
+                    let group = read_u16(shares, &mut s_off)?;
+                    let share_len = usize::from(read_u16(shares, &mut s_off)?);
+                    let share = take(shares, &mut s_off, share_len)?;
+                    if group == MLKEM768_X25519_GROUP && is_valid_mlkem768_share(Some(share)) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    };
+
+    parse().unwrap_or(false)
+}
+
 #[derive(Debug)]
 pub struct VerifyServerName {
     names: Vec<String>,
     reality: Arc<dyn ClientHelloVerifier>,
+    require_mlkem: bool,
 }
 
 impl VerifyServerName {
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    #[cfg(test)]
+    pub fn require_mlkem(&self) -> bool {
+        self.require_mlkem
     }
 
     fn matches(&self, name: Option<&str>) -> bool {
@@ -777,6 +857,9 @@ impl VerifyServerName {
     }
 
     pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {
+        if self.require_mlkem && !client_hello_has_mlkem768_share(probe.handshake()) {
+            return Ok(false);
+        }
         Ok(self.matches(probe.server_name()) && self.reality.verify_client_hello_probe(probe)?)
     }
 }
@@ -797,6 +880,15 @@ impl ClientHelloVerifier for VerifyServerName {
         if !self.matches(hello.server_name().map(|name| name.as_ref())) {
             return Err(rustls::Error::General("unexpected REALITY SNI".into()));
         }
+        if self.require_mlkem
+            && !is_valid_mlkem768_share(
+                hello.key_share(rustls::crypto::kx::NamedGroup::X25519MLKEM768),
+            )
+        {
+            return Err(rustls::Error::General(
+                "REALITY requires X25519MLKEM768 key_share".into(),
+            ));
+        }
         self.reality.verify_client_hello(hello)
     }
 
@@ -812,6 +904,7 @@ impl ClientHelloVerifier for VerifyServerName {
             hash.write(name.as_bytes());
             hash.write_u8(0);
         }
+        hash.write_u8(u8::from(self.require_mlkem));
         self.reality.hash_config(hash);
     }
 }
@@ -1043,6 +1136,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
         [255; 3],
         Duration::from_secs(30),
         None,
+        false,
     )?;
     Ok(assemble(
         vec![Inbound {
@@ -1621,6 +1715,7 @@ impl StreamSettings {
                     version(&reality.max_client_ver, [255; 3])?,
                     Duration::from_millis(reality.max_time_diff),
                     mldsa65_seed(&reality.mldsa65_seed, &reality.private_key)?,
+                    reality.require_mlkem,
                 )?;
                 Ok(Transport::Reality {
                     tls,
@@ -1711,6 +1806,7 @@ fn mldsa65_seed(seed: &str, private_key: &str) -> Result<Option<[u8; 32]>> {
         .context("invalid mldsa65Seed")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reality_tls(
     private_key: &str,
     short_ids: &[String],
@@ -1719,6 +1815,7 @@ pub(crate) fn reality_tls(
     maximum: [u8; 3],
     skew: Duration,
     mldsa65: Option<[u8; 32]>,
+    require_mlkem: bool,
 ) -> Result<(Arc<ServerConfig>, Arc<VerifyServerName>)> {
     ensure!(minimum <= maximum, "invalid REALITY version range");
     ensure!(
@@ -1739,7 +1836,14 @@ pub(crate) fn reality_tls(
         .iter()
         .map(|id| parse_id(id))
         .collect::<Result<Vec<_>>>()?;
-    let mut tls = ServerConfig::builder(Arc::new(default_x25519_tls13_reality_provider()))
+    let mut provider = default_x25519_tls13_reality_provider();
+    if require_mlkem {
+        provider.kx_groups = std::borrow::Cow::Owned(vec![
+            rustls_aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls_aws_lc_rs::kx_group::X25519,
+        ]);
+    }
+    let mut tls = ServerConfig::builder(Arc::new(provider))
         .with_no_client_auth()
         .with_server_credential_resolver(Arc::new(NoFallbackCredential))?;
     let mut reality =
@@ -1756,6 +1860,7 @@ pub(crate) fn reality_tls(
     let verifier = Arc::new(VerifyServerName {
         names,
         reality: reality.build_verifier()?,
+        require_mlkem,
     });
     tls.dangerous()
         .set_reality_client_hello_verifier(Some(verifier.clone()));
@@ -1945,6 +2050,114 @@ mod reality_mldsa65_tests {
         assert!(mldsa65_seed(seed, seed).is_err());
         assert!(mldsa65_seed("AQID", "other").is_err());
         assert!(mldsa65_seed("not base64!", "other").is_err());
+    }
+}
+
+#[cfg(test)]
+mod reality_require_mlkem_tests {
+    use super::*;
+
+    fn client_hello_with_extensions(extensions: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(32); // session_id_len
+        body.extend_from_slice(&[0x22; 32]); // session_id
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher_suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(extensions);
+
+        let mut handshake = vec![1];
+        handshake.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        handshake.extend_from_slice(&body);
+        handshake
+    }
+
+    fn ext(ext_type: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + data.len());
+        out.extend_from_slice(&ext_type.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn key_share_ext(entries: &[(u16, usize)]) -> Vec<u8> {
+        let mut shares = Vec::new();
+        for &(group, len) in entries {
+            shares.extend_from_slice(&group.to_be_bytes());
+            shares.extend_from_slice(&(len as u16).to_be_bytes());
+            shares.resize(shares.len() + len, 0xab);
+        }
+        let mut data = Vec::with_capacity(2 + shares.len());
+        data.extend_from_slice(&(shares.len() as u16).to_be_bytes());
+        data.extend_from_slice(&shares);
+        ext(0x0033, &data)
+    }
+
+    #[test]
+    fn reality_settings_require_mlkem_defaults_false_and_parses_bool() {
+        let omitted: RealitySettings = serde_json::from_value(serde_json::json!({
+            "target": "127.0.0.1:1",
+            "privateKey": "k",
+            "serverNames": ["example.test"],
+            "shortIds": ["01"],
+        }))
+        .unwrap();
+        assert!(!omitted.require_mlkem);
+
+        let enabled: RealitySettings = serde_json::from_value(serde_json::json!({
+            "target": "127.0.0.1:1",
+            "privateKey": "k",
+            "serverNames": ["example.test"],
+            "shortIds": ["01"],
+            "requireMlkem": true,
+        }))
+        .unwrap();
+        assert!(enabled.require_mlkem);
+
+        let disabled: RealitySettings = serde_json::from_value(serde_json::json!({
+            "target": "127.0.0.1:1",
+            "privateKey": "k",
+            "serverNames": ["example.test"],
+            "shortIds": ["01"],
+            "requireMlkem": false,
+        }))
+        .unwrap();
+        assert!(!disabled.require_mlkem);
+    }
+
+    #[test]
+    fn client_hello_mlkem_key_share_detection_is_strict() {
+        // Valid X25519MLKEM768 key share (1216 bytes) alongside X25519.
+        let hybrid = client_hello_with_extensions(&key_share_ext(&[
+            (0x11ec, 1184 + 32),
+            (0x001d, 32),
+        ]));
+        assert!(client_hello_has_mlkem768_share(&hybrid));
+
+        // Only X25519 key share -> false.
+        let classic = client_hello_with_extensions(&key_share_ext(&[(0x001d, 32)]));
+        assert!(!client_hello_has_mlkem768_share(&classic));
+
+        // supported_groups (0x000a) lists 0x11ec, but key_share only sends X25519 -> false.
+        let mut exts = ext(0x000a, &[0x00, 0x04, 0x11, 0xec, 0x00, 0x1d]);
+        exts.extend_from_slice(&key_share_ext(&[(0x001d, 32)]));
+        let groups_only = client_hello_with_extensions(&exts);
+        assert!(!client_hello_has_mlkem768_share(&groups_only));
+
+        // 0x11ec key share with wrong length -> false.
+        let bad_len = client_hello_with_extensions(&key_share_ext(&[(0x11ec, 32)]));
+        assert!(!client_hello_has_mlkem768_share(&bad_len));
+
+        // Malformed / truncated / non-ClientHello inputs -> false, no panic.
+        for bad in [&[][..], &[1, 0, 0, 0][..], &[2, 0, 0, 4, 0, 0, 0, 0][..], &hybrid[..20]] {
+            assert!(!client_hello_has_mlkem768_share(bad));
+        }
     }
 }
 

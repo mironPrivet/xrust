@@ -300,6 +300,13 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ClientSide, Io> {
 }
 
 impl<Side: SideData, Io> TlsStream<Side, Io> {
+    /// The key exchange group negotiated during the TLS handshake, if known.
+    pub fn negotiated_key_exchange_group(&self) -> Option<rustls::crypto::kx::NamedGroup> {
+        self.conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+    }
+
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     pub fn direct_write_switch(&self) -> Option<DirectWrite> {
         (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
