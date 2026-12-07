@@ -261,8 +261,8 @@ async fn session(
             // Bytes the application sent behind its request must not be lost.
             pending.extend_from_slice(stream.buffer());
             let socket = stream.into_inner();
-            let stream = Prefixed::new(pending, socket);
             if inbound.sniffing.enabled {
+                let stream = Prefixed::new(pending, socket);
                 crate::relay_sniffed_tcp(
                     stream,
                     backend,
@@ -285,7 +285,11 @@ async fn session(
                     &Detected::default(),
                 )
                 .await?;
-                crate::relay_plain_tcp(stream, origin).await
+                if pending.is_empty() {
+                    crate::relay_plain_tcp(socket, origin).await
+                } else {
+                    crate::relay_plain_tcp(Prefixed::new(pending, socket), origin).await
+                }
             }
         }
     }

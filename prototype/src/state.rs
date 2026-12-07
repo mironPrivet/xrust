@@ -679,6 +679,10 @@ impl<T> Metered<T> {
     pub fn meter(&self) -> &Meter {
         &self.meter
     }
+
+    pub fn into_parts(self) -> (T, Meter) {
+        (self.inner, self.meter)
+    }
 }
 
 impl Metered<Box<dyn crate::backend::Tunnel>> {

@@ -2295,6 +2295,20 @@ async fn relay_raw_uplink(
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
+    if splice::enabled()
+        && !origin.meter().is_shaped()
+        && (&stream as &dyn std::any::Any).is::<TcpStream>()
+        && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
+    {
+        let client: TcpStream = *(Box::new(stream) as Box<dyn std::any::Any>)
+            .downcast::<TcpStream>()
+            .unwrap();
+        let (boxed_origin, meter) = origin.into_parts();
+        let remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
+            .downcast::<TcpStream>()
+            .unwrap();
+        return relay_spliced_tcp(client, remote, meter, policy, progress).await;
+    }
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
@@ -2307,6 +2321,68 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     let downlink = async {
         half_close::copy(&mut source, &mut write).await?;
         write.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let relay = half_close::join_with_timeouts(
+        uplink,
+        downlink,
+        progress.clone(),
+        policy.downlink_only_timeout(),
+        policy.uplink_only_timeout(),
+    );
+    half_close::until_idle(relay, progress, policy.conn_idle_timeout()).await
+}
+
+async fn relay_spliced_tcp(
+    mut client: TcpStream,
+    mut remote: TcpStream,
+    meter: Meter,
+    policy: Arc<state::RuntimePolicy>,
+    progress: half_close::Progress,
+) -> Result<()> {
+    progress.spliced();
+    let (c_read, mut c_write) = client.split();
+    let (r_read, mut r_write) = remote.split();
+    let up_meter = meter.clone();
+    let down_meter = meter;
+    let up_progress = progress.clone();
+    let down_progress = progress.clone();
+    let uplink = async {
+        if let splice::Transfer::Buffered(leftover) =
+            splice::copy(c_read.as_ref(), r_write.as_ref(), |size| {
+                up_meter.add(size, true);
+                up_progress.add(size);
+            })
+            .await?
+        {
+            if !leftover.is_empty() {
+                r_write.write_all(&leftover).await?;
+                up_meter.add(leftover.len(), true);
+                up_progress.add(leftover.len());
+            }
+            let mut r = up_progress.reader(Metered::new(c_read, up_meter.clone()));
+            half_close::copy(&mut r, &mut r_write).await?;
+        }
+        r_write.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let downlink = async {
+        if let splice::Transfer::Buffered(leftover) =
+            splice::copy(r_read.as_ref(), c_write.as_ref(), |size| {
+                down_meter.add(size, false);
+                down_progress.add(size);
+            })
+            .await?
+        {
+            if !leftover.is_empty() {
+                c_write.write_all(&leftover).await?;
+                down_meter.add(leftover.len(), false);
+                down_progress.add(leftover.len());
+            }
+            let mut r = down_progress.reader(Metered::new(r_read, down_meter.clone()));
+            half_close::copy(&mut r, &mut c_write).await?;
+        }
+        c_write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let relay = half_close::join_with_timeouts(
