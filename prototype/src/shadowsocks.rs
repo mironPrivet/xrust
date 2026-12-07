@@ -736,6 +736,7 @@ async fn tcp_session(
         .await?
     };
     let progress = half_close::Progress::default();
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (source, mut destination) = origin.into_split();
     let mut ss_reader = progress.reader(ss_reader);
     let mut source = progress.reader(source);
@@ -749,8 +750,9 @@ async fn tcp_session(
         ss_writer.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
+    let relay = half_close::join(uplink, downlink, progress.clone());
     tokio::select! {
-        result = half_close::join(uplink, downlink, progress) => result,
+        result = half_close::until_idle(relay, progress, idle) => result,
         _ = client.user.revoked() => Ok(()),
     }
 }

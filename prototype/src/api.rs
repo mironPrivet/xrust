@@ -143,7 +143,7 @@ impl Api {
                         client.user.cancel();
                     }
                 }
-                self.state.stats.remove_online(&email);
+                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -214,7 +214,7 @@ impl Api {
                     }
                     keep
                 });
-                self.state.stats.remove_online(&email);
+                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -1460,7 +1460,7 @@ impl HandlerService for Api {
                         user.cancel();
                     }
                 }
-                self.state.stats.remove_online(&email);
+                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -1842,6 +1842,18 @@ fn online_user(name: &str) -> Result<&str, Status> {
         .ok_or_else(|| Status::invalid_argument("invalid online counter name"))
 }
 
+impl Api {
+    /// Xray answers NotFound for a user without an online map. Xray keeps an
+    /// emptied map; here it goes away with the last session, so that Remnawave,
+    /// which reads NotFound as offline, is not told a departed user is online.
+    fn online_of(&self, name: &str) -> Result<std::collections::HashMap<String, i64>, Status> {
+        self.state
+            .stats
+            .online_ips(online_user(name)?)
+            .ok_or_else(|| Status::not_found(format!("{name} not found.")))
+    }
+}
+
 #[tonic::async_trait]
 impl StatsService for Api {
     async fn get_stats(
@@ -1919,12 +1931,7 @@ impl StatsService for Api {
         request: Request<GetStatsRequest>,
     ) -> Result<Response<GetStatsResponse>, Status> {
         let name = request.into_inner().name;
-        let count = self
-            .state
-            .stats
-            .online()
-            .get(online_user(&name)?)
-            .map_or(0, |ips| ips.len());
+        let count = self.online_of(&name)?.len();
         Ok(make_stat(name, count as i64))
     }
 
@@ -1933,12 +1940,7 @@ impl StatsService for Api {
         request: Request<GetStatsRequest>,
     ) -> Result<Response<GetStatsOnlineIpListResponse>, Status> {
         let name = request.into_inner().name;
-        let ips = self
-            .state
-            .stats
-            .online()
-            .remove(online_user(&name)?)
-            .unwrap_or_default();
+        let ips = self.online_of(&name)?;
         Ok(Response::new(GetStatsOnlineIpListResponse { name, ips }))
     }
 
@@ -1946,7 +1948,15 @@ impl StatsService for Api {
         &self,
         _: Request<GetAllOnlineUsersRequest>,
     ) -> Result<Response<GetAllOnlineUsersResponse>, Status> {
-        let users = self.state.stats.online().into_keys().collect();
+        // Xray answers with the names of its online maps, not bare emails;
+        // Remnawave's node splits them at `>>>`.
+        let users = self
+            .state
+            .stats
+            .online_users()
+            .into_iter()
+            .map(|email| format!("user>>>{email}>>>online"))
+            .collect();
         Ok(Response::new(GetAllOnlineUsersResponse { users }))
     }
 
@@ -1966,7 +1976,7 @@ impl StatsService for Api {
                 UserStat {
                     email,
                     ips,
-                    traffic: None,
+                    traffic: request.include_traffic.then(Default::default),
                 },
             );
         }
@@ -1979,10 +1989,10 @@ impl StatsService for Api {
                 else {
                     continue;
                 };
-                let user = users.entry(email.to_owned()).or_insert_with(|| UserStat {
-                    email: email.to_owned(),
-                    ..Default::default()
-                });
+                // Only online users are reported, and only their counters reset.
+                let Some(user) = users.get_mut(email) else {
+                    continue;
+                };
                 let traffic = user.traffic.get_or_insert_default();
                 let value = read_counter(value, request.reset);
                 if direction == "uplink" {

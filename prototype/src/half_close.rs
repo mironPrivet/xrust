@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -11,9 +11,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
 pub const IDLE_AFTER_FIN: Duration = Duration::from_secs(120);
+/// Xray's idle limit for a connection it has handed to `splice`.
+const SPLICED_IDLE: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Default)]
-pub struct Progress(Arc<AtomicU64>);
+pub struct Progress(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    bytes: AtomicU64,
+    spliced: AtomicBool,
+}
 
 impl Progress {
     pub fn reader<R>(&self, inner: R) -> ProgressReader<R> {
@@ -24,11 +32,15 @@ impl Progress {
     }
     pub fn add(&self, bytes: usize) {
         if bytes != 0 {
-            self.0.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.0.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
+    /// Marks the connection as spliced, which relaxes [`until_idle`].
+    pub fn spliced(&self) {
+        self.0.spliced.store(true, Ordering::Relaxed);
+    }
     fn load(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -198,6 +210,39 @@ where
     }
 }
 
+/// Ends `relay` once `progress` has not moved for `idle_limit` (Xray's `connIdle`),
+/// so that a peer which vanished without closing cannot hold its session open.
+pub async fn until_idle<E, F>(relay: F, progress: Progress, idle_limit: Duration) -> Result<(), E>
+where
+    E: From<io::Error>,
+    F: Future<Output = Result<(), E>>,
+{
+    tokio::pin!(relay);
+    let mut observed = progress.load();
+    let mut quiet = Duration::ZERO;
+    loop {
+        tokio::select! {
+            result = &mut relay => return result,
+            _ = tokio::time::sleep(idle_limit) => {}
+        }
+        let current = progress.load();
+        if current != observed {
+            observed = current;
+            quiet = Duration::ZERO;
+            continue;
+        }
+        quiet += idle_limit;
+        if progress.0.spliced.load(Ordering::Relaxed) && quiet < SPLICED_IDLE {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("TCP relay was idle for {} seconds", quiet.as_secs()),
+        )
+        .into());
+    }
+}
+
 async fn wait_for_remaining<E, F>(
     mut remaining: Pin<&mut F>,
     progress: Progress,
@@ -257,6 +302,39 @@ mod tests {
             io::ErrorKind::TimedOut
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_relay_ends_after_the_idle_limit_and_a_busy_one_does_not() {
+        let limit = Duration::from_secs(300);
+        let silent = until_idle::<io::Error, _>(std::future::pending(), Progress::default(), limit);
+        let started = Instant::now();
+        assert_eq!(
+            silent.await.expect_err("silent relay must end").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(started.elapsed(), limit);
+
+        let progress = Progress::default();
+        let busy = progress.clone();
+        let relay = async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_secs(299)).await;
+                busy.add(1);
+            }
+            Ok::<(), io::Error>(())
+        };
+        until_idle(relay, progress, limit)
+            .await
+            .expect("busy relay retained");
+
+        let progress = Progress::default();
+        progress.spliced();
+        let started = Instant::now();
+        until_idle::<io::Error, _>(std::future::pending(), progress, limit)
+            .await
+            .expect_err("even a spliced relay ends");
+        assert_eq!(started.elapsed(), SPLICED_IDLE);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn progress_resets_the_post_fin_idle_window() {
         let progress = Progress::default();

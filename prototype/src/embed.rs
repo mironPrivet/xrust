@@ -130,8 +130,6 @@ impl Instance {
                             return;
                         }
                     };
-                    // Embedded client mode does not need the 1-second server online-IP clock ticker.
-                    cfg.state.stats.init_clock();
                     tblocker::registry().attach_state(&cfg.state);
                     let observatory_refresh = Arc::new(tokio::sync::Notify::new());
 

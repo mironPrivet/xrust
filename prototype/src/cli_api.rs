@@ -1646,7 +1646,6 @@ mod tests {
             .unwrap()
             .with_id(seed_uid);
         let traffic = Arc::new(Traffic::default());
-        traffic.init_clock();
         let meter = crate::state::Meter::new(
             traffic.clone(),
             "vless-in",
@@ -1676,6 +1675,8 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let st_clone = state.clone();
         let task = tokio::spawn(async move {
+            // The seeded session stays open, and so online, while the API serves.
+            let _session = meter;
             let _ = crate::api::serve_tcp_listener(listener, st_clone, backend).await;
         });
         (addr, state, task)
@@ -1746,7 +1747,7 @@ mod tests {
             .await
             .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["users"], json!(["seed@example.com"]));
+        assert_eq!(v["users"], json!(["user>>>seed@example.com>>>online"]));
 
         // 3. Handler: lsi, inbounduser, inboundusercount, adu, rmu, adi, rmi, lso, ado, rmo
         let out = execute_api(&sv(&["lsi", &sflag, "--isOnlyTags=true"]))

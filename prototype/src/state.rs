@@ -1,9 +1,9 @@
+use Ordering::Relaxed;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -206,13 +206,61 @@ impl RuntimePolicy {
 #[derive(Default)]
 pub struct Traffic {
     pub counters: Mutex<HashMap<String, Arc<Counter>>>,
-    online: Mutex<HashMap<String, HashMap<IpAddr, i64>>>,
-    clock: AtomicI64,
+    /// Addresses with at least one live session, per user email.
+    online: Mutex<HashMap<String, HashMap<IpAddr, OnlineIp>>>,
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
     pub policy: Arc<RuntimePolicy>,
     pub shaper: Arc<crate::shaper::UserShaper>,
     pub load_sampler: Arc<crate::hints::NodeLoadSampler>,
+}
+
+struct OnlineIp {
+    sessions: usize,
+    /// When the newest session from this address started, as Xray reports it.
+    last_seen: i64,
+}
+
+/// One live session of a user from one address; dropping it ends the session.
+///
+/// This is Xray's reference-counted online map: an address is online exactly
+/// while one of these exists for it, however the session ends.
+pub struct OnlineGuard {
+    stats: Arc<Traffic>,
+    email: String,
+    ip: IpAddr,
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        let mut online = self.stats.online.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ips) = online.get_mut(&self.email) else {
+            return;
+        };
+        if let Some(entry) = ips.get_mut(&self.ip) {
+            entry.sessions -= 1;
+            if entry.sessions == 0 {
+                ips.remove(&self.ip);
+            }
+        }
+        if ips.is_empty() {
+            online.remove(&self.email);
+        }
+    }
+}
+
+/// Addresses as Xray prints them: IPv6 in brackets.
+fn online_address(ip: &IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
+}
+
+fn listed(ips: &HashMap<IpAddr, OnlineIp>) -> HashMap<String, i64> {
+    ips.iter()
+        .map(|(ip, entry)| (online_address(ip), entry.last_seen))
+        .collect()
 }
 
 /// Per-user active connection limiter with RAII release guards.
@@ -302,66 +350,61 @@ fn now() -> i64 {
 }
 
 impl Traffic {
-    pub fn init_clock(&self) {
-        self.clock.store(now(), Relaxed);
-    }
-
     pub fn total_bytes(&self) -> i64 {
         let guard = self.counters.lock().unwrap();
-        guard
-            .values()
-            .map(|c| read_counter(c, false))
-            .sum()
+        guard.values().map(|c| read_counter(c, false)).sum()
     }
 
-    pub fn start_clock(self: &Arc<Self>) {
-        self.clock.store(now(), Relaxed);
+    /// Starts the load sampler and forgets shaper buckets nobody uses.
+    pub fn start_housekeeping(self: &Arc<Self>) {
         self.load_sampler.start(self.metrics.clone());
         let stats = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut sweep = 0u64;
+            ticker.tick().await;
             loop {
                 ticker.tick().await;
                 let Some(stats) = stats.upgrade() else {
                     break;
                 };
-                let current = now();
-                stats.clock.store(current, Relaxed);
-                sweep += 1;
-                if sweep.is_multiple_of(60) {
-                    stats.prune_online(current);
-                }
+                stats.shaper.prune_idle(Duration::from_secs(300));
             }
         });
     }
 
-    fn prune_online(&self, time: i64) {
-        let mut online = self.online.lock().unwrap();
-        online.retain(|_, ips| {
-            ips.retain(|_, seen| time - *seen < 300);
-            !ips.is_empty()
-        });
-        drop(online);
-        self.shaper.prune_idle(Duration::from_secs(300));
-    }
-
-    fn touch(&self, email: &str, ip: IpAddr, time: i64) {
-        if !email.is_empty() {
-            let mut online = self.online.lock().unwrap();
-            if let Some(ips) = online.get_mut(email) {
-                ips.insert(ip, time);
-            } else {
-                let mut ips = HashMap::new();
-                ips.insert(ip, time);
-                online.insert(email.to_owned(), ips);
-            }
+    /// Counts one session of `email` from `ip` until the guard is dropped.
+    /// Anonymous and loopback sessions are not listed, as in Xray.
+    pub fn track_online(self: &Arc<Self>, email: &str, ip: IpAddr) -> Option<OnlineGuard> {
+        let ip = ip.to_canonical();
+        let local =
+            ip == IpAddr::from(Ipv4Addr::LOCALHOST) || ip == IpAddr::from(Ipv6Addr::LOCALHOST);
+        if email.is_empty() || local {
+            return None;
         }
+        let time = now();
+        let mut online = self.online.lock().unwrap();
+        // Looked up first so that a user who is already online costs no allocation.
+        if !online.contains_key(email) {
+            online.insert(email.to_owned(), HashMap::new());
+        }
+        let entry = online.get_mut(email)?.entry(ip).or_insert(OnlineIp {
+            sessions: 0,
+            last_seen: time,
+        });
+        entry.sessions += 1;
+        entry.last_seen = time;
+        drop(online);
+        Some(OnlineGuard {
+            stats: self.clone(),
+            email: email.to_owned(),
+            ip,
+        })
     }
 
-    pub fn remove_online(&self, email: &str) {
-        self.online.lock().unwrap().remove(email);
+    /// Drops a removed account's counters and shaper. Its sessions are cancelled
+    /// separately and leave the online map as they end.
+    pub fn remove_user(&self, email: &str) {
         if !email.is_empty() {
             let mut counters = self.counters.lock().unwrap();
             counters.remove(&format!("user>>>{email}>>>traffic>>>uplink"));
@@ -371,23 +414,21 @@ impl Traffic {
         }
     }
 
+    /// The addresses of one user, `None` when it has no live session.
+    pub fn online_ips(&self, email: &str) -> Option<HashMap<String, i64>> {
+        self.online.lock().unwrap().get(email).map(listed)
+    }
+
+    pub fn online_users(&self) -> Vec<String> {
+        self.online.lock().unwrap().keys().cloned().collect()
+    }
+
     pub fn online(&self) -> HashMap<String, HashMap<String, i64>> {
-        let mut online = self.online.lock().unwrap();
-        let time = now();
-        online.retain(|_, ips| {
-            ips.retain(|_, seen| time - *seen < 300);
-            !ips.is_empty()
-        });
-        online
+        self.online
+            .lock()
+            .unwrap()
             .iter()
-            .map(|(email, ips)| {
-                (
-                    email.clone(),
-                    ips.iter()
-                        .map(|(ip, seen)| (ip.to_string(), *seen))
-                        .collect(),
-                )
-            })
+            .map(|(email, ips)| (email.clone(), listed(ips)))
             .collect()
     }
 }
@@ -399,17 +440,16 @@ struct MeterInner {
     stats: Arc<Traffic>,
     email: String,
     shaper_key: String,
-    ip: IpAddr,
+    /// Keeps the user online for as long as any clone of the meter lives.
+    _online: Option<OnlineGuard>,
     inbound: String,
     outbound: Option<String>,
     up: OnceLock<Vec<Arc<Counter>>>,
     down: OnceLock<Vec<Arc<Counter>>>,
     bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
-    next_touch: AtomicI64,
     shard: usize,
 }
 
-const ONLINE_UPDATE_INTERVAL: i64 = 5;
 const SHARDS: usize = 8;
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -477,11 +517,7 @@ impl Meter {
         id: Uuid,
         ip: IpAddr,
     ) -> Self {
-        let cached = stats.clock.load(Relaxed);
-        let time = if cached > 0 { cached } else { now() };
-        if !email.is_empty() {
-            stats.touch(email, ip, time);
-        }
+        let online = stats.track_online(email, ip);
         let shaper_key = if !email.is_empty() {
             email.to_owned()
         } else if !id.is_nil() {
@@ -493,13 +529,12 @@ impl Meter {
             stats,
             email: email.to_owned(),
             shaper_key,
-            ip,
+            _online: online,
             inbound: inbound.to_owned(),
             outbound: outbound.map(str::to_owned),
             up: OnceLock::new(),
             down: OnceLock::new(),
             bucket: OnceLock::new(),
-            next_touch: AtomicI64::new(time + ONLINE_UPDATE_INTERVAL),
             shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
         }))
     }
@@ -585,18 +620,6 @@ impl Meter {
             counter.add(inner.shard, size as i64);
         }
         inner.stats.metrics.add_bytes(size as u64, uplink);
-        if !inner.email.is_empty() {
-            let time = inner.stats.clock.load(Relaxed);
-            let next = inner.next_touch.load(Relaxed);
-            if time >= next
-                && inner
-                    .next_touch
-                    .compare_exchange(next, time + ONLINE_UPDATE_INTERVAL, Relaxed, Relaxed)
-                    .is_ok()
-            {
-                inner.stats.touch(&inner.email, inner.ip, time);
-            }
-        }
     }
 }
 
@@ -777,28 +800,105 @@ mod tests {
         assert_eq!(read_counter(&counter, false), 0);
     }
 
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn session(stats: &Arc<Traffic>, email: &str, address: &str) -> Meter {
+        Meter::new(stats.clone(), "in", Some("out"), email, ip(address))
+    }
+
     #[test]
-    fn remove_online_clears_online_map_and_user_counters() {
+    fn an_address_is_online_exactly_while_a_session_holds_it() {
         let stats = Arc::new(Traffic::default());
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let meter = Meter::new(stats.clone(), "in", Some("out"), "user@test", ip);
-        meter.add(512, true);
-        meter.add(1024, false);
-        stats.touch("user@test", ip, now());
-        assert!(stats.online().contains_key("user@test"));
+        let first = session(&stats, "user@test", "198.51.100.1");
+        let relay_half = first.clone();
+        let second = session(&stats, "user@test", "::ffff:198.51.100.1");
+        let moved = session(&stats, "user@test", "2001:db8::1");
+        let mut ips: Vec<_> = stats.online_ips("user@test").unwrap().into_keys().collect();
+        ips.sort();
+        assert_eq!(ips, ["198.51.100.1", "[2001:db8::1]"]);
+
+        drop(first);
+        drop(second);
+        assert_eq!(stats.online_ips("user@test").unwrap().len(), 2);
+        drop(relay_half);
+        assert_eq!(stats.online_ips("user@test").unwrap().len(), 1);
+        drop(moved);
+        assert!(stats.online_ips("user@test").is_none());
+        assert!(stats.online_users().is_empty());
+    }
+
+    #[test]
+    fn anonymous_and_loopback_sessions_are_not_listed() {
+        let stats = Arc::new(Traffic::default());
+        let _held = [
+            session(&stats, "", "198.51.100.1"),
+            session(&stats, "user@test", "127.0.0.1"),
+            session(&stats, "user@test", "::1"),
+            session(&stats, "user@test", "::ffff:127.0.0.1"),
+        ];
+        assert!(stats.online().is_empty());
+    }
+
+    #[test]
+    fn concurrent_connects_and_disconnects_leave_nothing_behind() {
+        let stats = Arc::new(Traffic::default());
+        let held = session(&stats, "user3@test", "198.51.100.200");
+        thread::scope(|scope| {
+            for worker in 0..8 {
+                let stats = &stats;
+                scope.spawn(move || {
+                    for turn in 0..2_000 {
+                        let email = format!("user{}@test", turn % 5);
+                        let _a = session(stats, &email, &format!("198.51.100.{}", turn % 7));
+                        let _b = session(stats, &email, &format!("203.0.113.{worker}"));
+                    }
+                });
+            }
+        });
+        assert_eq!(stats.online_users(), ["user3@test"]);
+        assert_eq!(stats.online_ips("user3@test").unwrap().len(), 1);
+        drop(held);
+        assert!(stats.online().is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborted_session_leaves_the_online_map() {
+        let stats = Arc::new(Traffic::default());
+        let meter = session(&stats, "user@test", "198.51.100.1");
+        let task = tokio::spawn(async move {
+            let _meter = meter;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(stats.online_users(), ["user@test"]);
+        task.abort();
+        let _ = task.await;
+        assert!(stats.online().is_empty());
+    }
+
+    #[test]
+    fn a_removed_account_loses_its_counters_but_live_sessions_stay_honest() {
+        let stats = Arc::new(Traffic::default());
+        let old = session(&stats, "user@test", "198.51.100.1");
+        old.add(512, true);
+        old.add(1024, false);
+        stats.remove_user("user@test");
         assert!(
             stats
                 .counters
                 .lock()
                 .unwrap()
-                .contains_key("user>>>user@test>>>traffic>>>uplink")
+                .keys()
+                .all(|name| !name.starts_with("user>>>"))
         );
-
-        stats.remove_online("user@test");
-        assert!(!stats.online().contains_key("user@test"));
-        let counters = stats.counters.lock().unwrap();
-        assert!(!counters.contains_key("user>>>user@test>>>traffic>>>uplink"));
-        assert!(!counters.contains_key("user>>>user@test>>>traffic>>>downlink"));
+        // Re-added at once, as the panel does on an account update.
+        let new = session(&stats, "user@test", "198.51.100.1");
+        drop(old);
+        assert_eq!(stats.online_users(), ["user@test"]);
+        drop(new);
+        assert!(stats.online().is_empty());
     }
 
     #[test]

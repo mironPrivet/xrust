@@ -206,6 +206,7 @@ async fn tcp(
         )
         .await?
     };
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (mut read, mut write) = tokio::io::split(origin);
     let progress = crate::half_close::Progress::default();
     let upload = async {
@@ -227,7 +228,8 @@ async fn tcp(
                 .await?;
         }
     };
-    crate::half_close::join(upload, download, progress.clone()).await
+    let relay = crate::half_close::join(upload, download, progress.clone());
+    crate::half_close::until_idle(relay, progress.clone(), idle).await
 }
 
 async fn udp(
@@ -310,6 +312,9 @@ async fn dispatch(
 ) -> Result<()> {
     let mut sessions = HashMap::<u16, Session>::new();
     let mut workers = JoinSet::new();
+    // Xray holds a Mux user online until the carrier closes, not only while a
+    // sub-stream runs. Counted from the first sub-stream.
+    let mut online = None;
     const MUX_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
     let idle = tokio::time::sleep(MUX_IDLE);
     tokio::pin!(idle);
@@ -369,6 +374,11 @@ async fn dispatch(
             if sessions.len() >= MAX_SESSIONS {
                 replies.send(response(id, None, None, true)).await?;
                 continue;
+            }
+            if online.is_none() {
+                online = context
+                    .traffic
+                    .track_online(context.flow().email, context.flow().peer.ip());
             }
             let session = start(
                 &mut workers,

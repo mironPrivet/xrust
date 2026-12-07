@@ -604,6 +604,7 @@ async fn tcp_stream(
         )
         .await?
     };
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (mut origin_read, mut origin_write) = origin.into_split();
     let progress = crate::half_close::Progress::default();
     let up = async {
@@ -618,7 +619,8 @@ async fn tcp_stream(
         let _ = send.shutdown().await;
         Ok::<_, anyhow::Error>(())
     };
-    crate::half_close::join(up, down, progress.clone()).await?;
+    let relay = crate::half_close::join(up, down, progress.clone());
+    crate::half_close::until_idle(relay, progress.clone(), idle).await?;
     Ok(())
 }
 

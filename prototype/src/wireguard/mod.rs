@@ -1542,8 +1542,22 @@ async fn serve_inbound_tcp(
         &email,
         src.ip(),
     );
-    let mut metered = Metered::new(&mut stream, meter);
-    let _ = tokio::io::copy_bidirectional(&mut metered, &mut remote).await;
+    use tokio::io::AsyncWriteExt as _;
+    let idle = meter.policy().conn_idle_timeout();
+    let progress = crate::half_close::Progress::default();
+    let (read, mut write) = tokio::io::split(Metered::new(&mut stream, meter));
+    let (source, mut destination) = tokio::io::split(&mut remote);
+    let (mut read, mut source) = (progress.reader(read), progress.reader(source));
+    let uplink = async {
+        crate::half_close::copy(&mut read, &mut destination).await?;
+        destination.shutdown().await
+    };
+    let downlink = async {
+        crate::half_close::copy(&mut source, &mut write).await?;
+        write.shutdown().await
+    };
+    let relay = crate::half_close::join(uplink, downlink, progress.clone());
+    let _: std::io::Result<()> = crate::half_close::until_idle(relay, progress, idle).await;
     Ok(())
 }
 

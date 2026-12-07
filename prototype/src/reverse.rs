@@ -1301,6 +1301,7 @@ async fn bridge_tcp(
     )
     .await?;
 
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (mut read, mut write) = tokio::io::split(origin);
     let progress = crate::half_close::Progress::default();
     let upload = async {
@@ -1322,7 +1323,8 @@ async fn bridge_tcp(
                 .await?;
         }
     };
-    crate::half_close::join(upload, download, progress.clone()).await
+    let relay = crate::half_close::join(upload, download, progress.clone());
+    crate::half_close::until_idle(relay, progress.clone(), idle).await
 }
 
 async fn bridge_udp(

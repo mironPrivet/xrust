@@ -467,7 +467,7 @@ pub async fn run_cli() -> Result<()> {
         "XRUST Core {} (Rust native core) started",
         env!("CARGO_PKG_VERSION")
     );
-    config.state.stats.start_clock();
+    config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let net_backend = config.backend.clone();
@@ -2274,6 +2274,9 @@ async fn relay_raw_uplink(
     progress: &half_close::Progress,
 ) -> Result<()> {
     if let Some((socket, meter)) = target {
+        if splice::enabled() {
+            progress.spliced();
+        }
         match splice::copy(&read, &socket, |size| {
             meter.add(size, true);
             progress.add(size);
@@ -2306,14 +2309,14 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
         write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
-    half_close::join_with_timeouts(
+    let relay = half_close::join_with_timeouts(
         uplink,
         downlink,
-        progress,
+        progress.clone(),
         policy.downlink_only_timeout(),
         policy.uplink_only_timeout(),
-    )
-    .await
+    );
+    half_close::until_idle(relay, progress, policy.conn_idle_timeout()).await
 }
 
 async fn relay_vision_downlink(
@@ -2360,6 +2363,7 @@ async fn relay_vision_padded(
             if let (true, Some(client), Some((origin, meter))) =
                 (splice::enabled(), &direct.socket, &origin)
             {
+                progress.spliced();
                 match splice::copy(origin, client, |size| {
                     meter.add(size, false);
                     progress.add(size);
@@ -2388,6 +2392,7 @@ async fn relay_vision_tcp(
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
     let progress = half_close::Progress::default();
+    let idle = origin.meter().policy().conn_idle_timeout();
     let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
     let raw_source = splice_target(&origin);
     let (read, mut write) = split_stream(stream);
@@ -2418,7 +2423,8 @@ async fn relay_vision_tcp(
         raw_source,
         &downlink_progress,
     );
-    half_close::join(uplink, downlink, progress).await
+    let relay = half_close::join(uplink, downlink, progress.clone());
+    half_close::until_idle(relay, progress, idle).await
 }
 
 enum VisionReadState {
@@ -2631,6 +2637,7 @@ async fn relay_sniffed_tcp(
         if raw_reader.is_some() && !vision.switched_direct {
             vision.stop_on_direct = true;
         }
+        let idle = origin.meter().policy().conn_idle_timeout();
         let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
         let raw_source = splice_target(&origin);
         let (source, mut destination) = origin.into_split();
@@ -2662,11 +2669,13 @@ async fn relay_sniffed_tcp(
             raw_source,
             &down_progress,
         );
-        half_close::join(up, down, progress).await
+        let relay = half_close::join(up, down, progress.clone());
+        half_close::until_idle(relay, progress, idle).await
     } else {
         let progress = half_close::Progress::default();
         let mut read = progress.reader(read);
         let origin = open_sniffed_tcp(&mut read, backend, target, sniffing, flow, traffic).await?;
+        let idle = origin.meter().policy().conn_idle_timeout();
         let (source, mut destination) = origin.into_split();
         let mut source = progress.reader(source);
         let up = async {
@@ -2679,7 +2688,8 @@ async fn relay_sniffed_tcp(
             write.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
-        half_close::join(up, down, progress).await
+        let relay = half_close::join(up, down, progress.clone());
+        half_close::until_idle(relay, progress, idle).await
     }
 }
 
