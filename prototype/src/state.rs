@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use Ordering::Relaxed;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +31,10 @@ pub struct User {
     pub id: Uuid,
     pub email: String,
     pub vision: bool,
+    /// Policy level (`policy.levels[N]`), default 0.
+    pub level: u32,
+    /// Optional per-user speed limit override (overrides `policy.levels[level]`).
+    pub speed_limit: Option<crate::shaper::SpeedLimit>,
     /// Generation counter: `u64::MAX` means permanently revoked, incrementing kicks active sessions.
     generation: watch::Sender<u64>,
 }
@@ -42,12 +47,24 @@ impl User {
             id: Uuid::nil(),
             email,
             vision: flow == VISION,
+            level: 0,
+            speed_limit: None,
             generation: watch::channel(0).0,
         })
     }
 
     pub fn with_id(mut self, id: Uuid) -> Self {
         self.id = id;
+        self
+    }
+
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn with_speed_limit(mut self, speed_limit: Option<crate::shaper::SpeedLimit>) -> Self {
+        self.speed_limit = speed_limit;
         self
     }
 
@@ -83,11 +100,11 @@ pub struct DynamicInbound {
 }
 
 pub struct State {
-    pub inbounds: HashMap<String, Arc<Users>>,
+    pub inbounds: RwLock<HashMap<String, Arc<Users>>>,
     /// The method of each Shadowsocks 2022 inbound.
-    pub ss2022: HashMap<String, crate::ss2022::Method>,
-    pub shadowsocks: HashMap<String, Arc<crate::shadowsocks::Users>>,
-    pub hysteria: HashMap<String, Arc<crate::hysteria::Users>>,
+    pub ss2022: RwLock<HashMap<String, crate::ss2022::Method>>,
+    pub shadowsocks: RwLock<HashMap<String, Arc<crate::shadowsocks::Users>>>,
+    pub hysteria: RwLock<HashMap<String, Arc<crate::hysteria::Users>>>,
     pub dynamic_inbounds: RwLock<HashMap<String, DynamicInbound>>,
     pub removed_inbounds: RwLock<HashSet<String>>,
     pub mutations: tokio::sync::Mutex<()>,
@@ -95,13 +112,170 @@ pub struct State {
     pub started: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LevelPolicy {
+    pub handshake_secs: u64,
+    pub conn_idle_secs: u64,
+    pub uplink_only_secs: u64,
+    pub downlink_only_secs: u64,
+    pub max_connections_per_user: usize,
+    pub speed_limit: crate::shaper::SpeedLimit,
+}
+
+impl Default for LevelPolicy {
+    fn default() -> Self {
+        Self {
+            handshake_secs: 60,
+            conn_idle_secs: 300,
+            uplink_only_secs: 120,
+            downlink_only_secs: 120,
+            max_connections_per_user: 0,
+            speed_limit: crate::shaper::SpeedLimit::UNLIMITED,
+        }
+    }
+}
+
+/// Atomically hot-reloadable runtime policy (timeouts, per-level overrides, limits).
+pub struct RuntimePolicy {
+    handshake_secs: AtomicU64,
+    conn_idle_secs: AtomicU64,
+    uplink_only_secs: AtomicU64,
+    downlink_only_secs: AtomicU64,
+    levels: RwLock<HashMap<u32, LevelPolicy>>,
+}
+
+impl Default for RuntimePolicy {
+    fn default() -> Self {
+        let def = LevelPolicy::default();
+        Self {
+            handshake_secs: AtomicU64::new(def.handshake_secs),
+            conn_idle_secs: AtomicU64::new(def.conn_idle_secs),
+            uplink_only_secs: AtomicU64::new(def.uplink_only_secs),
+            downlink_only_secs: AtomicU64::new(def.downlink_only_secs),
+            levels: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl RuntimePolicy {
+    pub fn apply(&self, default_level: LevelPolicy, levels: HashMap<u32, LevelPolicy>) {
+        self.handshake_secs
+            .store(default_level.handshake_secs.max(1), Ordering::Release);
+        self.conn_idle_secs
+            .store(default_level.conn_idle_secs.max(1), Ordering::Release);
+        self.uplink_only_secs
+            .store(default_level.uplink_only_secs.max(1), Ordering::Release);
+        self.downlink_only_secs
+            .store(default_level.downlink_only_secs.max(1), Ordering::Release);
+        *self.levels.write().unwrap() = levels;
+    }
+
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.handshake_secs.load(Ordering::Acquire))
+    }
+
+    pub fn conn_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.conn_idle_secs.load(Ordering::Acquire))
+    }
+
+    pub fn uplink_only_timeout(&self) -> Duration {
+        Duration::from_secs(self.uplink_only_secs.load(Ordering::Acquire))
+    }
+
+    pub fn downlink_only_timeout(&self) -> Duration {
+        Duration::from_secs(self.downlink_only_secs.load(Ordering::Acquire))
+    }
+
+    pub fn level(&self, level: u32) -> LevelPolicy {
+        self.levels
+            .read()
+            .unwrap()
+            .get(&level)
+            .cloned()
+            .unwrap_or(LevelPolicy {
+                handshake_secs: self.handshake_secs.load(Ordering::Acquire),
+                conn_idle_secs: self.conn_idle_secs.load(Ordering::Acquire),
+                uplink_only_secs: self.uplink_only_secs.load(Ordering::Acquire),
+                downlink_only_secs: self.downlink_only_secs.load(Ordering::Acquire),
+                max_connections_per_user: 0,
+                speed_limit: crate::shaper::SpeedLimit::UNLIMITED,
+            })
+    }
+}
+
+const ONLINE_SHARDS: usize = 16;
+
+fn online_shard(email: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in email.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (ONLINE_SHARDS - 1)
+}
+
 #[derive(Default)]
 pub struct Traffic {
     pub counters: Mutex<HashMap<String, Arc<Counter>>>,
-    online: Mutex<HashMap<String, HashMap<IpAddr, i64>>>,
-    clock: AtomicI64,
+    /// Addresses with at least one live session, per user email, sharded by email
+    /// to avoid cross-user lock contention on connect/disconnect bursts.
+    online: [Mutex<HashMap<String, HashMap<IpAddr, OnlineIp>>>; ONLINE_SHARDS],
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
+    pub policy: Arc<RuntimePolicy>,
+    pub shaper: Arc<crate::shaper::UserShaper>,
+    pub load_sampler: Arc<crate::hints::NodeLoadSampler>,
+}
+
+struct OnlineIp {
+    sessions: usize,
+    /// When the newest session from this address started, as Xray reports it.
+    last_seen: i64,
+}
+
+/// One live session of a user from one address; dropping it ends the session.
+///
+/// This is Xray's reference-counted online map: an address is online exactly
+/// while one of these exists for it, however the session ends.
+pub struct OnlineGuard {
+    stats: Arc<Traffic>,
+    shard: usize,
+    email: String,
+    ip: IpAddr,
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        let mut online = self.stats.online[self.shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(ips) = online.get_mut(&self.email) else {
+            return;
+        };
+        if let Some(entry) = ips.get_mut(&self.ip) {
+            entry.sessions -= 1;
+            if entry.sessions == 0 {
+                ips.remove(&self.ip);
+            }
+        }
+        if ips.is_empty() {
+            online.remove(&self.email);
+        }
+    }
+}
+
+/// Addresses as Xray prints them: IPv6 in brackets.
+fn online_address(ip: &IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
+}
+
+fn listed(ips: &HashMap<IpAddr, OnlineIp>) -> HashMap<String, i64> {
+    ips.iter()
+        .map(|(ip, entry)| (online_address(ip), entry.last_seen))
+        .collect()
 }
 
 /// Per-user active connection limiter with RAII release guards.
@@ -191,88 +365,99 @@ fn now() -> i64 {
 }
 
 impl Traffic {
-    pub fn init_clock(&self) {
-        self.clock.store(now(), Relaxed);
-    }
-
     pub fn total_bytes(&self) -> i64 {
         let guard = self.counters.lock().unwrap();
-        guard
-            .values()
-            .map(|c| read_counter(c, false))
-            .sum()
+        guard.values().map(|c| read_counter(c, false)).sum()
     }
 
-    pub fn start_clock(self: &Arc<Self>) {
-        self.clock.store(now(), Relaxed);
+    /// Starts the load sampler and forgets shaper buckets nobody uses.
+    pub fn start_housekeeping(self: &Arc<Self>) {
+        self.load_sampler.start(self.metrics.clone());
         let stats = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut sweep = 0u64;
+            ticker.tick().await;
             loop {
                 ticker.tick().await;
                 let Some(stats) = stats.upgrade() else {
                     break;
                 };
-                let current = now();
-                stats.clock.store(current, Relaxed);
-                sweep += 1;
-                if sweep.is_multiple_of(60) {
-                    stats.prune_online(current);
-                }
+                stats.shaper.prune_idle(Duration::from_secs(300));
             }
         });
     }
 
-    fn prune_online(&self, time: i64) {
-        let mut online = self.online.lock().unwrap();
-        online.retain(|_, ips| {
-            ips.retain(|_, seen| time - *seen < 300);
-            !ips.is_empty()
-        });
-    }
-
-    fn touch(&self, email: &str, ip: IpAddr, time: i64) {
-        if !email.is_empty() {
-            let mut online = self.online.lock().unwrap();
-            if let Some(ips) = online.get_mut(email) {
-                ips.insert(ip, time);
-            } else {
-                let mut ips = HashMap::new();
-                ips.insert(ip, time);
-                online.insert(email.to_owned(), ips);
-            }
+    /// Counts one session of `email` from `ip` until the guard is dropped.
+    /// Anonymous and loopback sessions are not listed, as in Xray.
+    pub fn track_online(self: &Arc<Self>, email: &str, ip: IpAddr) -> Option<OnlineGuard> {
+        let ip = ip.to_canonical();
+        let local =
+            ip == IpAddr::from(Ipv4Addr::LOCALHOST) || ip == IpAddr::from(Ipv6Addr::LOCALHOST);
+        if email.is_empty() || local {
+            return None;
         }
+        let time = now();
+        let shard = online_shard(email);
+        let mut online = self.online[shard].lock().unwrap_or_else(|e| e.into_inner());
+        // Looked up first so that a user who is already online costs no allocation.
+        if !online.contains_key(email) {
+            online.insert(email.to_owned(), HashMap::new());
+        }
+        let entry = online.get_mut(email)?.entry(ip).or_insert(OnlineIp {
+            sessions: 0,
+            last_seen: time,
+        });
+        entry.sessions += 1;
+        entry.last_seen = time;
+        drop(online);
+        Some(OnlineGuard {
+            stats: self.clone(),
+            shard,
+            email: email.to_owned(),
+            ip,
+        })
     }
 
-    pub fn remove_online(&self, email: &str) {
-        self.online.lock().unwrap().remove(email);
+    /// Drops a removed account's counters and shaper. Its sessions are cancelled
+    /// separately and leave the online map as they end.
+    pub fn remove_user(&self, email: &str) {
         if !email.is_empty() {
             let mut counters = self.counters.lock().unwrap();
             counters.remove(&format!("user>>>{email}>>>traffic>>>uplink"));
             counters.remove(&format!("user>>>{email}>>>traffic>>>downlink"));
+            drop(counters);
+            self.shaper.remove_user(email);
         }
     }
 
+    /// The addresses of one user, `None` when it has no live session.
+    pub fn online_ips(&self, email: &str) -> Option<HashMap<String, i64>> {
+        self.online[online_shard(email)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(email)
+            .map(listed)
+    }
+
+    pub fn online_users(&self) -> Vec<String> {
+        let mut users = Vec::new();
+        for shard in &self.online {
+            let online = shard.lock().unwrap_or_else(|e| e.into_inner());
+            users.extend(online.keys().cloned());
+        }
+        users
+    }
+
     pub fn online(&self) -> HashMap<String, HashMap<String, i64>> {
-        let mut online = self.online.lock().unwrap();
-        let time = now();
-        online.retain(|_, ips| {
-            ips.retain(|_, seen| time - *seen < 300);
-            !ips.is_empty()
-        });
-        online
-            .iter()
-            .map(|(email, ips)| {
-                (
-                    email.clone(),
-                    ips.iter()
-                        .map(|(ip, seen)| (ip.to_string(), *seen))
-                        .collect(),
-                )
-            })
-            .collect()
+        let mut all = HashMap::new();
+        for shard in &self.online {
+            let online = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (email, ips) in online.iter() {
+                all.insert(email.clone(), listed(ips));
+            }
+        }
+        all
     }
 }
 
@@ -282,16 +467,17 @@ pub struct Meter(Arc<MeterInner>);
 struct MeterInner {
     stats: Arc<Traffic>,
     email: String,
-    ip: IpAddr,
+    shaper_key: String,
+    /// Keeps the user online for as long as any clone of the meter lives.
+    _online: Option<OnlineGuard>,
     inbound: String,
     outbound: Option<String>,
     up: OnceLock<Vec<Arc<Counter>>>,
     down: OnceLock<Vec<Arc<Counter>>>,
-    next_touch: AtomicI64,
+    bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
     shard: usize,
 }
 
-const ONLINE_UPDATE_INTERVAL: i64 = 5;
 const SHARDS: usize = 8;
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -348,22 +534,83 @@ impl Meter {
         email: &str,
         ip: IpAddr,
     ) -> Self {
-        let cached = stats.clock.load(Relaxed);
-        let time = if cached > 0 { cached } else { now() };
-        if !email.is_empty() {
-            stats.touch(email, ip, time);
-        }
+        Self::new_with_id(stats, inbound, outbound, email, Uuid::nil(), ip)
+    }
+
+    pub fn new_with_id(
+        stats: Arc<Traffic>,
+        inbound: &str,
+        outbound: Option<&str>,
+        email: &str,
+        id: Uuid,
+        ip: IpAddr,
+    ) -> Self {
+        let online = stats.track_online(email, ip);
+        let shaper_key = if !email.is_empty() {
+            email.to_owned()
+        } else if !id.is_nil() {
+            id.to_string()
+        } else {
+            String::new()
+        };
         Self(Arc::new(MeterInner {
             stats,
             email: email.to_owned(),
-            ip,
+            shaper_key,
+            _online: online,
             inbound: inbound.to_owned(),
             outbound: outbound.map(str::to_owned),
             up: OnceLock::new(),
             down: OnceLock::new(),
-            next_touch: AtomicI64::new(time + ONLINE_UPDATE_INTERVAL),
+            bucket: OnceLock::new(),
             shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
         }))
+    }
+
+    pub fn policy(&self) -> &Arc<RuntimePolicy> {
+        &self.0.stats.policy
+    }
+
+    #[inline]
+    fn bucket(&self) -> Option<&Arc<crate::shaper::UserBucket>> {
+        let inner = &self.0;
+        if inner.shaper_key.is_empty() {
+            return None;
+        }
+        if let Some(bucket) = inner.bucket.get() {
+            return Some(bucket);
+        }
+        if !inner.stats.shaper.is_enabled() {
+            return None;
+        }
+        let bucket = inner.stats.shaper.bucket_for(&inner.shaper_key)?;
+        let _ = inner.bucket.set(bucket);
+        inner.bucket.get()
+    }
+
+    #[inline]
+    pub fn is_shaped(&self) -> bool {
+        self.bucket().is_some_and(|b| b.is_shaped())
+    }
+
+    #[inline]
+    pub fn shape_chunk_limit(&self, uplink: bool) -> Option<usize> {
+        self.bucket().and_then(|b| b.max_chunk(uplink))
+    }
+
+    #[inline]
+    pub fn reserve_shape(&self, size: usize, uplink: bool) -> Duration {
+        self.bucket()
+            .map_or(Duration::ZERO, |b| b.reserve(size, uplink))
+    }
+
+    /// Asynchronously paces `size` bytes for datagram/UDP paths.
+    /// Zero-overhead no-op when shaping is disabled for this user.
+    pub async fn shape(&self, size: usize, uplink: bool) {
+        let wait = self.reserve_shape(size, uplink);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
     }
 
     pub fn add(&self, size: usize, uplink: bool) {
@@ -401,22 +648,42 @@ impl Meter {
             counter.add(inner.shard, size as i64);
         }
         inner.stats.metrics.add_bytes(size as u64, uplink);
-        if !inner.email.is_empty() {
-            let time = inner.stats.clock.load(Relaxed);
-            let next = inner.next_touch.load(Relaxed);
-            if time >= next
-                && inner
-                    .next_touch
-                    .compare_exchange(next, time + ONLINE_UPDATE_INTERVAL, Relaxed, Relaxed)
-                    .is_ok()
-            {
-                inner.stats.touch(&inner.email, inner.ip, time);
-            }
-        }
     }
 }
 
-pub struct Metered<T>(pub T, pub Meter);
+pub struct Metered<T> {
+    inner: T,
+    meter: Meter,
+    read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    read_sleeping: bool,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_sleeping: bool,
+}
+
+impl<T> Metered<T> {
+    pub fn new(inner: T, meter: Meter) -> Self {
+        Self {
+            inner,
+            meter,
+            read_sleep: None,
+            read_sleeping: false,
+            write_sleep: None,
+            write_sleeping: false,
+        }
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    pub fn meter(&self) -> &Meter {
+        &self.meter
+    }
+
+    pub fn into_parts(self) -> (T, Meter) {
+        (self.inner, self.meter)
+    }
+}
 
 impl Metered<Box<dyn crate::backend::Tunnel>> {
     pub fn into_split(
@@ -425,21 +692,67 @@ impl Metered<Box<dyn crate::backend::Tunnel>> {
         Metered<Box<dyn AsyncRead + Unpin + Send>>,
         Metered<Box<dyn AsyncWrite + Unpin + Send>>,
     ) {
-        let (read, write) = crate::split_boxed_tunnel(self.0);
-        (Metered(read, self.1.clone()), Metered(write, self.1))
+        let (read, write) = crate::split_boxed_tunnel(self.inner);
+        (
+            Metered::new(read, self.meter.clone()),
+            Metered::new(write, self.meter),
+        )
+    }
+}
+
+fn arm_sleep(slot: &mut Option<Pin<Box<tokio::time::Sleep>>>, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    match slot {
+        Some(sleep) => sleep.as_mut().reset(deadline),
+        None => *slot = Some(Box::pin(tokio::time::sleep_until(deadline))),
     }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let previous = buffer.filled().len();
-        let result = Pin::new(&mut self.0).poll_read(cx, buffer);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.1.add(buffer.filled().len() - previous, false);
+        let this = self.get_mut();
+        if this.read_sleeping {
+            if let Some(sleep) = this.read_sleep.as_mut()
+                && sleep.as_mut().poll(cx).is_pending()
+            {
+                return Poll::Pending;
+            }
+            this.read_sleeping = false;
+        }
+
+        let (result, read_bytes) = if let Some(limit) = this.meter.shape_chunk_limit(false)
+            && buffer.remaining() > limit
+        {
+            let slice = buffer.initialize_unfilled_to(limit);
+            let mut sub = ReadBuf::new(slice);
+            let result = Pin::new(&mut this.inner).poll_read(cx, &mut sub);
+            let n = sub.filled().len();
+            if matches!(result, Poll::Ready(Ok(()))) && n > 0 {
+                buffer.advance(n);
+            }
+            (result, n)
+        } else {
+            let previous = buffer.filled().len();
+            let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
+            let n = if matches!(result, Poll::Ready(Ok(()))) {
+                buffer.filled().len().saturating_sub(previous)
+            } else {
+                0
+            };
+            (result, n)
+        };
+
+        if read_bytes > 0 {
+            this.meter.add(read_bytes, false);
+            let wait = this.meter.reserve_shape(read_bytes, false);
+            if !wait.is_zero() {
+                arm_sleep(&mut this.read_sleep, wait);
+                this.read_sleeping = true;
+            }
         }
         result
     }
@@ -447,23 +760,44 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
 
 impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let result = Pin::new(&mut self.0).poll_write(cx, bytes);
-        if let Poll::Ready(Ok(size)) = result {
-            self.1.add(size, true);
+        let this = self.get_mut();
+        if this.write_sleeping {
+            if let Some(sleep) = this.write_sleep.as_mut()
+                && sleep.as_mut().poll(cx).is_pending()
+            {
+                return Poll::Pending;
+            }
+            this.write_sleeping = false;
+        }
+
+        let to_write = match this.meter.shape_chunk_limit(true) {
+            Some(limit) if bytes.len() > limit => &bytes[..limit],
+            _ => bytes,
+        };
+        let result = Pin::new(&mut this.inner).poll_write(cx, to_write);
+        if let Poll::Ready(Ok(size)) = result
+            && size > 0
+        {
+            this.meter.add(size, true);
+            let wait = this.meter.reserve_shape(size, true);
+            if !wait.is_zero() {
+                arm_sleep(&mut this.write_sleep, wait);
+                this.write_sleeping = true;
+            }
         }
         result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -498,28 +832,105 @@ mod tests {
         assert_eq!(read_counter(&counter, false), 0);
     }
 
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn session(stats: &Arc<Traffic>, email: &str, address: &str) -> Meter {
+        Meter::new(stats.clone(), "in", Some("out"), email, ip(address))
+    }
+
     #[test]
-    fn remove_online_clears_online_map_and_user_counters() {
+    fn an_address_is_online_exactly_while_a_session_holds_it() {
         let stats = Arc::new(Traffic::default());
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let meter = Meter::new(stats.clone(), "in", Some("out"), "user@test", ip);
-        meter.add(512, true);
-        meter.add(1024, false);
-        stats.touch("user@test", ip, now());
-        assert!(stats.online().contains_key("user@test"));
+        let first = session(&stats, "user@test", "198.51.100.1");
+        let relay_half = first.clone();
+        let second = session(&stats, "user@test", "::ffff:198.51.100.1");
+        let moved = session(&stats, "user@test", "2001:db8::1");
+        let mut ips: Vec<_> = stats.online_ips("user@test").unwrap().into_keys().collect();
+        ips.sort();
+        assert_eq!(ips, ["198.51.100.1", "[2001:db8::1]"]);
+
+        drop(first);
+        drop(second);
+        assert_eq!(stats.online_ips("user@test").unwrap().len(), 2);
+        drop(relay_half);
+        assert_eq!(stats.online_ips("user@test").unwrap().len(), 1);
+        drop(moved);
+        assert!(stats.online_ips("user@test").is_none());
+        assert!(stats.online_users().is_empty());
+    }
+
+    #[test]
+    fn anonymous_and_loopback_sessions_are_not_listed() {
+        let stats = Arc::new(Traffic::default());
+        let _held = [
+            session(&stats, "", "198.51.100.1"),
+            session(&stats, "user@test", "127.0.0.1"),
+            session(&stats, "user@test", "::1"),
+            session(&stats, "user@test", "::ffff:127.0.0.1"),
+        ];
+        assert!(stats.online().is_empty());
+    }
+
+    #[test]
+    fn concurrent_connects_and_disconnects_leave_nothing_behind() {
+        let stats = Arc::new(Traffic::default());
+        let held = session(&stats, "user3@test", "198.51.100.200");
+        thread::scope(|scope| {
+            for worker in 0..8 {
+                let stats = &stats;
+                scope.spawn(move || {
+                    for turn in 0..2_000 {
+                        let email = format!("user{}@test", turn % 5);
+                        let _a = session(stats, &email, &format!("198.51.100.{}", turn % 7));
+                        let _b = session(stats, &email, &format!("203.0.113.{worker}"));
+                    }
+                });
+            }
+        });
+        assert_eq!(stats.online_users(), ["user3@test"]);
+        assert_eq!(stats.online_ips("user3@test").unwrap().len(), 1);
+        drop(held);
+        assert!(stats.online().is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborted_session_leaves_the_online_map() {
+        let stats = Arc::new(Traffic::default());
+        let meter = session(&stats, "user@test", "198.51.100.1");
+        let task = tokio::spawn(async move {
+            let _meter = meter;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(stats.online_users(), ["user@test"]);
+        task.abort();
+        let _ = task.await;
+        assert!(stats.online().is_empty());
+    }
+
+    #[test]
+    fn a_removed_account_loses_its_counters_but_live_sessions_stay_honest() {
+        let stats = Arc::new(Traffic::default());
+        let old = session(&stats, "user@test", "198.51.100.1");
+        old.add(512, true);
+        old.add(1024, false);
+        stats.remove_user("user@test");
         assert!(
             stats
                 .counters
                 .lock()
                 .unwrap()
-                .contains_key("user>>>user@test>>>traffic>>>uplink")
+                .keys()
+                .all(|name| !name.starts_with("user>>>"))
         );
-
-        stats.remove_online("user@test");
-        assert!(!stats.online().contains_key("user@test"));
-        let counters = stats.counters.lock().unwrap();
-        assert!(!counters.contains_key("user>>>user@test>>>traffic>>>uplink"));
-        assert!(!counters.contains_key("user>>>user@test>>>traffic>>>downlink"));
+        // Re-added at once, as the panel does on an account update.
+        let new = session(&stats, "user@test", "198.51.100.1");
+        drop(old);
+        assert_eq!(stats.online_users(), ["user@test"]);
+        drop(new);
+        assert!(stats.online().is_empty());
     }
 
     #[test]

@@ -1,18 +1,19 @@
 //! Xray 26.11.9 `xmc` (Minecraft 26.1.2 / protocol 775 masquerade) finalmask.
+//! Moved here from xrust `prototype/src/finalmask/xmc.rs`. This is a
+//! simplified version of Go's `xmc` (no padding presets, deadlines or real
+//! key exchange); it is not wire-compatible with Go Xray.
 //!
 //! Matches Go Xray-core `transport/internet/finalmask/xmc`:
 //! - JSON config: `hostname`, `password`, `profiles` (`username`, `uuid`, `texturesValue`, `texturesSignature`).
 //! - Exact Minecraft VarInt + length-prefixed packet framing (`[VarInt len][VarInt packetID][data]`).
-//! - Exact AES-128-CFB8 stream cipher (`cfb8.go`) backed by `aws-lc-sys` AES-128 ECB block encryption.
+//! - Exact AES-128-CFB8 stream cipher (`cfb8.go`) over the core's AES-128 block cipher.
 //! - TCP stream mode: Minecraft Handshake (0x00, protocol 775, nextState=2) + Login Start (0x00)
 //!   + Login Success (0x02), followed by AES-128-CFB8 encrypted VarInt-framed data packets.
 //! - UDP packet mode: per-datagram `[16-byte random IV][AES-128-CFB8(key=SHA256(password)[:16], VarInt_frame(0x00, payload))]`.
 
-use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::digest::{Context as ShaContext, SHA256, digest};
-use aws_lc_rs::rand as lc_rand;
 use serde::Deserialize;
-use uuid::Uuid;
+
+use super::{parse_uuid, BlockCipher, CryptoRef, Error, Result};
 
 const MC_PROTOCOL_VERSION: i32 = 775;
 const MAX_PACKET_DATA_LEN: usize = 32 * 1024;
@@ -56,17 +57,28 @@ pub struct XmcConfig {
     pub password: String,
     pub profiles: Vec<XmcProfile>,
     pub udp_key: [u8; 16],
+    crypto: CryptoRef,
 }
 
 fn valid_mc_username(name: &str) -> bool {
-    (3..=16).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    (3..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 impl XmcConfig {
-    pub fn from_settings(settings: XmcSettings, require_profiles: bool) -> Result<Self> {
+    /// `require_profiles` is set for TCP, which logs in with a profile.
+    pub fn from_value(
+        c: CryptoRef,
+        value: &serde_json::Value,
+        require_profiles: bool,
+    ) -> Result<Self> {
+        Self::from_settings(c, super::required_settings("xmc", value)?, require_profiles)
+    }
+
+    pub fn from_settings(
+        c: CryptoRef,
+        settings: XmcSettings,
+        require_profiles: bool,
+    ) -> Result<Self> {
         ensure!(!settings.password.is_empty(), "xmc: empty password");
         if require_profiles {
             ensure!(!settings.profiles.is_empty(), "xmc: profiles are required");
@@ -78,49 +90,48 @@ impl XmcConfig {
                 "xmc: invalid minecraft profile {idx} username: {:?}",
                 p.username
             );
-            let parsed_uuid = Uuid::parse_str(p.uuid.trim())
-                .with_context(|| format!("xmc: invalid minecraft profile {idx} UUID"))?;
+            let parsed_uuid = parse_uuid(p.uuid.trim())
+                .ok_or_else(|| Error::new(format!("xmc: invalid minecraft profile {idx} UUID")))?;
             ensure!(
                 !p.textures_value.is_empty() && !p.textures_signature.is_empty(),
                 "xmc: incomplete minecraft profile {idx} textures"
             );
             profiles.push(XmcProfile {
                 username: p.username,
-                uuid: *parsed_uuid.as_bytes(),
+                uuid: parsed_uuid,
                 textures_value: p.textures_value,
                 textures_signature: p.textures_signature,
             });
         }
-        let h = digest(&SHA256, settings.password.as_bytes());
+        let h = c.sha256(&[settings.password.as_bytes()]);
         let mut udp_key = [0u8; 16];
-        udp_key.copy_from_slice(&h.as_ref()[..16]);
+        udp_key.copy_from_slice(&h[..16]);
 
         Ok(Self {
             hostname: settings.hostname,
             password: settings.password,
             profiles,
             udp_key,
+            crypto: c,
         })
     }
 
     fn derive_session_key(&self, profile_uuid: &[u8; 16]) -> [u8; 16] {
-        let mut ctx = ShaContext::new(&SHA256);
-        ctx.update(b"xmc-cfb8-session:");
-        ctx.update(self.password.as_bytes());
-        ctx.update(profile_uuid);
-        let d = ctx.finish();
+        let d = self
+            .crypto
+            .sha256(&[b"xmc-cfb8-session:", self.password.as_bytes(), profile_uuid]);
         let mut key = [0u8; 16];
-        key.copy_from_slice(&d.as_ref()[..16]);
+        key.copy_from_slice(&d[..16]);
         key
     }
 
     /// Encodes one UDP datagram using AES-128-CFB8 + Minecraft VarInt packet framing.
     pub fn encode_udp(&self, payload: &[u8]) -> Result<Vec<u8>> {
         let mut iv = [0u8; 16];
-        lc_rand::fill(&mut iv).map_err(|_| anyhow::anyhow!("xmc rng failed"))?;
+        self.crypto.fill(&mut iv);
         let mut plain = Vec::with_capacity(payload.len() + 10);
         write_mc_packet(&mut plain, 0x00, payload);
-        let mut cfb = Aes128Cfb8::new_encrypt(&self.udp_key, &iv);
+        let mut cfb = Aes128Cfb8::new_encrypt(self.crypto, &self.udp_key, &iv);
         cfb.apply(&mut plain);
         let mut out = Vec::with_capacity(16 + plain.len());
         out.extend_from_slice(&iv);
@@ -133,10 +144,10 @@ impl XmcConfig {
         ensure!(wire.len() > 16, "xmc udp packet too short");
         let iv: [u8; 16] = wire[..16].try_into().unwrap();
         let mut buf = wire[16..].to_vec();
-        let mut cfb = Aes128Cfb8::new_decrypt(&self.udp_key, &iv);
+        let mut cfb = Aes128Cfb8::new_decrypt(self.crypto, &self.udp_key, &iv);
         cfb.apply(&mut buf);
-        let (pkt, consumed) = try_read_mc_packet(&buf)?
-            .ok_or_else(|| anyhow::anyhow!("xmc udp packet truncated"))?;
+        let (pkt, consumed) =
+            try_read_mc_packet(&buf)?.ok_or_else(|| Error::new("xmc udp packet truncated"))?;
         ensure!(consumed == buf.len(), "xmc udp trailing bytes");
         ensure!(pkt.packet_id == 0x00, "xmc udp unexpected packet id");
         Ok(pkt.data)
@@ -145,14 +156,10 @@ impl XmcConfig {
 
 /// AES-128-CFB8 stream cipher matching `xmc/cfb8.go`.
 pub struct Aes128Cfb8 {
-    aes_key: aws_lc_sys::AES_KEY,
+    aes: Box<dyn BlockCipher>,
     iv: [u8; 16],
     decrypt: bool,
 }
-
-// SAFETY: AES_KEY is plain POD key schedule bytes with no interior mutability or thread affinity.
-unsafe impl Send for Aes128Cfb8 {}
-unsafe impl Sync for Aes128Cfb8 {}
 
 impl std::fmt::Debug for Aes128Cfb8 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -163,35 +170,26 @@ impl std::fmt::Debug for Aes128Cfb8 {
 }
 
 impl Aes128Cfb8 {
-    pub fn new_encrypt(key: &[u8; 16], iv: &[u8; 16]) -> Self {
-        Self::new(key, iv, false)
+    pub fn new_encrypt(c: CryptoRef, key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self::new(c, key, iv, false)
     }
 
-    pub fn new_decrypt(key: &[u8; 16], iv: &[u8; 16]) -> Self {
-        Self::new(key, iv, true)
+    pub fn new_decrypt(c: CryptoRef, key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self::new(c, key, iv, true)
     }
 
-    fn new(key: &[u8; 16], iv: &[u8; 16], decrypt: bool) -> Self {
-        let mut aes_key = std::mem::MaybeUninit::<aws_lc_sys::AES_KEY>::zeroed();
-        // SAFETY: key is 16 bytes (128 bits), aes_key is valid writable memory.
-        let rc = unsafe {
-            aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), 128, aes_key.as_mut_ptr())
-        };
-        assert_eq!(rc, 0, "AES_set_encrypt_key failed");
+    fn new(c: CryptoRef, key: &[u8; 16], iv: &[u8; 16], decrypt: bool) -> Self {
         Self {
-            aes_key: unsafe { aes_key.assume_init() },
+            aes: c.aes128(key),
             iv: *iv,
             decrypt,
         }
     }
 
     pub fn apply(&mut self, data: &mut [u8]) {
-        let mut block = [0u8; 16];
         for b in data.iter_mut() {
-            // SAFETY: self.iv and block are 16-byte arrays, self.aes_key is initialized.
-            unsafe {
-                aws_lc_sys::AES_encrypt(self.iv.as_ptr(), block.as_mut_ptr(), &self.aes_key);
-            }
+            let mut block = self.iv;
+            self.aes.encrypt_block(&mut block);
             let input_byte = *b;
             let output_byte = input_byte ^ block[0];
             *b = output_byte;
@@ -244,10 +242,13 @@ fn write_mc_string(out: &mut Vec<u8>, s: &str) {
 }
 
 fn read_mc_string(buf: &[u8]) -> Result<(String, usize)> {
-    let (len, n) = try_read_varint(buf)?.ok_or_else(|| anyhow::anyhow!("truncated mc string"))?;
-    ensure!(len >= 0 && buf.len() >= n + len as usize, "invalid mc string length");
+    let (len, n) = try_read_varint(buf)?.ok_or_else(|| Error::new("truncated mc string"))?;
+    ensure!(
+        len >= 0 && buf.len() >= n + len as usize,
+        "invalid mc string length"
+    );
     let s = std::str::from_utf8(&buf[n..n + len as usize])
-        .context("invalid utf-8 in mc string")?
+        .map_err(|_| Error::new("invalid utf-8 in mc string"))?
         .to_string();
     Ok((s, n + len as usize))
 }
@@ -281,9 +282,12 @@ pub fn try_read_mc_packet(buf: &[u8]) -> Result<Option<(McPacket, usize)>> {
     }
     let body = &buf[prefix_len..total];
     let (packet_id, id_len) =
-        try_read_varint(body)?.ok_or_else(|| anyhow::anyhow!("read mc packet id: truncated"))?;
+        try_read_varint(body)?.ok_or_else(|| Error::new("read mc packet id: truncated"))?;
     let data = body[id_len..].to_vec();
-    ensure!(data.len() <= MAX_PACKET_DATA_LEN, "read mc packet: data too long");
+    ensure!(
+        data.len() <= MAX_PACKET_DATA_LEN,
+        "read mc packet: data too long"
+    );
     Ok(Some((McPacket { packet_id, data }, total)))
 }
 
@@ -309,10 +313,10 @@ impl XmcTcpState {
             .profiles
             .first()
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("xmc: missing profile"))?;
+            .ok_or_else(|| Error::new("xmc: missing profile"))?;
         let key = config.derive_session_key(&selected_profile.uuid);
-        let enc_cipher = Some(Aes128Cfb8::new_encrypt(&key, &key));
-        let dec_cipher = Some(Aes128Cfb8::new_decrypt(&key, &key));
+        let enc_cipher = Some(Aes128Cfb8::new_encrypt(config.crypto, &key, &key));
+        let dec_cipher = Some(Aes128Cfb8::new_decrypt(config.crypto, &key, &key));
         Ok(Self {
             config,
             is_server,
@@ -403,11 +407,12 @@ impl XmcTcpState {
                     .profiles
                     .iter()
                     .find(|p| p.username == username && p.uuid == uuid)
-                    .ok_or_else(|| anyhow::anyhow!("xmc: unknown minecraft profile"))?;
+                    .ok_or_else(|| Error::new("xmc: unknown minecraft profile"))?;
                 let key = self.config.derive_session_key(&matched.uuid);
+                let c = self.config.crypto;
                 self.selected_profile = matched.clone();
-                self.dec_cipher = Some(Aes128Cfb8::new_decrypt(&key, &key));
-                self.enc_cipher = Some(Aes128Cfb8::new_encrypt(&key, &key));
+                self.dec_cipher = Some(Aes128Cfb8::new_decrypt(c, &key, &key));
+                self.enc_cipher = Some(Aes128Cfb8::new_encrypt(c, &key, &key));
                 let consumed = hs_len + ls_len;
                 let rest = self.read_raw_buf.split_off(consumed);
                 self.read_raw_buf.clear();
@@ -448,10 +453,7 @@ impl XmcTcpState {
             .expect("xmc dec_cipher")
             .apply(&mut decrypted);
         self.dec_frame_buf.extend_from_slice(&decrypted);
-        loop {
-            let Some((pkt, consumed)) = try_read_mc_packet(&self.dec_frame_buf)? else {
-                break;
-            };
+        while let Some((pkt, consumed)) = try_read_mc_packet(&self.dec_frame_buf)? {
             self.dec_frame_buf.drain(..consumed);
             if pkt.packet_id == 0x00 {
                 out.extend_from_slice(&pkt.data);

@@ -329,6 +329,8 @@ struct Packets {
 
 /// Requests whose answers may be outstanding at once.
 const IN_FLIGHT: usize = 32;
+/// Bytes of uploads one tunnel may have outstanding.
+const IN_FLIGHT_BYTES: usize = 8 << 20;
 
 impl Packets {
     async fn relay(
@@ -366,7 +368,7 @@ impl Packets {
                 sent = Some(Instant::now());
                 if let Some(current) = moved.as_ref().or(lease.as_ref())
                     && current.spent()
-                    && matches!(self.link, Link::H2(_))
+                    && matches!(self.link, Link::H2(..))
                 {
                     match current.renew().await {
                         Some(Ok((link, next))) => {
@@ -384,7 +386,8 @@ impl Packets {
                 }
                 let limit = match self.link {
                     Link::H1 { .. } => H1_IN_FLIGHT,
-                    _ => IN_FLIGHT,
+                    // A slow uplink would otherwise hold every outstanding post in memory.
+                    _ => IN_FLIGHT.min((IN_FLIGHT_BYTES / size).max(2)),
                 };
                 while answers.len() >= limit {
                     if let Some(answer) = answers.join_next().await {

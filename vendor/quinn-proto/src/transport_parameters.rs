@@ -150,7 +150,7 @@ impl TransportParameters {
         server_config: Option<&ServerConfig>,
         rng: &mut impl Rng,
     ) -> Self {
-        Self {
+        let mut params = Self {
             initial_src_cid: Some(initial_src_cid),
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
@@ -181,7 +181,81 @@ impl TransportParameters {
                 order
             }),
             ..Self::default()
+        };
+        // PATCHED: Apply optional browser QUIC transport-parameter fingerprint profile.
+        if let Some(profile) = &config.transport_parameters_profile {
+            if let Some(v) = profile.initial_max_stream_data_bidi_local {
+                params.initial_max_stream_data_bidi_local = v;
+            }
+            if let Some(v) = profile.initial_max_stream_data_bidi_remote {
+                params.initial_max_stream_data_bidi_remote = v;
+            }
+            if let Some(v) = profile.initial_max_stream_data_uni {
+                params.initial_max_stream_data_uni = v;
+            }
+            if let Some(v) = profile.max_udp_payload_size {
+                params.max_udp_payload_size = v;
+            }
+            if let Some(v) = profile.ack_delay_exponent {
+                params.ack_delay_exponent = v;
+            }
+            if let Some(v) = profile.max_ack_delay {
+                params.max_ack_delay = v;
+            }
+            if let Some(v) = profile.active_connection_id_limit {
+                params.active_connection_id_limit = v;
+            }
+            if let Some(v) = profile.disable_active_migration {
+                params.disable_active_migration = v;
+            }
+            if let Some(v) = profile.max_datagram_frame_size {
+                params.max_datagram_frame_size = v;
+            }
+            if let Some(v) = profile.grease_quic_bit {
+                params.grease_quic_bit = v;
+            }
+            if let Some(v) = profile.min_ack_delay {
+                params.min_ack_delay = v;
+            }
+            params.grease_transport_parameter = if profile.grease_transport_parameter {
+                Some(ReservedTransportParameter::random(rng))
+            } else {
+                None
+            };
+            if !profile.parameter_order.is_empty() {
+                let mut order = [0u8; TransportParameterId::SUPPORTED.len()];
+                let mut seen = [false; TransportParameterId::SUPPORTED.len()];
+                let mut pos = 0usize;
+                for &wanted in &profile.parameter_order {
+                    let target = match wanted {
+                        None => Some(TransportParameterId::ReservedTransportParameter),
+                        Some(raw) => TransportParameterId::try_from(raw).ok(),
+                    };
+                    if let Some(id) = target {
+                        if let Some(idx) = TransportParameterId::SUPPORTED.iter().position(|&x| x == id) {
+                            if !seen[idx] {
+                                seen[idx] = true;
+                                order[pos] = idx as u8;
+                                pos += 1;
+                            }
+                        }
+                    }
+                }
+                for (idx, is_seen) in seen.iter().enumerate() {
+                    if !is_seen {
+                        order[pos] = idx as u8;
+                        pos += 1;
+                    }
+                }
+                if profile.shuffle_order {
+                    order.shuffle(rng);
+                }
+                params.write_order = Some(order);
+            } else if !profile.shuffle_order {
+                params.write_order = Some(std::array::from_fn(|i| i as u8));
+            }
         }
+        params
     }
 
     /// Check that these parameters are legal when resuming from

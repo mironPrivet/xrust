@@ -15,6 +15,11 @@
 #        - log.loglevel alias & log.maskAddress = "none" / ""
 #   3. Root version constraint block:
 #        - version: { min, max }
+#   4. Post-quantum ML-KEM-768 requirement in realitySettings:
+#        - requireMlkem (boolean, default: false)
+#   5. Per-client speed shaping in policy / policy.levels[N] / VLESS clients:
+#        - speedLimit, uplinkSpeedLimit, downlinkSpeedLimit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps")
+#        - speedBurst (e.g. "2MB", "4MiB", "16Mbit")
 #
 # Interactive mode (default when run with no mode flags):
 #   sh patch-remnawave-xrust.sh
@@ -679,6 +684,33 @@ const XRUST_LOG_INBOUNDS_SCHEMA = {
     items: XRUST_INBOUND_LOG_OBJECT_SCHEMA,
 };
 
+const XRUST_REQUIRE_MLKEM_SCHEMA = {
+    title: 'Require ML-KEM-768 (XRUST)',
+    type: 'boolean',
+    default: false,
+    description: 'Require post-quantum X25519MLKEM768 key exchange for REALITY (default: false).',
+    markdownDescription: [
+        '**XRUST post-quantum `X25519MLKEM768` enforcement (`realitySettings.requireMlkem`).**',
+        '',
+        '- `false` (default): accepts both ML-KEM-768 and classical X25519 fingerprints/peers.',
+        '- `true`: on server, redirects clients without an `X25519MLKEM768` key share to fallback (`dest`); on client, rejects non-ML-KEM fingerprints and refuses servers that downgrade to classical X25519.',
+    ].join('\n'),
+};
+
+const XRUST_SPEED_LIMIT_SCHEMA = {
+    type: 'string',
+    pattern: '^(\\s*|0|[0-9]+(\\.[0-9]+)?\\s*(bit|bits|bps|kbit|kbits|kbps|mbit|mbits|mbps|gbit|gbits|gbps|tbit|tbits|tbps|B|KB|MB|GB|KiB|MiB|GiB)(/s)?)$',
+    description: 'XRUST per-user speed limit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps", or "0" for unlimited).',
+    markdownDescription: '**XRUST per-user speed limit.** Examples: `"50Mbit"`, `"250Mbit"`, `"1Gbit"`, `"100Mbps"`, `"1.5Gbps"`, or `"0"` (unlimited). Enforced across all concurrent connections of a single user.',
+};
+
+const XRUST_SPEED_BURST_SCHEMA = {
+    type: 'string',
+    pattern: '^(\\s*|0|[0-9]+(\\.[0-9]+)?\\s*(B|KB|MB|GB|KiB|MiB|GiB|bit|bits|kbit|kbits|mbit|mbits|gbit|gbits)?)$',
+    description: 'XRUST per-user speed shaper burst size (e.g. "2MB", "4MiB", "16Mbit", or "0" for automatic).',
+    markdownDescription: '**XRUST per-user speed shaper burst size.** Examples: `"2MB"`, `"4MiB"`, `"16Mbit"`, or `"0"` (automatic).',
+};
+
 function patchXraySchema(schema) {
     const defs = schema.definitions || {};
 
@@ -740,6 +772,56 @@ function patchXraySchema(schema) {
                 logObj.properties.maskAddress.anyOf.unshift({ const: '' });
             }
         }
+    }
+
+    // 4. RealityObject / realitySettings: add `requireMlkem`
+    const addRequireMlkem = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (node.properties && typeof node.properties === 'object') {
+            if (!node.properties.requireMlkem) {
+                node.properties.requireMlkem = XRUST_REQUIRE_MLKEM_SCHEMA;
+            }
+        }
+        for (const key of ['anyOf', 'oneOf', 'allOf']) {
+            if (Array.isArray(node[key])) {
+                for (const branch of node[key]) {
+                    if (branch && typeof branch.$ref === 'string' && branch.$ref.startsWith('#/definitions/')) {
+                        addRequireMlkem(defs[branch.$ref.slice('#/definitions/'.length)]);
+                    } else {
+                        addRequireMlkem(branch);
+                    }
+                }
+            }
+        }
+    };
+    for (const [defName, defVal] of Object.entries(defs)) {
+        if (/reality/i.test(defName)) {
+            addRequireMlkem(defVal);
+        }
+        if (defVal && defVal.properties && defVal.properties.realitySettings) {
+            const rs = defVal.properties.realitySettings;
+            if (typeof rs.$ref === 'string' && rs.$ref.startsWith('#/definitions/')) {
+                addRequireMlkem(defs[rs.$ref.slice('#/definitions/'.length)]);
+            } else {
+                addRequireMlkem(rs);
+            }
+        }
+    }
+
+    // 5. PolicyObject & LevelPolicyObject: add per-client speed shaping fields
+    const policyObj = defs.PolicyObject;
+    if (policyObj && policyObj.properties) {
+        policyObj.properties.speedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+        policyObj.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+        policyObj.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+        policyObj.properties.speedBurst = XRUST_SPEED_BURST_SCHEMA;
+    }
+    const levelPolicyObj = defs.LevelPolicyObject;
+    if (levelPolicyObj && levelPolicyObj.properties) {
+        levelPolicyObj.properties.speedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+        levelPolicyObj.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+        levelPolicyObj.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
+        levelPolicyObj.properties.speedBurst = XRUST_SPEED_BURST_SCHEMA;
     }
 
     schema[SCHEMA_MARKER_KEY] = SCHEMA_MARKER_VAL;
@@ -807,6 +889,35 @@ ${PATCH_MARKER_START}
         if (!(totalSecs > 0)) {
             return fieldName + ' must be positive';
         }
+        // 4. policy / policy.levels[N] / inbounds[].settings.clients[] speed shaping extensions
+        if (isPlainObject(cfg.policy)) {
+            const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
+            if (topErr) return topErr;
+            if (isPlainObject(cfg.policy.levels)) {
+                for (const lvlKey of Object.keys(cfg.policy.levels)) {
+                    const lvlErr = validateAndStripSpeedFields(
+                        cfg.policy.levels[lvlKey],
+                        'xrust: policy.levels.' + lvlKey,
+                    );
+                    if (lvlErr) return lvlErr;
+                }
+            }
+        }
+        if (Array.isArray(cfg.inbounds)) {
+            for (let i = 0; i < cfg.inbounds.length; i++) {
+                const inb = cfg.inbounds[i];
+                if (isPlainObject(inb) && isPlainObject(inb.settings) && Array.isArray(inb.settings.clients)) {
+                    for (let j = 0; j < inb.settings.clients.length; j++) {
+                        const cErr = validateAndStripSpeedFields(
+                            inb.settings.clients[j],
+                            'xrust: inbounds[' + i + '].settings.clients[' + j + ']',
+                        );
+                        if (cErr) return cErr;
+                    }
+                }
+            }
+        }
+
         return null;
     }
 
@@ -823,6 +934,95 @@ ${PATCH_MARKER_START}
             if (ver[k] !== '' && !/^[0-9]+(\\.[0-9]+)*$/.test(ver[k])) {
                 return 'invalid version.' + k + ': ' + JSON.stringify(ver[k]);
             }
+        }
+        // 4. policy / policy.levels[N] / inbounds[].settings.clients[] speed shaping extensions
+        if (isPlainObject(cfg.policy)) {
+            const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
+            if (topErr) return topErr;
+            if (isPlainObject(cfg.policy.levels)) {
+                for (const lvlKey of Object.keys(cfg.policy.levels)) {
+                    const lvlErr = validateAndStripSpeedFields(
+                        cfg.policy.levels[lvlKey],
+                        'xrust: policy.levels.' + lvlKey,
+                    );
+                    if (lvlErr) return lvlErr;
+                }
+            }
+        }
+        if (Array.isArray(cfg.inbounds)) {
+            for (let i = 0; i < cfg.inbounds.length; i++) {
+                const inb = cfg.inbounds[i];
+                if (isPlainObject(inb) && isPlainObject(inb.settings) && Array.isArray(inb.settings.clients)) {
+                    for (let j = 0; j < inb.settings.clients.length; j++) {
+                        const cErr = validateAndStripSpeedFields(
+                            inb.settings.clients[j],
+                            'xrust: inbounds[' + i + '].settings.clients[' + j + ']',
+                        );
+                        if (cErr) return cErr;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    const SPEED_RE = /^([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z/]+)$/;
+    const VALID_SPEED_BIT_UNITS = new Set([
+        'bit', 'bits', 'bps', 'kbit', 'kbits', 'kbps',
+        'mbit', 'mbits', 'mbps', 'gbit', 'gbits', 'gbps',
+        'tbit', 'tbits', 'tbps',
+    ]);
+    const VALID_SPEED_BYTE_UNITS = new Set([
+        'B/s', 'KB/s', 'MB/s', 'GB/s', 'KiB/s', 'MiB/s', 'GiB/s',
+    ]);
+    const VALID_BURST_UNITS = new Set([
+        '', 'b', 'kb', 'mb', 'gb', 'kib', 'mib', 'gib',
+        'bit', 'bits', 'kbit', 'kbits', 'mbit', 'mbits', 'gbit', 'gbits',
+    ]);
+
+    function validateSpeedString(val, fieldName) {
+        if (val === undefined || val === null) return null;
+        if (typeof val !== 'string') return fieldName + ' must be a string';
+        const s = val.trim();
+        if (s === '' || s === '0') return null;
+        const m = SPEED_RE.exec(s);
+        if (!m) return fieldName + ' invalid speed format: ' + JSON.stringify(val);
+        const unit = m[2];
+        if (VALID_SPEED_BYTE_UNITS.has(unit)) return null;
+        const lower = unit.toLowerCase();
+        const norm = lower.endsWith('/s') ? lower.slice(0, -2) : lower;
+        if (!VALID_SPEED_BIT_UNITS.has(norm)) {
+            return fieldName + ' unsupported speed unit: ' + JSON.stringify(unit);
+        }
+        return null;
+    }
+
+    function validateBurstString(val, fieldName) {
+        if (val === undefined || val === null) return null;
+        if (typeof val !== 'string') return fieldName + ' must be a string';
+        const s = val.trim();
+        if (s === '' || s === '0') return null;
+        const m = /^([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)$/.exec(s);
+        if (!m || !VALID_BURST_UNITS.has(m[2].toLowerCase())) {
+            return fieldName + ' invalid speedBurst format: ' + JSON.stringify(val);
+        }
+        return null;
+    }
+
+    function validateAndStripSpeedFields(obj, prefix) {
+        if (!isPlainObject(obj)) return null;
+        for (const k of ['speedLimit', 'uplinkSpeedLimit', 'downlinkSpeedLimit']) {
+            if (obj[k] !== undefined) {
+                const err = validateSpeedString(obj[k], prefix + '.' + k);
+                if (err) return err;
+                delete obj[k];
+            }
+        }
+        if (obj.speedBurst !== undefined) {
+            const err = validateBurstString(obj.speedBurst, prefix + '.speedBurst');
+            if (err) return err;
+            delete obj.speedBurst;
         }
         return null;
     }
@@ -935,6 +1135,71 @@ ${PATCH_MARKER_START}
                 delete rule.action;
                 delete rule.ipBanDuration;
                 delete rule.userBanDuration;
+            }
+        }
+
+        // 4. realitySettings.requireMlkem (inbounds, outbounds, xhttp downloadSettings)
+        const sanitizeRealitySettings = (stream, pathPrefix) => {
+            if (!isPlainObject(stream)) return null;
+            if (isPlainObject(stream.realitySettings) && stream.realitySettings.requireMlkem !== undefined) {
+                if (typeof stream.realitySettings.requireMlkem !== 'boolean') {
+                    return 'xrust: ' + pathPrefix + '.realitySettings.requireMlkem must be a boolean';
+                }
+                delete stream.realitySettings.requireMlkem;
+            }
+            for (const xhttpKey of ['xhttpSettings', 'splithttpSettings']) {
+                const xhttp = stream[xhttpKey];
+                if (isPlainObject(xhttp) && isPlainObject(xhttp.downloadSettings)) {
+                    const dlErr = sanitizeRealitySettings(
+                        xhttp.downloadSettings,
+                        pathPrefix + '.' + xhttpKey + '.downloadSettings',
+                    );
+                    if (dlErr) return dlErr;
+                }
+            }
+            return null;
+        };
+        for (const section of ['inbounds', 'outbounds']) {
+            if (Array.isArray(cfg[section])) {
+                for (let i = 0; i < cfg[section].length; i++) {
+                    const entry = cfg[section][i];
+                    if (isPlainObject(entry) && isPlainObject(entry.streamSettings)) {
+                        const err = sanitizeRealitySettings(
+                            entry.streamSettings,
+                            section + '[' + i + '].streamSettings',
+                        );
+                        if (err) return err;
+                    }
+                }
+            }
+        }
+
+        // 5. policy / policy.levels[N] / inbounds[].settings.clients[] speed shaping extensions
+        if (isPlainObject(cfg.policy)) {
+            const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
+            if (topErr) return topErr;
+            if (isPlainObject(cfg.policy.levels)) {
+                for (const lvlKey of Object.keys(cfg.policy.levels)) {
+                    const lvlErr = validateAndStripSpeedFields(
+                        cfg.policy.levels[lvlKey],
+                        'xrust: policy.levels.' + lvlKey,
+                    );
+                    if (lvlErr) return lvlErr;
+                }
+            }
+        }
+        if (Array.isArray(cfg.inbounds)) {
+            for (let i = 0; i < cfg.inbounds.length; i++) {
+                const inb = cfg.inbounds[i];
+                if (isPlainObject(inb) && isPlainObject(inb.settings) && Array.isArray(inb.settings.clients)) {
+                    for (let j = 0; j < inb.settings.clients.length; j++) {
+                        const cErr = validateAndStripSpeedFields(
+                            inb.settings.clients[j],
+                            'xrust: inbounds[' + i + '].settings.clients[' + j + ']',
+                        );
+                        if (cErr) return cErr;
+                    }
+                }
             }
         }
 

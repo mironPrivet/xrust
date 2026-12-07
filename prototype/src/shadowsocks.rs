@@ -12,7 +12,7 @@ use aws_lc_rs::{aead, digest, hkdf, rand};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
@@ -24,7 +24,7 @@ use crate::sniff::{Detected, Sniffing};
 use crate::ss2022::{self, Keys, Method};
 use crate::state::{Traffic, User};
 use crate::udp::{self, ContextInfo, Packet};
-use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+use crate::{CONNECT_TIMEOUT, canonical_address};
 
 const SALT_SIZE: usize = 32;
 const TAG_SIZE: usize = 16;
@@ -384,12 +384,40 @@ impl Inbound {
         })
     }
 
+    pub(crate) fn bind_key(&self) -> (SocketAddr, bool, bool, Option<Method>) {
+        (
+            self.address,
+            self.tcp,
+            self.udp,
+            self.modern.as_ref().map(|m| m.method),
+        )
+    }
+
+    #[allow(dead_code)]
     pub fn start(
         self,
         services: &mut tokio::task::JoinSet<Result<()>>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
     ) -> Result<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx = Arc::new(tx);
+        for handle in self.start_handles(backend, traffic, rx)? {
+            let keep_tx = tx.clone();
+            services.spawn(async move {
+                let _keep_tx = keep_tx;
+                handle.await?
+            });
+        }
+        Ok(())
+    }
+
+    pub fn start_handles(
+        self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
         let bind = |kind, protocol| -> Result<socket2::Socket> {
             let address = match self.address {
                 SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
@@ -424,23 +452,29 @@ impl Inbound {
             None
         };
         let inbound = Arc::new(self);
+        let mut handles = Vec::new();
         if let Some(listener) = tcp {
-            services.spawn(serve_tcp(
+            handles.push(tokio::spawn(serve_tcp(
                 listener,
                 inbound.clone(),
                 backend.clone(),
                 traffic.clone(),
-            ));
+                shutdown.clone(),
+            )));
         }
         if let Some(listener) = udp {
             let listener = Arc::new(listener);
             if inbound.modern.is_some() {
-                services.spawn(serve_modern_udp(listener, inbound, backend, traffic));
+                handles.push(tokio::spawn(serve_modern_udp(
+                    listener, inbound, backend, traffic, shutdown,
+                )));
             } else {
-                services.spawn(serve_udp(listener, inbound, backend, traffic));
+                handles.push(tokio::spawn(serve_udp(
+                    listener, inbound, backend, traffic, shutdown,
+                )));
             }
         }
-        Ok(())
+        Ok(handles)
     }
 }
 
@@ -581,26 +615,44 @@ async fn serve_tcp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    let proto = if inbound.modern.is_some() {
+        "ss2022"
+    } else {
+        "shadowsocks"
+    };
+    let mut acceptor = crate::inbound_pipeline::TcpAcceptor::new(
+        listener,
+        inbound.tag.clone(),
+        proto,
+        traffic.clone(),
+        shutdown,
+    );
     println!(
         "Shadowsocks TCP listener ready on {}",
-        listener.local_addr()?
+        acceptor.local_addr()?
     );
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    loop {
-        let (socket, peer) = accept_tcp(&listener).await?;
-        let peer = canonical_address(peer);
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        if let Ok(permit) = slots.clone().try_acquire_owned() {
-            let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = tcp_session(socket, peer, &inbound, &backend, traffic).await;
-            });
-        }
+    while let Some(accepted) = acceptor.next().await? {
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        tokio::spawn(async move {
+            let _slot = accepted._slot;
+            let _active = accepted._active;
+            if let Err(error) =
+                tcp_session(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            {
+                crate::inbound_pipeline::log_inbound_event(
+                    &inbound.tag,
+                    proto,
+                    Some(accepted.peer),
+                    "tcp",
+                    crate::log::Level::Debug,
+                    &format!("closed: {error:#}"),
+                );
+            }
+        });
     }
+    Ok(())
 }
 
 async fn tcp_session(
@@ -693,6 +745,7 @@ async fn tcp_session(
         .await?
     };
     let progress = half_close::Progress::default();
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (source, mut destination) = origin.into_split();
     let mut ss_reader = progress.reader(ss_reader);
     let mut source = progress.reader(source);
@@ -706,8 +759,9 @@ async fn tcp_session(
         ss_writer.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
+    let relay = half_close::join(uplink, downlink, progress.clone());
     tokio::select! {
-        result = half_close::join(uplink, downlink, progress) => result,
+        result = half_close::until_idle(relay, progress, idle) => result,
         _ = client.user.revoked() => Ok(()),
     }
 }
@@ -1286,6 +1340,7 @@ async fn serve_udp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let listener = canonical_address(socket.local_addr()?);
     println!("Shadowsocks UDP listener ready on {listener}");
@@ -1296,6 +1351,12 @@ async fn serve_udp(
     cleanup.tick().await;
     loop {
         let (size, peer) = tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
             _ = cleanup.tick() => {
                 sessions.retain(|_, sender| !sender.is_closed());
                 inbound.salts.lock().unwrap().prune();
@@ -1376,6 +1437,7 @@ async fn serve_modern_udp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let modern = inbound.modern.clone().context("not a 2022 inbound")?;
     let listener = canonical_address(socket.local_addr()?);
@@ -1387,6 +1449,12 @@ async fn serve_modern_udp(
     cleanup.tick().await;
     loop {
         let (size, peer) = tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
             _ = cleanup.tick() => {
                 sessions.retain(|_, session| !session.sender.is_closed());
                 continue;

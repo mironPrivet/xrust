@@ -1,4 +1,7 @@
 //! Xray 26.11.9 `realm` finalmask (NAT hole-punching punch packet codec + config).
+//! Moved here from xrust `prototype/src/finalmask/realm.rs`. Only the punch
+//! packet matches Go; the TCP preamble and the derived metadata are xrust's
+//! own (Go's realm talks to a relay over HTTP and STUN, which is not here).
 //!
 //! Matches Go Xray-core `transport/internet/finalmask/realm/punch.go` and
 //! `infra/conf/transport_finalmask.go` (`Realm`):
@@ -11,10 +14,9 @@
 //! - When used on TCP (`finalmask.tcp[]`), supports a length-prefixed obfuscated punch preamble
 //!   (client sends Hello, server verifies Hello and sends Ack) derived from `token` and `id`.
 
-use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::digest::{Context as ShaContext, SHA256};
-use aws_lc_rs::rand as lc_rand;
 use serde::Deserialize;
+
+use super::{CryptoRef, Error, Result};
 
 pub const MAX_PUNCH_PADDING: usize = 1024;
 pub const PUNCH_SALT_LEN: usize = 8;
@@ -55,7 +57,6 @@ pub struct PunchMetadata {
     pub obfs_key: [u8; PUNCH_OBFS_KEY_SIZE],
 }
 
-#[allow(dead_code)]
 impl PunchMetadata {
     pub fn from_hex(nonce_hex: &str, obfs_hex: &str) -> Result<Self> {
         let nonce_bytes = decode_hex_exact(nonce_hex, PUNCH_NONCE_SIZE, "nonce")?;
@@ -67,14 +68,9 @@ impl PunchMetadata {
     }
 
     /// Deterministically derives punch metadata from `token` and `id` for static/loopback handshakes.
-    pub fn derive_from_credentials(token: &str, id: &str) -> Self {
-        let mut ctx = ShaContext::new(&SHA256);
-        ctx.update(b"HYRLMv1-meta:");
-        ctx.update(token.as_bytes());
-        ctx.update(b":");
-        ctx.update(id.as_bytes());
-        let d = ctx.finish();
-        let bytes = d.as_ref();
+    pub fn derive_from_credentials(c: CryptoRef, token: &str, id: &str) -> Self {
+        let d = c.sha256(&[b"HYRLMv1-meta:", token.as_bytes(), b":", id.as_bytes()]);
+        let bytes = &d[..];
         let mut nonce = [0u8; PUNCH_NONCE_SIZE];
         let mut obfs_key = [0u8; PUNCH_OBFS_KEY_SIZE];
         nonce.copy_from_slice(&bytes[..16]);
@@ -83,7 +79,6 @@ impl PunchMetadata {
     }
 }
 
-#[allow(dead_code)]
 fn decode_hex_exact(s: &str, expected: usize, name: &str) -> Result<Vec<u8>> {
     let s = s.trim();
     ensure!(
@@ -92,32 +87,35 @@ fn decode_hex_exact(s: &str, expected: usize, name: &str) -> Result<Vec<u8>> {
     );
     let mut out = Vec::with_capacity(expected);
     for i in (0..s.len()).step_by(2) {
-        let b = u8::from_str_radix(&s[i..i + 2], 16)
-            .with_context(|| format!("invalid punch packet: invalid {name}"))?;
+        let b = s
+            .get(i..i + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .ok_or_else(|| Error::new(format!("invalid punch packet: invalid {name}")))?;
         out.push(b);
     }
     Ok(out)
 }
 
-fn xor_punch_packet(packet: &mut [u8], obfs_key: &[u8], salt: &[u8]) {
-    let mut ctx = ShaContext::new(&SHA256);
-    ctx.update(obfs_key);
-    ctx.update(salt);
-    let mask = ctx.finish();
-    let mask = mask.as_ref();
+fn xor_punch_packet(c: CryptoRef, packet: &mut [u8], obfs_key: &[u8], salt: &[u8]) {
+    let mask = c.sha256(&[obfs_key, salt]);
     for (i, byte) in packet.iter_mut().enumerate() {
         *byte ^= mask[i % mask.len()];
     }
 }
 
-pub fn encode_punch_packet(packet_type: PunchPacketType, meta: &PunchMetadata) -> Result<Vec<u8>> {
+pub fn encode_punch_packet(
+    c: CryptoRef,
+    packet_type: PunchPacketType,
+    meta: &PunchMetadata,
+) -> Result<Vec<u8>> {
     let mut pad_rand = [0u8; 2];
-    lc_rand::fill(&mut pad_rand).map_err(|_| anyhow::anyhow!("rng failed"))?;
+    c.fill(&mut pad_rand);
     let padding_len = (u16::from_be_bytes(pad_rand) as usize) % (MAX_PUNCH_PADDING + 1);
-    encode_punch_packet_with_padding(packet_type, meta, padding_len)
+    encode_punch_packet_with_padding(c, packet_type, meta, padding_len)
 }
 
 pub fn encode_punch_packet_with_padding(
+    c: CryptoRef,
     packet_type: PunchPacketType,
     meta: &PunchMetadata,
     padding_len: usize,
@@ -127,24 +125,27 @@ pub fn encode_punch_packet_with_padding(
         "invalid punch packet: padding too long"
     );
     let mut packet = vec![0u8; PUNCH_SALT_LEN + PUNCH_HEADER_LEN + padding_len];
-    lc_rand::fill(&mut packet[..PUNCH_SALT_LEN]).map_err(|_| anyhow::anyhow!("rng failed"))?;
+    c.fill(&mut packet[..PUNCH_SALT_LEN]);
 
     let plain = &mut packet[PUNCH_SALT_LEN..];
     plain[..8].copy_from_slice(&PUNCH_MAGIC);
     plain[8] = packet_type as u8;
     plain[9..PUNCH_HEADER_LEN].copy_from_slice(&meta.nonce);
     if padding_len > 0 {
-        lc_rand::fill(&mut plain[PUNCH_HEADER_LEN..])
-            .map_err(|_| anyhow::anyhow!("rng failed"))?;
+        c.fill(&mut plain[PUNCH_HEADER_LEN..]);
     }
 
     let mut salt = [0u8; PUNCH_SALT_LEN];
     salt.copy_from_slice(&packet[..PUNCH_SALT_LEN]);
-    xor_punch_packet(&mut packet[PUNCH_SALT_LEN..], &meta.obfs_key, &salt);
+    xor_punch_packet(c, &mut packet[PUNCH_SALT_LEN..], &meta.obfs_key, &salt);
     Ok(packet)
 }
 
-pub fn decode_punch_packet(packet: &[u8], meta: &PunchMetadata) -> Result<PunchPacket> {
+pub fn decode_punch_packet(
+    c: CryptoRef,
+    packet: &[u8],
+    meta: &PunchMetadata,
+) -> Result<PunchPacket> {
     ensure!(
         packet.len() >= PUNCH_MIN_WIRE_LEN,
         "invalid punch packet: packet too short"
@@ -155,12 +156,9 @@ pub fn decode_punch_packet(packet: &[u8], meta: &PunchMetadata) -> Result<PunchP
     );
     let salt = &packet[..PUNCH_SALT_LEN];
     let mut plain = packet[PUNCH_SALT_LEN..].to_vec();
-    xor_punch_packet(&mut plain, &meta.obfs_key, salt);
+    xor_punch_packet(c, &mut plain, &meta.obfs_key, salt);
 
-    ensure!(
-        plain[..8] == PUNCH_MAGIC,
-        "invalid punch packet: bad magic"
-    );
+    ensure!(plain[..8] == PUNCH_MAGIC, "invalid punch packet: bad magic");
     let packet_type = PunchPacketType::from_u8(plain[8])?;
     ensure!(
         plain[9..PUNCH_HEADER_LEN] == meta.nonce,
@@ -187,7 +185,6 @@ pub struct RealmSettings {
     pub _port_mapping: Option<serde_json::Value>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RealmConfig {
     pub scheme: String,
@@ -198,10 +195,15 @@ pub struct RealmConfig {
     pub stun_servers: Vec<String>,
     pub ip_mode: String,
     pub meta: PunchMetadata,
+    crypto: CryptoRef,
 }
 
 impl RealmConfig {
-    pub fn from_settings(settings: RealmSettings) -> Result<Self> {
+    pub fn from_value(c: CryptoRef, value: &serde_json::Value) -> Result<Self> {
+        Self::from_settings(c, super::required_settings("realm", value)?)
+    }
+
+    pub fn from_settings(c: CryptoRef, settings: RealmSettings) -> Result<Self> {
         let raw_url = settings.url.trim();
         let (scheme, rest) = if let Some(r) = raw_url.strip_prefix("realm://") {
             ("https".to_string(), r)
@@ -213,13 +215,13 @@ impl RealmConfig {
 
         let (token_part, host_path) = rest
             .split_once('@')
-            .ok_or_else(|| anyhow::anyhow!("invalid realm url: missing token@"))?;
+            .ok_or_else(|| Error::new("invalid realm url: missing token@"))?;
         let token = percent_decode(token_part);
         ensure!(!token.is_empty(), "invalid realm token");
 
         let (host_port, path) = host_path
             .split_once('/')
-            .ok_or_else(|| anyhow::anyhow!("invalid realm url: missing /id"))?;
+            .ok_or_else(|| Error::new("invalid realm url: missing /id"))?;
         let id = percent_decode(path.trim_start_matches('/'));
         ensure!(!id.is_empty(), "invalid realm id");
 
@@ -232,7 +234,7 @@ impl RealmConfig {
             ensure!(!sh.is_empty() && sp > 0, "invalid stunServer {s:?}");
         }
 
-        let meta = PunchMetadata::derive_from_credentials(&token, &id);
+        let meta = PunchMetadata::derive_from_credentials(c, &token, &id);
         Ok(Self {
             scheme,
             host,
@@ -242,12 +244,13 @@ impl RealmConfig {
             stun_servers: settings.stun_servers,
             ip_mode: settings.ip_mode.to_ascii_lowercase(),
             meta,
+            crypto: c,
         })
     }
 
     /// Encodes a length-prefixed TCP realm punch frame (`u16 be len || punch_packet`).
     pub fn encode_tcp_punch(&self, packet_type: PunchPacketType) -> Result<Vec<u8>> {
-        let pkt = encode_punch_packet(packet_type, &self.meta)?;
+        let pkt = encode_punch_packet(self.crypto, packet_type, &self.meta)?;
         let mut out = Vec::with_capacity(2 + pkt.len());
         out.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
         out.extend_from_slice(&pkt);
@@ -256,7 +259,7 @@ impl RealmConfig {
 
     /// Checks whether a UDP datagram is a valid realm punch packet for this config.
     pub fn decode_udp_punch(&self, packet: &[u8]) -> Option<PunchPacket> {
-        decode_punch_packet(packet, &self.meta).ok()
+        decode_punch_packet(self.crypto, packet, &self.meta).ok()
     }
 }
 
@@ -265,16 +268,13 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Ok(hi), Ok(lo)) = (
-                u8::from_str_radix(&input[i + 1..i + 2], 16),
-                u8::from_str_radix(&input[i + 2..i + 3], 16),
-            )
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
         }
         out.push(bytes[i]);
         i += 1;
@@ -286,38 +286,39 @@ fn parse_host_port(host_port: &str, default_port: u16) -> Result<(String, u16)> 
     if let Some(rest) = host_port.strip_prefix('[') {
         let (host, after) = rest
             .split_once(']')
-            .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 bracket in {host_port:?}"))?;
+            .ok_or_else(|| Error::new(format!("unclosed IPv6 bracket in {host_port:?}")))?;
         let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>()
-                .with_context(|| format!("invalid port in {host_port:?}"))?
+            parse_port(p, host_port)?
         } else {
             default_port
         };
         return Ok((host.to_string(), port));
     }
     if let Some((h, p)) = host_port.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .with_context(|| format!("invalid port in {host_port:?}"))?;
-        return Ok((h.to_string(), port));
+        return Ok((h.to_string(), parse_port(p, host_port)?));
     }
     Ok((host_port.to_string(), default_port))
+}
+
+fn parse_port(port: &str, whole: &str) -> Result<u16> {
+    port.parse::<u16>()
+        .map_err(|_| Error::new(format!("invalid port in {whole:?}")))
 }
 
 fn split_host_port_required(s: &str) -> Result<(String, u16)> {
     if let Some(rest) = s.strip_prefix('[') {
         let (host, after) = rest
             .split_once(']')
-            .ok_or_else(|| anyhow::anyhow!("invalid host:port {s:?}"))?;
+            .ok_or_else(|| Error::new(format!("invalid host:port {s:?}")))?;
         let p = after
             .strip_prefix(':')
-            .ok_or_else(|| anyhow::anyhow!("missing port in {s:?}"))?;
-        return Ok((host.to_string(), p.parse::<u16>()?));
+            .ok_or_else(|| Error::new(format!("missing port in {s:?}")))?;
+        return Ok((host.to_string(), parse_port(p, s)?));
     }
     let (h, p) = s
         .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("missing port in {s:?}"))?;
-    Ok((h.to_string(), p.parse::<u16>()?))
+        .ok_or_else(|| Error::new(format!("missing port in {s:?}")))?;
+    Ok((h.to_string(), parse_port(p, s)?))
 }
 
 /// Per-connection TCP realm punch verification state.
@@ -380,7 +381,11 @@ impl RealmTcpState {
         } else {
             PunchPacketType::Ack
         };
-        let pkt = decode_punch_packet(&self.read_buf[2..2 + frame_len], &self.config.meta)?;
+        let pkt = decode_punch_packet(
+            self.config.crypto,
+            &self.read_buf[2..2 + frame_len],
+            &self.config.meta,
+        )?;
         ensure!(
             pkt.packet_type == expected_type,
             "unexpected realm punch packet type"

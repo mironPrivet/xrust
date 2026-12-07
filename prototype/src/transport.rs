@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
@@ -21,9 +21,10 @@ use crate::{bdp, grpc, ws, xhttp_config, xhttp_link};
 /// Matches the only ClientHello the outbound offers.
 pub const BROWSER: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0";
-/// Download windows of Go's HTTP/2 transport, which Xray's XHTTP client runs on.
-const XHTTP_STREAM_WINDOW: u32 = 4 << 20;
-const XHTTP_CONNECTION_WINDOW: u32 = 16 << 20;
+/// Where an XHTTP download window starts. Go's transport opens at 4 MiB per stream and
+/// 16 MiB per connection, which a fast server fills in a burst and a phone then holds
+/// resident; here the windows follow the bandwidth-delay product from 1 MiB (`bdp`).
+const XHTTP_WINDOW: u32 = 1 << 20;
 const GRPC_WINDOW: u32 = 1 << 20;
 
 #[derive(Clone, Default, Deserialize)]
@@ -43,28 +44,7 @@ pub struct WsSettings {
     _early_data_header_name: String,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GrpcSettings {
-    #[serde(default)]
-    service_name: String,
-    #[serde(default)]
-    authority: String,
-    #[serde(default)]
-    multi_mode: bool,
-    // Xray spells these in snake case.
-    #[serde(default, rename = "idle_timeout")]
-    idle_timeout: u64,
-    #[serde(default, rename = "health_check_timeout")]
-    health_check_timeout: u64,
-    #[serde(default, rename = "user_agent")]
-    user_agent: String,
-    // Windows follow the measured path; a quiet connection is checked either way.
-    #[serde(default, rename = "permit_without_stream")]
-    _permit_without_stream: bool,
-    #[serde(default, rename = "initial_windows_size")]
-    _initial_windows_size: u32,
-}
+pub use crate::grpc::Settings as GrpcSettings;
 
 #[derive(Clone)]
 pub enum Transport {
@@ -84,7 +64,9 @@ pub enum Transport {
         authority: String,
         user_agent: String,
         keepalive: Option<bdp::Keepalive>,
-        shared: Arc<Mutex<Option<(SendRequest<Bytes>, Arc<bdp::Received>)>>>,
+        initial_window: Option<u32>,
+        generation: Arc<AtomicU64>,
+        shared: Arc<Mutex<Option<(u64, SendRequest<Bytes>, Arc<bdp::Received>)>>>,
     },
     Xhttp {
         config: Arc<xhttp_config::Config>,
@@ -109,6 +91,7 @@ struct Shared {
     // Drawn once, as Xray draws them for each destination. 0 is no limit.
     concurrency: usize,
     connections: usize,
+    generation: AtomicU64,
     entries: std::sync::Mutex<Vec<Arc<Pooled>>>,
     /// Dials the server again without the router, for a tunnel already running.
     redial: std::sync::Mutex<Option<xhttp_link::Dial>>,
@@ -117,6 +100,7 @@ struct Shared {
 struct Pooled {
     /// Empty while dialling; whoever else picked this connection waits on it.
     link: OnceCell<xhttp_link::Link>,
+    generation: AtomicU64,
     tunnels: AtomicUsize,
     uses_left: AtomicI64,
     requests_left: AtomicI64,
@@ -148,8 +132,8 @@ impl Lease {
             let dial = dial.clone();
             async move {
                 let io = dial().await?;
-                let sender = connect_h2(io, xhttp_builder(), keep_alive).await?;
-                Ok(xhttp_link::Link::H2(sender))
+                let (sender, received) = connect_h2(io, keep_alive).await?;
+                Ok(xhttp_link::Link::H2(sender, received))
             }
         });
         Some(next.await)
@@ -200,6 +184,7 @@ impl Pool {
             concurrency: xmux.max_concurrency.random(),
             connections: xmux.max_connections.random(),
             xmux,
+            generation: AtomicU64::new(0),
             entries: Default::default(),
             redial: Default::default(),
         }))
@@ -210,8 +195,10 @@ impl Pool {
         let shared = &*self.0;
         let mut entries = shared.entries.lock().unwrap();
         let now = Instant::now();
+        let current_gen = shared.generation.load(Relaxed);
         entries.retain(|entry| {
-            entry.uses_left.load(Relaxed) != 0
+            entry.generation.load(Relaxed) == current_gen
+                && entry.uses_left.load(Relaxed) != 0
                 && entry.requests_left.load(Relaxed) > 0
                 && entry.until.is_none_or(|until| now < until)
         });
@@ -232,6 +219,7 @@ impl Pool {
             let seconds = shared.xmux.h_max_reusable_secs.random() as u64;
             let entry = Arc::new(Pooled {
                 link: OnceCell::new(),
+                generation: AtomicU64::new(current_gen),
                 tunnels: AtomicUsize::new(0),
                 uses_left: AtomicI64::new(if reuses > 0 { reuses - 1 } else { -1 }),
                 requests_left: AtomicI64::new(if requests > 0 { requests } else { i64::MAX }),
@@ -262,7 +250,31 @@ impl Pool {
     }
 
     pub fn clear(&self) {
-        self.0.entries.lock().unwrap().clear();
+        self.0.generation.fetch_add(1, Relaxed);
+        let mut entries = self.0.entries.lock().unwrap();
+        for entry in entries.drain(..) {
+            if let Some(link) = entry.link.get() {
+                link.close_now();
+            }
+        }
+    }
+
+    /// Fast Rebind handler: evicts all TCP/H2/H1 pooled entries immediately,
+    /// while attempting live QUIC socket rebind on pooled HTTP/3 entries
+    /// (closing and evicting them immediately if rebind fails).
+    pub fn on_network_changed(&self) {
+        let next_gen = self.0.generation.fetch_add(1, Relaxed) + 1;
+        let mut entries = self.0.entries.lock().unwrap();
+        entries.retain(|entry| {
+            if let Some(link) = entry.link.get()
+                && link.on_network_changed()
+            {
+                entry.generation.store(next_gen, Relaxed);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn redial_with(&self, dial: xhttp_link::Dial) {
@@ -300,8 +312,40 @@ impl Pool {
 
 impl Transport {
     pub fn reset_connections(&self) {
-        if let Self::Xhttp { pool, .. } = self {
-            pool.clear();
+        match self {
+            Self::Xhttp { pool, idle, .. } => {
+                idle.lock().unwrap().clear();
+                pool.clear();
+            }
+            Self::Grpc {
+                shared, generation, ..
+            } => {
+                generation.fetch_add(1, Relaxed);
+                if let Ok(mut guard) = shared.try_lock() {
+                    *guard = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Fast Rebind handler for network changes: immediately evicts stale TCP
+    /// pools (XHTTP H1/H2, gRPC h2) and attempts QUIC socket rebind on XHTTP H3.
+    pub fn on_network_changed(&self) {
+        match self {
+            Self::Xhttp { pool, idle, .. } => {
+                idle.lock().unwrap().clear();
+                pool.on_network_changed();
+            }
+            Self::Grpc {
+                shared, generation, ..
+            } => {
+                generation.fetch_add(1, Relaxed);
+                if let Ok(mut guard) = shared.try_lock() {
+                    *guard = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -370,24 +414,22 @@ impl Transport {
             }
             "grpc" => {
                 let settings = grpc.unwrap_or_default();
+                settings.validate()?;
                 let (single, multi) = grpc::paths(&settings.service_name);
+                let keepalive = settings.client_keepalive();
+                let initial_window = settings.initial_window_size();
                 Self::Grpc {
                     path: if settings.multi_mode { multi } else { single },
                     multi: settings.multi_mode,
-                    authority: or_default(settings.authority),
+                    authority: grpc::format_authority(&or_default(settings.authority)),
                     user_agent: if settings.user_agent.is_empty() {
                         "grpc-go/1.76.0".into()
                     } else {
                         settings.user_agent
                     },
-                    // grpc-go: off without idle_timeout, 20 s for the answer by default.
-                    keepalive: (settings.idle_timeout != 0).then(|| bdp::Keepalive {
-                        idle: Duration::from_secs(settings.idle_timeout),
-                        timeout: Duration::from_secs(match settings.health_check_timeout {
-                            0 => 20,
-                            seconds => seconds,
-                        }),
-                    }),
+                    keepalive,
+                    initial_window,
+                    generation: Arc::new(AtomicU64::new(0)),
                     shared: Arc::default(),
                 }
             }
@@ -446,74 +488,72 @@ where
     Ok(ws::Ws::new(stream))
 }
 
-/// Runs the HTTP/2 handshake and drives the connection, pinging it every
-/// `keep_alive` so that a dead one does not go on collecting tunnels.
+/// Runs the HTTP/2 handshake of an XHTTP connection and drives it. Pings every
+/// `keep_alive` so that a dead connection does not go on collecting tunnels, and the
+/// download windows follow the bandwidth-delay product.
 pub async fn connect_h2<S>(
     io: S,
-    builder: h2::client::Builder,
     keep_alive: Option<Duration>,
-) -> Result<SendRequest<Bytes>>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
-    let ping_pong = connection.ping_pong();
-    tokio::spawn(async move {
-        let unanswered = async {
-            let (Some(mut ping_pong), Some(period)) = (ping_pong, keep_alive) else {
-                return std::future::pending().await;
-            };
-            loop {
-                tokio::time::sleep(period).await;
-                let ping = ping_pong.ping(h2::Ping::opaque());
-                if !matches!(tokio::time::timeout(PING_TIMEOUT, ping).await, Ok(Ok(_))) {
-                    break;
-                }
-            }
-        };
-        tokio::select! {
-            result = connection => {
-                if let Err(error) = result {
-                    eprintln!("outbound HTTP/2 connection closed: {error}");
-                }
-            }
-            // Dropping the connection fails its streams; the next tunnel dials again.
-            () = unanswered => eprintln!("outbound HTTP/2 connection stopped answering"),
-        }
-    });
-    Ok(sender)
-}
-
-/// As `connect_h2`, with the download windows following the bandwidth-delay product.
-pub async fn connect_grpc<S>(
-    io: S,
-    keepalive: Option<bdp::Keepalive>,
 ) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let keepalive = keep_alive.map(|idle| bdp::Keepalive {
+        idle,
+        timeout: PING_TIMEOUT,
+        permit_without_stream: true,
+    });
+    connect_adaptive(io, xhttp_builder(), XHTTP_WINDOW, keepalive, true).await
+}
+
+/// As `connect_adaptive`, for gRPC.
+pub async fn connect_grpc<S>(
+    io: S,
+    keepalive: Option<bdp::Keepalive>,
+    initial_window: Option<u32>,
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let base = initial_window.unwrap_or(GRPC_WINDOW);
+    let adaptive = initial_window.is_none();
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(GRPC_WINDOW)
-        .initial_connection_window_size(4 * GRPC_WINDOW)
+        .initial_window_size(base)
+        .initial_connection_window_size(base.saturating_mul(4).min(i32::MAX as u32))
         .max_send_buffer_size(64 * 1024)
         .enable_push(false);
+    connect_adaptive(io, builder, base, keepalive, adaptive).await
+}
+
+/// A client connection whose receive windows start at `base` and follow the
+/// bandwidth-delay product when `adaptive` is true.
+async fn connect_adaptive<S>(
+    io: S,
+    builder: h2::client::Builder,
+    base: u32,
+    keepalive: Option<bdp::Keepalive>,
+    adaptive: bool,
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(GRPC_WINDOW);
+    let (grown, mut window) = watch::channel(base);
     let ping_pong = connection.ping_pong();
     let measured = received.clone();
     tokio::spawn(async move {
         let estimate = async {
             match ping_pong {
                 Some(ping_pong) => {
-                    bdp::run(ping_pong, measured, GRPC_WINDOW, grown, keepalive).await
+                    bdp::run(ping_pong, measured, base, grown, keepalive, adaptive).await
                 }
                 None => std::future::pending().await,
             }
         };
         tokio::pin!(estimate);
-        let (mut growing, mut estimating) = (true, true);
+        let (mut growing, mut estimating) = (adaptive, true);
         // As in `grpc::serve`: a window waiting for the previous SETTINGS ACK.
         let mut unsent = None;
         loop {
@@ -542,7 +582,10 @@ where
                         continue;
                     }
                     let size = *window.borrow_and_update();
-                    connection.set_target_window_size(size + 3 * GRPC_WINDOW);
+                    connection.set_target_window_size(
+                        size.saturating_add(3u32.saturating_mul(base))
+                            .min(i32::MAX as u32),
+                    );
                     unsent = Some(size);
                 }
             }
@@ -551,7 +594,7 @@ where
     Ok((sender, received))
 }
 
-/// Opens a gRPC `Tun` call directly over the HTTP/2 stream.
+/// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream.
 pub async fn grpc_tunnel(
     sender: SendRequest<Bytes>,
     arrived: Arc<bdp::Received>,
@@ -559,8 +602,9 @@ pub async fn grpc_tunnel(
     authority: &str,
     path: &str,
     user_agent: &str,
-    _multi: bool,
+    multi: bool,
 ) -> Result<grpc::Stream> {
+    let authority = grpc::format_authority(authority);
     let request = Request::post(format!("{scheme}://{authority}{path}"))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
@@ -568,14 +612,14 @@ pub async fn grpc_tunnel(
         .body(())?;
     let mut sender = sender.ready().await?;
     let (response, send) = sender.send_request(request, false)?;
-    Ok(grpc::Stream::client(response, send, arrived))
+    Ok(grpc::Stream::client(response, send, arrived, multi))
 }
 
 pub fn xhttp_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(XHTTP_STREAM_WINDOW)
-        .initial_connection_window_size(XHTTP_CONNECTION_WINDOW)
+        .initial_window_size(XHTTP_WINDOW)
+        .initial_connection_window_size(4 * XHTTP_WINDOW)
         .enable_push(false);
     builder
 }
@@ -623,7 +667,7 @@ mod tests {
             .handshake::<_, Bytes>(client)
             .await?;
         tokio::spawn(connection);
-        Ok(xhttp_link::Link::H2(sender))
+        Ok(xhttp_link::Link::H2(sender, Default::default()))
     }
 
     fn pool(xmux: serde_json::Value) -> Pool {
@@ -718,15 +762,29 @@ mod tests {
     #[test]
     fn subscription_extras_load() {
         let grpc: GrpcSettings = serde_json::from_value(serde_json::json!({
-            "serviceName": "s", "multiMode": false, "idle_timeout": 60,
-            "health_check_timeout": 20, "permit_without_stream": true,
-            "initial_windows_size": 0, "user_agent": "x"}))
+            "serviceName": "s", "multiMode": true, "authority": "auth.test",
+            "idle_timeout": 60, "health_check_timeout": 20,
+            "permit_without_stream": true, "initial_windows_size": 262144,
+            "user_agent": "x"}))
         .unwrap();
         let transport = Transport::compile("grpc", "h", None, Some(grpc), None, None).unwrap();
-        assert!(
-            matches!(transport, Transport::Grpc { keepalive: Some(keepalive), .. }
-            if keepalive.idle == Duration::from_secs(60))
-        );
+        assert!(matches!(
+            transport,
+            Transport::Grpc {
+                path,
+                multi: true,
+                authority,
+                user_agent,
+                keepalive: Some(keepalive),
+                initial_window: Some(262_144),
+                ..
+            } if path == "/s/TunMulti"
+                && authority == "auth.test"
+                && user_agent == "x"
+                && keepalive.idle == Duration::from_secs(60)
+                && keepalive.timeout == Duration::from_secs(20)
+                && keepalive.permit_without_stream
+        ));
         let xhttp = serde_json::json!({
             "path": "/x", "mode": "auto", "noGRPCHeader": false, "xPaddingBytes": "100-1000",
             "scMaxEachPostBytes": 1000000, "extra": {"xmux": {"maxConcurrency": 1}}});
@@ -750,5 +808,242 @@ mod tests {
         assert!(lease.spent());
         drop(lease);
         assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_grpc_keepalive_closes_unresponsive_peer_respecting_permit_without_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn silent_peer(mut peer: tokio::io::DuplexStream) {
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut sink = [0u8; 1024];
+            while peer.read(&mut sink).await.is_ok_and(|n| n != 0) {}
+        }
+
+        // 1. permit_without_stream = true: closes idle connection even with 0 streams.
+        let (client_io, peer_io) = tokio::io::duplex(1 << 16);
+        let peer_task = tokio::spawn(silent_peer(peer_io));
+        let keepalive = Some(bdp::Keepalive {
+            idle: Duration::from_millis(25),
+            timeout: Duration::from_millis(50),
+            permit_without_stream: true,
+        });
+        let (sender, _arrived) = connect_grpc(client_io, keepalive, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sender.clone().ready().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("dead gRPC client connection should close after health_check_timeout");
+        peer_task.abort();
+
+        // 2. permit_without_stream = false: stays alive while idle, closes once a stream opens.
+        let (client_io, peer_io) = tokio::io::duplex(1 << 16);
+        let peer_task = tokio::spawn(silent_peer(peer_io));
+        let keepalive = Some(bdp::Keepalive {
+            idle: Duration::from_millis(25),
+            timeout: Duration::from_millis(50),
+            permit_without_stream: false,
+        });
+        let (sender, arrived) = connect_grpc(client_io, keepalive, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            sender.clone().ready().await.is_ok(),
+            "connection with permit_without_stream=false must stay open with 0 streams"
+        );
+        let _stream = grpc_tunnel(
+            sender.clone(),
+            arrived,
+            "http",
+            "example.test",
+            "/s/Tun",
+            "grpc-go/1.76.0",
+            false,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sender.clone().ready().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("active gRPC stream on dead peer should trigger keepalive close");
+        peer_task.abort();
+    }
+
+    #[tokio::test]
+    async fn xhttp_and_grpc_pools_evict_immediately_on_network_changed() {
+        // 1. XHTTP/xmux H2 pool eviction + fast rebuild.
+        let xhttp = Transport::compile(
+            "xhttp",
+            "example.test",
+            None,
+            None,
+            Some(serde_json::json!({"path": "/x", "extra": {"xmux": {"maxConnections": 2}}})),
+            None,
+        )
+        .unwrap();
+        let Transport::Xhttp { pool, idle, .. } = &xhttp else {
+            unreachable!()
+        };
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, lease) = pool.get(|| h2_link(&peers)).await.unwrap();
+        drop(lease);
+        assert_eq!(pool.len(), 1);
+
+        let start = Instant::now();
+        xhttp.on_network_changed();
+        assert_eq!(pool.len(), 0, "XHTTP H2 pool must evict immediately");
+        assert!(idle.lock().unwrap().is_empty());
+
+        // Fast rebuild succeeds in milliseconds.
+        let (_, lease2) = pool.get(|| h2_link(&peers)).await.unwrap();
+        drop(lease2);
+        assert_eq!(pool.len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // 2. gRPC/h2 shared pool eviction + generation bump.
+        let grpc_settings: GrpcSettings =
+            serde_json::from_value(serde_json::json!({"serviceName": "s"})).unwrap();
+        let grpc_transport =
+            Transport::compile("grpc", "example.test", None, Some(grpc_settings), None, None)
+                .unwrap();
+        let Transport::Grpc {
+            shared, generation, ..
+        } = &grpc_transport
+        else {
+            unreachable!()
+        };
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (sender, received) = connect_grpc(client_io, None, None).await.unwrap();
+        let gen_before = generation.load(Relaxed);
+        *shared.lock().await = Some((gen_before, sender, received));
+        assert!(shared.lock().await.is_some());
+
+        grpc_transport.on_network_changed();
+        assert_eq!(generation.load(Relaxed), gen_before + 1);
+        assert!(
+            shared.lock().await.is_none(),
+            "gRPC shared h2 connection must be evicted immediately"
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn xhttp_h3_pool_rebinds_quic_socket_on_network_changed() {
+        use crate::quic;
+        use crate::udpmask::UdpMask;
+
+        let key = rcgen::generate_simple_self_signed(vec!["h3.test".into()]).unwrap();
+        let certificates = quic::Certificates::new(
+            quic::Certificate {
+                certificate: Some(key.cert.pem().lines().map(str::to_owned).collect()),
+                certificate_file: None,
+                key: Some(
+                    key.signing_key
+                        .serialize_pem()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                key_file: None,
+                ocsp_stapling: 0,
+                one_time_loading: true,
+            },
+            false,
+        )
+        .unwrap();
+        let server_cfg =
+            quic::server_config(Arc::new(certificates), b"h3", quinn::TransportConfig::default())
+                .unwrap();
+        let server = quic::listen("127.0.0.1:0".parse().unwrap(), server_cfg, &UdpMask::default())
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let mut h3_srv: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .build(h3_quinn::Connection::new(conn))
+                    .await
+                    .unwrap();
+            while let Ok(Some(resolver)) = h3_srv.accept().await {
+                tokio::spawn(async move {
+                    if let Ok((_req, mut stream)) = resolver.resolve_request().await {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.send_data(Bytes::from_static(b"ok")).await;
+                        let _ = stream.finish().await;
+                    }
+                });
+            }
+        });
+
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
+        let crypto = quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )
+        .unwrap();
+        let client_cfg = quinn::ClientConfig::new(crypto);
+
+        let pool = pool(serde_json::json!({"maxConnections": 1}));
+        let ep_slot = Arc::new(std::sync::Mutex::new(None::<quic::RebindableEndpoint>));
+        let ep_slot_dial = ep_slot.clone();
+        let (link, lease) = pool
+            .get(|| {
+                let client_cfg = client_cfg.clone();
+                let ep_slot_dial = ep_slot_dial.clone();
+                async move {
+                    let (conn, ep) = quic::connect_with_endpoint(
+                        server_addr,
+                        "h3.test",
+                        client_cfg,
+                        &UdpMask::default(),
+                        0,
+                    )
+                    .await?;
+                    *ep_slot_dial.lock().unwrap() = Some(ep.clone());
+                    xhttp_link::h3_with_endpoint(conn, Some(ep)).await
+                }
+            })
+            .await
+            .unwrap();
+        drop(lease);
+        let addr_before = ep_slot.lock().unwrap().as_ref().unwrap().local_addr().unwrap();
+
+        // Trigger network change: H3 link should rebind its UDP socket live and stay pooled.
+        let start = Instant::now();
+        pool.on_network_changed();
+        assert_eq!(pool.len(), 1, "rebound H3 connection should stay pooled");
+        let addr_after = ep_slot.lock().unwrap().as_ref().unwrap().local_addr().unwrap();
+        assert_ne!(
+            addr_before.port(),
+            addr_after.port(),
+            "H3 QUIC endpoint must bind a fresh UDP port on network change"
+        );
+
+        // Verify H3 request over the migrated connection succeeds in milliseconds.
+        let req = Request::get("https://h3.test/ping").body(()).unwrap();
+        let (answer, _) = link.open(req, false).await.unwrap();
+        let mut download = answer.await.unwrap();
+        let body = download.next().await.unwrap().unwrap();
+        assert_eq!(&body[..], b"ok");
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        server_task.abort();
     }
 }

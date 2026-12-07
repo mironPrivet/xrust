@@ -2,6 +2,7 @@ use crate::address::Strategy;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +20,7 @@ use crate::domain_trie::{DomainTrie, is_indexable};
 use crate::egress::Egress;
 pub use crate::egress::Outbound;
 use crate::geodata::{DomainKind, Geodata};
-use crate::ip_set::{IpRangeSet, IpRangeSetBuilder};
+use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 use crate::sniff::{Detected, Sniffing};
 use crate::tblocker::RuleAction;
 use crate::webhook::{Webhook, WebhookConfig};
@@ -822,21 +823,27 @@ enum OnDemandStep {
 }
 
 pub struct Router {
-    /// Tags of the inbounds that serve applications on this host.
-    pub local: HashSet<String>,
     policy: RwLock<Policy>,
+    allow: Option<Vec<SocketAddr>>,
+    routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
+    observer_changed: Arc<tokio::sync::Notify>,
+    /// Outside `Policy`: received hints outlive a hot-reload.
+    hints: Arc<crate::hints::HintCache>,
+    hints_enabled: AtomicBool,
+}
+
+pub struct PreparedRouterPolicy(Policy);
+
+struct Policy {
+    /// Tags of the inbounds that serve applications on this host.
+    local: HashSet<String>,
     default: String,
     resolve_before: bool,
     resolve_on_miss: bool,
-    allow: Option<Vec<SocketAddr>>,
     dns: Option<Arc<Resolver>>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
-    observer: Option<Observer>,
-    routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
+    observer: Option<Arc<Observer>>,
     has_portals: bool,
-}
-
-struct Policy {
     balancers: HashMap<String, Balancer>,
     rules: Vec<Rule>,
     domain_index: DomainTrie<u32>,
@@ -934,6 +941,8 @@ pub struct Route {
     pub target: Target,
     pub egress: Arc<Egress>,
     pub addresses: Vec<SocketAddr>,
+    /// Balancer tag that selected this route, if any (used for reactive failover).
+    pub balancer: Option<String>,
 }
 
 impl Router {
@@ -942,13 +951,37 @@ impl Router {
         for egress in policy.outbounds.values() {
             egress.reset_connections();
         }
-        if let Some(dns) = &self.dns {
+        if let Some(dns) = &policy.dns {
             dns.reset_pools();
         }
     }
 
+    /// Fast Rebind handler triggered on OS network / route / IP changes or
+    /// explicit `on_network_changed()` calls.
+    pub fn on_network_changed(&self) {
+        let policy = self.policy.read().unwrap();
+        for egress in policy.outbounds.values() {
+            egress.on_network_changed();
+        }
+        if let Some(dns) = &policy.dns {
+            dns.on_network_changed();
+        }
+    }
+
     pub fn has_reverse_portals(&self) -> bool {
-        self.has_portals
+        self.policy.read().unwrap().has_portals
+    }
+
+    pub fn insert_local(&self, tag: String) {
+        self.policy.write().unwrap().local.insert(tag);
+    }
+
+    pub fn set_local(&self, local: HashSet<String>) {
+        self.policy.write().unwrap().local = local;
+    }
+
+    pub fn observer_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.observer_changed.clone()
     }
 
     pub fn new(
@@ -960,13 +993,22 @@ impl Router {
         Self::new_with_reverse(config, outbounds, allow, dns, Vec::new())
     }
 
-    pub fn new_with_reverse(
+    #[allow(clippy::too_many_arguments)]
+    fn compile_policy(
         config: RoutingConfig,
         outbounds: Vec<Outbound>,
-        allow: Option<Vec<SocketAddr>>,
         dns: Option<dns::Config>,
+        fakedns_cfg: Option<crate::fakedns::FakeDnsConfig>,
+        previous_fakedns: Option<&crate::fakedns::FakeDns>,
+        observatory: Option<ObservatoryConfig>,
+        burst_observatory: Option<BurstObservatoryConfig>,
         portals: Vec<Arc<crate::reverse::Portal>>,
-    ) -> Result<Self> {
+        local: HashSet<String>,
+    ) -> Result<Policy> {
+        ensure!(
+            observatory.is_none() || burst_observatory.is_none(),
+            "observatory and burstObservatory cannot both be configured"
+        );
         let has_portals = !portals.is_empty();
         let default = outbounds
             .first()
@@ -997,7 +1039,33 @@ impl Router {
         let mut dns = dns
             .map(|config| Resolver::compile(config, &mut geodata))
             .transpose()?;
-        let fakedns = dns.as_ref().and_then(|r| r.fakedns().cloned());
+        let fakedns = if let Some(cfg) = fakedns_cfg {
+            let compiled = Arc::new(crate::fakedns::FakeDns::compile_preserving(
+                cfg.into_pools(),
+                previous_fakedns,
+            )?);
+            if let Some(resolver) = dns.as_mut() {
+                resolver.set_fakedns(compiled.clone());
+            }
+            Some(compiled)
+        } else if let Some(resolver_fdns) = dns.as_ref().and_then(|r| r.fakedns().cloned()) {
+            // If DNS auto-created a default FakeDNS pool (via `"fakedns"` server) and we had
+            // a previous FakeDNS, preserve existing mappings into a fresh default pool.
+            if let Some(prev) = previous_fakedns {
+                let preserved = Arc::new(crate::fakedns::FakeDns::compile_preserving(
+                    Vec::new(),
+                    Some(prev),
+                )?);
+                if let Some(resolver) = dns.as_mut() {
+                    resolver.set_fakedns(preserved.clone());
+                }
+                Some(preserved)
+            } else {
+                Some(resolver_fdns)
+            }
+        } else {
+            None
+        };
         let dns = dns.take().map(Arc::new);
         let mut domain_index = DomainTrie::new();
         let mut rules = Vec::new();
@@ -1058,42 +1126,120 @@ impl Router {
             "IPOnDemand" => (true, false),
             _ => bail!("unsupported domain strategy"),
         };
-        let (routing_events, _) = tokio::sync::broadcast::channel(256);
-        Ok(Self {
-            local: HashSet::new(),
-            observer: None,
-            policy: RwLock::new(Policy {
-                balancers,
-                rules,
-                domain_index,
-                non_trie_rules,
-                ip_rules,
-                outbounds: handlers,
-            }),
+        let observer_tags: Vec<String> = handlers.keys().cloned().collect();
+        let observer = if let Some(obs) = observatory {
+            Some(Arc::new(Observer::Observatory(Observatory::new(
+                obs,
+                &observer_tags,
+            ))))
+        } else if let Some(burst) = burst_observatory {
+            Some(Arc::new(Observer::Burst(
+                crate::balancer::BurstObservatory::new(burst, &observer_tags)?,
+            )))
+        } else {
+            None
+        };
+        Ok(Policy {
+            local,
             default,
             resolve_before,
             resolve_on_miss,
-            allow,
             dns,
             fakedns,
-            routing_events,
+            observer,
             has_portals,
+            balancers,
+            rules,
+            domain_index,
+            non_trie_rules,
+            ip_rules,
+            outbounds: handlers,
         })
     }
 
+    pub fn new_with_reverse(
+        config: RoutingConfig,
+        outbounds: Vec<Outbound>,
+        allow: Option<Vec<SocketAddr>>,
+        dns: Option<dns::Config>,
+        portals: Vec<Arc<crate::reverse::Portal>>,
+    ) -> Result<Self> {
+        let policy = Self::compile_policy(
+            config,
+            outbounds,
+            dns,
+            None,
+            None,
+            None,
+            None,
+            portals,
+            HashSet::new(),
+        )?;
+        let (routing_events, _) = tokio::sync::broadcast::channel(256);
+        Ok(Self {
+            policy: RwLock::new(policy),
+            allow,
+            routing_events,
+            observer_changed: Arc::new(tokio::sync::Notify::new()),
+            hints: Arc::new(crate::hints::HintCache::new()),
+            hints_enabled: AtomicBool::new(true),
+        })
+    }
+
+    /// Compiles and validates a replacement routing/outbound/DNS/FakeDNS/observatory
+    /// snapshot without mutating the live router. Preserves valid existing FakeDNS
+    /// IP -> domain mappings where possible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_reload(
+        &self,
+        config: RoutingConfig,
+        outbounds: Vec<Outbound>,
+        dns: Option<dns::Config>,
+        fakedns: Option<crate::fakedns::FakeDnsConfig>,
+        observatory: Option<ObservatoryConfig>,
+        burst_observatory: Option<BurstObservatoryConfig>,
+        portals: Vec<Arc<crate::reverse::Portal>>,
+        local: HashSet<String>,
+    ) -> Result<PreparedRouterPolicy> {
+        let prev_fakedns = self.policy.read().unwrap().fakedns.clone();
+        let next = Self::compile_policy(
+            config,
+            outbounds,
+            dns,
+            fakedns,
+            prev_fakedns.as_deref(),
+            observatory,
+            burst_observatory,
+            portals,
+            local,
+        )?;
+        Ok(PreparedRouterPolicy(next))
+    }
+
+    /// Atomically swaps in a prepared policy snapshot and wakes the observatory supervisor.
+    pub fn apply_reload(&self, prepared: PreparedRouterPolicy) {
+        *self.policy.write().unwrap() = prepared.0;
+        self.observer_changed.notify_waiters();
+    }
+
     pub fn dns_resolver(&self) -> Option<Arc<Resolver>> {
-        self.dns.clone()
+        self.policy.read().unwrap().dns.clone()
     }
 
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
-        if let Some(dns) = self.dns.as_mut().and_then(Arc::get_mut) {
+        let mut policy = self.policy.write().unwrap();
+        if let Some(dns) = policy.dns.as_mut().and_then(Arc::get_mut) {
             dns.set_fakedns(fakedns.clone());
         }
-        self.fakedns = Some(fakedns);
+        policy.fakedns = Some(fakedns);
+    }
+
+    pub fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
+        self.policy.read().unwrap().fakedns.clone()
     }
 
     pub fn fakedns_lookup(&self, ip: IpAddr) -> Option<String> {
-        self.fakedns.as_ref()?.lookup(ip)
+        self.policy.read().unwrap().fakedns.as_ref()?.lookup(ip)
     }
 
     pub async fn resolve(
@@ -1103,7 +1249,12 @@ impl Router {
         ipv4_only: bool,
     ) -> Result<Vec<SocketAddr>> {
         if let Host::Name(name) = &target.host {
-            if let Some(dns) = self.dns.as_ref().filter(|_| configured) {
+            let dns = if configured {
+                self.policy.read().unwrap().dns.clone()
+            } else {
+                None
+            };
+            if let Some(dns) = dns {
                 let ips = dns
                     .lookup(
                         name,
@@ -1173,11 +1324,11 @@ impl Router {
         match rule.map(|rule| &rule.tag) {
             Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_str()),
             Some(Destination::Balancer(tag)) => policy.balancers[tag]
-                .pick(self.observer.as_ref())
+                .pick(policy.observer.as_deref(), self.active_hints())
                 .map(Cow::Owned)
-                .unwrap_or_else(|| Cow::Borrowed(self.default.as_str())),
+                .unwrap_or_else(|| Cow::Borrowed(policy.default.as_str())),
             Some(Destination::Block) => Cow::Borrowed("block"),
-            None => Cow::Borrowed(self.default.as_str()),
+            None => Cow::Borrowed(policy.default.as_str()),
         }
     }
 
@@ -1189,7 +1340,7 @@ impl Router {
             .with_context(|| format!("unknown balancer {tag:?}"))?;
         Ok((
             balancer.override_target(),
-            balancer.principle_targets(self.observer.as_ref()),
+            balancer.principle_targets(policy.observer.as_deref(), self.active_hints()),
         ))
     }
 
@@ -1436,30 +1587,136 @@ impl Router {
     }
 
     pub fn observe(&mut self, config: ObservatoryConfig) {
-        let tags: Vec<String> = {
-            let policy = self.policy.read().unwrap();
-            policy.outbounds.keys().cloned().collect()
-        };
-        self.observer = Some(Observer::Observatory(Observatory::new(config, &tags)));
+        let mut policy = self.policy.write().unwrap();
+        let tags: Vec<String> = policy.outbounds.keys().cloned().collect();
+        policy.observer = Some(Arc::new(Observer::Observatory(Observatory::new(
+            config, &tags,
+        ))));
     }
 
     pub fn observe_burst(&mut self, config: BurstObservatoryConfig) -> Result<()> {
-        let tags: Vec<String> = {
-            let policy = self.policy.read().unwrap();
-            policy.outbounds.keys().cloned().collect()
-        };
-        self.observer = Some(Observer::Burst(crate::balancer::BurstObservatory::new(
-            config, &tags,
-        )?));
+        let mut policy = self.policy.write().unwrap();
+        let tags: Vec<String> = policy.outbounds.keys().cloned().collect();
+        policy.observer = Some(Arc::new(Observer::Burst(
+            crate::balancer::BurstObservatory::new(config, &tags)?,
+        )));
         Ok(())
     }
 
-    pub fn observer(&self) -> Option<&Observer> {
-        self.observer.as_ref()
+    pub fn observer(&self) -> Option<Arc<Observer>> {
+        self.policy.read().unwrap().observer.clone()
+    }
+
+    pub fn hints(&self) -> &Arc<crate::hints::HintCache> {
+        &self.hints
+    }
+
+    pub fn hints_enabled(&self) -> bool {
+        self.hints_enabled.load(Relaxed)
+    }
+
+    pub fn set_hints_enabled(&self, enabled: bool) {
+        self.hints_enabled.store(enabled, Relaxed);
+    }
+
+    pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
+        self.hints_enabled().then_some(self.hints.as_ref())
+    }
+
+    pub fn hint_sink(&self, tag: &str) -> Option<(Arc<crate::hints::HintCache>, String)> {
+        (self.hints_enabled() && !tag.is_empty()).then(|| (self.hints.clone(), tag.to_owned()))
     }
 
     pub fn egress(&self, tag: &str) -> Option<Arc<Egress>> {
         self.policy.read().unwrap().outbounds.get(tag).cloned()
+    }
+
+    fn is_proxy_egress(egress: &Egress) -> bool {
+        matches!(
+            egress,
+            Egress::Vless(_)
+                | Egress::Shadowsocks(_)
+                | Egress::Hysteria(_)
+                | Egress::Socks(_)
+                | Egress::Http(_)
+                | Egress::WireGuard(_)
+        )
+    }
+
+    /// Reports a real-traffic dial/handshake/timeout failure on a proxy outbound so the
+    /// observer can immediately evict it and start accelerated recovery probing.
+    pub fn report_dial_failure(&self, tag: &str, egress: &Egress) {
+        if !Self::is_proxy_egress(egress) {
+            return;
+        }
+        let observer = self.policy.read().unwrap().observer.clone();
+        if let Some(observer) = observer
+            && observer.tracks(tag)
+        {
+            observer.record_dial_failure(tag);
+        }
+    }
+
+    /// Reports a successful proxy dial/handshake duration for adaptive RTT spike detection.
+    pub fn report_dial_success(&self, tag: &str, egress: &Egress, elapsed: std::time::Duration) {
+        if !Self::is_proxy_egress(egress) {
+            return;
+        }
+        let observer = self.policy.read().unwrap().observer.clone();
+        if let Some(observer) = observer
+            && observer.tracks(tag)
+        {
+            observer.record_dial_success(tag, elapsed);
+        }
+    }
+
+    /// Returns true if `balancer_tag` has at least one outbound outside `excluded`.
+    pub fn has_balancer_alternative(&self, balancer_tag: &str, excluded: &[String]) -> bool {
+        let policy = self.policy.read().unwrap();
+        policy
+            .balancers
+            .get(balancer_tag)
+            .is_some_and(|b| b.has_alternative(excluded))
+    }
+
+    /// Picks an alternative outbound from `balancer_tag`, excluding already-tried tags.
+    pub async fn pick_balancer_retry(
+        &self,
+        balancer_tag: &str,
+        target: &Target,
+        inbound: &str,
+        excluded: &[String],
+    ) -> Option<(String, Arc<Egress>, Vec<SocketAddr>)> {
+        let (tag, egress, open) = {
+            let policy = self.policy.read().unwrap();
+            let balancer = policy.balancers.get(balancer_tag)?;
+            let tag = balancer.pick_excluding(
+                policy.observer.as_deref(),
+                self.active_hints(),
+                excluded,
+            )?;
+            if excluded.iter().any(|e| e == &tag) {
+                return None;
+            }
+            let egress = policy.outbounds.get(&tag)?.clone();
+            let open = self.allow.is_some() || policy.local.contains(inbound);
+            (tag, egress, open)
+        };
+        let mut addresses = Vec::new();
+        if let Egress::Direct(direct) = egress.as_ref()
+            && direct.dialer_proxy().is_none()
+        {
+            addresses = direct.addresses(self, target, open).await.ok()?;
+            addresses.retain(|address| {
+                self.allow
+                    .as_ref()
+                    .is_none_or(|allow| allow.contains(address))
+            });
+            if addresses.is_empty() {
+                return None;
+            }
+        }
+        Some((tag, egress, addresses))
     }
 
     pub async fn route(
@@ -1512,7 +1769,7 @@ impl Router {
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         let mut loopback_hops = 0u8;
-        let (tag, egress, action) = loop {
+        let (tag, egress, action, balancer) = loop {
             let query = Query {
                 domain_lower: domain_lower.as_deref(),
                 dst_port: route_target.port,
@@ -1526,8 +1783,12 @@ impl Router {
                 user: flow.email,
                 protocol: detected.protocol,
             };
-            let resolve_matched = |policy: &Policy, matched_rule_idx: Option<usize>| -> Result<(String, Arc<Egress>, Option<crate::tblocker::RuleAction>)> {
+            let resolve_matched = |policy: &Policy, matched_rule_idx: Option<usize>| -> Result<(String, Arc<Egress>, Option<crate::tblocker::RuleAction>, Option<String>)> {
                 let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
+                let balancer_tag = match rule.map(|r| &r.tag) {
+                    Some(Destination::Balancer(b)) => Some(b.clone()),
+                    _ => None,
+                };
                 let tag = self.destination(policy, rule);
                 let action = rule.and_then(|rule| rule.action.clone());
                 if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
@@ -1549,9 +1810,10 @@ impl Router {
                         .context("outbound unavailable")?
                         .clone()
                 };
-                Ok((tag.into_owned(), egress, action))
+                Ok((tag.into_owned(), egress, action, balancer_tag))
             };
-            let (tag, egress, action) = if self.resolve_before && initial_ip.is_none() {
+            let resolve_before = self.policy.read().unwrap().resolve_before;
+            let (tag, egress, action, balancer) = if resolve_before && initial_ip.is_none() {
                 let first_pass = {
                     let policy = self.policy.read().unwrap();
                     let trie_hit = policy.trie_hit(&query);
@@ -1594,7 +1856,7 @@ impl Router {
                     let policy = self.policy.read().unwrap();
                     let direct_hit = policy.match_direct(&query, initial_ip);
                     if direct_hit.is_some()
-                        || !(self.resolve_on_miss
+                        || !(policy.resolve_on_miss
                             && initial_ip.is_none()
                             && !policy.ip_rules.is_empty())
                     {
@@ -1622,7 +1884,7 @@ impl Router {
                 current_inbound = Cow::Owned(next_inbound.clone());
                 continue;
             }
-            break (tag, egress, action);
+            break (tag, egress, action, balancer);
         };
         let mut blocked = matches!(egress.as_ref(), Egress::Block)
             || (matches!(egress.as_ref(), Egress::BlockHttp) && network != "tcp");
@@ -1679,7 +1941,8 @@ impl Router {
         {
             // The private-network guard protects a server from its users, not a
             // client from the applications on its own host.
-            let open = self.allow.is_some() || self.local.contains(flow.inbound);
+            let open = self.allow.is_some()
+                || self.policy.read().unwrap().local.contains(flow.inbound);
             addresses = direct.addresses(self, connect_target, open).await?;
             addresses.retain(|address| {
                 self.allow
@@ -1693,6 +1956,7 @@ impl Router {
             target: connect_target.clone(),
             egress,
             addresses,
+            balancer,
         })
     }
 
@@ -2172,8 +2436,8 @@ mod tests {
             "rules": [{"type": "field", "ip": ["192.168.0.0/16", "127.0.0.0/8"], "outboundTag": "test"}]
         }))
         .unwrap();
-        let mut r2 = Router::new(routing_ifnonmatch, outbounds, None, Some(dns_cfg)).unwrap();
-        r2.local.insert("in".into());
+        let r2 = Router::new(routing_ifnonmatch, outbounds, None, Some(dns_cfg)).unwrap();
+        r2.insert_local("in".into());
         let before = queries.load(Ordering::Relaxed);
         let res_ip = r2
             .route(

@@ -1301,6 +1301,7 @@ async fn bridge_tcp(
     )
     .await?;
 
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (mut read, mut write) = tokio::io::split(origin);
     let progress = crate::half_close::Progress::default();
     let upload = async {
@@ -1322,7 +1323,8 @@ async fn bridge_tcp(
                 .await?;
         }
     };
-    crate::half_close::join(upload, download, progress.clone()).await
+    let relay = crate::half_close::join(upload, download, progress.clone());
+    crate::half_close::until_idle(relay, progress.clone(), idle).await
 }
 
 async fn bridge_udp(
@@ -1664,7 +1666,7 @@ mod tests {
             { "tag": "direct", "protocol": "freedom" }
         ]))
         .unwrap();
-        let mut router = crate::routing::Router::new_with_reverse(
+        let router = crate::routing::Router::new_with_reverse(
             routing_cfg,
             outbounds,
             None,
@@ -1672,7 +1674,7 @@ mod tests {
             vec![portal.clone()],
         )
         .unwrap();
-        router.local.insert("bridge".into());
+        router.insert_local("bridge".into());
         let backend = Arc::new(Backend::Native(router));
         let traffic = Arc::new(Traffic::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

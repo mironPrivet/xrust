@@ -2553,6 +2553,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcommon"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ipnet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "xrust"
 version = "26.11.9"
 dependencies = [
@@ -2576,6 +2586,7 @@ dependencies = [
  "ipnet",
  "libc",
  "md5",
+ "pem",
  "prost",
  "protoc-bin-vendored",
  "quinn",
@@ -2590,6 +2601,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tikv-jemallocator",
+ "time",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
@@ -2598,6 +2610,8 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "uuid",
+ "x509-parser",
+ "xcommon",
 ]
 
 [[package]]

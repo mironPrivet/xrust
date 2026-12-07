@@ -1,8 +1,9 @@
+use std::cell::RefCell;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -11,9 +12,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
 pub const IDLE_AFTER_FIN: Duration = Duration::from_secs(120);
+/// Xray's idle limit for a connection it has handed to `splice`.
+const SPLICED_IDLE: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Default)]
-pub struct Progress(Arc<AtomicU64>);
+pub struct Progress(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    bytes: AtomicU64,
+    spliced: AtomicBool,
+}
 
 impl Progress {
     pub fn reader<R>(&self, inner: R) -> ProgressReader<R> {
@@ -24,11 +33,15 @@ impl Progress {
     }
     pub fn add(&self, bytes: usize) {
         if bytes != 0 {
-            self.0.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.0.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
+    /// Marks the connection as spliced, which relaxes [`until_idle`].
+    pub fn spliced(&self) {
+        self.0.spliced.store(true, Ordering::Relaxed);
+    }
     fn load(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -54,6 +67,38 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
 }
 /// Large enough that one write covers several TLS records now that Nagle is off.
 pub const COPY_BUFFER: usize = 16 * 1024;
+/// Bounded per-worker-thread cache of reusable copy buffers (max 128 KiB/thread)
+/// to eliminate hot-path `malloc`/`free` churn while keeping idle flows at 0 B.
+const COPY_POOL_LIMIT: usize = 8;
+
+thread_local! {
+    static COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_copy_buf(cap: usize) -> BytesMut {
+    if cap == COPY_BUFFER {
+        let reused = COPY_BUF_POOL.with(|pool| pool.borrow_mut().pop());
+        if let Some(mut buf) = reused {
+            buf.clear();
+            return buf;
+        }
+    }
+    BytesMut::with_capacity(cap)
+}
+
+fn release_copy_buf(slot: &mut Option<BytesMut>) {
+    if let Some(mut buf) = slot.take()
+        && buf.capacity() == COPY_BUFFER
+    {
+        buf.clear();
+        let _ = COPY_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < COPY_POOL_LIMIT {
+                pool.push(buf);
+            }
+        });
+    }
+}
 
 pub async fn copy<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
 where
@@ -96,6 +141,12 @@ struct Copy<'a, R: ?Sized, W: ?Sized> {
     need_flush: bool,
 }
 
+impl<R: ?Sized, W: ?Sized> Drop for Copy<'_, R, W> {
+    fn drop(&mut self) {
+        release_copy_buf(&mut self.buf);
+    }
+}
+
 impl<R, W> Future for Copy<'_, R, W>
 where
     R: AsyncRead + Unpin + ?Sized,
@@ -124,11 +175,11 @@ where
                     ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
                     this.need_flush = false;
                 }
-                this.buf = None;
+                release_copy_buf(&mut this.buf);
                 return Poll::Ready(Ok(this.total));
             }
             let cap = this.capacity;
-            let buf = this.buf.get_or_insert_with(|| BytesMut::with_capacity(cap));
+            let buf = this.buf.get_or_insert_with(|| take_copy_buf(cap));
             if buf.capacity() < cap {
                 buf.reserve(cap);
             }
@@ -140,7 +191,7 @@ where
                     let filled = read_buf.filled().len();
                     if filled == 0 {
                         this.read_done = true;
-                        this.buf = None;
+                        release_copy_buf(&mut this.buf);
                     } else {
                         // SAFETY: `poll_read` initialized `filled` bytes at the start of
                         // `spare[..to_read]` and `buf` was empty before the read.
@@ -151,12 +202,12 @@ where
                     }
                 }
                 Poll::Ready(Err(err)) => {
-                    this.buf = None;
+                    release_copy_buf(&mut this.buf);
                     return Poll::Ready(Err(err));
                 }
                 Poll::Pending => {
-                    // Release idle copy buffer whenever no data is waiting.
-                    this.buf = None;
+                    // Release idle copy buffer back to the thread-local pool whenever no data is waiting.
+                    release_copy_buf(&mut this.buf);
                     this.pos = 0;
                     if this.need_flush {
                         ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
@@ -175,21 +226,73 @@ where
     U: Future<Output = Result<(), E>>,
     D: Future<Output = Result<(), E>>,
 {
+    join_with_timeouts(uplink, downlink, progress, IDLE_AFTER_FIN, IDLE_AFTER_FIN).await
+}
+
+pub async fn join_with_timeouts<E, U, D>(
+    uplink: U,
+    downlink: D,
+    progress: Progress,
+    downlink_only_timeout: Duration,
+    uplink_only_timeout: Duration,
+) -> Result<(), E>
+where
+    E: From<io::Error>,
+    U: Future<Output = Result<(), E>>,
+    D: Future<Output = Result<(), E>>,
+{
     tokio::pin!(uplink);
     tokio::pin!(downlink);
     tokio::select! {
-        result = &mut uplink => { result?; wait_for_remaining(downlink.as_mut(), progress).await }
-        result = &mut downlink => { result?; wait_for_remaining(uplink.as_mut(), progress).await }
+        result = &mut uplink => { result?; wait_for_remaining(downlink.as_mut(), progress, downlink_only_timeout).await }
+        result = &mut downlink => { result?; wait_for_remaining(uplink.as_mut(), progress, uplink_only_timeout).await }
     }
 }
 
-async fn wait_for_remaining<E, F>(mut remaining: Pin<&mut F>, progress: Progress) -> Result<(), E>
+/// Ends `relay` once `progress` has not moved for `idle_limit` (Xray's `connIdle`),
+/// so that a peer which vanished without closing cannot hold its session open.
+pub async fn until_idle<E, F>(relay: F, progress: Progress, idle_limit: Duration) -> Result<(), E>
+where
+    E: From<io::Error>,
+    F: Future<Output = Result<(), E>>,
+{
+    tokio::pin!(relay);
+    let mut observed = progress.load();
+    let mut quiet = Duration::ZERO;
+    loop {
+        tokio::select! {
+            result = &mut relay => return result,
+            _ = tokio::time::sleep(idle_limit) => {}
+        }
+        let current = progress.load();
+        if current != observed {
+            observed = current;
+            quiet = Duration::ZERO;
+            continue;
+        }
+        quiet += idle_limit;
+        if progress.0.spliced.load(Ordering::Relaxed) && quiet < SPLICED_IDLE {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("TCP relay was idle for {} seconds", quiet.as_secs()),
+        )
+        .into());
+    }
+}
+
+async fn wait_for_remaining<E, F>(
+    mut remaining: Pin<&mut F>,
+    progress: Progress,
+    idle_limit: Duration,
+) -> Result<(), E>
 where
     E: From<io::Error>,
     F: Future<Output = Result<(), E>>,
 {
     let mut observed = progress.load();
-    let mut deadline = Instant::now() + IDLE_AFTER_FIN;
+    let mut deadline = Instant::now() + idle_limit;
     loop {
         tokio::select! {
             result = &mut remaining => return result,
@@ -197,11 +300,14 @@ where
                 let current = progress.load();
                 if current != observed {
                     observed = current;
-                    deadline = Instant::now() + IDLE_AFTER_FIN;
+                    deadline = Instant::now() + idle_limit;
                 } else {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "remaining TCP direction was idle for 120 seconds after FIN",
+                        format!(
+                            "remaining TCP direction was idle for {} seconds after FIN",
+                            idle_limit.as_secs()
+                        ),
                     ).into());
                 }
             }
@@ -235,6 +341,39 @@ mod tests {
             io::ErrorKind::TimedOut
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_relay_ends_after_the_idle_limit_and_a_busy_one_does_not() {
+        let limit = Duration::from_secs(300);
+        let silent = until_idle::<io::Error, _>(std::future::pending(), Progress::default(), limit);
+        let started = Instant::now();
+        assert_eq!(
+            silent.await.expect_err("silent relay must end").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(started.elapsed(), limit);
+
+        let progress = Progress::default();
+        let busy = progress.clone();
+        let relay = async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_secs(299)).await;
+                busy.add(1);
+            }
+            Ok::<(), io::Error>(())
+        };
+        until_idle(relay, progress, limit)
+            .await
+            .expect("busy relay retained");
+
+        let progress = Progress::default();
+        progress.spliced();
+        let started = Instant::now();
+        until_idle::<io::Error, _>(std::future::pending(), progress, limit)
+            .await
+            .expect_err("even a spliced relay ends");
+        assert_eq!(started.elapsed(), SPLICED_IDLE);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn progress_resets_the_post_fin_idle_window() {
         let progress = Progress::default();

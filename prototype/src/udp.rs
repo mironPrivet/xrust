@@ -20,7 +20,7 @@ type RouteEntry = (Sender, Meter, Arc<AtomicBool>, tokio::task::AbortHandle);
 
 use crate::backend::{Backend, Flow, Tunnel, vision_cascade};
 use crate::egress::{Egress, VlessStream, put_socks_target, read_socks_target};
-use crate::go_router::read_response;
+use crate::go_router::read_response_hint;
 use crate::routing::{Host, Target};
 use crate::sniff::{Detected, QuicProbe, Sniffing};
 use crate::state::{Meter, Traffic};
@@ -127,11 +127,12 @@ pub async fn relay(
     vision: Option<Uuid>,
 ) -> Result<()> {
     let xudp = target.is_none();
+    let udp_idle = ctx.traffic.policy.conn_idle_timeout().min(UDP_IDLE);
     let (sender, mut replies) = mpsc::channel::<Packet>(32);
     let (input, packets) = mpsc::channel::<Packet>(16);
     let read = async move {
         while let Some(packet) =
-            timeout(UDP_IDLE, read_packet(&mut reader, xudp, &mut target)).await??
+            timeout(udp_idle, read_packet(&mut reader, xudp, &mut target)).await??
         {
             if input.send(packet).await.is_err() {
                 break;
@@ -252,7 +253,9 @@ pub(crate) async fn relay_packets(
         let (socket, meter, active, _) = routes.get_mut(&target).expect("UDP route exists");
         active.store(true, Relaxed);
         for data in frames {
-            meter.add(socket.send(&data).await?, true);
+            let sent = socket.send(&data).await?;
+            meter.add(sent, true);
+            meter.shape(sent, true).await;
         }
     }
 }
@@ -279,7 +282,9 @@ async fn classify(
     }
     if let Some((socket, meter, active, _)) = sockets.get_mut(&target) {
         active.store(true, Relaxed);
-        meter.add(socket.send(&data).await?, true);
+        let sent = socket.send(&data).await?;
+        meter.add(sent, true);
+        meter.shape(sent, true).await;
         return Ok((target, Vec::new(), Detected::default()));
     }
     if let Some(entry) = pending.get_mut(&target) {
@@ -335,14 +340,17 @@ async fn open(
             let route = router
                 .route(&target, "udp", flow, ctx.sniffing, detected)
                 .await?;
-            let meter = Meter::new(
+            let meter = Meter::new_with_id(
                 ctx.traffic.clone(),
                 flow.inbound,
                 Some(&route.tag),
                 flow.email,
+                flow.id,
                 flow.peer.ip(),
             );
-            let (sender, abort) = match route.egress.as_ref() {
+            let dial_started = tokio::time::Instant::now();
+            let opened: Result<(Sender, tokio::task::AbortHandle)> = async {
+                Ok(match route.egress.as_ref() {
                 Egress::Direct(direct) => {
                     let addr = *route.addresses.first().context("no UDP destination")?;
                     let socket = Arc::new(direct.udp_socket(addr).await?);
@@ -415,16 +423,17 @@ async fn open(
                         });
                         (Sender::Mux(mux_sender, route.target), abort)
                     } else {
+                        let hint_sink = router.hint_sink(&proxy.tag);
                         let (stream, header) = proxy
                             .open(router, &route.target, if proxy.vision { 3 } else { 2 })
                             .await?;
                         let stream: Box<dyn Tunnel> = match stream {
                             VlessStream::Plain(stream) => Box::new(stream),
                             VlessStream::Tls(stream) if proxy.vision => {
-                                Box::new(vision_cascade(stream, proxy.id, header))
+                                Box::new(vision_cascade(stream, proxy.id, header, hint_sink.clone()))
                             }
                             VlessStream::TlsBoxed(stream) if proxy.vision => {
-                                Box::new(vision_cascade(stream, proxy.id, header))
+                                Box::new(vision_cascade(stream, proxy.id, header, hint_sink.clone()))
                             }
                             VlessStream::Wrapped(stream) => stream,
                             VlessStream::Tls(stream) => Box::new(stream),
@@ -439,6 +448,7 @@ async fn open(
                             meter.clone(),
                             active.clone(),
                             replies,
+                            if proxy.vision { None } else { hint_sink },
                         ));
                         (
                             Sender::Stream(
@@ -541,6 +551,18 @@ async fn open(
                     (Sender::ReverseMux(mux_sender, route.target), abort)
                 }
                 _ => bail!("outbound does not support UDP"),
+            })
+            }
+            .await;
+            let (sender, abort) = match opened {
+                Ok(ok) => {
+                    router.report_dial_success(&route.tag, &route.egress, dial_started.elapsed());
+                    ok
+                }
+                Err(err) => {
+                    router.report_dial_failure(&route.tag, &route.egress);
+                    return Err(err);
+                }
             };
             Ok((sender, meter, active, abort))
         }
@@ -549,11 +571,12 @@ async fn open(
                 .open(flow.inbound, flow.id, flow.peer, flow.listener, &target, 2)
                 .await?;
             let (reader, writer) = tokio::io::split(stream);
-            let meter = Meter::new(
+            let meter = Meter::new_with_id(
                 ctx.traffic.clone(),
                 flow.inbound,
                 None,
                 flow.email,
+                flow.id,
                 flow.peer.ip(),
             );
             let abort = tasks.spawn(receive_stream(
@@ -564,6 +587,7 @@ async fn open(
                 meter.clone(),
                 active.clone(),
                 replies,
+                None,
             ));
             Ok((Sender::Stream(Box::new(writer), None), meter, active, abort))
         }
@@ -635,6 +659,7 @@ async fn receive_udp(
         };
         active.store(true, Relaxed);
         meter.add(data.len(), false);
+        meter.shape(data.len(), false).await;
         if replies
             .send(Packet {
                 target: target.clone(),
@@ -658,6 +683,7 @@ async fn receive_hysteria(
     while let Some((_, data)) = packets.recv().await {
         active.store(true, Relaxed);
         meter.add(data.len(), false);
+        meter.shape(data.len(), false).await;
         let packet = Packet {
             target: target.clone(),
             data,
@@ -691,6 +717,7 @@ async fn receive_shadowsocks(
         };
         active.store(true, Relaxed);
         meter.add(data.len(), false);
+        meter.shape(data.len(), false).await;
         let packet = Packet {
             target: target.clone(),
             data,
@@ -709,14 +736,24 @@ async fn receive_stream(
     meter: Meter,
     active: Arc<AtomicBool>,
     replies: mpsc::Sender<Packet>,
+    hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
 ) {
-    if header && read_response(&mut reader).await.is_err() {
-        return;
+    if header {
+        match read_response_hint(&mut reader).await {
+            Ok(Some(hint)) => {
+                if let Some((cache, tag)) = &hint_sink {
+                    cache.record(tag, hint);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return,
+        }
     }
     let mut default = Some(target.clone());
     while let Ok(Some(packet)) = read_packet(&mut reader, xudp, &mut default).await {
         active.store(true, Relaxed);
         meter.add(packet.data.len(), false);
+        meter.shape(packet.data.len(), false).await;
         if replies
             .send(Packet {
                 target: target.clone(),

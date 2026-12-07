@@ -31,7 +31,7 @@ use crate::quic::Congestion;
 use crate::routing::{Host, Router, Target, validate_domain};
 use crate::tls_stream::TlsStream;
 use crate::transport::{self, GrpcSettings, Transport, WsSettings};
-use crate::vless::{VISION_FLOW, put_target};
+use crate::vless::put_target;
 use crate::xhttp_client;
 use crate::xhttp_link::{self, Link, Version};
 
@@ -157,6 +157,29 @@ impl Egress {
                     mux.reset_connections();
                 }
             }
+            Self::Hysteria(h) => h.reset_connections(),
+            Self::WireGuard(wg) => wg.reset_connections(),
+            Self::ReversePortal(portal) => portal.reset_connections(),
+            _ => {}
+        }
+    }
+
+    /// Fast Rebind handler for network / route / IP changes: evicts stale TCP
+    /// pools, attempts QUIC socket rebind (closing on failure), and rebinds
+    /// WireGuard UDP sockets with immediate keepalive / re-handshake.
+    pub fn on_network_changed(&self) {
+        match self {
+            Self::Vless(vless) => {
+                vless.transport.on_network_changed();
+                if let Some(dl) = &vless.download {
+                    dl.transport.on_network_changed();
+                }
+                if let Some(mux) = &vless.mux {
+                    mux.reset_connections();
+                }
+            }
+            Self::Hysteria(h) => h.on_network_changed(),
+            Self::WireGuard(wg) => wg.rebind(),
             Self::ReversePortal(portal) => portal.reset_connections(),
             _ => {}
         }
@@ -253,7 +276,9 @@ impl Egress {
                 };
                 Self::Socks(SocksProxy::from_config(server)?)
             }
-            "vless" => Self::Vless(VlessProxy::compile(settings, stream, mux)?),
+            "vless" => {
+                Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
+            }
             "shadowsocks" => Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?),
             "hysteria" => Self::Hysteria(hysteria(settings, stream)?),
             "wireguard" => Self::WireGuard(crate::wireguard::Outbound::parse(settings)?),
@@ -1145,6 +1170,12 @@ fn hysteria(
         .parse()
         .map(Host::Ip)
         .unwrap_or_else(|_| Host::Name(settings.address.clone()));
+    let quic_params = finalmask.quic_params.unwrap_or_default();
+    let quic_profile =
+        crate::quic::resolve_quic_profile(&tls.fingerprint, quic_params.disable_chrome_parrot)?;
+    let alpn = quic_profile
+        .and_then(|p| p.spec().alpn.first().copied())
+        .unwrap_or(b"h3");
     crate::hysteria_out::Outbound::new(crate::hysteria_out::Settings {
         server: Target {
             host,
@@ -1155,9 +1186,10 @@ fn hysteria(
         crypto: crate::quic::client_crypto(
             parse_pins(&tls.pinned_peer_cert_sha256)?,
             system_certificates,
-            b"h3",
+            alpn,
         )?,
-        params: finalmask.quic_params.unwrap_or_default(),
+        params: quic_params,
+        fingerprint: quic_profile,
         mask: crate::udpmask::UdpMask::compile(&finalmask.udp, true)?,
         mark: stream.sockopt.mark,
         strategy: stream.sockopt.domain_strategy,
@@ -1166,6 +1198,8 @@ fn hysteria(
 
 #[derive(Clone)]
 pub struct VlessProxy {
+    /// Outbound tag from configuration (used to key per-node In-Band Hints).
+    pub tag: String,
     /// XHTTP without TLS speaks HTTP/1.1 rather than h2c.
     plain_http1: bool,
     /// The server XHTTP downloads from, when it is not this one.
@@ -1191,6 +1225,7 @@ enum VlessSecurity {
         config: Arc<ClientConfig>,
         name: ServerName<'static>,
         reality: bool,
+        require_mlkem: bool,
         /// `alpn` as written.
         alpn: Vec<String>,
         ech_resolver: Option<Arc<EchResolver>>,
@@ -1339,6 +1374,8 @@ struct CascadeReality {
     show: bool,
     #[serde(default)]
     mldsa65_verify: String,
+    #[serde(default)]
+    require_mlkem: bool,
     // TLS options that REALITY does not use.
     #[serde(default, rename = "allowInsecure")]
     _allow_insecure: bool,
@@ -1479,6 +1516,7 @@ impl VlessProxy {
             "Vision works only over a raw transport"
         );
         let mut plain_http1 = false;
+        let mut tls_fingerprint = String::new();
         let mut security = match stream.security.as_str() {
             "" | "none" => {
                 // Plain XHTTP has no handshake to negotiate in: `alpn` alone
@@ -1512,6 +1550,7 @@ impl VlessProxy {
                     .tls_settings
                     .context("missing TLS settings for VLESS cascade")?;
                 pins = parse_pins(&tls.pinned_peer_cert_sha256)?;
+                tls_fingerprint = tls.fingerprint.clone();
                 tls.compile(&server.address)?
             }
             "reality" => {
@@ -1563,6 +1602,7 @@ impl VlessProxy {
                 Some(h3_client(
                     pins,
                     &finalmask.quic_params.clone().unwrap_or_default(),
+                    &tls_fingerprint,
                 )?)
             }
             _ => None,
@@ -1592,6 +1632,7 @@ impl VlessProxy {
             None => None,
         };
         Ok(Self {
+            tag: String::new(),
             plain_http1,
             download,
             quic,
@@ -1638,6 +1679,11 @@ impl VlessProxy {
         Ok(download)
     }
 
+    fn with_tag(mut self, tag: String) -> Self {
+        self.tag = tag;
+        self
+    }
+
     #[cfg(test)]
     pub fn tls_client(&self) -> Option<Arc<ClientConfig>> {
         match &self.security {
@@ -1658,17 +1704,22 @@ impl VlessProxy {
             port: 666,
         };
         let (stream, header) = self.open(router, &mux_target, 3).await?;
+        let hint_sink = router.hint_sink(&self.tag);
         Ok(match stream {
-            VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::new(s)),
+            VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
             VlessStream::Tls(s) if self.vision => {
-                Box::new(crate::backend::vision_cascade(s, self.id, header))
+                Box::new(crate::backend::vision_cascade(s, self.id, header, hint_sink))
             }
             VlessStream::TlsBoxed(s) if self.vision => {
-                Box::new(crate::backend::vision_cascade(s, self.id, header))
+                Box::new(crate::backend::vision_cascade(s, self.id, header, hint_sink))
             }
-            VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::new(s)),
-            VlessStream::TlsBoxed(s) => Box::new(crate::backend::RelayTcp::new(s)),
-            VlessStream::Wrapped(s) => Box::new(crate::backend::RelayTcp::new(s)),
+            VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
+            VlessStream::TlsBoxed(s) => {
+                Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
+            }
+            VlessStream::Wrapped(s) => {
+                Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
+            }
         })
     }
 
@@ -1683,12 +1734,15 @@ impl VlessProxy {
         let mut stream = self.connect(router).await?;
         let mut request = vec![0];
         request.extend(self.id.as_bytes());
-        if self.vision {
-            request.push(VISION_FLOW.len() as u8);
-            request.extend_from_slice(VISION_FLOW);
+        let flow = if self.vision { crate::state::VISION } else { "" };
+        let hint_cap = if router.hints_enabled() {
+            crate::hints::CAP_V1
         } else {
-            request.push(0);
-        }
+            0
+        };
+        let addons = crate::hints::encode_request_addons(flow, hint_cap);
+        request.push(addons.len() as u8);
+        request.extend_from_slice(&addons);
         request.push(command);
         if command != 3 {
             put_target(&mut request, target);
@@ -1719,6 +1773,29 @@ impl VlessProxy {
         Ok(socket)
     }
 
+    fn check_mlkem<S>(&self, stream: &TlsStream<ClientSide, S>) -> Result<()> {
+        if let VlessSecurity::Tls {
+            require_mlkem: true,
+            ..
+        } = &self.security
+        {
+            ensure!(
+                stream.negotiated_key_exchange_group()
+                    == Some(rustls::crypto::kx::NamedGroup::X25519MLKEM768),
+                "REALITY server did not negotiate X25519MLKEM768 (requireMlkem is enabled)"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn handshake_for_test<S>(&self, socket: S) -> Result<TlsStream<ClientSide, S>>
+    where
+        S: Tunnel + 'static,
+    {
+        self.handshake(socket).await
+    }
+
     /// Runs a TLS/REALITY handshake over `socket`.
     async fn handshake<S>(&self, socket: S) -> Result<TlsStream<ClientSide, S>>
     where
@@ -1737,9 +1814,12 @@ impl VlessProxy {
             Some(resolver) => resolver.resolve_config(config).await?,
             None => config.clone(),
         };
-        TlsStream::connect_masked(socket, tls_config, name.clone(), self.fragment.as_deref())
-            .await
-            .map_err(anyhow::Error::from)
+        let stream =
+            TlsStream::connect_masked(socket, tls_config, name.clone(), self.fragment.as_deref())
+                .await
+                .map_err(anyhow::Error::from)?;
+        self.check_mlkem(&stream)?;
+        Ok(stream)
     }
 
     /// The TCP connection with its security layer, boxed for a transport.
@@ -1805,11 +1885,19 @@ impl VlessProxy {
         for address in addresses {
             let attempt = tokio::time::timeout(
                 crate::CONNECT_TIMEOUT,
-                crate::quic::connect(address, &name.to_str(), quic.clone(), &self.udp_mask, mark),
+                crate::quic::connect_with_endpoint(
+                    address,
+                    &name.to_str(),
+                    quic.clone(),
+                    &self.udp_mask,
+                    mark,
+                ),
             )
             .await;
             match attempt {
-                Ok(Ok(connection)) => return xhttp_link::h3(connection).await,
+                Ok(Ok((connection, endpoint))) => {
+                    return xhttp_link::h3_with_endpoint(connection, Some(endpoint)).await;
+                }
                 Ok(Err(error)) => failure = Some(error),
                 Err(elapsed) => failure = Some(elapsed.into()),
             }
@@ -1849,8 +1937,8 @@ impl VlessProxy {
                             let dial = self.dialer(router).await?;
                             let io = dial().await?;
                             pool.redial_with(dial);
-                            let builder = transport::xhttp_builder();
-                            Link::H2(transport::connect_h2(io, builder, keep_alive).await?)
+                            let (sender, received) = transport::connect_h2(io, keep_alive).await?;
+                            Link::H2(sender, received)
                         })
                     })
                     .await?;
@@ -1940,11 +2028,12 @@ impl VlessProxy {
                                     };
                                     let wrapped: Box<dyn Tunnel> =
                                         Box::new(mask.wrap(socket, false));
-                                    VlessStream::TlsBoxed(
+                                    let stream =
                                         TlsStream::connect(wrapped, tls_config, name.clone())
                                             .await
-                                            .map_err(anyhow::Error::from)?,
-                                    )
+                                            .map_err(anyhow::Error::from)?;
+                                    self.check_mlkem(&stream)?;
+                                    VlessStream::TlsBoxed(stream)
                                 } else {
                                     VlessStream::Tls(self.handshake(socket).await?)
                                 }
@@ -1977,27 +2066,34 @@ impl VlessProxy {
                 authority,
                 user_agent,
                 keepalive,
+                initial_window,
+                generation,
                 shared,
             } => {
                 let (sender, arrived) = {
                     // One connection for every stream, as grpc-go; the lock also
                     // keeps a burst of tunnels from dialling one each.
                     let mut shared = shared.lock().await;
+                    let current_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
                     let alive = match shared.as_ref() {
-                        Some((sender, arrived)) => sender
+                        Some((epoch, sender, arrived)) if *epoch == current_gen => sender
                             .clone()
                             .ready()
                             .await
                             .ok()
                             .map(|sender| (sender, arrived.clone())),
-                        None => None,
+                        _ => None,
                     };
                     match alive {
                         Some(alive) => alive,
                         None => {
+                            let dial_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
                             let io = self.secured(router).await?;
-                            let (sender, arrived) = transport::connect_grpc(io, *keepalive).await?;
-                            *shared = Some((sender.clone(), arrived.clone()));
+                            let (sender, arrived) =
+                                transport::connect_grpc(io, *keepalive, *initial_window).await?;
+                            if generation.load(std::sync::atomic::Ordering::Relaxed) == dial_gen {
+                                *shared = Some((dial_gen, sender.clone(), arrived.clone()));
+                            }
                             (sender, arrived)
                         }
                     }
@@ -2093,6 +2189,7 @@ impl CascadeTls {
             config: Arc::new(tls),
             name,
             reality: false,
+            require_mlkem: false,
             alpn: self.alpn,
             ech_resolver,
         })
@@ -2517,7 +2614,11 @@ fn parse_pins(text: &str) -> Result<Vec<[u8; 32]>> {
 }
 
 /// Xray's H3 client: BBR, no idle drop for five minutes, a ping every ten seconds.
-fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn::ClientConfig> {
+fn h3_client(
+    pins: Vec<[u8; 32]>,
+    params: &crate::quic::Params,
+    fingerprint: &str,
+) -> Result<quinn::ClientConfig> {
     let congestion = params.congestion(Congestion::Bbr)?;
     ensure!(
         congestion != Congestion::Brutal,
@@ -2531,8 +2632,12 @@ fn h3_client(pins: Vec<[u8; 32]>, params: &crate::quic::Params) -> Result<quinn:
         streams: 100,
     };
     let rate = Arc::new(AtomicU64::new(params.up()?));
-    let transport = params.transport(&defaults, congestion, rate)?;
-    let crypto = crate::quic::client_crypto(pins, system_certificates, b"h3")?;
+    let profile = crate::quic::resolve_quic_profile(fingerprint, params.disable_chrome_parrot)?;
+    let transport = params.transport_with_profile(&defaults, congestion, rate, profile)?;
+    let alpn = profile
+        .and_then(|p| p.spec().alpn.first().copied())
+        .unwrap_or(b"h3");
+    let crypto = crate::quic::client_crypto(pins, system_certificates, alpn)?;
     let mut config = quinn::ClientConfig::new(crypto);
     config.transport_config(Arc::new(transport));
     Ok(config)
@@ -2590,6 +2695,13 @@ impl CascadeReality {
     fn compile(self) -> Result<VlessSecurity> {
         let profile = parse_client_hello_profile(&self.fingerprint, true)?
             .unwrap_or(ClientHelloProfile::Chrome);
+        if self.require_mlkem {
+            ensure!(
+                profile.offers_mlkem(),
+                "REALITY fingerprint {:?} does not support ML-KEM-768 (requireMlkem is enabled)",
+                self.fingerprint
+            );
+        }
         let _ = self.show;
         let mldsa65_verify = if self.mldsa65_verify.is_empty() {
             None
@@ -2630,6 +2742,7 @@ impl CascadeReality {
             config: Arc::new(cfg),
             name,
             reality: true,
+            require_mlkem: self.require_mlkem,
             alpn: Vec::new(),
             ech_resolver: None,
         })
@@ -3024,6 +3137,97 @@ mod send_through_tests {
             ClientHelloProfile::Edge85,
         ] {
             assert!(!legacy.offers_mlkem());
+        }
+    }
+
+    #[test]
+    fn reality_require_mlkem_enforces_mlkem_fingerprints_on_outbound() {
+        let build = |fp: &str, require_mlkem: Option<bool>| -> Result<VlessProxy> {
+            let mut reality = serde_json::json!({
+                "serverName": "example.test",
+                "shortId": "01",
+                "fingerprint": fp,
+                "publicKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+            });
+            if let Some(flag) = require_mlkem {
+                reality["requireMlkem"] = serde_json::json!(flag);
+            }
+            let outbound = serde_json::from_value(serde_json::json!({
+                "tag": "p",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{
+                    "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"}]}]},
+                "streamSettings": {"network": "raw", "security": "reality", "realitySettings": reality}
+            }))
+            .unwrap();
+            let Egress::Vless(proxy) = Egress::compile(outbound)? else {
+                panic!("expected VLESS outbound");
+            };
+            Ok(proxy)
+        };
+
+        // Omitted defaults to requireMlkem = false, allowing legacy non-ML-KEM fingerprints.
+        let default_legacy = build("chrome120", None).unwrap();
+        assert!(matches!(
+            default_legacy.security,
+            VlessSecurity::Tls {
+                reality: true,
+                require_mlkem: false,
+                ..
+            }
+        ));
+        assert!(build("safari16", Some(false)).is_ok());
+
+        // requireMlkem = true rejects all legacy non-ML-KEM fingerprints.
+        for non_pq in [
+            "chrome120",
+            "firefox120",
+            "safari16",
+            "ios14",
+            "edge85",
+            "edge106",
+            "360",
+            "qq",
+        ] {
+            let err = build(non_pq, Some(true))
+                .err()
+                .unwrap_or_else(|| panic!("expected {non_pq} to fail when requireMlkem=true"));
+            assert!(
+                err.to_string().contains("ML-KEM-768"),
+                "unexpected error for {non_pq}: {err}"
+            );
+        }
+
+        // requireMlkem = true accepts all ML-KEM-capable fingerprints (including empty and random).
+        for pq in [
+            "",
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "edge",
+            "xray_chrome",
+            "xray_firefox",
+            "random",
+            "randomized",
+            "randomizednoalpn",
+        ] {
+            let proxy = build(pq, Some(true))
+                .unwrap_or_else(|e| panic!("expected {pq:?} to succeed with requireMlkem=true: {e}"));
+            assert!(matches!(
+                proxy.security,
+                VlessSecurity::Tls {
+                    reality: true,
+                    require_mlkem: true,
+                    ..
+                }
+            ));
+        }
+
+        // Repeated random selections always choose ML-KEM-capable profiles.
+        for _ in 0..32 {
+            let p = parse_client_hello_profile("random", true).unwrap().unwrap();
+            assert!(p.offers_mlkem());
         }
     }
 

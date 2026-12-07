@@ -36,6 +36,16 @@ jobs:
       - name: Собрать и выполнить Rust-тесты
         working-directory: prototype
         run: cargo test --locked --release
+      # crates/xcommon общий с crust и имеет собственный пустой [workspace],
+      # поэтому тесты prototype/ его не покрывают. Сверка с копией в crust
+      # (crates/xcommon/sync.py --check) требует обоих репозиториев и входит
+      # в чек-лист сборки/выкатки.
+      - name: Проверить общий крейт xcommon (fmt, clippy, тесты)
+        run: |
+          rustup component add clippy
+          cargo fmt --manifest-path crates/xcommon/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/xcommon/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/xcommon/Cargo.toml
       - name: Собрать статический пилотный бинарник
         working-directory: prototype
         run: cargo build --locked --release --target x86_64-unknown-linux-musl

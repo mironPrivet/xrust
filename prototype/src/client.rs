@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ use crate::routing::{Host, Target, validate_domain};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::Traffic;
 use crate::udp::{self, ContextInfo, Packet};
-use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+use crate::{CONNECT_TIMEOUT, canonical_address};
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_DATAGRAM: usize = 65_535;
@@ -143,31 +143,64 @@ impl Inbound {
     }
 }
 
+pub type LiveInbound = Arc<std::sync::RwLock<Arc<Inbound>>>;
+
+#[allow(dead_code)]
 pub async fn serve(
     listener: TcpListener,
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    println!("local proxy ready on {}", listener.local_addr()?);
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    loop {
-        let (socket, peer) = accept_tcp(&listener).await?;
-        let peer = canonical_address(peer);
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_live(
+        listener,
+        Arc::new(std::sync::RwLock::new(inbound)),
+        backend,
+        traffic,
+        rx,
+    )
+    .await
+}
+
+pub async fn serve_live(
+    listener: TcpListener,
+    live: LiveInbound,
+    backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let (tag, proto) = {
+        let cur = live.read().unwrap();
+        let proto = match cur.protocol {
+            Protocol::Socks => "socks",
+            Protocol::Http => "http",
         };
-        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        (cur.tag.clone(), proto)
+    };
+    let mut acceptor =
+        crate::inbound_pipeline::TcpAcceptor::new(listener, tag, proto, traffic.clone(), shutdown);
+    println!("local proxy ready on {}", acceptor.local_addr()?);
+    while let Some(accepted) = acceptor.next().await? {
+        let inbound = live.read().unwrap().clone();
+        let (backend, traffic) = (backend.clone(), traffic.clone());
         tokio::spawn(async move {
-            let _slot = slot;
-            if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {
-                eprintln!("local session closed: {error:#}");
+            let _slot = accepted._slot;
+            let _active = accepted._active;
+            if let Err(error) =
+                session(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            {
+                crate::inbound_pipeline::log_inbound_error(
+                    &inbound.tag,
+                    proto,
+                    Some(accepted.peer),
+                    "session",
+                    &error,
+                );
             }
         });
     }
+    Ok(())
 }
 
 struct Handshake {
@@ -228,8 +261,8 @@ async fn session(
             // Bytes the application sent behind its request must not be lost.
             pending.extend_from_slice(stream.buffer());
             let socket = stream.into_inner();
-            let stream = Prefixed::new(pending, socket);
             if inbound.sniffing.enabled {
+                let stream = Prefixed::new(pending, socket);
                 crate::relay_sniffed_tcp(
                     stream,
                     backend,
@@ -252,7 +285,11 @@ async fn session(
                     &Detected::default(),
                 )
                 .await?;
-                crate::relay_plain_tcp(stream, origin).await
+                if pending.is_empty() {
+                    crate::relay_plain_tcp(socket, origin).await
+                } else {
+                    crate::relay_plain_tcp(Prefixed::new(pending, socket), origin).await
+                }
             }
         }
     }

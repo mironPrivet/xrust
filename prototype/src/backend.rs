@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -44,15 +44,96 @@ impl Backend {
         // Xray's dialer gives TCP alone 16 s; this covers the whole way out, so a
         // lost SYN or DNS packet is retried instead of failing the session.
         const CONNECT: Duration = Duration::from_secs(16);
+        // When a balancer has healthy alternatives, bound each individual attempt so
+        // a blackholed server fails over quickly instead of stalling the whole 16 s budget.
+        const BALANCER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+        const MAX_BALANCER_RETRIES: usize = 2;
         timeout(CONNECT, async {
             match self {
                 Self::Native(router) => {
                     let route = router
                         .route(target, "tcp", flow, sniffing, detected)
                         .await?;
-                    let stream =
-                        dial(router, &route.egress, &route.target, &route.addresses).await?;
-                    Ok((stream, Some(route.tag)))
+                    let mut tried = vec![route.tag.clone()];
+                    let has_alt = route
+                        .balancer
+                        .as_deref()
+                        .is_some_and(|b| router.has_balancer_alternative(b, &tried));
+                    let started = tokio::time::Instant::now();
+                    let first_res = if has_alt {
+                        match timeout(
+                            BALANCER_ATTEMPT_TIMEOUT,
+                            dial(router, &route.egress, &route.target, &route.addresses),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => Err(anyhow::anyhow!(
+                                "balanced outbound {:?} dial timed out",
+                                route.tag
+                            )),
+                        }
+                    } else {
+                        dial(router, &route.egress, &route.target, &route.addresses).await
+                    };
+                    match first_res {
+                        Ok(stream) => {
+                            router.report_dial_success(&route.tag, &route.egress, started.elapsed());
+                            Ok((stream, Some(route.tag)))
+                        }
+                        Err(first_err) => {
+                            router.report_dial_failure(&route.tag, &route.egress);
+                            if let Some(balancer_tag) = route.balancer.as_deref() {
+                                for _ in 0..MAX_BALANCER_RETRIES {
+                                    let Some((alt_tag, alt_egress, alt_addrs)) = router
+                                        .pick_balancer_retry(
+                                            balancer_tag,
+                                            &route.target,
+                                            flow.inbound,
+                                            &tried,
+                                        )
+                                        .await
+                                    else {
+                                        break;
+                                    };
+                                    tried.push(alt_tag.clone());
+                                    let more_alts =
+                                        router.has_balancer_alternative(balancer_tag, &tried);
+                                    let attempt_started = tokio::time::Instant::now();
+                                    let attempt_res = if more_alts {
+                                        match timeout(
+                                            BALANCER_ATTEMPT_TIMEOUT,
+                                            dial(router, &alt_egress, &route.target, &alt_addrs),
+                                        )
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(_) => Err(anyhow::anyhow!(
+                                                "balanced outbound {:?} dial timed out",
+                                                alt_tag
+                                            )),
+                                        }
+                                    } else {
+                                        dial(router, &alt_egress, &route.target, &alt_addrs).await
+                                    };
+                                    match attempt_res {
+                                        Ok(stream) => {
+                                            router.report_dial_success(
+                                                &alt_tag,
+                                                &alt_egress,
+                                                attempt_started.elapsed(),
+                                            );
+                                            return Ok((stream, Some(alt_tag)));
+                                        }
+                                        Err(_) => {
+                                            router.report_dial_failure(&alt_tag, &alt_egress);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(first_err)
+                        }
+                    }
                 }
                 Self::Go(router) => {
                     let stream = router
@@ -128,17 +209,24 @@ pub async fn dial(
                         .await;
                 }
             }
+            let hint_sink = router.hint_sink(&proxy.tag);
             match proxy.open(router, target, 1).await? {
-                (VlessStream::Plain(stream), _) => Box::new(RelayTcp::new(stream)),
+                (VlessStream::Plain(stream), _) => {
+                    Box::new(RelayTcp::with_hints(stream, hint_sink))
+                }
                 (VlessStream::Tls(stream), header) if proxy.vision => {
-                    Box::new(vision_cascade(stream, proxy.id, header))
+                    Box::new(vision_cascade(stream, proxy.id, header, hint_sink))
                 }
                 (VlessStream::TlsBoxed(stream), header) if proxy.vision => {
-                    Box::new(vision_cascade(stream, proxy.id, header))
+                    Box::new(vision_cascade(stream, proxy.id, header, hint_sink))
                 }
-                (VlessStream::Tls(stream), _) => Box::new(RelayTcp::new(stream)),
-                (VlessStream::TlsBoxed(stream), _) => Box::new(RelayTcp::new(stream)),
-                (VlessStream::Wrapped(stream), _) => Box::new(RelayTcp::new(stream)),
+                (VlessStream::Tls(stream), _) => Box::new(RelayTcp::with_hints(stream, hint_sink)),
+                (VlessStream::TlsBoxed(stream), _) => {
+                    Box::new(RelayTcp::with_hints(stream, hint_sink))
+                }
+                (VlessStream::Wrapped(stream), _) => {
+                    Box::new(RelayTcp::with_hints(stream, hint_sink))
+                }
             }
         }
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
@@ -243,6 +331,7 @@ pub fn vision_cascade<Io>(
     stream: crate::tls_stream::TlsStream<rustls::ClientSide, Io>,
     id: Uuid,
     header: Vec<u8>,
+    hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
 ) -> tokio::io::DuplexStream
 where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -296,7 +385,11 @@ where
             .await
         };
         let downlink = async {
-            crate::go_router::read_response(&mut remote_read).await?;
+            if let Some(hint) = crate::go_router::read_response_hint(&mut remote_read).await?
+                && let Some((cache, tag)) = &hint_sink
+            {
+                cache.record(tag, hint);
+            }
             let mut remote_tracked = progress.reader(&mut remote_read);
             let mut observed = Observed {
                 inner: &mut to_client,
@@ -333,18 +426,37 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Observed<'_, W> {
     }
 }
 
+enum RelayHeaderState {
+    /// Reading the 2-byte VLESS response prefix `[version, addons_len]`.
+    Prefix { buf: [u8; 2], offset: usize },
+    /// Reading `addons_len` bytes of VLESS response protobuf addons.
+    Addons { buf: Vec<u8>, offset: usize },
+    /// Response header consumed; streaming payload directly.
+    Done,
+}
+
 pub(crate) struct RelayTcp<S> {
     stream: S,
-    header: [u8; 2],
-    offset: usize,
+    state: RelayHeaderState,
+    hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
 }
 
 impl<S> RelayTcp<S> {
     pub(crate) fn new(stream: S) -> Self {
+        Self::with_hints(stream, None)
+    }
+
+    pub(crate) fn with_hints(
+        stream: S,
+        hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
+    ) -> Self {
         Self {
             stream,
-            header: [0; 2],
-            offset: 0,
+            state: RelayHeaderState::Prefix {
+                buf: [0; 2],
+                offset: 0,
+            },
+            hint_sink,
         }
     }
 }
@@ -360,21 +472,63 @@ impl<S: AsyncRead + Unpin> AsyncRead for RelayTcp<S> {
         dst: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let relay = &mut *self;
-        while relay.offset < relay.header.len() {
-            let mut header = ReadBuf::new(&mut relay.header[relay.offset..]);
-            ready!(Pin::new(&mut relay.stream).poll_read(cx, &mut header))?;
-            if header.filled().is_empty() {
-                return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
-            }
-            relay.offset += header.filled().len();
-            if relay.offset == 2 && relay.header != [0, 0] {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid routing companion response",
-                )));
+        loop {
+            match &mut relay.state {
+                RelayHeaderState::Prefix { buf, offset } => {
+                    while *offset < buf.len() {
+                        let mut header = ReadBuf::new(&mut buf[*offset..]);
+                        ready!(Pin::new(&mut relay.stream).poll_read(cx, &mut header))?;
+                        if header.filled().is_empty() {
+                            return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        *offset += header.filled().len();
+                    }
+                    if buf[0] != 0 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid VLESS response version",
+                        )));
+                    }
+                    let addons_len = usize::from(buf[1]);
+                    if addons_len == 0 {
+                        relay.state = RelayHeaderState::Done;
+                    } else {
+                        relay.state = RelayHeaderState::Addons {
+                            buf: vec![0; addons_len],
+                            offset: 0,
+                        };
+                    }
+                }
+                RelayHeaderState::Addons { buf, offset } => {
+                    while *offset < buf.len() {
+                        let mut chunk = ReadBuf::new(&mut buf[*offset..]);
+                        ready!(Pin::new(&mut relay.stream).poll_read(cx, &mut chunk))?;
+                        if chunk.filled().is_empty() {
+                            return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        *offset += chunk.filled().len();
+                    }
+                    match crate::hints::decode_response_addons(buf) {
+                        Ok(Some(hint)) => {
+                            if let Some((cache, tag)) = &relay.hint_sink {
+                                cache.record(tag, hint);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid VLESS response addons: {err}"),
+                            )));
+                        }
+                    }
+                    relay.state = RelayHeaderState::Done;
+                }
+                RelayHeaderState::Done => {
+                    return Pin::new(&mut relay.stream).poll_read(cx, dst);
+                }
             }
         }
-        Pin::new(&mut relay.stream).poll_read(cx, dst)
     }
 }
 

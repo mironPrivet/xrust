@@ -30,6 +30,27 @@
 | `ios14`, `helloios_14`, `ios_14`, `ios13`, `helloios_13`, `xray_ios` | iOS 14 | Нет |
 | `edge85`, `helloedge_85`, `edge_85`, `edge106`, `helloedge_106`, `edge_106`, `xray_edge`, `360`, `360_11`, `hello360_11_0`, `xray_360`, `qq`, `qq11`, `helloqq_11_1`, `xray_qq` | Edge 85 / 106 / 360 / QQ | Нет |
 
+### Требование постквантового ML-KEM-768 (`realitySettings.requireMlkem`)
+
+Булева настройка `requireMlkem` (по умолчанию `false`) внутри `streamSettings.realitySettings` (поддерживается и на сервере, и на клиенте):
+
+- `false` (по умолчанию) — принимаются как постквантовые отпечатки/клиенты с `X25519MLKEM768`, так и классические (`X25519` без ML-KEM).
+- `true` — строгое требование `X25519MLKEM768`:
+  - **На сервере:** клиенты без валидного `X25519MLKEM768` `key_share` в `ClientHello` не проходят REALITY и прозрачно перенаправляются в `dest`/`target` fallback (без утечки факта наличия прокси).
+  - **На клиенте:** запрещаются отпечатки без ML-KEM (например, `chrome120`, `safari16`, `edge85`) без тихого отката, а также разрывается соединение, если сервер не согласовал `X25519MLKEM768`.
+
+```json
+{
+  "streamSettings": {
+    "network": "raw",
+    "security": "reality",
+    "realitySettings": {
+      "requireMlkem": true
+    }
+  }
+}
+```
+
 ### Встроенный `tblocker` (`routing.rules[]`)
 
 В любое правило маршрутизации можно добавить блокировку и временный бан:
@@ -83,7 +104,7 @@
 
 ## Патч панели Remnawave
 
-Необязательный шаг — панель сохранит конфиг и так, если нажать **«Всё равно сохранить»**. Патч [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) добавляет поддержку `tblocker` и `log.inbounds[]` в редактор и валидатор панели без перезапуска контейнера и умеет настраивать автопатчинг при обновлениях.
+Необязательный шаг — панель сохранит конфиг и так, если нажать **«Всё равно сохранить»**. Патч [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) добавляет поддержку `tblocker`, `log.inbounds[]` и `realitySettings.requireMlkem` в редактор и валидатор панели без перезапуска контейнера и умеет настраивать автопатчинг при обновлениях.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch-remnawave-xrust.sh -o /tmp/patch-remnawave-xrust.sh && sh /tmp/patch-remnawave-xrust.sh; rm -f /tmp/patch-remnawave-xrust.sh

@@ -247,41 +247,82 @@ impl Inbound {
         quic::server_config(self.certificates.clone(), b"h3", transport)
     }
 
+    #[allow(dead_code)]
     pub fn start(
         self,
         services: &mut JoinSet<Result<()>>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
     ) -> Result<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = self.start_handle(backend, traffic, rx)?;
+        services.spawn(async move {
+            let _keep_tx = tx;
+            handle.await?
+        });
+        Ok(())
+    }
+
+    pub fn start_handle(
+        self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         let endpoint = quic::listen(
             self.address,
             self.server_config(Arc::default())?,
             &self.udp_mask,
         )?;
         let inbound = Arc::new(self);
-        services.spawn(async move {
+        Ok(tokio::spawn(async move {
             println!("Hysteria listener ready on {}", endpoint.local_addr()?);
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-            while let Some(incoming) = endpoint.accept().await {
+            let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
+            let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+            loop {
+                let incoming = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    next = endpoint.accept() => {
+                        let Some(incoming) = next else {
+                            break;
+                        };
+                        incoming
+                    }
+                };
+                let peer = canonical_address(incoming.remote_address());
+                if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                    incoming.refuse();
+                    continue;
+                }
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     incoming.refuse();
                     continue;
                 };
+                let active = traffic.metrics.track_connection(&counters);
                 let (inbound, backend, traffic) =
                     (inbound.clone(), backend.clone(), traffic.clone());
                 let listener = canonical_address(endpoint.local_addr()?);
                 tokio::spawn(async move {
                     let _slot = slot;
+                    let _active = active;
+                    let tag = inbound.tag.clone();
                     if let Err(error) =
                         connection(incoming, listener, inbound, backend, traffic).await
                     {
-                        eprintln!("Hysteria connection closed: {error:#}");
+                        crate::inbound_pipeline::log_inbound_error(
+                            &tag,
+                            "hysteria2",
+                            Some(peer),
+                            "session",
+                            &error,
+                        );
                     }
                 });
             }
             bail!("Hysteria endpoint closed")
-        });
-        Ok(())
+        }))
     }
 }
 
@@ -443,6 +484,9 @@ async fn connection(
         backend,
         traffic,
     });
+    let _online = session
+        .traffic
+        .track_online(&session.client.user.email, session.peer.ip());
     let mut streams = JoinSet::new();
     let tcp = async {
         loop {
@@ -575,6 +619,7 @@ async fn tcp_stream(
         )
         .await?
     };
+    let idle = origin.meter().policy().conn_idle_timeout();
     let (mut origin_read, mut origin_write) = origin.into_split();
     let progress = crate::half_close::Progress::default();
     let up = async {
@@ -589,7 +634,8 @@ async fn tcp_stream(
         let _ = send.shutdown().await;
         Ok::<_, anyhow::Error>(())
     };
-    crate::half_close::join(up, down, progress.clone()).await?;
+    let relay = crate::half_close::join(up, down, progress.clone());
+    crate::half_close::until_idle(relay, progress.clone(), idle).await?;
     Ok(())
 }
 

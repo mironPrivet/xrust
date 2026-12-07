@@ -7,6 +7,13 @@
 //! - `noise` (UDP noise packet injection with per-peer reset interval)
 //! - `xdns` (DNS query/response tunnel encapsulation with base32 subdomain & TXT/A/AAAA/CNAME RRs)
 //! - `xicmp` (ICMPv4 Echo Request/Reply encapsulation with RFC 1071 checksum & 8-byte client ID)
+//! - [`UdpLayer`] / [`UdpLayers`]: the per-datagram pipeline over all of the above plus `filter`,
+//!   `sudoku`, `realm` and `xmc`.
+//!
+//! Moved here from xrust `prototype/src/finalmask/udp_codecs.rs` and the layer part of
+//! `udpmask.rs`; `salamander`/Gecko and `udphop` stay with each core's socket. `xdns` and
+//! `xicmp` here frame one datagram each inside ordinary UDP; Go Xray's are full DNS / ICMP
+//! tunnels and do not interoperate with them.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,14 +21,18 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::digest::{SHA256, digest};
-use aws_lc_rs::rand as lc_rand;
 use serde::Deserialize;
 
-use crate::finalmask::{fill_random_bytes, parse_packet_bytes};
-use crate::xhttp_config::Range;
+use super::realm::RealmConfig;
+use super::sudoku::SudokuConfig;
+use super::xmc::XmcConfig;
+use super::{
+    byte_range, fill_random_bytes, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, Range,
+    Result,
+};
+
+/// State a codec keeps per peer address.
+type PerPeer<T> = Arc<Mutex<HashMap<SocketAddr, T>>>;
 
 // ---------------------------------------------------------------------------
 // 1. mkcp-original (FNV-1a 32-bit + u16 length + 4-byte XOR cascade)
@@ -49,7 +60,10 @@ fn xorbkd(x: &mut [u8]) {
 }
 
 pub fn mkcp_original_seal(plain: &[u8]) -> Result<Vec<u8>> {
-    ensure!(plain.len() <= u16::MAX as usize, "mkcp-original payload too large");
+    ensure!(
+        plain.len() <= u16::MAX as usize,
+        "mkcp-original payload too large"
+    );
     let orig_len = 6 + plain.len();
     let pad = (4 - (orig_len % 4)) % 4;
     let mut buf = Vec::with_capacity(orig_len + pad);
@@ -95,44 +109,40 @@ pub fn mkcp_original_open(wire: &[u8]) -> Result<Vec<u8>> {
 
 #[derive(Clone)]
 pub struct MkcpAes128Gcm {
-    key: Arc<LessSafeKey>,
+    key: Arc<dyn Aead>,
+    crypto: CryptoRef,
 }
 
 impl MkcpAes128Gcm {
-    pub fn new(password: &str) -> Result<Self> {
-        let h = digest(&SHA256, password.as_bytes());
-        let unbound = UnboundKey::new(&AES_128_GCM, &h.as_ref()[..16])
-            .map_err(|_| anyhow::anyhow!("mkcp-aes128gcm key init failed"))?;
+    pub fn new(c: CryptoRef, password: &str) -> Result<Self> {
+        let h = c.sha256(&[password.as_bytes()]);
+        let key: [u8; 16] = h[..16].try_into().unwrap();
         Ok(Self {
-            key: Arc::new(LessSafeKey::new(unbound)),
+            key: c.aes128_gcm(&key),
+            crypto: c,
         })
     }
 
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>> {
-        let mut nonce_bytes = [0u8; 12];
-        lc_rand::fill(&mut nonce_bytes).map_err(|_| anyhow::anyhow!("rng failed"))?;
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut out = Vec::with_capacity(12 + plain.len() + 16);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(plain);
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[12..])
-            .map_err(|_| anyhow::anyhow!("mkcp-aes128gcm seal failed"))?;
-        out.extend_from_slice(tag.as_ref());
+        let mut nonce = [0u8; 12];
+        self.crypto.fill(&mut nonce);
+        let mut body = plain.to_vec();
+        self.key.seal(&nonce, &mut body);
+        let mut out = Vec::with_capacity(12 + body.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&body);
         Ok(out)
     }
 
     pub fn open(&self, wire: &[u8]) -> Result<Vec<u8>> {
         ensure!(wire.len() >= 12 + 16, "mkcp-aes128gcm packet too short");
-        let nonce_bytes: [u8; 12] = wire[..12].try_into().unwrap();
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let nonce: [u8; 12] = wire[..12].try_into().unwrap();
         let mut buf = wire[12..].to_vec();
-        let plain = self
-            .key
-            .open_in_place(nonce, Aad::empty(), &mut buf)
-            .map_err(|_| anyhow::anyhow!("mkcp-aes128gcm open failed"))?;
-        Ok(plain.to_vec())
+        ensure!(
+            self.key.open(&nonce, &mut buf),
+            "mkcp-aes128gcm open failed"
+        );
+        Ok(buf)
     }
 }
 
@@ -162,6 +172,7 @@ pub enum MkcpHeader {
     Wireguard,
     Dns {
         template: Vec<u8>,
+        crypto: CryptoRef,
     },
 }
 
@@ -218,7 +229,7 @@ impl MkcpHeader {
         Self::Wireguard
     }
 
-    pub fn dns(domain: &str) -> Result<Self> {
+    pub fn dns(c: CryptoRef, domain: &str) -> Result<Self> {
         let mut tpl = Vec::with_capacity(64);
         tpl.extend_from_slice(&[
             0x00, 0x00, // txid placeholder
@@ -230,14 +241,17 @@ impl MkcpHeader {
         ]);
         tpl.extend_from_slice(&pack_dns_domain(domain)?);
         tpl.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // Type A, Class IN
-        Ok(Self::Dns { template: tpl })
+        Ok(Self::Dns {
+            template: tpl,
+            crypto: c,
+        })
     }
 
     pub fn size(&self) -> usize {
         match self {
             Self::Srtp { .. } | Self::Utp { .. } | Self::Wireguard => 4,
             Self::Wechat { .. } | Self::Dtls { .. } => 13,
-            Self::Dns { template } => template.len(),
+            Self::Dns { template, .. } => template.len(),
         }
     }
 
@@ -272,15 +286,19 @@ impl MkcpHeader {
                 length,
             } => {
                 let seq = sequence.fetch_add(1, Relaxed);
-                let len = length
-                    .try_update(Relaxed, Relaxed, |v| {
-                        let mut next = v.wrapping_add(17);
-                        if next > 100 {
-                            next -= 50;
-                        }
-                        Some(next)
-                    })
-                    .unwrap_or(0);
+                // The previous value goes out; the next one steps by 17
+                // and folds back under 100.
+                let mut len = length.load(Relaxed);
+                loop {
+                    let mut next = len.wrapping_add(17);
+                    if next > 100 {
+                        next -= 50;
+                    }
+                    match length.compare_exchange_weak(len, next, Relaxed, Relaxed) {
+                        Ok(_) => break,
+                        Err(current) => len = current,
+                    }
+                }
                 out[0] = 23;
                 out[1] = 254;
                 out[2] = 253;
@@ -293,10 +311,10 @@ impl MkcpHeader {
             Self::Wireguard => {
                 out[0..4].copy_from_slice(&[0x04, 0x00, 0x00, 0x00]);
             }
-            Self::Dns { template } => {
+            Self::Dns { template, crypto } => {
                 out[..hlen].copy_from_slice(template);
                 let mut txid = [0u8; 2];
-                let _ = lc_rand::fill(&mut txid);
+                crypto.fill(&mut txid);
                 out[0..2].copy_from_slice(&txid);
             }
         }
@@ -358,12 +376,17 @@ pub struct HeaderCustomUdp {
     pub client_items: Vec<CustomUdpItem>,
     pub server_items: Vec<CustomUdpItem>,
     pub is_client: bool,
-    pub _standalone: bool,
-    state: Arc<Mutex<HashMap<SocketAddr, HashMap<String, Vec<u8>>>>>,
+    pub standalone: bool,
+    state: PerPeer<HashMap<String, Vec<u8>>>,
+    crypto: CryptoRef,
 }
 
 impl HeaderCustomUdp {
-    pub fn from_settings(settings: HeaderCustomUdpSettings, is_client: bool) -> Result<Self> {
+    pub fn from_settings(
+        c: CryptoRef,
+        settings: HeaderCustomUdpSettings,
+        is_client: bool,
+    ) -> Result<Self> {
         let standalone = match settings.mode.as_str() {
             "" | "prefix" => false,
             "standalone" => true,
@@ -373,13 +396,7 @@ impl HeaderCustomUdp {
             raws.into_iter()
                 .map(|raw| {
                     let static_bytes = parse_packet_bytes(&raw.kind, &raw.packet)?;
-                    let (min_b, max_b) = match raw.rand_range {
-                        Some(r) => {
-                            ensure!(r.from <= 255 && r.to <= 255, "invalid randRange");
-                            (r.from as u8, r.to as u8)
-                        }
-                        None => (0, 255),
-                    };
+                    let (min_b, max_b) = byte_range(raw.rand_range, "header-custom")?;
                     Ok(CustomUdpItem {
                         rand_len: raw.rand,
                         rand_byte_min: min_b,
@@ -395,8 +412,9 @@ impl HeaderCustomUdp {
             client_items: convert(settings.client)?,
             server_items: convert(settings.server)?,
             is_client,
-            _standalone: standalone,
+            standalone,
             state: Arc::new(Mutex::new(HashMap::new())),
+            crypto: c,
         })
     }
 
@@ -413,11 +431,16 @@ impl HeaderCustomUdp {
             let seg = if !item.static_bytes.is_empty() {
                 item.static_bytes.clone()
             } else if !item.reuse.is_empty() {
-                vars.get(&item.reuse)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("header-custom udp missing var {:?}", item.reuse))?
+                vars.get(&item.reuse).cloned().ok_or_else(|| {
+                    Error::new(format!("header-custom udp missing var {:?}", item.reuse))
+                })?
             } else {
-                fill_random_bytes(item.rand_len, item.rand_byte_min, item.rand_byte_max)
+                fill_random_bytes(
+                    self.crypto,
+                    item.rand_len,
+                    item.rand_byte_min,
+                    item.rand_byte_max,
+                )
             };
             if !item.capture.is_empty() {
                 vars.insert(item.capture.clone(), seg.clone());
@@ -444,19 +467,28 @@ impl HeaderCustomUdp {
             let len = if !item.static_bytes.is_empty() {
                 item.static_bytes.len()
             } else if !item.reuse.is_empty() {
-                vars.get(&item.reuse)
-                    .map(Vec::len)
-                    .ok_or_else(|| anyhow::anyhow!("header-custom udp missing var {:?}", item.reuse))?
+                vars.get(&item.reuse).map(Vec::len).ok_or_else(|| {
+                    Error::new(format!("header-custom udp missing var {:?}", item.reuse))
+                })?
             } else {
                 item.rand_len
             };
-            ensure!(wire.len() >= offset + len, "header-custom udp packet too short");
+            ensure!(
+                wire.len() >= offset + len,
+                "header-custom udp packet too short"
+            );
             let seg = &wire[offset..offset + len];
             if !item.static_bytes.is_empty() {
-                ensure!(seg == item.static_bytes.as_slice(), "header-custom udp static mismatch");
+                ensure!(
+                    seg == item.static_bytes.as_slice(),
+                    "header-custom udp static mismatch"
+                );
             } else if !item.reuse.is_empty() {
                 let expected = vars.get(&item.reuse).unwrap();
-                ensure!(seg == expected.as_slice(), "header-custom udp reuse mismatch");
+                ensure!(
+                    seg == expected.as_slice(),
+                    "header-custom udp reuse mismatch"
+                );
             }
             if !item.capture.is_empty() {
                 vars.insert(item.capture.clone(), seg.to_vec());
@@ -509,10 +541,11 @@ pub struct UdpNoise {
     pub items: Vec<UdpNoiseItem>,
     pub reset: Range,
     peer_next_reset: Arc<Mutex<HashMap<SocketAddr, Instant>>>,
+    crypto: CryptoRef,
 }
 
 impl UdpNoise {
-    pub fn from_settings(settings: UdpNoiseSettings) -> Result<Self> {
+    pub fn from_settings(c: CryptoRef, settings: UdpNoiseSettings) -> Result<Self> {
         let mut items = Vec::with_capacity(settings.noise.len());
         for raw in settings.noise {
             let static_bytes = parse_packet_bytes(&raw.kind, &raw.packet)?;
@@ -520,13 +553,7 @@ impl UdpNoise {
                 static_bytes.is_empty() || raw.rand.to == 0,
                 "udp noise item cannot set both packet and rand"
             );
-            let (min_b, max_b) = match raw.rand_range {
-                Some(r) => {
-                    ensure!(r.from <= 255 && r.to <= 255, "invalid udp noise randRange");
-                    (r.from as u8, r.to as u8)
-                }
-                None => (0, 255),
-            };
+            let (min_b, max_b) = byte_range(raw.rand_range, "udp noise")?;
             items.push(UdpNoiseItem {
                 rand_len: raw.rand,
                 rand_byte_min: min_b,
@@ -539,6 +566,7 @@ impl UdpNoise {
             items,
             reset: settings.reset,
             peer_next_reset: Arc::new(Mutex::new(HashMap::new())),
+            crypto: c,
         })
     }
 
@@ -551,7 +579,7 @@ impl UdpNoise {
             Some(&deadline) => self.reset.to > 0 && now >= deadline,
         };
         let next_secs = if self.reset.to > 0 {
-            self.reset.random() as u64
+            self.reset.random(self.crypto) as u64
         } else {
             3600 * 24 * 365
         };
@@ -568,12 +596,17 @@ impl UdpNoise {
                     item.static_bytes.clone()
                 } else {
                     fill_random_bytes(
-                        item.rand_len.random(),
+                        self.crypto,
+                        item.rand_len.random(self.crypto),
                         item.rand_byte_min,
                         item.rand_byte_max,
                     )
                 };
-                if bytes.is_empty() { None } else { Some(bytes) }
+                if bytes.is_empty() {
+                    None
+                } else {
+                    Some(bytes)
+                }
             })
             .collect()
     }
@@ -661,12 +694,13 @@ struct XdnsDomain {
 pub struct XdnsCodec {
     domain: XdnsDomain,
     is_client: bool,
+    crypto: CryptoRef,
     /// Server remembers the last `(txid, qname_wire, qtype)` per peer to build matching DNS responses.
-    last_query: Arc<Mutex<HashMap<SocketAddr, (u16, Vec<u8>, u16)>>>,
+    last_query: PerPeer<(u16, Vec<u8>, u16)>,
 }
 
 impl XdnsCodec {
-    pub fn from_settings(settings: XdnsSettings, is_client: bool) -> Result<Self> {
+    pub fn from_settings(c: CryptoRef, settings: XdnsSettings, is_client: bool) -> Result<Self> {
         ensure!(
             (0..=3).contains(&settings.extra_poll),
             "xdns extraPoll must be in 0..=3"
@@ -674,11 +708,11 @@ impl XdnsCodec {
         let first = settings
             .domains
             .first()
-            .ok_or_else(|| anyhow::anyhow!("xdns requires at least one domain"))?;
+            .ok_or_else(|| Error::new("xdns requires at least one domain"))?;
         let name = first
             .names
             .first()
-            .ok_or_else(|| anyhow::anyhow!("xdns domain requires at least one name"))?;
+            .ok_or_else(|| Error::new("xdns domain requires at least one name"))?;
         ensure!(!name.contains(".."), "invalid xdns domain {name:?}");
         let label_limit = if first.label_limit <= 0 {
             63usize
@@ -718,6 +752,7 @@ impl XdnsCodec {
                 qtype,
             },
             is_client,
+            crypto: c,
             last_query: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -757,7 +792,7 @@ impl XdnsCodec {
     pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
         if self.is_client {
             let mut txid = [0u8; 2];
-            let _ = lc_rand::fill(&mut txid);
+            self.crypto.fill(&mut txid);
             let qname = self.encode_qname(plain);
             let mut pkt = Vec::with_capacity(12 + qname.len() + 4);
             pkt.extend_from_slice(&txid);
@@ -778,7 +813,7 @@ impl XdnsCodec {
             pkt.extend_from_slice(&txid.to_be_bytes());
             pkt.extend_from_slice(&[0x84, 0x00]); // Response, Authoritative, NoError
             pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-            // Encode payload in TXT RDATA chunks (matching xdns/resp.go TypeTXT)
+                                                        // Encode payload in TXT RDATA chunks (matching xdns/resp.go TypeTXT)
             let chunks: Vec<&[u8]> = if plain.is_empty() {
                 vec![&[][..]]
             } else {
@@ -786,7 +821,7 @@ impl XdnsCodec {
             };
             pkt.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
             pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT, ARCOUNT
-            // Question section
+                                                              // Question section
             pkt.extend_from_slice(&qname);
             pkt.extend_from_slice(&qtype.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes());
@@ -822,10 +857,7 @@ impl XdnsCodec {
                 .iter()
                 .zip(self.domain.suffix_labels.iter())
             {
-                ensure!(
-                    got.eq_ignore_ascii_case(exp),
-                    "xdns query domain mismatch"
-                );
+                ensure!(got.eq_ignore_ascii_case(exp), "xdns query domain mismatch");
             }
             let mut b32 = Vec::new();
             for label in &labels[..labels.len() - suf_len] {
@@ -896,16 +928,16 @@ pub struct XicmpCodec {
     id: u16,
     seq: Arc<AtomicU16>,
     /// Server remembers `(id, seq, client_id)` per peer to form matching Echo Replies.
-    peer_echo: Arc<Mutex<HashMap<SocketAddr, (u16, u16, [u8; 8])>>>,
+    peer_echo: PerPeer<(u16, u16, [u8; 8])>,
 }
 
 fn icmp_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (pairs, rest) = data.as_chunks::<2>();
+    for pair in pairs {
+        sum += u32::from(u16::from_be_bytes(*pair));
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = rest.first() {
         sum += u32::from(rem) << 8;
     }
     while (sum >> 16) != 0 {
@@ -915,15 +947,16 @@ fn icmp_checksum(data: &[u8]) -> u16 {
 }
 
 impl XicmpCodec {
-    pub fn from_settings(settings: XicmpSettings, is_client: bool) -> Result<Self> {
+    pub fn from_settings(c: CryptoRef, settings: XicmpSettings, is_client: bool) -> Result<Self> {
         for ip in &settings.ips {
-            ip.parse::<std::net::IpAddr>()
-                .with_context(|| format!("invalid xicmp ip {ip:?}"))?;
+            if ip.parse::<std::net::IpAddr>().is_err() {
+                bail!("invalid xicmp ip {ip:?}");
+            }
         }
         let mut client_id = [0u8; 8];
-        let _ = lc_rand::fill(&mut client_id);
+        c.fill(&mut client_id);
         let mut id_bytes = [0u8; 2];
-        let _ = lc_rand::fill(&mut id_bytes);
+        c.fill(&mut id_bytes);
         Ok(Self {
             is_client,
             client_id,
@@ -975,5 +1008,362 @@ impl XicmpCodec {
             self.peer_echo.lock().unwrap().insert(peer, (id, seq, cid));
         }
         Ok(wire[16..].to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. The per-datagram pipeline
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MkcpLegacySettings {
+    #[serde(default)]
+    header: String,
+    #[serde(default)]
+    value: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MkcpAesSettings {
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeaderDnsSettings {
+    #[serde(default)]
+    domain: String,
+}
+
+/// One `finalmask.udp[]` entry other than `salamander` and `udphop`.
+#[derive(Clone)]
+pub enum UdpLayer {
+    Filter(FilterMask),
+    MkcpOriginal,
+    MkcpAes128Gcm(MkcpAes128Gcm),
+    MkcpHeader(MkcpHeader),
+    HeaderCustom(HeaderCustomUdp),
+    Noise(UdpNoise),
+    Sudoku(SudokuConfig),
+    Xdns(XdnsCodec),
+    Xicmp(XicmpCodec),
+    Realm(RealmConfig),
+    Xmc(XmcConfig),
+}
+
+impl UdpLayer {
+    /// The layer for `kind`; `None` when `kind` is not a layer (the caller
+    /// handles `salamander` and `udphop`, and refuses anything else).
+    pub fn compile(
+        c: CryptoRef,
+        kind: &str,
+        settings: &serde_json::Value,
+        client: bool,
+    ) -> Result<Option<Self>> {
+        use super::settings as parse;
+        Ok(Some(match kind {
+            "filter" => Self::Filter(FilterMask::from_value(settings)?),
+            "mkcp-legacy" => {
+                let s: MkcpLegacySettings = parse(kind, settings)?;
+                if s.header.is_empty() {
+                    if s.value.is_empty() {
+                        Self::MkcpOriginal
+                    } else {
+                        Self::MkcpAes128Gcm(MkcpAes128Gcm::new(c, &s.value)?)
+                    }
+                } else {
+                    Self::MkcpHeader(match s.header.to_ascii_lowercase().as_str() {
+                        "dns" => MkcpHeader::dns(c, &s.value)?,
+                        "dtls" => MkcpHeader::dtls(),
+                        "srtp" => MkcpHeader::srtp(),
+                        "utp" => MkcpHeader::utp(),
+                        "wechat" => MkcpHeader::wechat(),
+                        "wireguard" => MkcpHeader::wireguard(),
+                        other => bail!("invalid mkcp-legacy header {other:?}"),
+                    })
+                }
+            }
+            "mkcp-original" => Self::MkcpOriginal,
+            "mkcp-aes128gcm" => {
+                let s: MkcpAesSettings = parse(kind, settings)?;
+                Self::MkcpAes128Gcm(MkcpAes128Gcm::new(c, &s.password)?)
+            }
+            "header-srtp" => Self::MkcpHeader(MkcpHeader::srtp()),
+            "header-utp" => Self::MkcpHeader(MkcpHeader::utp()),
+            "header-wechat" => Self::MkcpHeader(MkcpHeader::wechat()),
+            "header-dtls" => Self::MkcpHeader(MkcpHeader::dtls()),
+            "header-wireguard" => Self::MkcpHeader(MkcpHeader::wireguard()),
+            "header-dns" => {
+                let s: HeaderDnsSettings = parse(kind, settings)?;
+                Self::MkcpHeader(MkcpHeader::dns(c, &s.domain)?)
+            }
+            "header-custom" => Self::HeaderCustom(HeaderCustomUdp::from_settings(
+                c,
+                parse(kind, settings)?,
+                client,
+            )?),
+            "noise" => Self::Noise(UdpNoise::from_settings(c, parse(kind, settings)?)?),
+            "sudoku" => Self::Sudoku(SudokuConfig::from_value(c, settings)?),
+            "xdns" => Self::Xdns(XdnsCodec::from_settings(
+                c,
+                super::required_settings(kind, settings)?,
+                client,
+            )?),
+            "xicmp" => Self::Xicmp(XicmpCodec::from_settings(
+                c,
+                parse(kind, settings)?,
+                client,
+            )?),
+            "realm" => Self::Realm(RealmConfig::from_value(c, settings)?),
+            "xmc" => Self::Xmc(XmcConfig::from_value(c, settings, false)?),
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// The layers of one `finalmask.udp` list, in order; datagrams are sealed
+/// first layer first and opened last layer first. `salamander` goes
+/// outside all of them.
+#[derive(Clone, Default)]
+pub struct UdpLayers {
+    pub layers: Vec<UdpLayer>,
+}
+
+impl std::fmt::Debug for UdpLayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UdpLayers({} layers)", self.layers.len())
+    }
+}
+
+impl UdpLayers {
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Encodes one datagram for `peer`. Returns the noise datagrams to send
+    /// first (as they are, outside any obfuscation) and the datagram.
+    pub fn seal(&self, peer: SocketAddr, payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
+        let mut noise_out = Vec::new();
+        let mut buf = payload.to_vec();
+        for layer in &self.layers {
+            match layer {
+                UdpLayer::Filter(_) | UdpLayer::Realm(_) => {}
+                UdpLayer::Noise(noise) => noise_out.extend(noise.take_noise_packets(peer)),
+                UdpLayer::MkcpOriginal => buf = mkcp_original_seal(&buf)?,
+                UdpLayer::MkcpAes128Gcm(aead) => buf = aead.seal(&buf)?,
+                UdpLayer::MkcpHeader(hdr) => buf = hdr.seal(&buf),
+                UdpLayer::HeaderCustom(custom) => buf = custom.seal(peer, &buf)?,
+                UdpLayer::Sudoku(s) => buf = s.encode_udp(&buf),
+                UdpLayer::Xdns(xdns) => buf = xdns.seal(peer, &buf)?,
+                UdpLayer::Xicmp(xicmp) => buf = xicmp.seal(peer, &buf)?,
+                UdpLayer::Xmc(xmc) => buf = xmc.encode_udp(&buf)?,
+            }
+        }
+        Ok((noise_out, buf))
+    }
+
+    /// Whether `filter` lets datagrams from `ip` in.
+    pub fn permits(&self, ip: std::net::IpAddr) -> bool {
+        self.layers.iter().all(|layer| match layer {
+            UdpLayer::Filter(f) => f.permits(ip),
+            _ => true,
+        })
+    }
+
+    /// Decodes one datagram from `peer` (already without `salamander`);
+    /// `None` drops it: filtered, malformed, or a realm punch packet.
+    pub fn open(&self, peer: SocketAddr, wire: &[u8]) -> Option<Vec<u8>> {
+        if !self.permits(peer.ip()) {
+            return None;
+        }
+        let mut buf = wire.to_vec();
+        for layer in self.layers.iter().rev() {
+            buf = match layer {
+                UdpLayer::Filter(_) | UdpLayer::Noise(_) => buf,
+                // Punch control packets are dropped; datagrams pass.
+                UdpLayer::Realm(cfg) => {
+                    if cfg.decode_udp_punch(&buf).is_some() {
+                        return None;
+                    }
+                    buf
+                }
+                UdpLayer::MkcpOriginal => mkcp_original_open(&buf).ok()?,
+                UdpLayer::MkcpAes128Gcm(aead) => aead.open(&buf).ok()?,
+                UdpLayer::MkcpHeader(hdr) => hdr.open(&buf).ok()?,
+                UdpLayer::HeaderCustom(custom) => custom.open(peer, &buf).ok()?,
+                UdpLayer::Sudoku(s) => s.decode_udp(&buf).ok()?,
+                UdpLayer::Xdns(xdns) => xdns.open(peer, &buf).ok()?,
+                UdpLayer::Xicmp(xicmp) => xicmp.open(peer, &buf).ok()?,
+                UdpLayer::Xmc(xmc) => xmc.decode_udp(&buf).ok()?,
+            };
+        }
+        Some(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::realm::{encode_punch_packet, PunchMetadata, PunchPacketType};
+    use super::super::test_crypto::CRYPTO;
+    use super::*;
+
+    fn compile(value: serde_json::Value, client: bool) -> Result<UdpLayers> {
+        let mut out = UdpLayers::default();
+        for m in value.as_array().unwrap() {
+            let kind = m["type"].as_str().unwrap();
+            let layer = UdpLayer::compile(&CRYPTO, kind, &m["settings"], client)?;
+            out.layers.push(layer.expect("a layer"));
+        }
+        Ok(out)
+    }
+
+    fn round_trip(cfg: serde_json::Value) {
+        let client = compile(cfg.clone(), true).unwrap();
+        let server = compile(cfg, false).unwrap();
+        let peer: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        for _ in 0..3 {
+            let up = b"hello-from-udp-client-payload-12345";
+            let (_, wire) = client.seal(peer, up).unwrap();
+            assert_eq!(server.open(peer, &wire).unwrap(), up);
+            let down = vec![0x5a; 1300];
+            let (_, wire) = server.seal(peer, &down).unwrap();
+            assert_eq!(client.open(peer, &wire).unwrap(), down);
+        }
+    }
+
+    #[test]
+    fn mkcp_round_trips_and_rejects_tampering() {
+        round_trip(serde_json::json!([{"type": "mkcp-original"}]));
+        round_trip(serde_json::json!([{"type": "mkcp-legacy", "settings": {}}]));
+        round_trip(serde_json::json!([{"type": "mkcp-aes128gcm", "settings": {"password": "pw"}}]));
+        round_trip(serde_json::json!([{"type": "mkcp-legacy", "settings": {"value": "pw"}}]));
+        let peer: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        for cfg in [
+            serde_json::json!([{"type": "mkcp-original"}]),
+            serde_json::json!([{"type": "mkcp-aes128gcm", "settings": {"password": "pw"}}]),
+        ] {
+            let l = compile(cfg, false).unwrap();
+            let (_, mut wire) = l.seal(peer, b"secret").unwrap();
+            let last = wire.len() - 1;
+            wire[last] ^= 1;
+            assert!(l.open(peer, &wire).is_none());
+        }
+    }
+
+    #[test]
+    fn headers_round_trip_with_their_wire_prefix() {
+        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let cases: &[(&str, serde_json::Value, usize, &[u8])] = &[
+            ("header-srtp", serde_json::json!(null), 4, &[]),
+            ("header-utp", serde_json::json!(null), 4, &[]),
+            ("header-wechat", serde_json::json!(null), 13, &[0xa1, 0x08]),
+            ("header-dtls", serde_json::json!(null), 13, &[23, 254, 253]),
+            (
+                "header-wireguard",
+                serde_json::json!(null),
+                4,
+                &[4, 0, 0, 0],
+            ),
+            (
+                "header-dns",
+                serde_json::json!({"domain": "dns.example.com"}),
+                12 + 17 + 4,
+                &[],
+            ),
+        ];
+        for (kind, settings, len, prefix) in cases {
+            let cfg = serde_json::json!([{"type": kind, "settings": settings}]);
+            round_trip(cfg.clone());
+            let (_, wire) = compile(cfg, true).unwrap().seal(peer, b"DATA").unwrap();
+            assert_eq!(wire.len(), len + 4, "{kind}");
+            assert!(wire.starts_with(prefix), "{kind}");
+        }
+        for hdr in ["dns", "dtls", "srtp", "utp", "wechat", "wireguard"] {
+            round_trip(serde_json::json!([
+                {"type": "mkcp-legacy", "settings": {"header": hdr, "value": "example.org"}}
+            ]));
+        }
+    }
+
+    #[test]
+    fn header_custom_captures_and_reuses() {
+        let cfg = serde_json::json!([{"type": "header-custom", "settings": {
+            "client": [{"type": "hex", "packet": "cafebabe"}, {"rand": 4, "capture": "sid"}],
+            "server": [{"type": "str", "packet": "OK"}, {"reuse": "sid"}]
+        }}]);
+        round_trip(cfg.clone());
+        let server = compile(cfg, false).unwrap();
+        assert!(server
+            .open("127.0.0.1:1".parse().unwrap(), b"wrongheader")
+            .is_none());
+    }
+
+    #[test]
+    fn noise_goes_first_once_per_reset() {
+        let cfg = serde_json::json!([{"type": "noise", "settings": {"reset": "60-60", "noise": [
+            {"type": "str", "packet": "PING"}, {"type": "hex", "packet": "01020304"},
+            {"type": "base64", "packet": "aGVsbG8="}, {"rand": "8-16"}]}}]);
+        let client = compile(cfg.clone(), true).unwrap();
+        let server = compile(cfg, false).unwrap();
+        let peer: SocketAddr = "127.0.0.1:7777".parse().unwrap();
+        let (noise, wire) = client.seal(peer, b"REAL").unwrap();
+        assert_eq!(noise.len(), 4);
+        assert_eq!(noise[0], b"PING");
+        assert_eq!(noise[1], [1, 2, 3, 4]);
+        assert_eq!(noise[2], b"hello");
+        assert!((8..=16).contains(&noise[3].len()));
+        assert_eq!(server.open(peer, &wire).unwrap(), b"REAL");
+        let (noise, _) = client.seal(peer, b"SECOND").unwrap();
+        assert!(noise.is_empty());
+    }
+
+    #[test]
+    fn the_rest_round_trip() {
+        round_trip(serde_json::json!([{"type": "sudoku", "settings": {
+            "password": "pw", "ascii": "prefer_entropy", "paddingMin": 5, "paddingMax": 15}}]));
+        round_trip(serde_json::json!([{"type": "xdns", "settings": {
+            "domains": [{"names": ["tun.example.com"], "labelLimit": 32, "types": [16]}]}}]));
+        round_trip(serde_json::json!([{"type": "xicmp", "settings": {"ips": ["127.0.0.1"]}}]));
+        round_trip(serde_json::json!([{"type": "xmc", "settings": {"password": "pw"}}]));
+        round_trip(serde_json::json!([
+            {"type": "mkcp-aes128gcm", "settings": {"password": "inner"}},
+            {"type": "header-dtls"},
+            {"type": "sudoku", "settings": {"password": "pw"}}
+        ]));
+        let realm = serde_json::json!([{"type": "realm", "settings": {
+            "url": "realm://tok123@relay.example.com/room1", "stunServers": ["stun.example.com:3478"]}}]);
+        round_trip(realm.clone());
+        let server = compile(realm, false).unwrap();
+        let meta = PunchMetadata::derive_from_credentials(&CRYPTO, "tok123", "room1");
+        let punch = encode_punch_packet(&CRYPTO, PunchPacketType::Hello, &meta).unwrap();
+        assert!(server
+            .open("127.0.0.1:1".parse().unwrap(), &punch)
+            .is_none());
+    }
+
+    #[test]
+    fn filter_drops_other_sources() {
+        let l = compile(
+            serde_json::json!([{"type": "filter", "settings": {"allowedSourceIPs": ["127.0.0.1/32"]}}]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            l.open("127.0.0.1:1".parse().unwrap(), b"ok").unwrap(),
+            b"ok"
+        );
+        assert!(l.open("10.0.0.5:1".parse().unwrap(), b"no").is_none());
+    }
+
+    #[test]
+    fn non_layers_are_left_to_the_caller() {
+        for kind in ["salamander", "udphop", "bogus"] {
+            let got = UdpLayer::compile(&CRYPTO, kind, &serde_json::Value::Null, true).unwrap();
+            assert!(got.is_none());
+        }
+        assert!(UdpLayer::compile(&CRYPTO, "xdns", &serde_json::json!({}), true).is_err());
     }
 }

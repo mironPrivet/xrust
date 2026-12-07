@@ -25,9 +25,47 @@ const CHUNK: usize = 16 * 1024;
 /// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
 /// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
 const HUNK_DATA: usize = CHUNK - 17;
+/// Maximum payload packed into one `MultiHunk` frame: 4 chunks + framing stay under 64 KiB.
+const MULTI_HUNK_DATA: usize = 4 * HUNK_DATA;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
+const DEFAULT_HEALTH_CHECK_TIMEOUT_SECS: u64 = 20;
+const MIN_INITIAL_WINDOW: u32 = 65_535;
+const MAX_HTTP2_WINDOW: u32 = i32::MAX as u32;
 static STREAM_SLOTS: Semaphore = Semaphore::const_new(1024);
+
+/// Formats a host/authority string for HTTP/2 URI construction (bracketing bare IPv6 literals).
+pub fn format_authority(authority: &str) -> String {
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{authority}]")
+    } else {
+        authority.to_owned()
+    }
+}
+
+fn authority_matches(expected: &str, request: &Request<RecvStream>) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let Ok(want) = format_authority(expected).parse::<http::uri::Authority>() else {
+        return false;
+    };
+    let actual = request.uri().authority().cloned().or_else(|| {
+        request
+            .headers()
+            .get(http::header::HOST)?
+            .to_str()
+            .ok()?
+            .parse::<http::uri::Authority>()
+            .ok()
+    });
+    actual.is_some_and(|got| {
+        got.host().eq_ignore_ascii_case(want.host())
+            && want
+                .port_u16()
+                .is_none_or(|port| got.port_u16() == Some(port))
+    })
+}
 
 /// The two method paths of a service name, as Xray derives them.
 pub fn paths(service_name: &str) -> (String, String) {
@@ -59,33 +97,33 @@ pub fn paths(service_name: &str) -> (String, String) {
     )
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     #[serde(default)]
-    service_name: String,
+    pub service_name: String,
     #[serde(default, rename = "multiMode")]
-    _multi_mode: bool,
+    pub multi_mode: bool,
     #[serde(default, rename = "authority")]
-    _authority: String,
+    pub authority: String,
     #[serde(default, rename = "idle_timeout", alias = "idleTimeout")]
-    _idle_timeout: i32,
+    pub idle_timeout: i32,
     #[serde(default, rename = "health_check_timeout", alias = "healthCheckTimeout")]
-    _health_check_timeout: i32,
+    pub health_check_timeout: i32,
     #[serde(
         default,
         rename = "permit_without_stream",
         alias = "permitWithoutStream"
     )]
-    _permit_without_stream: bool,
+    pub permit_without_stream: bool,
     #[serde(
         default,
         rename = "initial_windows_size",
         alias = "initialWindowsSize"
     )]
-    _initial_windows_size: i32,
+    pub initial_windows_size: i32,
     #[serde(default, rename = "user_agent", alias = "userAgent")]
-    _user_agent: String,
+    pub user_agent: String,
 }
 
 impl Settings {
@@ -94,18 +132,71 @@ impl Settings {
             self.service_name.len() <= 128,
             "gRPC serviceName is too long"
         );
+        if !self.authority.is_empty() {
+            ensure!(
+                format_authority(&self.authority)
+                    .parse::<http::uri::Authority>()
+                    .is_ok(),
+                "invalid gRPC authority"
+            );
+        }
+        if !self.user_agent.is_empty() {
+            ensure!(
+                HeaderValue::from_str(&self.user_agent).is_ok(),
+                "invalid gRPC user_agent"
+            );
+        }
         Ok(())
+    }
+
+    /// Server-side keepalive parameters (`idle_timeout` / `health_check_timeout`).
+    /// Matches grpc-go server keepalive: probes idle connections even with zero active streams.
+    pub fn server_keepalive(&self) -> Option<bdp::Keepalive> {
+        (self.idle_timeout > 0).then(|| bdp::Keepalive {
+            idle: Duration::from_secs(self.idle_timeout as u64),
+            timeout: Duration::from_secs(if self.health_check_timeout > 0 {
+                self.health_check_timeout as u64
+            } else {
+                DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
+            }),
+            permit_without_stream: true,
+        })
+    }
+
+    /// Client-side keepalive parameters (`idle_timeout` / `health_check_timeout` /
+    /// `permit_without_stream`).
+    pub fn client_keepalive(&self) -> Option<bdp::Keepalive> {
+        (self.idle_timeout > 0).then(|| bdp::Keepalive {
+            idle: Duration::from_secs(self.idle_timeout as u64),
+            timeout: Duration::from_secs(if self.health_check_timeout > 0 {
+                self.health_check_timeout as u64
+            } else {
+                DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
+            }),
+            permit_without_stream: self.permit_without_stream,
+        })
+    }
+
+    /// Explicit HTTP/2 initial receive window size when configured (> 0).
+    pub fn initial_window_size(&self) -> Option<u32> {
+        (self.initial_windows_size > 0)
+            .then(|| (self.initial_windows_size as u32).clamp(MIN_INITIAL_WINDOW, MAX_HTTP2_WINDOW))
     }
 }
 
+#[cfg(test)]
 pub fn server_builder() -> h2::server::Builder {
+    server_builder_with_window(WINDOW)
+}
+
+fn server_builder_with_window(window: u32) -> h2::server::Builder {
     // No stream limit, as in grpc-go: a client holds one connection for every flow.
     // The windows start here and follow the bandwidth-delay product (see `bdp`).
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_window_size(WINDOW)
+        .initial_window_size(window)
         // Wider than one stream, so a stalled flow cannot starve the others.
-        .initial_connection_window_size(4 * WINDOW)
+        .initial_connection_window_size(window.saturating_mul(4).min(MAX_HTTP2_WINDOW))
         .max_send_buffer_size(64 * 1024)
         .max_header_list_size(16 * 1024);
     builder
@@ -122,20 +213,56 @@ where
     F: Fn(Stream, Option<IpAddr>) -> R,
     R: Future<Output = Result<()>> + Send + 'static,
 {
-    let mut connection =
-        timeout(crate::CONNECT_TIMEOUT, server_builder().handshake(stream)).await??;
+    serve_with_keepalive(
+        stream,
+        settings,
+        trusted_proxy,
+        settings.server_keepalive(),
+        handle,
+    )
+    .await
+}
+
+async fn serve_with_keepalive<S, F, R>(
+    stream: S,
+    settings: &Settings,
+    trusted_proxy: bool,
+    keepalive: Option<bdp::Keepalive>,
+    handle: F,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(Stream, Option<IpAddr>) -> R,
+    R: Future<Output = Result<()>> + Send + 'static,
+{
+    let initial_window = settings.initial_window_size();
+    let base_window = initial_window.unwrap_or(WINDOW);
+    let adaptive = initial_window.is_none();
+    let mut connection = timeout(
+        crate::CONNECT_TIMEOUT,
+        server_builder_with_window(base_window).handshake(stream),
+    )
+    .await??;
     let mut tunnels = JoinSet::new();
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(WINDOW);
+    let (grown, mut window) = watch::channel(base_window);
     // Aborted with the connection: it is dropped when this function returns.
     let mut estimator = JoinSet::new();
     if let Some(ping_pong) = connection.ping_pong() {
-        estimator.spawn(bdp::run(ping_pong, received.clone(), WINDOW, grown, None));
+        estimator.spawn(bdp::run(
+            ping_pong,
+            received.clone(),
+            base_window,
+            grown,
+            keepalive,
+            adaptive,
+        ));
     }
-    let mut growing = true;
+    let mut growing = adaptive;
     // A window that waits for the peer to acknowledge the previous SETTINGS.
     let mut unsent = None;
     let (single, multi) = paths(&settings.service_name);
+    let idle_close = keepalive.map_or(IDLE, |ka| IDLE.max(ka.idle.saturating_add(ka.timeout)));
     loop {
         // h2 allows one SETTINGS in flight; the only error here is that one still is.
         if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
@@ -148,16 +275,24 @@ where
                     let size = *window.borrow_and_update();
                     // h2 returns stream and connection capacity together, so the connection
                     // needs room beyond one stalled stream.
-                    connection.set_target_window_size(size + 3 * WINDOW);
+                    connection.set_target_window_size(
+                        size.saturating_add(3u32.saturating_mul(base_window)).min(MAX_HTTP2_WINDOW),
+                    );
                     unsent = Some(size);
                 } else {
                     growing = false;
                 }
                 continue;
             }
+            _ = estimator.join_next(), if !estimator.is_empty() => {
+                if keepalive.is_some() {
+                    return Ok(());
+                }
+                continue;
+            }
             _ = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => continue,
             _ = tunnels.join_next(), if !tunnels.is_empty() => continue,
-            _ = tokio::time::sleep(IDLE), if tunnels.is_empty() => return Ok(()),
+            _ = tokio::time::sleep(idle_close), if tunnels.is_empty() => return Ok(()),
         };
         let Some(request) = request else {
             return Ok(());
@@ -175,7 +310,7 @@ where
             continue;
         }
         let path = request.uri().path();
-        if path != single && path != multi {
+        if (path != single && path != multi) || !authority_matches(&settings.authority, &request) {
             let _ = response.send_response(
                 Response::builder()
                     .header("content-type", "application/grpc")
@@ -185,6 +320,7 @@ where
             );
             continue;
         }
+        let stream_multi = settings.multi_mode && path == multi;
         let Ok(slot) = STREAM_SLOTS.try_acquire() else {
             let _ = response.send_response(
                 Response::builder()
@@ -208,11 +344,12 @@ where
                 .headers()
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
                 .and_then(|s| s.trim().parse().ok())
         } else {
             None
         };
-        let tunnel = Stream::server(request.into_body(), send, received.clone());
+        let tunnel = Stream::server(request.into_body(), send, received.clone(), stream_multi);
         let run = handle(tunnel, forwarded);
         tunnels.spawn(async move {
             let _slot = slot;
@@ -262,6 +399,7 @@ pub struct GrpcRead {
     pending_read: Bytes,
     decode: DecodeState,
     arrived: Arc<bdp::Received>,
+    _stream_guard: Arc<bdp::StreamGuard>,
 }
 
 /// Write half of a [`Stream`], operating independently from [`GrpcRead`].
@@ -270,7 +408,9 @@ pub struct GrpcWrite {
     pending_write: Bytes,
     outgoing: BytesMut,
     is_server: bool,
+    multi_mode: bool,
     shutdown_sent: bool,
+    _stream_guard: Arc<bdp::StreamGuard>,
 }
 
 /// Direct `AsyncRead + AsyncWrite` wrapper over an HTTP/2 gRPC `Tun`/`TunMulti` stream
@@ -281,7 +421,13 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn server(recv: RecvStream, send: SendStream<Bytes>, arrived: Arc<bdp::Received>) -> Self {
+    pub fn server(
+        recv: RecvStream,
+        send: SendStream<Bytes>,
+        arrived: Arc<bdp::Received>,
+        multi_mode: bool,
+    ) -> Self {
+        let guard = arrived.track_stream();
         Self {
             read: GrpcRead {
                 recv: RecvSource::Body(recv),
@@ -291,13 +437,16 @@ impl Stream {
                     pos: 0,
                 },
                 arrived,
+                _stream_guard: guard.clone(),
             },
             write: GrpcWrite {
                 send,
                 pending_write: Bytes::new(),
                 outgoing: BytesMut::new(),
                 is_server: true,
+                multi_mode,
                 shutdown_sent: false,
+                _stream_guard: guard,
             },
         }
     }
@@ -306,7 +455,9 @@ impl Stream {
         response: h2::client::ResponseFuture,
         send: SendStream<Bytes>,
         arrived: Arc<bdp::Received>,
+        multi_mode: bool,
     ) -> Self {
+        let guard = arrived.track_stream();
         Self {
             read: GrpcRead {
                 recv: RecvSource::Response(response),
@@ -316,13 +467,16 @@ impl Stream {
                     pos: 0,
                 },
                 arrived,
+                _stream_guard: guard.clone(),
             },
             write: GrpcWrite {
                 send,
                 pending_write: Bytes::new(),
                 outgoing: BytesMut::new(),
                 is_server: false,
+                multi_mode,
                 shutdown_sent: false,
+                _stream_guard: guard,
             },
         }
     }
@@ -343,6 +497,17 @@ impl GrpcRead {
                         return Poll::Ready(Err(io::Error::other(format!(
                             "gRPC call refused: {}",
                             response.status()
+                        ))));
+                    }
+                    if let Some(status) = response
+                        .headers()
+                        .get("grpc-status")
+                        .and_then(|value| value.to_str().ok())
+                        && status != "0"
+                    {
+                        self.recv = RecvSource::Done;
+                        return Poll::Ready(Err(io::Error::other(format!(
+                            "gRPC call failed with status {status}"
                         ))));
                     }
                     self.recv = RecvSource::Body(response.into_body());
@@ -384,6 +549,40 @@ impl GrpcRead {
 }
 
 impl GrpcWrite {
+    fn poll_acquire_capacity(
+        &mut self,
+        cx: &mut Context<'_>,
+        probe_len: usize,
+    ) -> Poll<io::Result<usize>> {
+        if self.send.capacity() != 0 {
+            return Poll::Ready(Ok(self.send.capacity()));
+        }
+        self.send.reserve_capacity(probe_len);
+        match ready!(self.send.poll_capacity(cx)) {
+            Some(Ok(n)) => Poll::Ready(Ok(n)),
+            Some(Err(err)) => Poll::Ready(Err(io::Error::other(err))),
+            None => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+        }
+    }
+
+    fn send_outgoing(&mut self, cap: usize) -> io::Result<()> {
+        let mut frame = self.outgoing.split().freeze();
+        if cap >= frame.len() {
+            self.send
+                .send_data(frame, false)
+                .map_err(io::Error::other)?;
+        } else {
+            if cap != 0 {
+                let first = frame.split_to(cap);
+                self.send
+                    .send_data(first, false)
+                    .map_err(io::Error::other)?;
+            }
+            self.pending_write = frame;
+        }
+        Ok(())
+    }
+
     fn poll_flush_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.pending_write.is_empty() {
             self.send.reserve_capacity(self.pending_write.len());
@@ -706,18 +905,30 @@ impl AsyncWrite for GrpcWrite {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_flush_pending_send(cx))?;
-        let max_payload = src.len().min(HUNK_DATA);
-        let cap = if self.send.capacity() != 0 {
-            self.send.capacity()
-        } else {
-            let probe_len = 5 + 1 + prost::length_delimiter_len(max_payload) + max_payload;
-            self.send.reserve_capacity(probe_len);
-            match ready!(self.send.poll_capacity(cx)) {
-                Some(Ok(n)) => n,
-                Some(Err(err)) => return Poll::Ready(Err(io::Error::other(err))),
-                None => return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+        if self.multi_mode && src.len() > HUNK_DATA {
+            let max_payload = src.len().min(MULTI_HUNK_DATA);
+            let chunk_count = max_payload.div_ceil(HUNK_DATA);
+            let overhead = 5 + chunk_count * 3;
+            let cap = ready!(self.poll_acquire_capacity(cx, overhead + max_payload))?;
+            let payload_len = if cap >= 64 {
+                max_payload.min(cap - overhead).max(1)
+            } else {
+                max_payload.min(HUNK_DATA)
+            };
+            self.outgoing.clear();
+            let mut chunks = [&[][..]; 4];
+            let mut count = 0;
+            for chunk in src[..payload_len].chunks(HUNK_DATA) {
+                chunks[count] = chunk;
+                count += 1;
             }
-        };
+            put_multi_hunk(&mut self.outgoing, &chunks[..count]);
+            self.send_outgoing(cap)?;
+            return Poll::Ready(Ok(payload_len));
+        }
+        let max_payload = src.len().min(HUNK_DATA);
+        let probe_len = 5 + 1 + prost::length_delimiter_len(max_payload) + max_payload;
+        let cap = ready!(self.poll_acquire_capacity(cx, probe_len))?;
         let payload_len = if cap >= 64 {
             max_payload.min(cap - 8).max(1)
         } else {
@@ -726,21 +937,82 @@ impl AsyncWrite for GrpcWrite {
         self.outgoing.clear();
         self.outgoing.reserve(8 + payload_len);
         put_hunk(&mut self.outgoing, &src[..payload_len]);
-        let mut frame = self.outgoing.split().freeze();
-        if cap >= frame.len() {
-            self.send
-                .send_data(frame, false)
-                .map_err(io::Error::other)?;
-        } else {
-            if cap != 0 {
-                let first = frame.split_to(cap);
-                self.send
-                    .send_data(first, false)
-                    .map_err(io::Error::other)?;
-            }
-            self.pending_write = frame;
-        }
+        self.send_outgoing(cap)?;
         Poll::Ready(Ok(payload_len))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if !self.multi_mode {
+            let Some(first) = bufs.iter().find(|buf| !buf.is_empty()) else {
+                return Poll::Ready(Ok(0));
+            };
+            return self.poll_write(cx, first);
+        }
+        let mut total = 0usize;
+        let mut est_chunks = 0usize;
+        for buf in bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            let remaining = MULTI_HUNK_DATA.saturating_sub(total);
+            if remaining == 0 {
+                break;
+            }
+            let take = buf.len().min(remaining);
+            total += take;
+            est_chunks += take.div_ceil(HUNK_DATA);
+        }
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(self.poll_flush_pending_send(cx))?;
+        let probe_len = (5 + total + est_chunks * 3).min(MAX_MESSAGE);
+        let cap = ready!(self.poll_acquire_capacity(cx, probe_len))?;
+        let frame_cap = if cap >= 64 {
+            cap.min(MAX_MESSAGE)
+        } else {
+            5 + 3 + HUNK_DATA
+        };
+        let mut frame_bytes = 5usize;
+        let mut payload_written = 0usize;
+        let mut chunks: Vec<&[u8]> = Vec::with_capacity(est_chunks);
+        'outer: for buf in bufs {
+            let mut slice: &[u8] = buf;
+            while !slice.is_empty() && payload_written < MULTI_HUNK_DATA {
+                let remaining_payload = MULTI_HUNK_DATA - payload_written;
+                let mut take = slice.len().min(HUNK_DATA).min(remaining_payload);
+                let field_overhead = 1 + prost::length_delimiter_len(take);
+                if !chunks.is_empty() && frame_bytes + field_overhead + take > frame_cap {
+                    if frame_cap <= frame_bytes + 3 {
+                        break 'outer;
+                    }
+                    take = take.min(frame_cap - frame_bytes - 3);
+                    if take == 0 {
+                        break 'outer;
+                    }
+                }
+                let actual_overhead = 1 + prost::length_delimiter_len(take);
+                chunks.push(&slice[..take]);
+                frame_bytes += actual_overhead + take;
+                payload_written += take;
+                slice = &slice[take..];
+                if frame_bytes >= frame_cap {
+                    break 'outer;
+                }
+            }
+        }
+        self.outgoing.clear();
+        put_multi_hunk(&mut self.outgoing, &chunks);
+        self.send_outgoing(cap)?;
+        Poll::Ready(Ok(payload_written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.multi_mode
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -782,6 +1054,18 @@ impl AsyncWrite for Stream {
         Pin::new(&mut self.write).poll_write(cx, src)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.write).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.write.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.write).poll_flush(cx)
     }
@@ -802,6 +1086,24 @@ pub(crate) fn put_hunk(frame: &mut BytesMut, data: &[u8]) {
     // The reservation above leaves room, so encoding cannot fail.
     let _ = prost::encode_length_delimiter(data.len(), frame);
     frame.extend_from_slice(data);
+}
+
+/// gRPC prefix and `MultiHunk { repeated bytes data = 1 }`, packing multiple non-empty
+/// chunks into a single gRPC message frame.
+pub(crate) fn put_multi_hunk(frame: &mut BytesMut, chunks: &[&[u8]]) {
+    let length: usize = chunks
+        .iter()
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| 1 + prost::length_delimiter_len(chunk.len()) + chunk.len())
+        .sum();
+    frame.reserve(5 + length);
+    frame.extend_from_slice(&[0]);
+    frame.extend_from_slice(&(length as u32).to_be_bytes());
+    for chunk in chunks.iter().filter(|chunk| !chunk.is_empty()) {
+        frame.extend_from_slice(&[0x0a]);
+        let _ = prost::encode_length_delimiter(chunk.len(), frame);
+        frame.extend_from_slice(chunk);
+    }
 }
 
 #[cfg(test)]
@@ -839,6 +1141,30 @@ mod frame_tests {
             data: Bytes::from(vec![0; HUNK_DATA]),
         };
         assert!(9 + 5 + hunk.encoded_len() <= 16_384);
+    }
+
+    #[derive(Message)]
+    struct MultiHunkMsg {
+        #[prost(bytes = "bytes", repeated, tag = "1")]
+        data: Vec<Bytes>,
+    }
+
+    #[test]
+    fn multi_hunk_matches_protobuf_repeated_bytes() {
+        let parts: &[&[u8]] = &[b"alpha", b"", &[9u8; 300], b"omega"];
+        let mut frame = BytesMut::new();
+        put_multi_hunk(&mut frame, parts);
+        let msg = MultiHunkMsg {
+            data: parts
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| Bytes::copy_from_slice(p))
+                .collect(),
+        };
+        let mut expected = vec![0];
+        expected.extend((msg.encoded_len() as u32).to_be_bytes());
+        msg.encode(&mut expected).unwrap();
+        assert_eq!(frame.as_ref(), expected);
     }
 }
 
@@ -908,7 +1234,7 @@ mod tests {
             .await
         });
 
-        let (sender, arrived) = crate::transport::connect_grpc(client_io, None)
+        let (sender, arrived) = crate::transport::connect_grpc(client_io, None, None)
             .await
             .unwrap();
         let mut sender = sender.ready().await.unwrap();
@@ -937,7 +1263,7 @@ mod tests {
         }
         h2_send.send_data(Bytes::new(), true).unwrap();
 
-        let mut stream = Stream::client(response, h2_send, arrived);
+        let mut stream = Stream::client(response, h2_send, arrived, true);
         let mut received = Vec::new();
         stream.read_to_end(&mut received).await.unwrap();
         assert_eq!(received.len(), HUNK_DATA + 123);
@@ -1051,7 +1377,12 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            let stream = Stream::server(req.into_body(), send, Arc::new(bdp::Received::default()));
+            let stream = Stream::server(
+                req.into_body(),
+                send,
+                Arc::new(bdp::Received::default()),
+                false,
+            );
             let (mut r, mut w) = stream.into_split();
             let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
             let mut buf = [0u8; 32];
@@ -1082,7 +1413,7 @@ mod tests {
             .unwrap()
             .send_request(req, false)
             .unwrap();
-        let stream = Stream::client(resp, send, Arc::new(bdp::Received::default()));
+        let stream = Stream::client(resp, send, Arc::new(bdp::Received::default()), false);
         let (mut r, mut w) = stream.into_split();
         w.write_all(b"ping-from-client").await.unwrap();
         w.shutdown().await.unwrap();
@@ -1140,5 +1471,486 @@ mod tests {
             assert_eq!(tun, want_tun, "tun for {service_name:?}");
             assert_eq!(multi, want_multi, "multi for {service_name:?}");
         }
+    }
+
+    #[test]
+    fn settings_parse_and_validate_all_options() {
+        let snake: Settings = serde_json::from_value(serde_json::json!({
+            "serviceName": "mySvc",
+            "multiMode": true,
+            "authority": "api.example.test:8443",
+            "idle_timeout": 30,
+            "health_check_timeout": 10,
+            "permit_without_stream": true,
+            "initial_windows_size": 262144,
+            "user_agent": "custom-ua/2.0"
+        }))
+        .unwrap();
+        snake.validate().unwrap();
+        assert!(snake.multi_mode);
+        assert_eq!(snake.authority, "api.example.test:8443");
+        assert_eq!(
+            snake.server_keepalive(),
+            Some(bdp::Keepalive {
+                idle: Duration::from_secs(30),
+                timeout: Duration::from_secs(10),
+                permit_without_stream: true,
+            })
+        );
+        assert_eq!(
+            snake.client_keepalive(),
+            Some(bdp::Keepalive {
+                idle: Duration::from_secs(30),
+                timeout: Duration::from_secs(10),
+                permit_without_stream: true,
+            })
+        );
+        assert_eq!(snake.initial_window_size(), Some(262_144));
+
+        // CamelCase aliases and default health_check_timeout (20s) + min window clamp.
+        let camel: Settings = serde_json::from_value(serde_json::json!({
+            "serviceName": "s",
+            "idleTimeout": 15,
+            "healthCheckTimeout": 0,
+            "permitWithoutStream": false,
+            "initialWindowsSize": 1024,
+            "userAgent": "ua"
+        }))
+        .unwrap();
+        camel.validate().unwrap();
+        assert_eq!(
+            camel.client_keepalive(),
+            Some(bdp::Keepalive {
+                idle: Duration::from_secs(15),
+                timeout: Duration::from_secs(20),
+                permit_without_stream: false,
+            })
+        );
+        assert_eq!(camel.initial_window_size(), Some(MIN_INITIAL_WINDOW));
+
+        // Disabled when <= 0.
+        let off: Settings = serde_json::from_value(serde_json::json!({
+            "idle_timeout": -1,
+            "initial_windows_size": -1
+        }))
+        .unwrap();
+        off.validate().unwrap();
+        assert_eq!(off.server_keepalive(), None);
+        assert_eq!(off.client_keepalive(), None);
+        assert_eq!(off.initial_window_size(), None);
+
+        // IPv6 authority formatting and validation.
+        assert_eq!(format_authority("::1"), "[::1]");
+        assert_eq!(format_authority("example.test"), "example.test");
+        let ipv6: Settings = serde_json::from_value(serde_json::json!({
+            "authority": "::1"
+        }))
+        .unwrap();
+        ipv6.validate().unwrap();
+
+        // Invalid fields are rejected.
+        let bad_auth: Settings = serde_json::from_value(serde_json::json!({
+            "authority": "bad host/path"
+        }))
+        .unwrap();
+        assert!(bad_auth.validate().is_err());
+
+        let bad_ua: Settings = serde_json::from_value(serde_json::json!({
+            "user_agent": "bad\r\nheader"
+        }))
+        .unwrap();
+        assert!(bad_ua.validate().is_err());
+    }
+
+    fn decode_grpc_frames(mut raw: &[u8]) -> Vec<MultiHunk> {
+        let mut frames = Vec::new();
+        while !raw.is_empty() {
+            assert_eq!(raw[0], 0, "expected uncompressed gRPC frame");
+            let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+            let msg = MultiHunk::decode(&raw[5..5 + len]).unwrap();
+            frames.push(msg);
+            raw = &raw[5 + len..];
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn multi_mode_emits_multi_hunk_frames_and_roundtrips_bidirectionally() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 19);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                multi_mode: true,
+                ..Settings::default()
+            };
+            serve(server_io, &settings, false, |mut tunnel, _| async move {
+                assert!(tunnel.is_write_vectored());
+                let mut head = [0u8; 9];
+                tunnel.read_exact(&mut head).await?;
+                assert_eq!(&head, b"alphabeta");
+                let mut big = vec![0u8; HUNK_DATA * 2 + 500];
+                tunnel.read_exact(&mut big).await?;
+                assert!(big.iter().all(|&b| b == 0x5a));
+
+                let slices = [
+                    io::IoSlice::new(b"reply-"),
+                    io::IoSlice::new(b""),
+                    io::IoSlice::new(b"multi"),
+                ];
+                let n = tunnel.write_vectored(&slices).await?;
+                assert_eq!(n, 11);
+                let reply_big = vec![0x3c; HUNK_DATA * 2 + 321];
+                tunnel.write_all(&reply_big).await?;
+                tunnel.shutdown().await?;
+                Ok(())
+            })
+            .await
+        });
+
+        let (sender, arrived) = crate::transport::connect_grpc(client_io, None, None)
+            .await
+            .unwrap();
+        let (_, multi_path) = paths("svc");
+        let mut stream = crate::transport::grpc_tunnel(
+            sender,
+            arrived,
+            "http",
+            "example.test",
+            &multi_path,
+            "grpc-go/1.76.0",
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(stream.is_write_vectored());
+
+        let slices = [
+            io::IoSlice::new(b"alpha"),
+            io::IoSlice::new(b""),
+            io::IoSlice::new(b"beta"),
+        ];
+        let written = stream.write_vectored(&slices).await.unwrap();
+        assert_eq!(written, 9);
+        let big = vec![0x5a; HUNK_DATA * 2 + 500];
+        stream.write_all(&big).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(&reply[..11], b"reply-multi");
+        assert_eq!(reply.len(), 11 + HUNK_DATA * 2 + 321);
+        assert!(reply[11..].iter().all(|&b| b == 0x3c));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn server_multi_mode_uses_multi_hunk_only_on_tun_multi_and_hunk_on_tun() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 19);
+        let payload = vec![0x77u8; HUNK_DATA * 2 + 200];
+        let expected_payload = payload.clone();
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                multi_mode: true,
+                ..Settings::default()
+            };
+            serve(server_io, &settings, false, move |mut tunnel, _| {
+                let payload = payload.clone();
+                async move {
+                    tunnel.write_all(&payload).await?;
+                    tunnel.shutdown().await?;
+                    Ok(())
+                }
+            })
+            .await
+        });
+
+        let (sender, _arrived) = crate::transport::connect_grpc(client_io, None, None)
+            .await
+            .unwrap();
+
+        // 1. /svc/Tun MUST emit only single-field Hunk messages (1 data entry per frame).
+        let (single_path, multi_path) = paths("svc");
+        let req = Request::post(format!("http://h{single_path}"))
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp, _send) = sender.clone().ready().await.unwrap().send_request(req, true).unwrap();
+        let mut body = resp.await.unwrap().into_body();
+        let mut raw_single = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            raw_single.extend_from_slice(&chunk);
+        }
+        let single_frames = decode_grpc_frames(&raw_single);
+        assert!(single_frames.len() >= 3);
+        assert!(single_frames.iter().all(|f| f.data.len() == 1));
+        let single_data: Vec<u8> = single_frames
+            .into_iter()
+            .flat_map(|f| f.data)
+            .flat_map(|b| b.to_vec())
+            .collect();
+        assert_eq!(single_data, expected_payload);
+
+        // 2. /svc/TunMulti with server multiMode=true packs chunks into a MultiHunk frame.
+        let req = Request::post(format!("http://h{multi_path}"))
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp, _send) = sender.ready().await.unwrap().send_request(req, true).unwrap();
+        let mut body = resp.await.unwrap().into_body();
+        let mut raw_multi = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            raw_multi.extend_from_slice(&chunk);
+        }
+        let multi_frames = decode_grpc_frames(&raw_multi);
+        assert!(
+            multi_frames.iter().any(|f| f.data.len() > 1),
+            "expected at least one MultiHunk frame with multiple data entries, got {} frames",
+            multi_frames.len()
+        );
+        let multi_data: Vec<u8> = multi_frames
+            .into_iter()
+            .flat_map(|f| f.data)
+            .flat_map(|b| b.to_vec())
+            .collect();
+        assert_eq!(multi_data, expected_payload);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_authority_is_sent_by_client_and_enforced_by_server() {
+        // Part 1: Host-only authority ("custom.auth.test") accepts host match (case-insensitive,
+        // with or without port) and rejects mismatched authority with grpc-status 12.
+        let (client_io, server_io) = tokio::io::duplex(1 << 17);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                authority: "custom.auth.test".into(),
+                ..Settings::default()
+            };
+            serve(server_io, &settings, false, |mut tunnel, _| async move {
+                tunnel.write_all(b"ok-auth").await?;
+                tunnel.shutdown().await?;
+                Ok(())
+            })
+            .await
+        });
+
+        let (sender, arrived) = crate::transport::connect_grpc(client_io, None, None)
+            .await
+            .unwrap();
+        let (single_path, _) = paths("svc");
+
+        for good_auth in ["custom.auth.test", "CUSTOM.AUTH.TEST:443"] {
+            let mut stream = crate::transport::grpc_tunnel(
+                sender.clone(),
+                arrived.clone(),
+                "https",
+                good_auth,
+                &single_path,
+                "custom-ua/1.0",
+                false,
+            )
+            .await
+            .unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"ok-auth", "authority {good_auth} should succeed");
+        }
+
+        let mut bad_stream = crate::transport::grpc_tunnel(
+            sender.clone(),
+            arrived.clone(),
+            "https",
+            "wrong.auth.test",
+            &single_path,
+            "custom-ua/1.0",
+            false,
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        let err = bad_stream.read_to_end(&mut buf).await.unwrap_err();
+        assert!(
+            err.to_string().contains("status 12"),
+            "expected gRPC status 12 error, got: {err}"
+        );
+        server_task.abort();
+
+        // Part 2: Host+port authority ("pinned.test:8443") enforces port too.
+        let (client_io, server_io) = tokio::io::duplex(1 << 17);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                authority: "pinned.test:8443".into(),
+                ..Settings::default()
+            };
+            serve(server_io, &settings, false, |mut tunnel, _| async move {
+                tunnel.write_all(b"port-ok").await?;
+                tunnel.shutdown().await?;
+                Ok(())
+            })
+            .await
+        });
+        let (sender, arrived) = crate::transport::connect_grpc(client_io, None, None)
+            .await
+            .unwrap();
+        let mut ok_stream = crate::transport::grpc_tunnel(
+            sender.clone(),
+            arrived.clone(),
+            "https",
+            "pinned.test:8443",
+            &single_path,
+            "grpc-go/1.76.0",
+            false,
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        ok_stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"port-ok");
+
+        let mut wrong_port = crate::transport::grpc_tunnel(
+            sender,
+            arrived,
+            "https",
+            "pinned.test:443",
+            &single_path,
+            "grpc-go/1.76.0",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(wrong_port.read_to_end(&mut Vec::new()).await.is_err());
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn server_keepalive_pings_keeps_healthy_peer_and_closes_dead_peer() {
+        const SETTINGS: u8 = 4;
+        const PING: u8 = 6;
+        let keepalive = Some(bdp::Keepalive {
+            idle: Duration::from_millis(30),
+            timeout: Duration::from_millis(60),
+            permit_without_stream: true,
+        });
+
+        let (mut peer, server_io) = tokio::io::duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                ..Settings::default()
+            };
+            serve_with_keepalive(server_io, &settings, false, keepalive, |_, _| async { Ok(()) })
+                .await
+        });
+
+        // Complete H2 client preface and empty SETTINGS.
+        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        write_frame(&mut peer, SETTINGS, 0, 0, &[]).await;
+
+        // Answer 2 server keepalive PINGs: connection must stay alive.
+        let mut pongs_sent = 0;
+        timeout(Duration::from_secs(2), async {
+            while pongs_sent < 2 {
+                let (kind, flags, _stream, payload) = read_frame(&mut peer).await;
+                if kind == SETTINGS && flags == 0 {
+                    write_frame(&mut peer, SETTINGS, 1, 0, &[]).await;
+                } else if kind == PING && flags == 0 {
+                    write_frame(&mut peer, PING, 1, 0, &payload).await;
+                    pongs_sent += 1;
+                }
+            }
+        })
+        .await
+        .expect("server did not send 2 keepalive pings");
+        assert!(!server_task.is_finished(), "healthy peer must stay connected");
+
+        // Now receive the 3rd PING and deliberately do NOT reply with PONG.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let (kind, flags, _, _) = read_frame(&mut peer).await;
+                if kind == PING && flags == 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("server did not send 3rd keepalive ping");
+
+        // Server must close the unresponsive connection after health_check_timeout.
+        let result = timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server did not close dead connection after health_check_timeout")
+            .unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn initial_windows_size_is_advertised_on_server_and_client() {
+        const SETTINGS: u8 = 4;
+        fn parse_initial_window(payload: &[u8]) -> Option<u32> {
+            payload.as_chunks::<6>().0.iter().find_map(|entry| {
+                let id = u16::from_be_bytes([entry[0], entry[1]]);
+                (id == 4).then(|| u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]))
+            })
+        }
+
+        // Server advertises configured initial_windows_size.
+        let (mut peer, server_io) = tokio::io::duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                initial_windows_size: 196_608,
+                ..Settings::default()
+            };
+            serve(server_io, &settings, false, |_, _| async { Ok(()) }).await
+        });
+        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        write_frame(&mut peer, SETTINGS, 0, 0, &[]).await;
+        let server_win = timeout(Duration::from_secs(2), async {
+            loop {
+                let (kind, flags, _, payload) = read_frame(&mut peer).await;
+                if kind == SETTINGS && flags == 0 {
+                    break parse_initial_window(&payload);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server_win, Some(196_608));
+        server_task.abort();
+
+        // Client advertises configured initial_windows_size.
+        let (client_io, mut raw_server) = tokio::io::duplex(1 << 16);
+        let server_side = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            raw_server.read_exact(&mut preface).await.unwrap();
+            write_frame(&mut raw_server, SETTINGS, 0, 0, &[]).await;
+            loop {
+                let (kind, flags, _, payload) = read_frame(&mut raw_server).await;
+                if kind == SETTINGS && flags == 0 {
+                    write_frame(&mut raw_server, SETTINGS, 1, 0, &[]).await;
+                    return parse_initial_window(&payload);
+                }
+            }
+        });
+        let (_sender, _arrived) =
+            crate::transport::connect_grpc(client_io, None, Some(131_072))
+                .await
+                .unwrap();
+        let client_win = timeout(Duration::from_secs(2), server_side)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client_win, Some(131_072));
     }
 }

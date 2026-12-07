@@ -1,0 +1,32 @@
+[package]
+name = "xcommon"
+version = "0.1.0"
+# Both cores build this crate: crust pins rustc 1.98 and edition 2021,
+# xrust's prototype is edition 2024 on 1.99. Keep to what both accept.
+edition = "2021"
+rust-version = "1.88"
+description = "Primitives shared verbatim by the xrust and crust proxy cores"
+license = "MIT"
+publish = false
+
+# The canonical copy lives in xrust (crates/xcommon); crust carries a
+# byte-identical copy. sync.py --check fails on any difference.
+#
+# Its own (empty) workspace: in both repositories the crate is a path
+# dependency, never a workspace member, so the copies stay identical and
+# neither repository's workspace settings (lints, members) leak into it.
+# Test it standalone: `cargo test --manifest-path crates/xcommon/Cargo.toml`.
+[workspace]
+
+[dependencies]
+# finalmask: settings come as Xray JSON; packets may be base64.
+base64 = "0.22"
+ipnet = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Reference for the byte-context BLAKE3 tests only.
+blake3 = "1"
+# SHA-256 for the finalmask tests' stand-in crypto.
+sha2 = "0.10"

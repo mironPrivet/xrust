@@ -32,6 +32,7 @@ pub struct Settings {
     pub auth: String,
     pub crypto: Arc<QuicClientConfig>,
     pub params: Params,
+    pub fingerprint: Option<xcommon::quic_fingerprint::QuicProfile>,
     pub mask: UdpMask,
     pub mark: u32,
     pub strategy: crate::address::Strategy,
@@ -43,6 +44,7 @@ pub struct Outbound(Arc<Shared>);
 struct Shared {
     settings: Settings,
     connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    generation: AtomicU64,
 }
 
 type Reply = (String, Vec<u8>);
@@ -55,6 +57,8 @@ struct Inbox {
 
 struct Connection {
     quic: quinn::Connection,
+    endpoint: quic::RebindableEndpoint,
+    generation: u64,
     /// Dropping it closes the connection.
     _http: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     /// Whether the server relays UDP.
@@ -67,25 +71,76 @@ impl Outbound {
     pub fn new(settings: Settings) -> Result<Self> {
         ensure!(!settings.auth.is_empty(), "Hysteria outbound without auth");
         // Reported now rather than at the first connection.
-        transport(&settings.params, Arc::default())?;
+        transport(&settings.params, Arc::default(), settings.fingerprint)?;
         Ok(Self(Arc::new(Shared {
             settings,
             connection: tokio::sync::Mutex::default(),
+            generation: AtomicU64::new(0),
         })))
+    }
+
+    /// Handles an OS or manual network change: attempts live QUIC UDP socket
+    /// rebind / connection migration, and immediately closes and evicts the
+    /// connection on failure so the next stream/UDP reconnects without waiting
+    /// for idle timeouts.
+    pub fn on_network_changed(&self) {
+        if let Ok(mut current) = self.0.connection.try_lock() {
+            if let Some(conn) = current.as_ref() {
+                if conn.quic.close_reason().is_none() && conn.endpoint.rebind().is_ok() {
+                    return;
+                }
+                conn.quic.close(0u32.into(), b"network changed");
+            }
+            *current = None;
+            self.0.generation.fetch_add(1, Relaxed);
+        } else {
+            // A dial is currently in progress on the old network; bump generation
+            // so its result will not be reused once it finishes.
+            self.0.generation.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Forcefully closes and evicts the pooled QUIC connection.
+    pub fn reset_connections(&self) {
+        self.0.generation.fetch_add(1, Relaxed);
+        if let Ok(mut current) = self.0.connection.try_lock() {
+            if let Some(conn) = current.take() {
+                conn.quic.close(0u32.into(), b"reset");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.0
+            .connection
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .and_then(|c| c.endpoint.local_addr().ok())
     }
 
     /// The connection in use, or a new one.
     async fn connection(&self, router: &Router) -> Result<Arc<Connection>> {
         // Held while dialling, so that a burst of tunnels dials once.
         let mut current = self.0.connection.lock().await;
+        let current_gen = self.0.generation.load(Relaxed);
         if let Some(connection) = &*current
+            && connection.generation == current_gen
             && connection.quic.close_reason().is_none()
         {
             return Ok(connection.clone());
         }
-        let connection = timeout(crate::CONNECT_TIMEOUT, dial(&self.0.settings, router))
-            .await
-            .context("Hysteria server did not answer")??;
+        if let Some(stale) = current.take() {
+            stale.quic.close(0u32.into(), b"stale");
+        }
+        let dial_gen = self.0.generation.load(Relaxed);
+        let connection = timeout(
+            crate::CONNECT_TIMEOUT,
+            dial(&self.0.settings, router, dial_gen),
+        )
+        .await
+        .context("Hysteria server did not answer")??;
         *current = Some(connection.clone());
         Ok(connection)
     }
@@ -133,7 +188,11 @@ impl Outbound {
     }
 }
 
-fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportConfig> {
+fn transport(
+    params: &Params,
+    rate: Arc<AtomicU64>,
+    fingerprint: Option<xcommon::quic_fingerprint::QuicProfile>,
+) -> Result<quinn::TransportConfig> {
     let defaults = quic::Defaults {
         stream_window: 8 << 20,
         connection_window: 20 << 20,
@@ -141,7 +200,12 @@ fn transport(params: &Params, rate: Arc<AtomicU64>) -> Result<quinn::TransportCo
         keep_alive: 0,
         streams: 100,
     };
-    params.transport(&defaults, params.congestion(Congestion::Brutal)?, rate)
+    params.transport_with_profile(
+        &defaults,
+        params.congestion(Congestion::Brutal)?,
+        rate,
+        fingerprint,
+    )
 }
 
 /// What Brutal sends at: bounded by what the server says it can receive.
@@ -153,15 +217,19 @@ fn brutal_rate(congestion: Congestion, up: u64, server_receives: u64) -> u64 {
     }
 }
 
-async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
+async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<Arc<Connection>> {
     let addresses = router
         .resolve_as(&settings.server, settings.strategy)
         .await?;
     let address = *addresses.first().context("no address for the server")?;
     let rate = Arc::new(AtomicU64::new(0));
     let mut config = quinn::ClientConfig::new(settings.crypto.clone());
-    config.transport_config(Arc::new(transport(&settings.params, rate.clone())?));
-    let quic = quic::connect(
+    config.transport_config(Arc::new(transport(
+        &settings.params,
+        rate.clone(),
+        settings.fingerprint,
+    )?));
+    let (quic, endpoint) = quic::connect_with_endpoint(
         address,
         &settings.name,
         config,
@@ -206,6 +274,8 @@ async fn dial(settings: &Settings, router: &Router) -> Result<Arc<Connection>> {
     );
     let connection = Arc::new(Connection {
         quic,
+        endpoint,
+        generation,
         udp: header("hysteria-udp").is_some_and(|value| value == "true"),
         _http: http,
         sessions: Mutex::default(),
@@ -400,5 +470,152 @@ mod tests {
         assert_eq!(brutal_rate(Congestion::Brutal, 0, 40), 0);
         assert_eq!(brutal_rate(Congestion::ForceBrutal, 100, 40), 100);
         assert_eq!(brutal_rate(Congestion::Bbr, 100, 40), 0);
+    }
+
+    #[tokio::test]
+    async fn hysteria_outbound_rebinds_and_resets_quic_cleanly() -> Result<()> {
+        use std::net::SocketAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::task::JoinSet;
+
+        // 1. Local TCP echo target.
+        let echo = TcpListener::bind("127.0.0.1:0").await?;
+        let echo_addr = echo.local_addr()?;
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Self-signed TLS cert & local Hysteria 2 inbound.
+        let key = rcgen::generate_simple_self_signed(vec!["hy.test".into()])?;
+        let cert_pem: Vec<String> = key.cert.pem().lines().map(str::to_owned).collect();
+        let key_pem: Vec<String> = key
+            .signing_key
+            .serialize_pem()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
+        let crypto = quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )?;
+
+        let udp_probe = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let hy_port = udp_probe.local_addr()?.port();
+        drop(udp_probe);
+
+        let inbound = crate::hysteria::Inbound::parse(serde_json::json!({
+            "tag": "hy-in",
+            "listen": "127.0.0.1",
+            "port": hy_port,
+            "protocol": "hysteria",
+            "settings": {
+                "version": 2,
+                "clients": [{"auth": "secret-pass", "email": "u@test"}]
+            },
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {
+                    "certificates": [{
+                        "certificate": cert_pem,
+                        "key": key_pem
+                    }]
+                }
+            }
+        }))?;
+
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"}
+        ]))?;
+        let server_router = Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            Some(vec![echo_addr]),
+            None,
+        )?;
+        let client_outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([
+                {"tag": "direct", "protocol": "freedom"}
+            ]))?;
+        let router = Router::new(
+            crate::routing::RoutingConfig::default(),
+            client_outbounds,
+            None,
+            None,
+        )?;
+        let backend = Arc::new(crate::backend::Backend::Native(server_router));
+        let stats = Arc::new(crate::state::Traffic::default());
+        let mut services = JoinSet::new();
+        inbound.start(&mut services, backend, stats)?;
+
+        let outbound = Outbound::new(Settings {
+            server: Target::socket(SocketAddr::from(([127, 0, 0, 1], hy_port))),
+            name: "hy.test".into(),
+            auth: "secret-pass".into(),
+            crypto,
+            params: Params::default(),
+            fingerprint: None,
+            mask: UdpMask::default(),
+            mark: 0,
+            strategy: crate::address::Strategy::default(),
+        })?;
+
+        // Initial TCP stream over Hysteria 2.
+        let mut s1 = outbound.tcp(&router, &Target::socket(echo_addr)).await?;
+        s1.write_all(b"before").await?;
+        let mut buf = [0u8; 6];
+        s1.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"before");
+        drop(s1);
+
+        let addr_before = outbound
+            .current_local_addr()
+            .expect("hysteria connection should be pooled");
+
+        // Trigger network change: QUIC socket rebinds live to a new UDP port.
+        let start = std::time::Instant::now();
+        outbound.on_network_changed();
+        let addr_after = outbound
+            .current_local_addr()
+            .expect("rebound hysteria connection should remain pooled");
+        assert_ne!(
+            addr_before.port(),
+            addr_after.port(),
+            "Hysteria 2 QUIC endpoint must switch to a new UDP port on network change"
+        );
+
+        // Traffic over the migrated QUIC connection recovers in milliseconds.
+        let mut s2 = outbound.tcp(&router, &Target::socket(echo_addr)).await?;
+        s2.write_all(b"rebind").await?;
+        s2.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"rebind");
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        drop(s2);
+
+        // Hard reset immediately evicts and next stream reconnects cleanly.
+        let start_reset = std::time::Instant::now();
+        outbound.reset_connections();
+        assert!(outbound.current_local_addr().is_none());
+        let mut s3 = outbound.tcp(&router, &Target::socket(echo_addr)).await?;
+        s3.write_all(b"newcon").await?;
+        s3.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"newcon");
+        assert!(start_reset.elapsed() < std::time::Duration::from_millis(500));
+
+        services.abort_all();
+        echo_task.abort();
+        Ok(())
     }
 }

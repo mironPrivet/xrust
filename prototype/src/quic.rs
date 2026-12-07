@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::bbr::{BbrConfig, Profile};
 use crate::udpmask::UdpMask;
+use xcommon::quic_fingerprint::{QuicProfile, QuicProfileSpec};
 use tls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use tls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use tls::server::{ClientHello, ResolvesServerCert};
@@ -149,6 +150,119 @@ impl Params {
         };
         Ok(transport)
     }
+
+    /// Build a `quinn::TransportConfig` and apply a browser QUIC fingerprint profile
+    /// when enabled (`!self.disable_chrome_parrot` or an explicit profile is given).
+    pub fn transport_with_profile(
+        &self,
+        defaults: &Defaults,
+        congestion: Congestion,
+        rate: Arc<AtomicU64>,
+        profile: Option<QuicProfile>,
+    ) -> Result<quinn::TransportConfig> {
+        let mut transport = self.transport(defaults, congestion, rate)?;
+        if let Some(profile) = profile {
+            apply_quic_profile(&mut transport, profile.spec(), self)?;
+        }
+        Ok(transport)
+    }
+}
+
+/// Resolve a configured TLS/QUIC fingerprint name into a browser [`QuicProfile`].
+///
+/// When `disable_chrome_parrot` is true and `fingerprint` is empty, returns `Ok(None)`.
+pub fn resolve_quic_profile(
+    fingerprint: &str,
+    disable_chrome_parrot: bool,
+) -> Result<Option<QuicProfile>> {
+    let trimmed = fingerprint.trim();
+    if trimmed.is_empty() && disable_chrome_parrot {
+        return Ok(None);
+    }
+    let profile = QuicProfile::resolve(trimmed, || {
+        let mut b = [0u8; 1];
+        let _ = aws_lc_rs::rand::fill(&mut b);
+        b[0]
+    })
+    .with_context(|| format!("unsupported QUIC/HTTP3 fingerprint: {trimmed}"))?;
+    Ok(Some(profile))
+}
+
+/// Apply a browser [`QuicProfileSpec`] onto a `quinn::TransportConfig`.
+///
+/// Explicit non-zero overrides in `params` take precedence over the profile's
+/// flow-control / idle-timeout defaults; transport-parameter ordering, GREASE,
+/// padding, UDP payload limit, CID limit, and `min_ack_delay` suppression come
+/// from the browser profile.
+pub fn apply_quic_profile(
+    transport: &mut quinn::TransportConfig,
+    spec: &QuicProfileSpec,
+    params: &Params,
+) -> Result<()> {
+    transport.initial_mtu(spec.initial_padding_len);
+    let stream_overridden =
+        params.init_stream_receive_window != 0 || params.max_stream_receive_window != 0;
+    let conn_overridden =
+        params.init_connection_receive_window != 0 || params.max_connection_receive_window != 0;
+    if !conn_overridden {
+        transport
+            .receive_window(quinn::VarInt::from_u64(spec.initial_max_data)?)
+            .send_window(spec.initial_max_data);
+    }
+    if !stream_overridden {
+        transport.stream_receive_window(quinn::VarInt::from_u64(
+            spec.initial_max_stream_data_bidi_local,
+        )?);
+    }
+    if params.max_idle_timeout == 0 {
+        transport.max_idle_timeout(Some(
+            Duration::from_millis(spec.max_idle_timeout_ms).try_into()?,
+        ));
+    }
+    if params.max_incoming_streams == 0 {
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(
+            spec.initial_max_streams_bidi,
+        )?);
+    }
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u64(spec.initial_max_streams_uni)?);
+
+    let tp_profile = quinn_proto::TransportParametersProfile {
+        initial_padding_len: Some(spec.initial_padding_len),
+        initial_max_stream_data_bidi_local: (!stream_overridden)
+            .then(|| quinn::VarInt::from_u64(spec.initial_max_stream_data_bidi_local))
+            .transpose()?,
+        initial_max_stream_data_bidi_remote: (!stream_overridden)
+            .then(|| quinn::VarInt::from_u64(spec.initial_max_stream_data_bidi_remote))
+            .transpose()?,
+        initial_max_stream_data_uni: (!stream_overridden)
+            .then(|| quinn::VarInt::from_u64(spec.initial_max_stream_data_uni))
+            .transpose()?,
+        max_udp_payload_size: Some(quinn::VarInt::from_u64(spec.max_udp_payload_size)?),
+        ack_delay_exponent: Some(quinn::VarInt::from_u64(spec.ack_delay_exponent)?),
+        max_ack_delay: Some(quinn::VarInt::from_u64(spec.max_ack_delay_ms)?),
+        active_connection_id_limit: Some(quinn::VarInt::from_u64(spec.active_connection_id_limit)?),
+        disable_active_migration: Some(spec.disable_active_migration),
+        max_datagram_frame_size: Some(
+            spec.max_datagram_frame_size
+                .map(quinn::VarInt::from_u64)
+                .transpose()?,
+        ),
+        grease_quic_bit: Some(spec.grease_quic_bit),
+        grease_transport_parameter: spec.grease_transport_parameter,
+        min_ack_delay: Some(
+            spec.min_ack_delay_us
+                .map(quinn::VarInt::from_u64)
+                .transpose()?,
+        ),
+        shuffle_order: spec.shuffle_transport_parameters,
+        parameter_order: spec
+            .parameter_order
+            .iter()
+            .map(|id| id.wire_id())
+            .collect(),
+    };
+    transport.transport_parameters_profile(Some(tp_profile));
+    Ok(())
 }
 
 /// Xray's bandwidth strings ("100 mbps"), in bytes per second.
@@ -385,14 +499,54 @@ pub fn listen(
     )?)
 }
 
-/// A connection from a socket of its own, as Xray dials; `mark` as in `sockopt`.
-pub async fn connect(
+/// A QUIC client endpoint that can rebind its underlying UDP socket on network
+/// change (Wi-Fi <-> LTE handover) to trigger QUIC connection migration.
+#[derive(Clone)]
+pub struct RebindableEndpoint {
+    endpoint: quinn::Endpoint,
+    remote: SocketAddr,
+    mask: UdpMask,
+    mark: u32,
+}
+
+impl RebindableEndpoint {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    /// Binds a fresh UDP socket (preserving `SO_MARK`, `fd_protector`, and any
+    /// configured `UdpMask`) and switches the QUIC endpoint onto it.
+    pub fn rebind(&self) -> Result<()> {
+        let local = match self.remote {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let mark = self.mark;
+        let open = move || {
+            let socket = socket(local)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if mark != 0 {
+                socket2::SockRef::from(&socket).set_mark(mark)?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = mark;
+            Ok(socket)
+        };
+        let wrapped = self.mask.wrap(open()?, Some(self.remote), open)?;
+        self.endpoint.rebind_abstract(wrapped)?;
+        Ok(())
+    }
+}
+
+/// A connection from a socket of its own, returning both the connection and a
+/// handle capable of rebinding the underlying UDP socket on network changes.
+pub async fn connect_with_endpoint(
     address: SocketAddr,
     name: &str,
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
-) -> Result<quinn::Connection> {
+) -> Result<(quinn::Connection, RebindableEndpoint)> {
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -414,8 +568,27 @@ pub async fn connect(
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
-    // The endpoint lives for as long as its connection does.
-    Ok(endpoint.connect_with(config, address, name)?.await?)
+    let connection = endpoint.connect_with(config, address, name)?.await?;
+    let handle = RebindableEndpoint {
+        endpoint,
+        remote: address,
+        mask: mask.clone(),
+        mark,
+    };
+    Ok((connection, handle))
+}
+
+/// A connection from a socket of its own, as Xray dials; `mark` as in `sockopt`.
+pub async fn connect(
+    address: SocketAddr,
+    name: &str,
+    config: quinn::ClientConfig,
+    mask: &UdpMask,
+    mark: u32,
+) -> Result<quinn::Connection> {
+    let (connection, _endpoint) =
+        connect_with_endpoint(address, name, config, mask, mark).await?;
+    Ok(connection)
 }
 
 /// Loss is judged over this many one-second slots.
@@ -628,5 +801,266 @@ mod tests {
         assert_eq!(bandwidth("1g").unwrap(), 125_000_000);
         assert_eq!(bandwidth("").unwrap(), 0);
         assert!(bandwidth("fast").is_err());
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let first = buf[*pos];
+        let len = 1usize << (first >> 6);
+        let mut val = u64::from(first & 0x3f);
+        for i in 1..len {
+            val = (val << 8) | u64::from(buf[*pos + i]);
+        }
+        *pos += len;
+        val
+    }
+
+    fn parse_quic_initial_client_hello_and_tp(
+        datagram: &[u8],
+    ) -> (u32, Vec<Vec<u8>>, Vec<(u64, Vec<u8>)>) {
+        // Long header: flags(1), version(4), dcid_len(1), dcid, scid_len(1), scid
+        assert!(datagram[0] & 0x80 != 0, "expected QUIC long header");
+        let version = u32::from_be_bytes(datagram[1..5].try_into().unwrap());
+        let mut pos = 5;
+        let dcid_len = datagram[pos] as usize;
+        pos += 1;
+        let dcid = &datagram[pos..pos + dcid_len];
+        pos += dcid_len;
+        let scid_len = datagram[pos] as usize;
+        pos += 1 + scid_len;
+        let token_len = read_varint(datagram, &mut pos) as usize;
+        pos += token_len;
+        let payload_len = read_varint(datagram, &mut pos) as usize;
+        let pn_offset = pos;
+
+        // Decrypt QUIC v1 Initial packet using RFC 9001 keys.
+        let suite = tls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap()
+            .quic_suite()
+            .unwrap();
+        let keys = suite.keys(dcid, tls::Side::Server, tls::quic::Version::V1);
+        let mut pkt = datagram[..pn_offset + payload_len].to_vec();
+        let (header, rest) = pkt.split_at_mut(pn_offset);
+        let (first_and_pn, after_pn) = rest.split_at_mut(4);
+        let sample = &after_pn[..keys.remote.header.sample_len()];
+        keys.remote
+            .header
+            .decrypt_in_place(sample, &mut header[0], first_and_pn)
+            .unwrap();
+        let pn_len = ((header[0] & 0x03) + 1) as usize;
+        let mut pn: u64 = 0;
+        for &b in &rest[..pn_len] {
+            pn = (pn << 8) | u64::from(b);
+        }
+        let mut aad = header.to_vec();
+        aad.extend_from_slice(&rest[..pn_len]);
+        let mut payload = rest[pn_len..].to_vec();
+        let plaintext = keys
+            .remote
+            .packet
+            .decrypt_in_place(pn, &aad, &mut payload)
+            .unwrap()
+            .to_vec();
+
+        // Extract CRYPTO frame payload (type 0x06).
+        let mut fpos = 0;
+        let mut crypto_bytes = Vec::new();
+        while fpos < plaintext.len() {
+            let ftype = read_varint(&plaintext, &mut fpos);
+            match ftype {
+                0x00 => continue, // PADDING
+                0x06 => {
+                    let _offset = read_varint(&plaintext, &mut fpos);
+                    let len = read_varint(&plaintext, &mut fpos) as usize;
+                    crypto_bytes.extend_from_slice(&plaintext[fpos..fpos + len]);
+                    fpos += len;
+                }
+                other => panic!("unexpected frame type in Initial: {other:#x}"),
+            }
+        }
+
+        // Parse TLS ClientHello handshake message (type 0x01).
+        assert_eq!(crypto_bytes[0], 0x01, "expected ClientHello");
+        let mut cpos = 4 + 2 + 32; // header + legacy_version + random
+        let sid_len = crypto_bytes[cpos] as usize;
+        cpos += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([crypto_bytes[cpos], crypto_bytes[cpos + 1]]) as usize;
+        cpos += 2 + cs_len;
+        let comp_len = crypto_bytes[cpos] as usize;
+        cpos += 1 + comp_len;
+        let exts_len = u16::from_be_bytes([crypto_bytes[cpos], crypto_bytes[cpos + 1]]) as usize;
+        cpos += 2;
+        let exts_end = cpos + exts_len;
+
+        let mut alpns = Vec::new();
+        let mut tps = Vec::new();
+        while cpos + 4 <= exts_end {
+            let etype = u16::from_be_bytes([crypto_bytes[cpos], crypto_bytes[cpos + 1]]);
+            let elen = u16::from_be_bytes([crypto_bytes[cpos + 2], crypto_bytes[cpos + 3]]) as usize;
+            cpos += 4;
+            let edata = &crypto_bytes[cpos..cpos + elen];
+            cpos += elen;
+            if etype == 0x0010 {
+                // ALPN
+                let mut ap = 2;
+                while ap < edata.len() {
+                    let l = edata[ap] as usize;
+                    ap += 1;
+                    alpns.push(edata[ap..ap + l].to_vec());
+                    ap += l;
+                }
+            } else if etype == 0x0039 {
+                // quic_transport_parameters
+                let mut tp_pos = 0;
+                while tp_pos < edata.len() {
+                    let id = read_varint(edata, &mut tp_pos);
+                    let len = read_varint(edata, &mut tp_pos) as usize;
+                    tps.push((id, edata[tp_pos..tp_pos + len].to_vec()));
+                    tp_pos += len;
+                }
+            }
+        }
+        (version, alpns, tps)
+    }
+
+    #[test]
+    fn captured_quic_initial_matches_all_browser_profiles() {
+        let defaults = Defaults {
+            stream_window: 6 << 20,
+            connection_window: 15 << 20,
+            idle: 30,
+            keep_alive: 0,
+            streams: 100,
+        };
+        for profile in QuicProfile::ALL {
+            let spec = profile.spec();
+            let params = Params::default();
+            let transport = params
+                .transport_with_profile(
+                    &defaults,
+                    Congestion::Bbr,
+                    Arc::new(AtomicU64::new(0)),
+                    Some(profile),
+                )
+                .unwrap();
+
+            let mut tls_cfg = tls::ClientConfig::builder_with_provider(provider())
+                .with_protocol_versions(&[&tls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Pins {
+                    pins: vec![[0u8; 32]],
+                    algorithms: provider().signature_verification_algorithms,
+                }))
+                .with_no_client_auth();
+            tls_cfg.alpn_protocols = spec.alpn.iter().map(|a| a.to_vec()).collect();
+            let quic_crypto = Arc::new(QuicClientConfig::try_from(tls_cfg).unwrap());
+
+            let mut client_cfg = quinn_proto::ClientConfig::new(quic_crypto);
+            client_cfg.transport_config(Arc::new(transport));
+
+            let mut endpoint = quinn_proto::Endpoint::new(
+                Arc::new(quinn_proto::EndpointConfig::default()),
+                None,
+                true,
+                None,
+            );
+            let now = Instant::now();
+            let (_handle, mut conn) = endpoint
+                .connect(
+                    now,
+                    client_cfg,
+                    "127.0.0.1:443".parse().unwrap(),
+                    "example.com",
+                )
+                .unwrap();
+
+            let mut buf = Vec::with_capacity(2048);
+            let transmit = conn
+                .poll_transmit(now, 1, &mut buf)
+                .expect("expected Initial packet");
+            let datagram = &buf[..transmit.size];
+
+            // 1. Initial datagram padding matches browser profile.
+            assert_eq!(
+                datagram.len(),
+                usize::from(spec.initial_padding_len),
+                "profile {:?}: initial padding length mismatch",
+                profile
+            );
+
+            // 2. Decrypt Initial packet and parse QUIC version, ALPN, and transport parameters.
+            let (version, alpns, tps) = parse_quic_initial_client_hello_and_tp(datagram);
+            assert_eq!(version, spec.version, "profile {:?}: version", profile);
+            let expected_alpn: Vec<Vec<u8>> = spec.alpn.iter().map(|a| a.to_vec()).collect();
+            assert_eq!(alpns, expected_alpn, "profile {:?}: ALPN", profile);
+
+            // 3. Check presence/values of transport parameters.
+            let decode_u64 = |id: u64| -> Option<u64> {
+                tps.iter().find(|(k, _)| *k == id).map(|(_, v)| {
+                    let mut p = 0;
+                    read_varint(v, &mut p)
+                })
+            };
+            assert_eq!(decode_u64(0x0001), Some(spec.max_idle_timeout_ms));
+            assert_eq!(decode_u64(0x0004), Some(spec.initial_max_data));
+            assert_eq!(
+                decode_u64(0x0005),
+                Some(spec.initial_max_stream_data_bidi_local)
+            );
+            assert_eq!(
+                decode_u64(0x0006),
+                Some(spec.initial_max_stream_data_bidi_remote)
+            );
+            assert_eq!(decode_u64(0x0007), Some(spec.initial_max_stream_data_uni));
+            assert_eq!(decode_u64(0x0008), Some(spec.initial_max_streams_bidi));
+            assert_eq!(decode_u64(0x0009), Some(spec.initial_max_streams_uni));
+            if spec.max_udp_payload_size != 65527 {
+                assert_eq!(decode_u64(0x0003), Some(spec.max_udp_payload_size));
+            } else {
+                assert_eq!(decode_u64(0x0003), None);
+            }
+            if spec.active_connection_id_limit != 2 {
+                assert_eq!(decode_u64(0x000e), Some(spec.active_connection_id_limit));
+            } else {
+                assert_eq!(decode_u64(0x000e), None);
+            }
+            assert_eq!(decode_u64(0x0020), spec.max_datagram_frame_size);
+            assert_eq!(
+                tps.iter().any(|(k, _)| *k == 0x2ab2),
+                spec.grease_quic_bit,
+                "profile {:?}: grease_quic_bit",
+                profile
+            );
+            // quinn's draft-07 min_ack_delay (0xff04de1a) must be omitted when spec has None.
+            assert_eq!(
+                decode_u64(0xff04_de1a),
+                spec.min_ack_delay_us,
+                "profile {:?}: min_ack_delay",
+                profile
+            );
+            // GREASE transport parameter (id % 31 == 27).
+            let has_grease_tp = tps.iter().any(|(k, _)| *k % 31 == 27);
+            assert_eq!(
+                has_grease_tp, spec.grease_transport_parameter,
+                "profile {:?}: grease_transport_parameter",
+                profile
+            );
+
+            // 4. For deterministic profiles (Firefox, Safari), verify exact wire order!
+            if !spec.shuffle_transport_parameters {
+                let actual_ids: Vec<u64> = tps.iter().map(|(k, _)| *k).collect();
+                let expected_ids: Vec<u64> = spec
+                    .parameter_order
+                    .iter()
+                    .filter_map(|p| p.wire_id())
+                    .collect();
+                assert_eq!(
+                    actual_ids, expected_ids,
+                    "profile {:?}: deterministic wire order mismatch",
+                    profile
+                );
+            }
+        }
     }
 }

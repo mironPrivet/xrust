@@ -644,7 +644,16 @@ impl Connection {
                 // Finish current packet
                 if let Some(mut builder) = builder_storage.take() {
                     if pad_datagram {
-                        builder.pad_to(min_mtu);
+                        // PATCHED: Respect browser profile initial_padding_len when configured.
+                        let target = self
+                            .config
+                            .transport_parameters_profile
+                            .as_ref()
+                            .and_then(|p| p.initial_padding_len)
+                            .unwrap_or(min_mtu)
+                            .min(segment_size as u16)
+                            .max(min_mtu);
+                        builder.pad_to(target);
                     }
 
                     if num_datagrams > 1 || pad_datagram_to_mtu {
@@ -919,7 +928,16 @@ impl Connection {
         // Finish the last packet
         if let Some(mut builder) = builder_storage {
             if pad_datagram {
-                builder.pad_to(min_mtu);
+                // PATCHED: Respect browser profile initial_padding_len when configured.
+                let target = self
+                    .config
+                    .transport_parameters_profile
+                    .as_ref()
+                    .and_then(|p| p.initial_padding_len)
+                    .unwrap_or(min_mtu)
+                    .min(segment_size as u16)
+                    .max(min_mtu);
+                builder.pad_to(target);
             }
 
             // If this datagram is a loss probe and `segment_size` is larger than `min_mtu`,

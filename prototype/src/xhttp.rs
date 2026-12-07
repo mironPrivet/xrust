@@ -493,6 +493,12 @@ impl AsyncRead for Stream {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        // Once the response is over the session is over, as in Xray: a packet-up
+        // upload has no end of its own, so waiting for one only holds the tunnel,
+        // its target connection and the queued packets until the idle reaper.
+        if self.closed && self.pending.is_empty() && matches!(self.source, Source::Queue(_)) {
+            return Poll::Ready(Ok(()));
+        }
         while self.pending.is_empty() {
             let polled = match &mut self.source {
                 Source::Body(body) => body.poll_data(cx),
@@ -556,7 +562,9 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Sink::Pipe(pipe, _) = &mut self.sink {
+        let this = &mut *self;
+        if let Sink::Pipe(pipe, _) = &mut this.sink {
+            this.closed = true;
             return Pin::new(pipe).poll_shutdown(cx);
         }
         self.finish();
@@ -609,6 +617,11 @@ async fn receive_packet(
     if wants_body {
         if declared.is_some_and(|length| length > config.max_post as u64) {
             return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
+        }
+        // One allocation of the declared size: growth by doubling leaves up to twice
+        // the packet resident for as long as it waits in the queue.
+        if let Some(length) = declared {
+            data.reserve_exact((length as usize).min(config.max_post));
         }
         let Ok(collected) = timeout(PACKET_READ_TIMEOUT, body.collect(config.max_post, data)).await
         else {
@@ -1229,5 +1242,30 @@ mod window_tests {
     #[tokio::test]
     async fn grpc_upload_window_is_bounded() {
         assert_eq!(upload_credit(crate::grpc::server_builder()).await, 1 << 20);
+    }
+
+    // A packet-up upload has no end of its own: the session ends with its response,
+    // as in Xray, instead of waiting for the idle reaper with its target connection.
+    #[tokio::test]
+    async fn a_finished_response_ends_a_packet_upload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (packets, queue) = mpsc::channel(4);
+        let queue = Queue {
+            packets: queue,
+            early: BTreeMap::new(),
+            next: 0,
+            limit: 4,
+            stream: None,
+        };
+        let (pipe, _far) = tokio::io::duplex(1024);
+        let (_dropped, gone) = oneshot::channel();
+        let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
+        let mut byte = [0u8; 1];
+        // The sender stays alive, as the session's does: nothing ends the read.
+        assert!(timeout(Duration::from_millis(50), stream.read(&mut byte)).await.is_err());
+        stream.shutdown().await.unwrap();
+        let read = timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
+        assert_eq!(read.unwrap().unwrap(), 0);
+        drop(packets);
     }
 }

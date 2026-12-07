@@ -136,6 +136,14 @@ impl MetricsRegistry {
         self.total_active.load(Ordering::Acquire).max(0)
     }
 
+    /// Total transferred bytes (uplink + downlink) tracked by this registry.
+    #[inline]
+    pub fn total_bytes(&self) -> u64 {
+        self.uplink_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.downlink_bytes.load(Ordering::Relaxed))
+    }
+
     /// Waits up to `timeout` for all active connections to finish during graceful drain.
     /// Returns `true` if all connections drained to 0, `false` if the timeout elapsed.
     pub async fn drain(&self, timeout: Duration) -> bool {

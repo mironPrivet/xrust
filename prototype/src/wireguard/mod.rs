@@ -350,11 +350,14 @@ enum OutboundCmd {
     CloseUdp {
         local_port: u16,
     },
+    Rebind,
 }
 
 struct OutboundHandle {
     cmd_tx: mpsc::Sender<OutboundCmd>,
     wake: Arc<Notify>,
+    local_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    rebind_count: Arc<std::sync::atomic::AtomicU64>,
     _abort: AbortOnDrop,
 }
 
@@ -417,6 +420,33 @@ impl Outbound {
         })
     }
 
+    /// Rebinds the WireGuard outbound UDP socket and immediately sends a
+    /// keepalive + fresh handshake initiation to every configured peer so
+    /// traffic resumes in milliseconds after a network change.
+    pub fn rebind(&self) {
+        if let Some(handle) = self.runtime.get() {
+            let _ = handle.cmd_tx.try_send(OutboundCmd::Rebind);
+            handle.wake.notify_one();
+        }
+    }
+
+    /// Alias for [`Self::rebind`] called during global connection reset.
+    pub fn reset_connections(&self) {
+        self.rebind();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
+        *self.runtime.get()?.local_addr.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebind_count(&self) -> u64 {
+        self.runtime
+            .get()
+            .map_or(0, |h| h.rebind_count.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     async fn resolve_target(&self, router: &Router, target: &Target) -> Result<SocketAddr> {
         let addrs = match &target.host {
             Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
@@ -463,14 +493,27 @@ impl Outbound {
                 let socket = bind_udp(bind_addr)
                     .await
                     .context("bind WireGuard outbound UDP socket")?;
+                let local_addr = Arc::new(std::sync::Mutex::new(socket.local_addr().ok()));
+                let rebind_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
                 let (cmd_tx, cmd_rx) = mpsc::channel(256);
                 let wake = Arc::new(Notify::new());
                 let cfg = self.config.clone();
                 let wake_actor = wake.clone();
+                let local_addr_actor = local_addr.clone();
+                let rebind_count_actor = rebind_count.clone();
                 let task = tokio::spawn(async move {
-                    if let Err(err) =
-                        run_outbound_actor(cfg, resolved_endpoints, socket, cmd_rx, wake_actor).await
+                    if let Err(err) = run_outbound_actor(
+                        cfg,
+                        resolved_endpoints,
+                        bind_addr,
+                        socket,
+                        local_addr_actor,
+                        rebind_count_actor,
+                        cmd_rx,
+                        wake_actor,
+                    )
+                    .await
                     {
                         eprintln!("WireGuard outbound actor stopped: {err:#}");
                     }
@@ -478,6 +521,8 @@ impl Outbound {
                 Ok(OutboundHandle {
                     cmd_tx,
                     wake,
+                    local_addr,
+                    rebind_count,
                     _abort: AbortOnDrop(task.abort_handle()),
                 })
             })
@@ -562,10 +607,14 @@ struct OutboundPeer {
     tx_queue: VecDeque<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_outbound_actor(
     config: Arc<DeviceConfig>,
     endpoints: Vec<SocketAddr>,
-    socket: UdpSocket,
+    bind_addr: SocketAddr,
+    mut socket: UdpSocket,
+    local_addr_slot: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    rebind_count: Arc<std::sync::atomic::AtomicU64>,
     mut cmd_rx: mpsc::Receiver<OutboundCmd>,
     wake: Arc<Notify>,
 ) -> Result<()> {
@@ -702,7 +751,10 @@ async fn run_outbound_actor(
                     &allowed,
                     &mut peers,
                     &mut index_to_peer,
-                    &socket,
+                    bind_addr,
+                    &mut socket,
+                    &local_addr_slot,
+                    &rebind_count,
                 ).await;
                 // Drain any other queued commands without waiting.
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -719,7 +771,10 @@ async fn run_outbound_actor(
                         &allowed,
                         &mut peers,
                         &mut index_to_peer,
-                        &socket,
+                        bind_addr,
+                        &mut socket,
+                        &local_addr_slot,
+                        &rebind_count,
                     ).await;
                 }
             }
@@ -775,7 +830,10 @@ async fn handle_outbound_cmd(
     allowed: &AllowedIpsTable,
     peers: &mut [OutboundPeer],
     index_to_peer: &mut HashMap<u32, usize>,
-    socket: &UdpSocket,
+    bind_addr: SocketAddr,
+    socket: &mut UdpSocket,
+    local_addr_slot: &Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    rebind_count: &Arc<std::sync::atomic::AtomicU64>,
 ) {
     match cmd {
         OutboundCmd::DialTcp { dst, reply } => {
@@ -864,6 +922,29 @@ async fn handle_outbound_cmd(
         }
         OutboundCmd::CloseUdp { local_port } => {
             udp_ports.remove(&local_port);
+        }
+        OutboundCmd::Rebind => {
+            match bind_udp(bind_addr).await {
+                Ok(new_socket) => {
+                    *local_addr_slot.lock().unwrap() = new_socket.local_addr().ok();
+                    *socket = new_socket;
+                    rebind_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(err) => {
+                    eprintln!("WireGuard outbound UDP rebind failed: {err:#}");
+                }
+            }
+            for (peer_idx, peer) in peers.iter_mut().enumerate() {
+                if peer.crypto.has_active_session()
+                    && let Ok(ka) = peer.crypto.seal_transport(&[])
+                {
+                    let _ = socket.send_to(&ka, peer.endpoint).await;
+                }
+                if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
+                    index_to_peer.insert(idx, peer_idx);
+                    let _ = socket.send_to(&init_pkt, peer.endpoint).await;
+                }
+            }
         }
     }
 }
@@ -1004,20 +1085,35 @@ impl Inbound {
         })
     }
 
+    #[allow(dead_code)]
     pub fn start(
         self,
         services: &mut JoinSet<Result<()>>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
     ) -> Result<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = self.start_handle(backend, traffic, rx)?;
+        services.spawn(async move {
+            let _keep_tx = tx;
+            handle.await?
+        });
+        Ok(())
+    }
+
+    pub fn start_handle(
+        self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         let socket = bind_inbound_udp(self.address)?;
         let local_addr = socket.local_addr()?;
         let inbound = Arc::new(self);
-        services.spawn(async move {
+        Ok(tokio::spawn(async move {
             println!("WireGuard listener ready on {local_addr}");
-            run_inbound_actor(inbound, socket, backend, traffic).await
-        });
-        Ok(())
+            run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
+        }))
     }
 }
 
@@ -1070,6 +1166,7 @@ async fn run_inbound_actor(
     socket: UdpSocket,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let listener_addr = canonical_address(socket.local_addr()?);
     let epoch = Instant::now();
@@ -1176,6 +1273,11 @@ async fn run_inbound_actor(
 
         tokio::select! {
             biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
             Some(reply) = udp_reply_rx.recv() => {
                 send_inbound_udp_reply(reply, &mut peers, &socket).await;
                 while let Ok(reply) = udp_reply_rx.try_recv() {
@@ -1374,7 +1476,10 @@ async fn handle_inbound_wire_packet(
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         let traffic = traffic.clone();
+                        let wg_counters = traffic.metrics.inbound_counters(&inbound.tag, "wireguard");
                         tokio::spawn(async move {
+                            let _active = traffic.metrics.track_connection(&wg_counters);
+                            let tag = inbound.tag.clone();
                             if let Err(err) = serve_inbound_tcp(
                                 stream,
                                 src,
@@ -1387,7 +1492,14 @@ async fn handle_inbound_wire_packet(
                             )
                             .await
                             {
-                                eprintln!("WireGuard inbound TCP session closed: {err:#}");
+                                crate::inbound_pipeline::log_inbound_event(
+                                    &tag,
+                                    "wireguard",
+                                    Some(src),
+                                    "tcp",
+                                    crate::log::Level::Debug,
+                                    &format!("dst={dst} closed: {err:#}"),
+                                );
                             }
                         });
                     }
@@ -1440,8 +1552,22 @@ async fn serve_inbound_tcp(
         &email,
         src.ip(),
     );
-    let mut metered = Metered(&mut stream, meter);
-    let _ = tokio::io::copy_bidirectional(&mut metered, &mut remote).await;
+    use tokio::io::AsyncWriteExt as _;
+    let idle = meter.policy().conn_idle_timeout();
+    let progress = crate::half_close::Progress::default();
+    let (read, mut write) = tokio::io::split(Metered::new(&mut stream, meter));
+    let (source, mut destination) = tokio::io::split(&mut remote);
+    let (mut read, mut source) = (progress.reader(read), progress.reader(source));
+    let uplink = async {
+        crate::half_close::copy(&mut read, &mut destination).await?;
+        destination.shutdown().await
+    };
+    let downlink = async {
+        crate::half_close::copy(&mut source, &mut write).await?;
+        write.shutdown().await
+    };
+    let relay = crate::half_close::join(uplink, downlink, progress.clone());
+    let _: std::io::Result<()> = crate::half_close::until_idle(relay, progress, idle).await;
     Ok(())
 }
 

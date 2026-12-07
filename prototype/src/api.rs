@@ -22,20 +22,24 @@ use crate::go_router::TORRENT_OUTBOUND;
 use crate::routing::{Outbound, RoutingEvent, RuleConfig, StringList};
 use crate::state::{DynamicInbound, State, User as Client, Users, VISION, read_counter, user_key};
 
-mod handler {
+pub(crate) mod handler {
     tonic::include_proto!("xray.app.proxyman.command");
 }
 
-mod stats {
+pub(crate) mod stats {
     tonic::include_proto!("xray.app.stats.command");
 }
 
-mod routing {
+pub(crate) mod routing {
     tonic::include_proto!("xray.app.router.command");
 }
 
-mod logger {
+pub(crate) mod logger {
     tonic::include_proto!("xray.app.log.command");
+}
+
+pub(crate) mod reload_api {
+    tonic::include_proto!("xrust.app.config.command");
 }
 
 mod reflection_v1 {
@@ -50,6 +54,8 @@ use handler::handler_service_server::HandlerServiceServer;
 use handler::{handler_service_server::HandlerService, *};
 use logger::logger_service_server::{LoggerService, LoggerServiceServer};
 use logger::{RestartLoggerRequest, RestartLoggerResponse};
+use reload_api::config_service_server::{ConfigService, ConfigServiceServer};
+use reload_api::{ReloadConfigRequest, ReloadConfigResponse};
 use routing::routing_service_server::RoutingService;
 use routing::routing_service_server::RoutingServiceServer;
 use stats::stats_service_server::StatsServiceServer;
@@ -62,6 +68,7 @@ const REFLECTED_SERVICES: &[&str] = &[
     "xray.app.router.command.RoutingService",
     "xray.app.stats.command.StatsService",
     "xray.app.log.command.LoggerService",
+    "xrust.app.config.command.ConfigService",
     "grpc.reflection.v1.ServerReflection",
     "grpc.reflection.v1alpha.ServerReflection",
 ];
@@ -70,6 +77,7 @@ const REFLECTED_SERVICES: &[&str] = &[
 struct Api {
     state: Arc<State>,
     backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
 }
 
 impl Api {
@@ -135,7 +143,7 @@ impl Api {
                         client.user.cancel();
                     }
                 }
-                self.state.stats.remove_online(&email);
+                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -206,7 +214,7 @@ impl Api {
                     }
                     keep
                 });
-                self.state.stats.remove_online(&email);
+                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -224,9 +232,9 @@ impl Api {
         if self.is_removed(tag) {
             return false;
         }
-        self.state.inbounds.contains_key(tag)
-            || self.state.shadowsocks.contains_key(tag)
-            || self.state.hysteria.contains_key(tag)
+        self.state.inbounds.read().unwrap().contains_key(tag)
+            || self.state.shadowsocks.read().unwrap().contains_key(tag)
+            || self.state.hysteria.read().unwrap().contains_key(tag)
     }
 
     fn inbound(&self, tag: &str) -> Result<Arc<Users>, Status> {
@@ -245,6 +253,8 @@ impl Api {
         }
         self.state
             .inbounds
+            .read()
+            .unwrap()
             .get(tag)
             .cloned()
             .ok_or_else(|| Status::not_found("unknown inbound"))
@@ -262,10 +272,9 @@ impl Api {
         if self.is_removed(tag) {
             return None;
         }
-        self.state
-            .shadowsocks
-            .get(tag)
-            .map(|u| (u.clone(), self.state.ss2022.get(tag).copied()))
+        let ss = self.state.shadowsocks.read().unwrap();
+        let ss2022 = self.state.ss2022.read().unwrap();
+        ss.get(tag).map(|u| (u.clone(), ss2022.get(tag).copied()))
     }
 }
 
@@ -275,23 +284,65 @@ fn build_server(api: Api) -> tonic::transport::server::Router {
         .add_service(RoutingServiceServer::new(api.clone()))
         .add_service(StatsServiceServer::new(api.clone()))
         .add_service(LoggerServiceServer::new(api.clone()))
+        .add_service(ConfigServiceServer::new(api.clone()))
         .add_service(reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()))
         .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
 }
 
+#[allow(dead_code)]
 pub async fn serve_tcp(
     address: std::net::SocketAddr,
     state: Arc<State>,
     backend: Arc<Backend>,
 ) -> Result<()> {
-    let api = Api { state, backend };
+    serve_tcp_with_reloader(address, state, backend, None).await
+}
+
+pub async fn serve_tcp_with_reloader(
+    address: std::net::SocketAddr,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
+) -> Result<()> {
+    let api = Api {
+        state,
+        backend,
+        reloader,
+    };
     println!("gRPC API ready on {address}");
     build_server(api).serve(address).await?;
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) async fn serve_tcp_listener(
+    listener: tokio::net::TcpListener,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+) -> Result<()> {
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let api = Api {
+        state,
+        backend,
+        reloader: None,
+    };
+    build_server(api).serve_with_incoming(incoming).await?;
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(dead_code)]
 pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Result<()> {
+    serve_with_reloader(name, state, backend, None).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn serve_with_reloader(
+    name: String,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
+) -> Result<()> {
     #[cfg(target_os = "android")]
     use std::os::android::net::SocketAddrExt;
     #[cfg(target_os = "linux")]
@@ -303,7 +354,11 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
     let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
     let listener = std::os::unix::net::UnixListener::bind_addr(&address)?;
     listener.set_nonblocking(true)?;
-    let api = Api { state, backend };
+    let api = Api {
+        state,
+        backend,
+        reloader,
+    };
     // Remnanode and the core run under the same UID. Abstract sockets have no
     // filesystem permissions, so reject other UIDs before starting gRPC.
     let uid = unsafe { libc::geteuid() };
@@ -322,7 +377,18 @@ pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Re
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(dead_code)]
 pub async fn serve(_name: String, _state: Arc<State>, _backend: Arc<Backend>) -> Result<()> {
+    anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub async fn serve_with_reloader(
+    _name: String,
+    _state: Arc<State>,
+    _backend: Arc<Backend>,
+    _reloader: Option<Arc<crate::reload::ConfigReloader>>,
+) -> Result<()> {
     anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
 }
 
@@ -334,6 +400,38 @@ impl LoggerService for Api {
     ) -> Result<Response<RestartLoggerResponse>, Status> {
         crate::log::restart().map_err(|err| Status::internal(err.to_string()))?;
         Ok(Response::new(RestartLoggerResponse {}))
+    }
+}
+
+#[tonic::async_trait]
+impl ConfigService for Api {
+    async fn reload_config(
+        &self,
+        request: Request<ReloadConfigRequest>,
+    ) -> Result<Response<ReloadConfigResponse>, Status> {
+        let reloader = self
+            .reloader
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("config reloader not attached"))?;
+        let req = request.into_inner();
+        let result = if !req.config_json.is_empty() {
+            reloader.reload_from_json(&req.config_json).await
+        } else if !req.config_paths.is_empty() {
+            reloader.reload_from_paths(&req.config_paths).await
+        } else {
+            reloader.reload_from_disk().await
+        };
+        match result {
+            Ok(summary) => Ok(Response::new(ReloadConfigResponse {
+                reloaded: true,
+                message: "ok".to_owned(),
+                inbounds_added: summary.inbounds_added,
+                inbounds_updated: summary.inbounds_updated,
+                inbounds_removed: summary.inbounds_removed,
+                certs_reloaded: summary.certs_reloaded,
+            })),
+            Err(err) => Err(Status::invalid_argument(format!("{err:#}"))),
+        }
     }
 }
 
@@ -1049,19 +1147,19 @@ impl HandlerService for Api {
             return Err(Status::not_found("unknown inbound"));
         }
         let mut existed = false;
-        if let Some(users) = self.state.inbounds.get(&tag) {
+        if let Some(users) = self.state.inbounds.read().unwrap().get(&tag).cloned() {
             for user in users.read().unwrap().values() {
                 user.cancel();
             }
             existed = true;
         }
-        if let Some(users) = self.state.shadowsocks.get(&tag) {
+        if let Some(users) = self.state.shadowsocks.read().unwrap().get(&tag).cloned() {
             for client in users.read().unwrap().values() {
                 client.user.cancel();
             }
             existed = true;
         }
-        if let Some(users) = self.state.hysteria.get(&tag) {
+        if let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned() {
             for client in users.read().unwrap().values() {
                 client.user.cancel();
             }
@@ -1106,7 +1204,7 @@ impl HandlerService for Api {
                 },
             });
         }
-        for tag in self.state.inbounds.keys() {
+        for tag in self.state.inbounds.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
                     tag: tag.clone(),
@@ -1122,28 +1220,31 @@ impl HandlerService for Api {
                 });
             }
         }
-        for tag in self.state.shadowsocks.keys() {
-            if !removed.contains(tag) && seen.insert(tag.clone()) {
-                let kind = if self.state.ss2022.contains_key(tag) {
-                    "xray.proxy.shadowsocks_2022.ServerConfig"
-                } else {
-                    "xray.proxy.shadowsocks.ServerConfig"
-                };
-                inbounds.push(InboundHandlerConfig {
-                    tag: tag.clone(),
-                    receiver_settings: None,
-                    proxy_settings: if is_only_tags {
-                        None
+        {
+            let ss2022 = self.state.ss2022.read().unwrap();
+            for tag in self.state.shadowsocks.read().unwrap().keys() {
+                if !removed.contains(tag) && seen.insert(tag.clone()) {
+                    let kind = if ss2022.contains_key(tag) {
+                        "xray.proxy.shadowsocks_2022.ServerConfig"
                     } else {
-                        Some(TypedMessage {
-                            r#type: kind.to_owned(),
-                            value: Vec::new(),
-                        })
-                    },
-                });
+                        "xray.proxy.shadowsocks.ServerConfig"
+                    };
+                    inbounds.push(InboundHandlerConfig {
+                        tag: tag.clone(),
+                        receiver_settings: None,
+                        proxy_settings: if is_only_tags {
+                            None
+                        } else {
+                            Some(TypedMessage {
+                                r#type: kind.to_owned(),
+                                value: Vec::new(),
+                            })
+                        },
+                    });
+                }
             }
         }
-        for tag in self.state.hysteria.keys() {
+        for tag in self.state.hysteria.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
                     tag: tag.clone(),
@@ -1290,9 +1391,9 @@ impl HandlerService for Api {
             return self.alter_shadowsocks(&users, modern, op);
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.get(&request.tag)
+            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
         {
-            return self.alter_hysteria(users, op);
+            return self.alter_hysteria(&users, op);
         }
         let users = self.inbound(&request.tag)?;
         match op.r#type.as_str() {
@@ -1359,7 +1460,7 @@ impl HandlerService for Api {
                         user.cancel();
                     }
                 }
-                self.state.stats.remove_online(&email);
+                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -1392,7 +1493,7 @@ impl HandlerService for Api {
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.get(&request.tag)
+            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
         {
             let users = users
                 .read()
@@ -1449,7 +1550,7 @@ impl HandlerService for Api {
         let count = if let Some((users, _)) = self.shadowsocks_inbound(&tag) {
             users.read().unwrap().len()
         } else if !self.is_removed(&tag)
-            && let Some(users) = self.state.hysteria.get(&tag)
+            && let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned()
         {
             users.read().unwrap().len()
         } else {
@@ -1741,6 +1842,18 @@ fn online_user(name: &str) -> Result<&str, Status> {
         .ok_or_else(|| Status::invalid_argument("invalid online counter name"))
 }
 
+impl Api {
+    /// Xray answers NotFound for a user without an online map. Xray keeps an
+    /// emptied map; here it goes away with the last session, so that Remnawave,
+    /// which reads NotFound as offline, is not told a departed user is online.
+    fn online_of(&self, name: &str) -> Result<std::collections::HashMap<String, i64>, Status> {
+        self.state
+            .stats
+            .online_ips(online_user(name)?)
+            .ok_or_else(|| Status::not_found(format!("{name} not found.")))
+    }
+}
+
 #[tonic::async_trait]
 impl StatsService for Api {
     async fn get_stats(
@@ -1818,12 +1931,7 @@ impl StatsService for Api {
         request: Request<GetStatsRequest>,
     ) -> Result<Response<GetStatsResponse>, Status> {
         let name = request.into_inner().name;
-        let count = self
-            .state
-            .stats
-            .online()
-            .get(online_user(&name)?)
-            .map_or(0, |ips| ips.len());
+        let count = self.online_of(&name)?.len();
         Ok(make_stat(name, count as i64))
     }
 
@@ -1832,12 +1940,7 @@ impl StatsService for Api {
         request: Request<GetStatsRequest>,
     ) -> Result<Response<GetStatsOnlineIpListResponse>, Status> {
         let name = request.into_inner().name;
-        let ips = self
-            .state
-            .stats
-            .online()
-            .remove(online_user(&name)?)
-            .unwrap_or_default();
+        let ips = self.online_of(&name)?;
         Ok(Response::new(GetStatsOnlineIpListResponse { name, ips }))
     }
 
@@ -1845,7 +1948,15 @@ impl StatsService for Api {
         &self,
         _: Request<GetAllOnlineUsersRequest>,
     ) -> Result<Response<GetAllOnlineUsersResponse>, Status> {
-        let users = self.state.stats.online().into_keys().collect();
+        // Xray answers with the names of its online maps, not bare emails;
+        // Remnawave's node splits them at `>>>`.
+        let users = self
+            .state
+            .stats
+            .online_users()
+            .into_iter()
+            .map(|email| format!("user>>>{email}>>>online"))
+            .collect();
         Ok(Response::new(GetAllOnlineUsersResponse { users }))
     }
 
@@ -1865,7 +1976,7 @@ impl StatsService for Api {
                 UserStat {
                     email,
                     ips,
-                    traffic: None,
+                    traffic: request.include_traffic.then(Default::default),
                 },
             );
         }
@@ -1878,10 +1989,10 @@ impl StatsService for Api {
                 else {
                     continue;
                 };
-                let user = users.entry(email.to_owned()).or_insert_with(|| UserStat {
-                    email: email.to_owned(),
-                    ..Default::default()
-                });
+                // Only online users are reported, and only their counters reset.
+                let Some(user) = users.get_mut(email) else {
+                    continue;
+                };
                 let traffic = user.traffic.get_or_insert_default();
                 let value = read_counter(value, request.reset);
                 if direction == "uplink" {
@@ -1929,10 +2040,13 @@ mod tests {
                 .unwrap();
         let router = Router::new(RoutingConfig::default(), outbounds, None, None).unwrap();
         let state = Arc::new(State {
-            inbounds: HashMap::from([("vless-in".to_owned(), Arc::new(RwLock::new(users)))]),
-            ss2022: HashMap::new(),
-            shadowsocks: HashMap::new(),
-            hysteria: HashMap::new(),
+            inbounds: RwLock::new(HashMap::from([(
+                "vless-in".to_owned(),
+                Arc::new(RwLock::new(users)),
+            )])),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -1942,6 +2056,7 @@ mod tests {
         Api {
             state,
             backend: Arc::new(Backend::Native(router)),
+            reloader: None,
         }
     }
 
@@ -2002,7 +2117,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            api.state.inbounds["vless-in"]
+            api.state.inbounds.read().unwrap()["vless-in"]
                 .read()
                 .unwrap()
                 .contains_key(&user_key(new_user_id))
@@ -2020,7 +2135,8 @@ mod tests {
         .await
         .unwrap();
 
-        let users = api.state.inbounds["vless-in"].read().unwrap();
+        let inbounds = api.state.inbounds.read().unwrap();
+        let users = inbounds["vless-in"].read().unwrap();
         assert!(!users.contains_key(&user_key(old_id)));
         assert_eq!(users[&user_key(rotated_id)].email, "alice");
         assert!(users[&user_key(rotated_id)].vision);
@@ -2050,13 +2166,13 @@ mod tests {
         .unwrap();
         let router = Router::new(routing_cfg, outbounds, None, None).unwrap();
         let state = Arc::new(State {
-            inbounds: HashMap::from([(
+            inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
                 Arc::new(RwLock::new(HashMap::new())),
-            )]),
-            ss2022: HashMap::new(),
-            shadowsocks: HashMap::new(),
-            hysteria: HashMap::new(),
+            )])),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -2072,6 +2188,7 @@ mod tests {
         let api = Api {
             state: state.clone(),
             backend: backend.clone(),
+            reloader: None,
         };
         let server_task = tokio::spawn(async move {
             let _ = build_server(api).serve_with_incoming(incoming).await;
@@ -2436,6 +2553,202 @@ mod tests {
                 )
             )
         ));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stats_service_online_grpc_formats_and_lifecycle() {
+        let api = test_api(HashMap::new());
+        let stats = api.state.stats.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = api.state.clone();
+        let server_backend = api.backend.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = serve_tcp_listener(listener, server_state, server_backend).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = stats::stats_service_client::StatsServiceClient::new(channel);
+
+        // Offline user -> NotFound (Remnawave expects NotFound for offline users).
+        let err = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(err.message().contains("user>>>alice>>>online not found."));
+
+        let err = client
+            .get_stats_online_ip_list(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let all = client
+            .get_all_online_users(GetAllOnlineUsersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(all.users.is_empty());
+
+        // Open IPv4, IPv4-mapped IPv6 (same canonical IPv4), IPv6, and loopback (excluded).
+        let a_v4_1 = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "alice",
+            "198.51.100.7".parse().unwrap(),
+        );
+        let a_v4_2 = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "alice",
+            "::ffff:198.51.100.7".parse().unwrap(),
+        );
+        let a_v6 = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "alice",
+            "2001:db8::7".parse().unwrap(),
+        );
+        let _loopback = crate::state::Meter::new(
+            stats.clone(),
+            "vless-in",
+            Some("DIRECT"),
+            "bob",
+            "127.0.0.1".parse().unwrap(),
+        );
+        a_v4_1.add(1024, true);
+        a_v6.add(2048, false);
+        _loopback.add(512, true);
+
+        let online_stat = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stat
+            .unwrap();
+        assert_eq!(online_stat.name, "user>>>alice>>>online");
+        assert_eq!(online_stat.value, 2);
+
+        let ip_list = client
+            .get_stats_online_ip_list(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ip_list.name, "user>>>alice>>>online");
+        let mut keys: Vec<_> = ip_list.ips.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["198.51.100.7", "[2001:db8::7]"]);
+
+        let all = client
+            .get_all_online_users(GetAllOnlineUsersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(all.users, ["user>>>alice>>>online"]);
+
+        // Bulk GetUsersStats with include_traffic + reset only reports and resets online users.
+        let bulk = client
+            .get_users_stats(GetUsersStatsRequest {
+                include_traffic: true,
+                reset: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(bulk.users.len(), 1);
+        assert_eq!(bulk.users[0].email, "alice");
+        assert_eq!(bulk.users[0].ips.len(), 2);
+        let traffic = bulk.users[0].traffic.as_ref().unwrap();
+        assert_eq!(traffic.uplink, 1024);
+        assert_eq!(traffic.downlink, 2048);
+
+        // Bob (offline because loopback) must still have untouched traffic counter.
+        let bob_up = client
+            .get_stats(GetStatsRequest {
+                name: "user>>>bob>>>traffic>>>uplink".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stat
+            .unwrap();
+        assert_eq!(bob_up.value, 512);
+
+        // Dropping one of the two IPv4 sessions keeps both IPs online.
+        drop(a_v4_1);
+        let online_stat = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stat
+            .unwrap();
+        assert_eq!(online_stat.value, 2);
+
+        // Dropping the second IPv4 session leaves only IPv6.
+        drop(a_v4_2);
+        let ip_list = client
+            .get_stats_online_ip_list(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            ip_list.ips.keys().cloned().collect::<Vec<_>>(),
+            ["[2001:db8::7]"]
+        );
+
+        // Dropping the last session removes alice immediately.
+        drop(a_v6);
+        let err = client
+            .get_stats_online(GetStatsRequest {
+                name: "user>>>alice>>>online".into(),
+                reset: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // GetSysStats returns non-zero memory on Linux.
+        let sys = client
+            .get_sys_stats(SysStatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        #[cfg(target_os = "linux")]
+        assert!(sys.alloc > 0 && sys.sys > 0);
+        let _ = sys.uptime;
 
         server_task.abort();
     }
