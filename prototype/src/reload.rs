@@ -338,7 +338,7 @@ impl ConfigReloader {
         self.state.stats.load_sampler.reconfigure(&parsed.hints);
 
         if let (Backend::Native(router), Some(prouter)) = (self.backend.as_ref(), prepared_router) {
-            router.set_hints_enabled(parsed.hints.is_enabled());
+            router.set_hints_enabled(parsed.client_hints);
             router.apply_reload(prouter);
         }
 
@@ -2206,8 +2206,12 @@ mod tests {
         let Backend::Native(router) = backend.as_ref() else {
             panic!("native backend expected");
         };
-        assert!(router.hints_enabled());
+        // Server replies are on by default, client advertisement is opt-in.
+        assert!(!router.hints_enabled());
         assert!(state.stats.load_sampler.current_hint().is_some());
+        config["hints"] = serde_json::json!({});
+        reloader.reload_value(config.clone()).await.unwrap();
+        assert!(router.hints_enabled());
 
         config["hints"] = serde_json::json!({"enabled": false});
         reloader.reload_value(config.clone()).await.unwrap();

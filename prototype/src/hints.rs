@@ -36,9 +36,11 @@ fn default_sample_interval_ms() -> u64 {
 
 /// Optional top-level `"hints"` JSON configuration section.
 ///
-/// Omitting `"hints"` from a config keeps In-Band Hints enabled by default:
-/// - Server responds with hints **only** when the client advertises `hints_cap >= 1`.
-/// - Standard Go Xray clients/servers are 100% unaffected.
+/// - Server: answers with hints by default, and **only** when the client
+///   advertises `hints_cap >= 1`.
+/// - Client: advertises only when the section is present (see [`client_enabled`]),
+///   because xrust servers older than this feature reject unknown VLESS add-ons.
+///   Go Xray ignores them.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HintsConfig {
@@ -61,6 +63,11 @@ pub struct HintsConfig {
     /// Background sampling interval in milliseconds (clamped to 200..=10_000).
     #[serde(default = "default_sample_interval_ms")]
     pub sample_interval_ms: u64,
+}
+
+/// Whether outbound VLESS requests advertise hint support.
+pub fn client_enabled(config: Option<&HintsConfig>) -> bool {
+    config.is_some_and(|config| config.enabled)
 }
 
 impl Default for HintsConfig {
