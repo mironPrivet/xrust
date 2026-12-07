@@ -138,6 +138,7 @@ pub struct Config {
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
+    pub tun: Vec<crate::tun::Inbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub api_socket: Option<String>,
     pub api_tcp: Option<SocketAddr>,
@@ -1269,6 +1270,7 @@ pub(crate) struct ReloadConfig {
     pub wireguard: Vec<crate::wireguard::Inbound>,
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
+    pub tun: Vec<crate::tun::Inbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
     pub routing: RoutingConfig,
@@ -1297,6 +1299,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     let mut wireguard = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
+    let mut tun = Vec::new();
     let api_tag = profile
         .api
         .as_ref()
@@ -1320,6 +1323,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
             Some("dokodemo-door" | "tunnel") => {
                 dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
             }
+            Some("tun") => tun.push(crate::tun::Inbound::parse(value)?),
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -1349,6 +1353,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
             || !wireguard.is_empty()
             || !local.is_empty()
             || !dokodemo.is_empty()
+            || !tun.is_empty()
             || !reverse_bridges.is_empty(),
         "no proxy inbounds"
     );
@@ -1359,6 +1364,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
         .chain(local.iter().map(|inbound| &inbound.tag))
         .chain(dokodemo.iter().map(|inbound| &inbound.tag))
+        .chain(tun.iter().map(|inbound| &inbound.tag))
         .chain(hysteria.iter().map(|inbound| &inbound.tag))
         .chain(wireguard.iter().map(|inbound| &inbound.tag))
         .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
@@ -1396,6 +1402,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         wireguard,
         local,
         dokodemo,
+        tun,
         reverse_bridges,
         reverse_portals,
         routing,
@@ -1547,6 +1554,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut wireguard = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
+    let mut tun = Vec::new();
     let mut api = None;
     let mut api_tcp: Option<SocketAddr> = None;
     let api_tag = profile
@@ -1727,6 +1735,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("dokodemo-door" | "tunnel") => {
                 dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
             }
+            Some("tun") => tun.push(crate::tun::Inbound::parse(value)?),
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -1756,6 +1765,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             || !wireguard.is_empty()
             || !local.is_empty()
             || !dokodemo.is_empty()
+            || !tun.is_empty()
             || !reverse_bridges.is_empty(),
         "no proxy inbounds"
     );
@@ -1766,6 +1776,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
         .chain(local.iter().map(|inbound| &inbound.tag))
         .chain(dokodemo.iter().map(|inbound| &inbound.tag))
+        .chain(tun.iter().map(|inbound| &inbound.tag))
         .chain(hysteria.iter().map(|inbound| &inbound.tag))
         .chain(wireguard.iter().map(|inbound| &inbound.tag))
         .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
@@ -1783,6 +1794,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         ensure!(dokodemo.is_empty(), "dokodemo-door requires native routing");
         ensure!(hysteria.is_empty(), "Hysteria requires native routing");
         ensure!(wireguard.is_empty(), "WireGuard requires native routing");
+        ensure!(tun.is_empty(), "TUN requires native routing");
         ensure!(
             reverse_bridges.is_empty() && reverse_portals.is_empty(),
             "reverse proxy requires native routing"
@@ -1841,6 +1853,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 .iter()
                 .map(|inbound| inbound.tag.clone())
                 .chain(dokodemo.iter().map(|inbound| inbound.tag.clone()))
+                .chain(tun.iter().map(|inbound| inbound.tag.clone()))
                 .chain(reverse_bridges.iter().map(|bridge| bridge.tag.clone()))
                 .collect(),
         );
@@ -1855,6 +1868,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         compiled_policy.apply(&config.state.stats);
         config.local = local;
         config.dokodemo = dokodemo;
+        config.tun = tun;
         config.reverse_bridges = reverse_bridges;
         // The API manages their accounts like any inbound's.
         {
@@ -2395,6 +2409,7 @@ fn assemble(
         wireguard: Vec::new(),
         local: Vec::new(),
         dokodemo: Vec::new(),
+        tun: Vec::new(),
         reverse_bridges: Vec::new(),
         api_socket,
         api_tcp: None,

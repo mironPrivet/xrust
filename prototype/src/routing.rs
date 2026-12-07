@@ -1232,6 +1232,10 @@ impl Router {
         policy.fakedns = Some(fakedns);
     }
 
+    pub fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
+        self.policy.read().unwrap().fakedns.clone()
+    }
+
     pub fn fakedns_lookup(&self, ip: IpAddr) -> Option<String> {
         self.policy.read().unwrap().fakedns.as_ref()?.lookup(ip)
     }

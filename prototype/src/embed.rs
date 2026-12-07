@@ -56,6 +56,106 @@ pub extern "C" fn xrust_on_network_changed() -> i32 {
     on_network_changed().min(i32::MAX as usize) as i32
 }
 
+/// Starts an embedded XRUST instance from a UTF-8 JSON config string (C-ABI).
+/// Returns an opaque heap-allocated handle, or null on failure.
+///
+/// # Safety
+/// `json_ptr` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> *mut Instance {
+    if json_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_ptr) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match Instance::start_json(json) {
+        Ok(inst) => Box::into_raw(Box::new(inst)),
+        Err(err) => {
+            eprintln!("xrust_start_json failed: {err:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Starts an embedded XRUST instance with an existing TUN file descriptor
+/// (e.g. Android `VpnService.Builder.establish().detachFd()` or iOS `utun` fd),
+/// eliminating any need for an external Tun2Socks bridge.
+///
+/// # Safety
+/// `json_ptr` must be a valid NUL-terminated UTF-8 C string, and `tun_fd` must
+/// be an open, valid TUN file descriptor whose ownership is transferred to XRUST.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xrust_start_with_tun_fd(
+    json_ptr: *const std::ffi::c_char,
+    tun_fd: i32,
+) -> *mut Instance {
+    if json_ptr.is_null() || tun_fd < 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_ptr) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match Instance::start_json_with_tun_fd(json, tun_fd) {
+        Ok(inst) => Box::into_raw(Box::new(inst)),
+        Err(err) => {
+            eprintln!("xrust_start_with_tun_fd failed: {err:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Hot-reloads a running embedded XRUST instance from a UTF-8 JSON config string (C-ABI).
+/// Returns `0` on success, `-1` on error.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by `xrust_start_json` or `xrust_start_with_tun_fd`,
+/// and `json_ptr` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xrust_reload_json(
+    handle: *mut Instance,
+    json_ptr: *const std::ffi::c_char,
+) -> i32 {
+    if handle.is_null() || json_ptr.is_null() {
+        return -1;
+    }
+    let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_ptr) }.to_str() else {
+        return -1;
+    };
+    let inst = unsafe { &*handle };
+    match inst.reload_json(json) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("xrust_reload_json failed: {err:#}");
+            -1
+        }
+    }
+}
+
+/// Returns `1` if the embedded XRUST instance is running, `0` otherwise.
+///
+/// # Safety
+/// `handle` may be null or a valid pointer returned by `xrust_start_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xrust_is_running(handle: *const Instance) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    i32::from(unsafe { &*handle }.is_running())
+}
+
+/// Stops and frees an embedded XRUST instance created by `xrust_start_*` (C-ABI).
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `xrust_start_*` and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xrust_stop(handle: *mut Instance) {
+    if !handle.is_null() {
+        let inst = unsafe { Box::from_raw(handle) };
+        inst.stop();
+    }
+}
+
 /// Returns the core version string.
 pub fn version() -> &'static str {
     concat!("XRUST Core ", env!("CARGO_PKG_VERSION"))
@@ -90,6 +190,59 @@ type ReadyPayload = (
 );
 
 impl Instance {
+    /// Parses `json` as an Xray/XRUST configuration, binds the given `tun_fd`
+    /// to an existing `"tun"` inbound (or injects a default `"tun"` inbound if
+    /// none is present), and starts the embedded runtime.
+    ///
+    /// Designed for Android (`VpnService.Builder.establish().detachFd()`) and
+    /// iOS (`NEPacketTunnelProvider` / `utun` fd) to route L3 packets directly
+    /// through XRUST without an external Tun2Socks bridge.
+    pub fn start_json_with_tun_fd(json: &str, tun_fd: i32) -> Result<Self> {
+        anyhow::ensure!(tun_fd >= 0, "invalid tun_fd: {tun_fd}");
+        let mut value: serde_json::Value =
+            serde_json::from_str(json).context("decode embedded config JSON")?;
+        let obj = value
+            .as_object_mut()
+            .context("embedded config JSON must be an object")?;
+        let inbounds = obj
+            .entry("inbounds")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .context("config `inbounds` must be an array")?;
+
+        let mut patched = false;
+        for inbound in inbounds.iter_mut() {
+            if inbound.get("protocol").and_then(|v| v.as_str()) == Some("tun") {
+                let settings = inbound
+                    .as_object_mut()
+                    .context("tun inbound must be an object")?
+                    .entry("settings")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .context("tun settings must be an object")?;
+                settings.insert("tunFd".into(), serde_json::json!(tun_fd));
+                patched = true;
+                break;
+            }
+        }
+        if !patched {
+            inbounds.push(serde_json::json!({
+                "tag": "tun-in",
+                "protocol": "tun",
+                "settings": {
+                    "mtu": 1500,
+                    "tunFd": tun_fd
+                },
+                "sniffing": {
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic", "fakedns"]
+                }
+            }));
+        }
+        let merged = serde_json::to_string(&value).context("encode embedded TUN config JSON")?;
+        Self::start_json(&merged)
+    }
+
     /// Parses `json` as an Xray/XRUST configuration and starts all configured
     /// inbounds, outbounds, DNS, routing, observatory, and API services.
     pub fn start_json(json: &str) -> Result<Self> {
@@ -391,6 +544,34 @@ mod tests {
         inst.stop();
         assert_eq!(xrust_on_network_changed(), 0);
         set_fd_protector(None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_start_with_tun_fd_and_c_abi_lifecycle() -> Result<()> {
+        let mut fds = [0i32; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let cfg = r#"{
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom"
+            }]
+        }"#;
+        let c_cfg = std::ffi::CString::new(cfg)?;
+        let handle = unsafe { xrust_start_with_tun_fd(c_cfg.as_ptr(), fds[1]) };
+        assert!(!handle.is_null(), "xrust_start_with_tun_fd should succeed");
+        assert_eq!(unsafe { xrust_is_running(handle) }, 1);
+        unsafe { xrust_stop(handle) };
+        unsafe { libc::close(fds[0]) };
         Ok(())
     }
 }

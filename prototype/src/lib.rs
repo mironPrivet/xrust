@@ -58,6 +58,7 @@ mod state;
 mod tblocker;
 mod tls_stream;
 mod transport;
+mod tun;
 mod udp;
 mod udpmask;
 mod vision;

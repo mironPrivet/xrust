@@ -70,6 +70,9 @@ enum RunningKind {
     WireGuard {
         address: SocketAddr,
     },
+    Tun {
+        key: (String, u16, Option<i32>),
+    },
     ReverseBridge,
 }
 
@@ -163,6 +166,9 @@ impl ConfigReloader {
         for inbound in std::mem::take(&mut config.wireguard) {
             self.start_wireguard(&mut mgr, inbound)?;
         }
+        for inbound in std::mem::take(&mut config.tun) {
+            self.start_tun(&mut mgr, inbound)?;
+        }
         for bridge in std::mem::take(&mut config.reverse_bridges) {
             self.start_reverse_bridge(&mut mgr, bridge);
         }
@@ -248,6 +254,7 @@ impl ConfigReloader {
             .iter()
             .map(|i| i.tag.clone())
             .chain(parsed.dokodemo.iter().map(|i| i.tag.clone()))
+            .chain(parsed.tun.iter().map(|i| i.tag.clone()))
             .chain(parsed.reverse_bridges.iter().map(|b| b.tag.clone()))
             .collect();
 
@@ -284,6 +291,7 @@ impl ConfigReloader {
             .chain(parsed.shadowsocks.iter().map(|i| i.tag.as_str()))
             .chain(parsed.hysteria.iter().map(|i| i.tag.as_str()))
             .chain(parsed.wireguard.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.tun.iter().map(|i| i.tag.as_str()))
             .chain(parsed.reverse_bridges.iter().map(|b| b.tag.as_str()))
         {
             desired_tags.insert(tag.to_owned());
@@ -474,6 +482,15 @@ impl ConfigReloader {
             let tag = inbound.tag.clone();
             if !mgr.running.contains_key(&tag) {
                 self.start_wireguard(&mut mgr, inbound)?;
+                summary.inbounds_added += 1;
+            }
+        }
+
+        // Step 2g2: Apply TUN inbounds.
+        for inbound in parsed.tun {
+            let tag = inbound.tag.clone();
+            if !mgr.running.contains_key(&tag) {
+                self.start_tun(&mut mgr, inbound)?;
                 summary.inbounds_added += 1;
             }
         }
@@ -741,6 +758,26 @@ impl ConfigReloader {
         Ok(())
     }
 
+    fn start_tun(&self, mgr: &mut InboundManager, inbound: crate::tun::Inbound) -> Result<()> {
+        let tag = inbound.tag.clone();
+        let key = inbound.bind_key();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = inbound.start_handle(
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        )?;
+        mgr.running.insert(
+            tag,
+            RunningInbound {
+                kind: RunningKind::Tun { key },
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+        Ok(())
+    }
+
     fn start_reverse_bridge(&self, mgr: &mut InboundManager, bridge: crate::reverse::Bridge) {
         let tag = bridge.tag.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -946,7 +983,7 @@ fn running_addr(kind: &RunningKind) -> Option<SocketAddr> {
         | RunningKind::WireGuard { address } => Some(*address),
         RunningKind::Dokodemo { key } => Some(key.0),
         RunningKind::Shadowsocks { key, .. } => Some(key.0),
-        RunningKind::ReverseBridge => None,
+        RunningKind::Tun { .. } | RunningKind::ReverseBridge => None,
     }
 }
 
@@ -968,6 +1005,10 @@ fn will_recreate_running(tag: &str, running: &RunningInbound, parsed: &ReloadCon
             .hysteria
             .iter()
             .any(|i| i.tag == tag && i.address == *address),
+        RunningKind::Tun { key } => !parsed
+            .tun
+            .iter()
+            .any(|i| i.tag == tag && i.bind_key() == *key),
         RunningKind::Dokodemo { .. }
         | RunningKind::WireGuard { .. }
         | RunningKind::ReverseBridge => true,
