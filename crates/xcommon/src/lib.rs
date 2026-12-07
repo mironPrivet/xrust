@@ -11,12 +11,16 @@
 //! | [`blake3_ctx`] | Go-compatible BLAKE3 `DeriveKey` over a byte context | VLESS Encryption in both |
 //! | [`vless_enc`] | VLESS Encryption record framing, `ParsePadding`, `CreatPadding`, Go `RandBetween` | VLESS Encryption in both |
 //! | [`gecko`] | Gecko (Salamander + handshake fragmentation) frame format and sizes | xrust `udpmask.rs`; crust `hysteria2/obfs.rs` |
+//! | [`finalmask`] | `finalmask` TCP masks (sans-IO session) and UDP layers, with their settings | xrust `finalmask/`, `udpmask.rs`; crust `meow-transport` `finalmask`, `hysteria2` |
 //!
 //! Rules for what goes in:
 //!
 //! - No async runtime, TLS stack or crypto backend. Randomness comes in as a
 //!   closure, so each core keeps its own CSPRNG (aws-lc in xrust, `rand` in
-//!   crust).
+//!   crust); `finalmask` takes its RNG, SHA-256 and AES through
+//!   [`finalmask::Crypto`] the same way.
+//! - Dependencies are ones both lockfiles already have: `ipnet`, and for
+//!   `finalmask` `serde`, `serde_json` and `base64`.
 //! - Edition 2021, MSRV 1.88: crust pins rustc 1.98, xrust 1.99.
 //! - The crate has its own empty `[workspace]`: in both repositories it is a
 //!   path dependency, not a workspace member. Test it standalone with
@@ -37,6 +41,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blake3_ctx;
+pub mod finalmask;
 pub mod gecko;
 pub mod ip_set;
 pub mod vless_enc;
