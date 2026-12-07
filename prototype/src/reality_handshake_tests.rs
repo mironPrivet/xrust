@@ -77,6 +77,7 @@ async fn handshake(client_kind: Client, site_groups: &[&'static dyn SupportedKxG
         [255; 3],
         Duration::from_secs(60),
         None,
+        false,
     )
     .unwrap();
 
@@ -247,6 +248,7 @@ async fn check_client_version(
         max_ver,
         Duration::from_secs(60),
         None,
+        false,
     )
     .unwrap();
 
@@ -464,6 +466,7 @@ async fn all_browser_fingerprints_complete_reality_e2e_and_match_live_wire() {
         [255; 3],
         Duration::from_secs(60),
         None,
+        false,
     )
     .unwrap();
     let post = Arc::new(mimic::PostHandshake::default());
@@ -639,6 +642,7 @@ async fn reality_mldsa65_server_auth_verifies_and_rejects_mismatch() {
             [255; 3],
             Duration::from_secs(60),
             Some(good_seed),
+            false,
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -693,6 +697,7 @@ async fn reality_mldsa65_server_auth_verifies_and_rejects_mismatch() {
             [255; 3],
             Duration::from_secs(60),
             Some(good_seed),
+            false,
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -733,6 +738,7 @@ async fn reality_mldsa65_server_auth_verifies_and_rejects_mismatch() {
             [255; 3],
             Duration::from_secs(60),
             None,
+            false,
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -767,4 +773,413 @@ async fn reality_mldsa65_server_auth_verifies_and_rejects_mismatch() {
     }
 
     site_task.abort();
+}
+
+fn outbound_vless_reality(
+    public_key: &str,
+    fingerprint: &str,
+    require_mlkem: bool,
+) -> crate::egress::VlessProxy {
+    let outbound = serde_json::from_value(serde_json::json!({
+        "tag": "p",
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [{
+            "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none"}]}]},
+        "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+            "serverName": NAME,
+            "fingerprint": fingerprint,
+            "shortId": "01",
+            "publicKey": public_key,
+            "requireMlkem": require_mlkem}}
+    }))
+    .unwrap();
+    let Ok(crate::egress::Egress::Vless(proxy)) = crate::egress::Egress::compile(outbound) else {
+        panic!("VLESS outbound expected");
+    };
+    proxy
+}
+
+async fn spawn_cover_site(
+    site_groups: &[&'static dyn SupportedKxGroup],
+) -> (
+    RealityTarget,
+    rustls::pki_types::CertificateDer<'static>,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut names = vec![NAME.to_owned()];
+    names.extend((0..40).map(|index| format!("padding-{index:02}.{NAME}")));
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
+    let certificate = certified.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let site_config = Arc::new(
+        rustls::ServerConfig::builder(provider(site_groups))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap(),
+    );
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = RealityTarget::Address(site.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = site.accept().await {
+            let config = site_config.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = TlsStream::accept(socket, config, Vec::new()).await {
+                    let mut buf = [0u8; 4];
+                    if tls.read_exact(&mut buf).await.is_ok() {
+                        let _ = tls.write_all(b"site").await;
+                        let _ = tls.flush().await;
+                    }
+                }
+            });
+        }
+    });
+    (target, certificate, task)
+}
+
+fn reality_keypair() -> (String, String) {
+    let private = PrivateKey::generate(&X25519).unwrap();
+    let private_text = URL_SAFE_NO_PAD.encode(
+        AsBigEndian::<aws_lc_rs::encoding::Curve25519SeedBin>::as_be_bytes(&private)
+            .unwrap()
+            .as_ref(),
+    );
+    let public_text = URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap());
+    (private_text, public_text)
+}
+
+#[tokio::test]
+async fn reality_server_require_mlkem_controls_classical_vs_pq_acceptance_and_fallback() {
+    use rustls::crypto::kx::NamedGroup;
+
+    let (target, certificate, site_task) =
+        spawn_cover_site(&[kx_group::X25519MLKEM768, kx_group::X25519]).await;
+    let (private_text, public_text) = reality_keypair();
+    let post = Arc::new(mimic::PostHandshake::default());
+
+    let build_group_client = |groups: Vec<&'static dyn SupportedKxGroup>| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let client_provider = provider(&groups);
+        let fallback = rustls::client::WebPkiServerVerifier::new_without_revocation(
+            Arc::new(roots),
+            client_provider.signature_verification_algorithms,
+        );
+        let mut client = rustls::ClientConfig::builder(client_provider)
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(RealityServerVerifier::new(Arc::new(
+                fallback,
+            ))))
+            .with_no_client_auth()
+            .unwrap();
+        RealitySessionIdConfig::from_xray_fields([26, 11, 9], "01", &public_text)
+            .unwrap()
+            .install_into(&mut client)
+            .unwrap();
+        Arc::new(client)
+    };
+
+    for (require_mlkem, client_groups, expect_accepted) in [
+        // requireMlkem = false (default): accepts both classical X25519 and ML-KEM clients.
+        (false, vec![kx_group::X25519], true),
+        (false, vec![kx_group::X25519MLKEM768, kx_group::X25519], true),
+        // requireMlkem = true: redirects classical X25519 client seamlessly to fallback site,
+        // while accepting ML-KEM clients (hybrid or ML-KEM-only).
+        (true, vec![kx_group::X25519], false),
+        (true, vec![kx_group::X25519MLKEM768, kx_group::X25519], true),
+        (true, vec![kx_group::X25519MLKEM768], true),
+    ] {
+        let (tls, verifier) = config::reality_tls(
+            &private_text,
+            &["01".to_owned()],
+            vec![NAME.to_owned()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(60),
+            None,
+            require_mlkem,
+        )
+        .unwrap();
+        let client_cfg = build_group_client(client_groups);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_fut = async {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let site = RealitySite {
+                fragment: None,
+                target: &target,
+                proxy_version: 0,
+                limits: Default::default(),
+                peer,
+                listener: addr,
+            };
+            let accepted = accept_reality(socket, &site, &tls, &verifier, &post)
+                .await
+                .unwrap();
+            assert_eq!(
+                accepted.is_some(),
+                expect_accepted,
+                "require_mlkem={require_mlkem}"
+            );
+            if let Some(mut stream) = accepted {
+                if require_mlkem {
+                    assert_eq!(
+                        stream.negotiated_key_exchange_group(),
+                        Some(NamedGroup::X25519MLKEM768)
+                    );
+                }
+                let mut ping = [0u8; 4];
+                stream.read_exact(&mut ping).await.unwrap();
+                stream.write_all(b"real").await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let mut stream =
+                TlsStream::connect(socket, client_cfg, ServerName::try_from(NAME).unwrap())
+                    .await
+                    .unwrap();
+            if expect_accepted && require_mlkem {
+                assert_eq!(
+                    stream.negotiated_key_exchange_group(),
+                    Some(NamedGroup::X25519MLKEM768)
+                );
+            }
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(
+                &reply,
+                if expect_accepted { b"real" } else { b"site" },
+                "require_mlkem={require_mlkem}"
+            );
+        };
+        timeout(Duration::from_secs(15), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+
+    site_task.abort();
+}
+
+#[tokio::test]
+async fn reality_server_require_mlkem_without_fallback_rejects_classical_and_negotiates_mlkem() {
+    use rustls::crypto::kx::NamedGroup;
+
+    let (private_text, public_text) = reality_keypair();
+    let (tls, _verifier) = config::reality_tls(
+        &private_text,
+        &["01".to_owned()],
+        vec![NAME.to_owned()],
+        [0; 3],
+        [255; 3],
+        Duration::from_secs(60),
+        None,
+        true,
+    )
+    .unwrap();
+
+    // Classical X25519-only client must be rejected by verify_client_hello.
+    {
+        let client_cfg = outbound_client_with_fp(&public_text, "chrome120");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_fut = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let res = TlsStream::accept(socket, tls.clone(), Vec::new()).await;
+            assert!(
+                res.is_err(),
+                "server without fallback must reject non-ML-KEM client when requireMlkem=true"
+            );
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let res =
+                TlsStream::connect(socket, client_cfg, ServerName::try_from(NAME).unwrap()).await;
+            assert!(res.is_err());
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+
+    // Hybrid ML-KEM client succeeds and server selects X25519MLKEM768.
+    {
+        let client_cfg = outbound_client_with_fp(&public_text, "chrome");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_fut = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = TlsStream::accept(socket, tls.clone(), Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                stream.negotiated_key_exchange_group(),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+            let mut ping = [0u8; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            stream.write_all(b"pqok").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let mut stream =
+                TlsStream::connect(socket, client_cfg, ServerName::try_from(NAME).unwrap())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                stream.negotiated_key_exchange_group(),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pqok");
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reality_client_require_mlkem_accepts_mlkem_and_rejects_classical_downgrade() {
+    use rustls::crypto::kx::NamedGroup;
+
+    let (private_text, public_text) = reality_keypair();
+    let post = Arc::new(mimic::PostHandshake::default());
+    let (tls, verifier) = config::reality_tls(
+        &private_text,
+        &["01".to_owned()],
+        vec![NAME.to_owned()],
+        [0; 3],
+        [255; 3],
+        Duration::from_secs(60),
+        None,
+        false,
+    )
+    .unwrap();
+
+    // Case 1: ML-KEM-capable REALITY server -> client with requireMlkem=true succeeds.
+    {
+        let (target, _cert, site_task) =
+            spawn_cover_site(&[kx_group::X25519MLKEM768, kx_group::X25519]).await;
+        let proxy = outbound_vless_reality(&public_text, "chrome", true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_fut = async {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let site = RealitySite {
+                fragment: None,
+                target: &target,
+                proxy_version: 0,
+                limits: Default::default(),
+                peer,
+                listener: addr,
+            };
+            let mut stream = accept_reality(socket, &site, &tls, &verifier, &post)
+                .await
+                .unwrap()
+                .expect("expected REALITY accept");
+            let mut ping = [0u8; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            stream.write_all(b"real").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let client_fut = async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            let mut stream = proxy.handshake_for_test(socket).await.unwrap();
+            assert_eq!(
+                stream.negotiated_key_exchange_group(),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"real");
+        };
+        timeout(Duration::from_secs(15), async {
+            tokio::join!(server_fut, client_fut)
+        })
+        .await
+        .unwrap();
+        site_task.abort();
+    }
+
+    // Case 2: Server downgrades key exchange to classical X25519 (X25519-only cover site).
+    // - requireMlkem=false succeeds (classical fallback preserved).
+    // - requireMlkem=true MUST reject the connection!
+    {
+        let (target, _cert, site_task) = spawn_cover_site(&[kx_group::X25519]).await;
+        for (require_mlkem, expect_ok) in [(false, true), (true, false)] {
+            let proxy = outbound_vless_reality(&public_text, "chrome", require_mlkem);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_fut = async {
+                let (socket, peer) = listener.accept().await.unwrap();
+                let site = RealitySite {
+                    fragment: None,
+                    target: &target,
+                    proxy_version: 0,
+                    limits: Default::default(),
+                    peer,
+                    listener: addr,
+                };
+                if let Ok(Some(mut stream)) =
+                    accept_reality(socket, &site, &tls, &verifier, &post).await
+                {
+                    let mut ping = [0u8; 4];
+                    if stream.read_exact(&mut ping).await.is_ok() {
+                        let _ = stream.write_all(b"real").await;
+                        let _ = stream.flush().await;
+                    }
+                }
+            };
+            let client_fut = async {
+                let socket = TcpStream::connect(addr).await.unwrap();
+                let res = proxy.handshake_for_test(socket).await;
+                if expect_ok {
+                    let mut stream = res.expect("requireMlkem=false should allow X25519");
+                    assert_eq!(
+                        stream.negotiated_key_exchange_group(),
+                        Some(NamedGroup::X25519)
+                    );
+                    stream.write_all(b"ping").await.unwrap();
+                    stream.flush().await.unwrap();
+                    let mut reply = [0u8; 4];
+                    stream.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(&reply, b"real");
+                } else {
+                    let err = res
+                        .err()
+                        .expect("requireMlkem=true must reject classical X25519 downgrade");
+                    assert!(
+                        err.to_string().contains("X25519MLKEM768"),
+                        "unexpected error: {err}"
+                    );
+                }
+            };
+            timeout(Duration::from_secs(15), async {
+                tokio::join!(server_fut, client_fut)
+            })
+            .await
+            .unwrap();
+        }
+        site_task.abort();
+    }
 }

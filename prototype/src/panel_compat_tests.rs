@@ -40,6 +40,28 @@ async fn reality_inbound_may_carry_client_side_fields() {
 }
 
 #[tokio::test]
+async fn reality_require_mlkem_loads_on_inbound_and_outbound() {
+    for flag in [false, true] {
+        let inbound = vless_in(json!({"network": "raw", "security": "reality", "realitySettings": {
+            "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"],
+            "dest": "a.test:443", "requireMlkem": flag}}));
+        let outbound = json!({"tag": "EXIT", "protocol": "vless",
+            "settings": {"vnext": [{"address": "a.test", "port": 443,
+                "users": [{"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+                "serverName": "a.test", "publicKey": KEY, "shortId": "01",
+                "fingerprint": "chrome", "requireMlkem": flag}}});
+        let cfg = load(json!({"inbounds": [inbound], "outbounds": [outbound]}))
+            .await
+            .unwrap();
+        let crate::config::Transport::Reality { verifier, .. } = &cfg.inbounds[0].transport else {
+            panic!("expected REALITY inbound");
+        };
+        assert_eq!(verifier.require_mlkem(), flag);
+    }
+}
+
+#[tokio::test]
 async fn reality_target_may_share_the_port_of_a_wildcard_listener() {
     let mut inbound = vless_in(
         json!({"network": "raw", "security": "reality", "realitySettings": {

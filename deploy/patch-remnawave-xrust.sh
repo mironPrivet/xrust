@@ -15,6 +15,8 @@
 #        - log.loglevel alias & log.maskAddress = "none" / ""
 #   3. Root version constraint block:
 #        - version: { min, max }
+#   4. Post-quantum ML-KEM-768 requirement in realitySettings:
+#        - requireMlkem (boolean, default: false)
 #
 # Interactive mode (default when run with no mode flags):
 #   sh patch-remnawave-xrust.sh
@@ -679,6 +681,19 @@ const XRUST_LOG_INBOUNDS_SCHEMA = {
     items: XRUST_INBOUND_LOG_OBJECT_SCHEMA,
 };
 
+const XRUST_REQUIRE_MLKEM_SCHEMA = {
+    title: 'Require ML-KEM-768 (XRUST)',
+    type: 'boolean',
+    default: false,
+    description: 'Require post-quantum X25519MLKEM768 key exchange for REALITY (default: false).',
+    markdownDescription: [
+        '**XRUST post-quantum `X25519MLKEM768` enforcement (`realitySettings.requireMlkem`).**',
+        '',
+        '- `false` (default): accepts both ML-KEM-768 and classical X25519 fingerprints/peers.',
+        '- `true`: on server, redirects clients without an `X25519MLKEM768` key share to fallback (`dest`); on client, rejects non-ML-KEM fingerprints and refuses servers that downgrade to classical X25519.',
+    ].join('\n'),
+};
+
 function patchXraySchema(schema) {
     const defs = schema.definitions || {};
 
@@ -738,6 +753,40 @@ function patchXraySchema(schema) {
             }
             if (!existing.has('')) {
                 logObj.properties.maskAddress.anyOf.unshift({ const: '' });
+            }
+        }
+    }
+
+    // 4. RealityObject / realitySettings: add `requireMlkem`
+    const addRequireMlkem = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (node.properties && typeof node.properties === 'object') {
+            if (!node.properties.requireMlkem) {
+                node.properties.requireMlkem = XRUST_REQUIRE_MLKEM_SCHEMA;
+            }
+        }
+        for (const key of ['anyOf', 'oneOf', 'allOf']) {
+            if (Array.isArray(node[key])) {
+                for (const branch of node[key]) {
+                    if (branch && typeof branch.$ref === 'string' && branch.$ref.startsWith('#/definitions/')) {
+                        addRequireMlkem(defs[branch.$ref.slice('#/definitions/'.length)]);
+                    } else {
+                        addRequireMlkem(branch);
+                    }
+                }
+            }
+        }
+    };
+    for (const [defName, defVal] of Object.entries(defs)) {
+        if (/reality/i.test(defName)) {
+            addRequireMlkem(defVal);
+        }
+        if (defVal && defVal.properties && defVal.properties.realitySettings) {
+            const rs = defVal.properties.realitySettings;
+            if (typeof rs.$ref === 'string' && rs.$ref.startsWith('#/definitions/')) {
+                addRequireMlkem(defs[rs.$ref.slice('#/definitions/'.length)]);
+            } else {
+                addRequireMlkem(rs);
             }
         }
     }
@@ -935,6 +984,42 @@ ${PATCH_MARKER_START}
                 delete rule.action;
                 delete rule.ipBanDuration;
                 delete rule.userBanDuration;
+            }
+        }
+
+        // 4. realitySettings.requireMlkem (inbounds, outbounds, xhttp downloadSettings)
+        const sanitizeRealitySettings = (stream, pathPrefix) => {
+            if (!isPlainObject(stream)) return null;
+            if (isPlainObject(stream.realitySettings) && stream.realitySettings.requireMlkem !== undefined) {
+                if (typeof stream.realitySettings.requireMlkem !== 'boolean') {
+                    return 'xrust: ' + pathPrefix + '.realitySettings.requireMlkem must be a boolean';
+                }
+                delete stream.realitySettings.requireMlkem;
+            }
+            for (const xhttpKey of ['xhttpSettings', 'splithttpSettings']) {
+                const xhttp = stream[xhttpKey];
+                if (isPlainObject(xhttp) && isPlainObject(xhttp.downloadSettings)) {
+                    const dlErr = sanitizeRealitySettings(
+                        xhttp.downloadSettings,
+                        pathPrefix + '.' + xhttpKey + '.downloadSettings',
+                    );
+                    if (dlErr) return dlErr;
+                }
+            }
+            return null;
+        };
+        for (const section of ['inbounds', 'outbounds']) {
+            if (Array.isArray(cfg[section])) {
+                for (let i = 0; i < cfg[section].length; i++) {
+                    const entry = cfg[section][i];
+                    if (isPlainObject(entry) && isPlainObject(entry.streamSettings)) {
+                        const err = sanitizeRealitySettings(
+                            entry.streamSettings,
+                            section + '[' + i + '].streamSettings',
+                        );
+                        if (err) return err;
+                    }
+                }
             }
         }
 

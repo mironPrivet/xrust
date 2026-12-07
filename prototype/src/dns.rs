@@ -118,10 +118,92 @@ enum ServerAddress {
     Tcp(SocketAddr),
     Tls(TlsUpstream),
     Https(HttpsUpstream),
+    Quic(QuicUpstream),
 }
 
 const POOL_MAX_IDLE: usize = 4;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const DOQ_NO_ERROR: u32 = 0;
+
+struct PooledQuic {
+    id: u64,
+    peer: SocketAddr,
+    conn: quinn::Connection,
+    last_used: Instant,
+}
+
+struct QuicUpstream {
+    host: String,
+    port: u16,
+    local: bool,
+    pool: tokio::sync::Mutex<Option<PooledQuic>>,
+    dial_lock: tokio::sync::Mutex<()>,
+    next_id: AtomicU64,
+    #[cfg(test)]
+    zero_rtt_accepted: AtomicU64,
+    #[cfg(test)]
+    zero_rtt_rejected: AtomicU64,
+}
+
+impl QuicUpstream {
+    fn parse(rest: &str, port: Option<u16>, local: bool) -> Result<Self> {
+        ensure!(
+            !rest.contains('?') && !rest.contains('#'),
+            "DoQ URL query/fragment is unsupported"
+        );
+        let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
+        ensure!(!authority.is_empty(), "DoQ URL lacks authority");
+        let (host, explicit_port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let (host, suffix) = bracketed
+                .split_once(']')
+                .context("invalid DoQ IPv6 endpoint")?;
+            host.parse::<Ipv6Addr>()
+                .context("invalid DoQ IPv6 address")?;
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(
+                    suffix
+                        .strip_prefix(':')
+                        .context("invalid DoQ endpoint suffix")?,
+                )
+            };
+            (host, port)
+        } else if authority.parse::<IpAddr>().is_ok() {
+            (authority, None)
+        } else {
+            authority
+                .rsplit_once(':')
+                .map_or((authority, None), |(host, port)| (host, Some(port)))
+        };
+        let explicit_port = explicit_port
+            .map(|value| value.parse::<u16>().context("invalid DoQ port"))
+            .transpose()?;
+        ensure!(
+            port.zip(explicit_port)
+                .is_none_or(|(left, right)| left == right),
+            "conflicting DoQ ports"
+        );
+        let port = explicit_port.or(port).unwrap_or(853);
+        ensure!(port != 0, "invalid DoQ port");
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        ensure!(!host.is_empty(), "empty DoQ host");
+        quinn::rustls::pki_types::ServerName::try_from(host.clone())
+            .context("invalid DoQ server name")?;
+        Ok(Self {
+            host,
+            port,
+            local,
+            pool: tokio::sync::Mutex::new(None),
+            dial_lock: tokio::sync::Mutex::new(()),
+            next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            zero_rtt_accepted: AtomicU64::new(0),
+            #[cfg(test)]
+            zero_rtt_rejected: AtomicU64::new(0),
+        })
+    }
+}
 
 struct PooledH2 {
     id: u64,
@@ -350,6 +432,36 @@ fn system_tls_config() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+fn build_doq_client_config(
+    roots: quinn::rustls::RootCertStore,
+) -> Result<quinn::ClientConfig> {
+    let provider = Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider());
+    let mut crypto = quinn::rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"doq".to_vec()];
+    crypto.enable_early_data = true;
+    crypto.resumption = quinn::rustls::client::Resumption::in_memory_sessions(256);
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_idle_timeout(Some(POOL_IDLE_TTL.try_into()?))
+        .keep_alive_interval(None)
+        .max_concurrent_bidi_streams(100u32.into())
+        .max_concurrent_uni_streams(0u32.into());
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+fn system_doq_client_config() -> Result<quinn::ClientConfig> {
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    let (loaded, _) = roots.add_parsable_certificates(system_certificates()?);
+    ensure!(loaded != 0, "system CA bundle has no usable certificates");
+    build_doq_client_config(roots)
+}
+
 struct Server {
     address: ServerAddress,
     domains: Domains,
@@ -382,6 +494,7 @@ pub struct Resolver {
     serve_expired_ttl: Duration,
     tls: Option<Arc<ClientConfig>>,
     doh_tls: Option<Arc<ClientConfig>>,
+    doq: Option<quinn::ClientConfig>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
 }
 
@@ -394,7 +507,7 @@ fn parse_ip_endpoint(text: &str, explicit_port: Option<u16>, default_port: u16) 
     }
     let ip: IpAddr = text
         .parse()
-        .with_context(|| format!("DNS upstream must be an IP, localhost, tcp://, tls://, or https:// (got {text:?})"))?;
+        .with_context(|| format!("DNS upstream must be an IP, localhost, tcp://, tls://, https://, or quic:// (got {text:?})"))?;
     let port = explicit_port.unwrap_or(default_port);
     ensure!(port != 0, "invalid DNS upstream port");
     Ok(SocketAddr::new(ip, port))
@@ -530,6 +643,10 @@ impl Resolver {
                     ServerAddress::Https(HttpsUpstream::parse(&format!("https://{rest}"), obj.port)?)
                 } else if obj.address.starts_with("https://") {
                     ServerAddress::Https(HttpsUpstream::parse(&obj.address, obj.port)?)
+                } else if let Some(rest) = obj.address.strip_prefix("quic+local://") {
+                    ServerAddress::Quic(QuicUpstream::parse(rest, obj.port, true)?)
+                } else if let Some(rest) = obj.address.strip_prefix("quic://") {
+                    ServerAddress::Quic(QuicUpstream::parse(rest, obj.port, false)?)
                 } else if let Some(authority) = obj
                     .address
                     .strip_prefix("tcp+local://")
@@ -593,6 +710,11 @@ impl Resolver {
         } else {
             None
         };
+        let doq = servers
+            .iter()
+            .any(|server| matches!(server.address, ServerAddress::Quic(_)))
+            .then(system_doq_client_config)
+            .transpose()?;
         let fakedns = if servers
             .iter()
             .any(|server| matches!(server.address, ServerAddress::FakeDns))
@@ -612,6 +734,7 @@ impl Resolver {
             serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
             tls,
             doh_tls,
+            doq,
             fakedns,
         })
     }
@@ -745,15 +868,24 @@ impl Resolver {
                                 .as_ref()
                                 .context("DoH client configuration unavailable")?,
                         ),
+                        ServerAddress::Quic(upstream) => QueryTransport::Quic(
+                            upstream,
+                            self.doq
+                                .as_ref()
+                                .context("DoQ client configuration unavailable")?,
+                        ),
                         _ => continue,
                     };
                     resolve_records(
                         transport,
                         &query,
-                        sv4,
-                        sv6,
-                        server.timeout,
-                        server.client_subnet,
+                        QueryOptions {
+                            v4: sv4,
+                            v6: sv6,
+                            timeout: server.timeout,
+                            client_subnet: server.client_subnet,
+                        },
+                        &allow_udp,
                         &allow_tcp,
                     )
                     .await
@@ -820,6 +952,13 @@ impl Resolver {
                         *guard = None;
                     }
                 }
+                ServerAddress::Quic(upstream) => {
+                    if let Ok(mut guard) = upstream.pool.try_lock()
+                        && let Some(pooled) = guard.take()
+                    {
+                        pooled.conn.close(DOQ_NO_ERROR.into(), b"");
+                    }
+                }
                 _ => {}
             }
         }
@@ -850,22 +989,36 @@ enum QueryTransport<'a> {
     Tcp(SocketAddr),
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
+    Quic(&'a QuicUpstream, &'a quinn::ClientConfig),
+}
+
+#[derive(Clone, Copy)]
+struct QueryOptions {
+    v4: bool,
+    v6: bool,
+    timeout: Duration,
+    client_subnet: Option<ClientSubnet>,
 }
 
 async fn resolve_records(
     transport: QueryTransport<'_>,
     query: &Name,
-    v4: bool,
-    v6: bool,
-    query_timeout: Duration,
-    client_subnet: Option<ClientSubnet>,
+    options: QueryOptions,
+    allow_udp: &impl Fn(SocketAddr) -> bool,
     allow_tcp: &impl Fn(SocketAddr) -> bool,
 ) -> (Vec<IpAddr>, u32) {
     let find = |enabled, kind| async move {
         if enabled {
             timeout(
-                query_timeout,
-                resolve(transport, query.clone(), kind, client_subnet, allow_tcp),
+                options.timeout,
+                resolve(
+                    transport,
+                    query.clone(),
+                    kind,
+                    options.client_subnet,
+                    allow_udp,
+                    allow_tcp,
+                ),
             )
             .await
             .ok()
@@ -874,7 +1027,7 @@ async fn resolve_records(
             None
         }
     };
-    let (a, aaaa) = tokio::join!(find(v4, RecordType::A), find(v6, RecordType::AAAA));
+    let (a, aaaa) = tokio::join!(find(options.v4, RecordType::A), find(options.v6, RecordType::AAAA));
     let mut ips = Vec::new();
     let mut ttl = u32::MAX;
     for (mut records, expires) in [a, aaaa].into_iter().flatten() {
@@ -891,6 +1044,7 @@ async fn resolve(
     mut name: Name,
     kind: RecordType,
     client_subnet: Option<ClientSubnet>,
+    allow_udp: impl Fn(SocketAddr) -> bool,
     allow_tcp: impl Fn(SocketAddr) -> bool,
 ) -> Result<(Vec<IpAddr>, u32)> {
     let mut ttl = u32::MAX;
@@ -899,6 +1053,7 @@ async fn resolve(
             transport,
             Query::query(name.clone(), kind),
             client_subnet,
+            &allow_udp,
             &allow_tcp,
         )
         .await?;
@@ -965,16 +1120,260 @@ async fn send_doh_request(
     Ok(answer)
 }
 
+async fn doq_stream_exchange(conn: &quinn::Connection, bytes: &[u8]) -> Result<Vec<u8>> {
+    let len = u16::try_from(bytes.len()).context("DoQ query too large")?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let mut framed = Vec::with_capacity(2 + bytes.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(bytes);
+    send.write_all(&framed).await?;
+    send.finish()?;
+    let mut len_buf = [0u8; 2];
+    recv.read_exact(&mut len_buf).await?;
+    let resp_len = usize::from(u16::from_be_bytes(len_buf));
+    ensure!(resp_len > 0, "empty DoQ response");
+    let mut response = vec![0u8; resp_len];
+    recv.read_exact(&mut response).await?;
+    Ok(response)
+}
+
+async fn dial_and_exchange_doq(
+    upstream: &QuicUpstream,
+    config: &quinn::ClientConfig,
+    peer: SocketAddr,
+    bytes: &[u8],
+    query: &Query,
+) -> Result<(quinn::Connection, Message)> {
+    let local: SocketAddr = match peer {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let udp_socket = crate::quic::socket(local)?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let connecting = endpoint.connect_with(config.clone(), peer, &upstream.host)?;
+    drop(endpoint);
+
+    match connecting.into_0rtt() {
+        Ok((conn, zero_rtt_accepted)) => match doq_stream_exchange(&conn, bytes).await {
+            Ok(answer) => {
+                let accepted = zero_rtt_accepted.await;
+                #[cfg(test)]
+                if accepted {
+                    upstream.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = accepted;
+                let reply = checked_reply(&answer, 0, query)?;
+                Ok((conn, reply))
+            }
+            Err(first_err) => {
+                let accepted = zero_rtt_accepted.await;
+                #[cfg(test)]
+                if accepted {
+                    upstream.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = accepted;
+                if conn.close_reason().is_some() {
+                    return Err(first_err).context("DoQ 0-RTT connection failed");
+                }
+                // 0-RTT was rejected (or stream reset before 1-RTT), but the 1-RTT handshake
+                // succeeded; retry the query once on the established 1-RTT connection.
+                let answer = doq_stream_exchange(&conn, bytes)
+                    .await
+                    .context("DoQ 1-RTT retry after 0-RTT rejection failed")?;
+                let reply = checked_reply(&answer, 0, query)?;
+                Ok((conn, reply))
+            }
+        },
+        Err(connecting) => {
+            let conn = connecting.await.context("DoQ handshake failed")?;
+            let answer = doq_stream_exchange(&conn, bytes).await?;
+            let reply = checked_reply(&answer, 0, query)?;
+            Ok((conn, reply))
+        }
+    }
+}
+
+fn interleave_families(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = addresses.iter().copied().filter(SocketAddr::is_ipv6);
+    let mut v4 = addresses.iter().copied().filter(SocketAddr::is_ipv4);
+    let first_is_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let mut out = Vec::with_capacity(addresses.len());
+    loop {
+        let (a, b) = if first_is_v6 {
+            (v6.next(), v4.next())
+        } else {
+            (v4.next(), v6.next())
+        };
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                out.push(x);
+                out.push(y);
+            }
+            (Some(x), None) | (None, Some(x)) => out.push(x),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+async fn doq_exchange(
+    upstream: &QuicUpstream,
+    config: &quinn::ClientConfig,
+    bytes: &[u8],
+    query: &Query,
+    allow_udp: &impl Fn(SocketAddr) -> bool,
+) -> Result<Message> {
+    let pooled = {
+        let mut guard = upstream.pool.lock().await;
+        if let Some(conn) = guard.as_mut()
+            && conn.last_used.elapsed() < POOL_IDLE_TTL
+            && conn.conn.close_reason().is_none()
+            && (upstream.local || allow_udp(conn.peer))
+        {
+            conn.last_used = Instant::now();
+            Some((conn.id, conn.conn.clone()))
+        } else {
+            if let Some(stale) = guard.take() {
+                stale.conn.close(DOQ_NO_ERROR.into(), b"");
+            }
+            None
+        }
+    };
+
+    if let Some((tried_id, conn)) = &pooled {
+        if let Ok(answer) = doq_stream_exchange(conn, bytes).await
+            && let Ok(reply) = checked_reply(&answer, 0, query)
+        {
+            return Ok(reply);
+        }
+        let mut guard = upstream.pool.lock().await;
+        if guard.as_ref().is_some_and(|c| c.id == *tried_id)
+            && let Some(stale) = guard.take()
+        {
+            stale.conn.close(DOQ_NO_ERROR.into(), b"");
+        }
+    }
+
+    // Serialize dialing so concurrent queries (e.g. A + AAAA) share one QUIC connection.
+    let _dial_guard = upstream.dial_lock.lock().await;
+
+    let existing = {
+        let mut guard = upstream.pool.lock().await;
+        if let Some(conn) = guard.as_mut()
+            && pooled.as_ref().is_none_or(|(tried_id, _)| conn.id != *tried_id)
+            && conn.last_used.elapsed() < POOL_IDLE_TTL
+            && conn.conn.close_reason().is_none()
+            && (upstream.local || allow_udp(conn.peer))
+        {
+            conn.last_used = Instant::now();
+            Some(conn.conn.clone())
+        } else {
+            if let Some(stale) = guard.take() {
+                stale.conn.close(DOQ_NO_ERROR.into(), b"");
+            }
+            None
+        }
+    };
+
+    if let Some(conn) = existing {
+        drop(_dial_guard);
+        let answer = doq_stream_exchange(&conn, bytes).await?;
+        return checked_reply(&answer, 0, query);
+    }
+
+    // Bootstrap with system DNS so resolving a DoQ domain name never recurses into itself.
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, upstream.port);
+        if upstream.local || allow_udp(addr) {
+            vec![addr]
+        } else {
+            Vec::new()
+        }
+    } else {
+        lookup_host((upstream.host.as_str(), upstream.port))
+            .await?
+            .filter(|address| upstream.local || allow_udp(*address))
+            .collect()
+    };
+    ensure!(!addresses.is_empty(), "DoQ upstream is blocked by routing");
+
+    let addresses = interleave_families(addresses);
+    let (peer, conn, reply) = if addresses.len() == 1 {
+        let peer = addresses[0];
+        let (conn, reply) = dial_and_exchange_doq(upstream, config, peer, bytes, query).await?;
+        (peer, conn, reply)
+    } else {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let mut attempts = FuturesUnordered::new();
+        for (idx, peer) in addresses.into_iter().take(4).enumerate() {
+            attempts.push(async move {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(50 * idx as u64)).await;
+                }
+                dial_and_exchange_doq(upstream, config, peer, bytes, query)
+                    .await
+                    .map(|(conn, reply)| (peer, conn, reply))
+            });
+        }
+        let mut last_err = None;
+        let mut winner = None;
+        while let Some(res) = attempts.next().await {
+            match res {
+                Ok(ok) => {
+                    winner = Some(ok);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        match winner {
+            Some(ok) => ok,
+            None => {
+                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DoQ connection failed")));
+            }
+        }
+    };
+
+    if conn.close_reason().is_none() {
+        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = upstream.pool.lock().await;
+        if let Some(prev) = guard.replace(PooledQuic {
+            id: conn_id,
+            peer,
+            conn,
+            last_used: Instant::now(),
+        }) {
+            prev.conn.close(DOQ_NO_ERROR.into(), b"");
+        }
+    }
+    Ok(reply)
+}
+
 async fn exchange(
     transport: QueryTransport<'_>,
     query: Query,
     client_subnet: Option<ClientSubnet>,
+    allow_udp: impl Fn(SocketAddr) -> bool,
     allow_tcp: impl Fn(SocketAddr) -> bool,
 ) -> Result<Message> {
-    let mut random = [0u8; 2];
-    aws_lc_rs::rand::fill(&mut random)
-        .map_err(|_| anyhow::anyhow!("DNS query ID generation failed"))?;
-    let id = u16::from_ne_bytes(random);
+    let id = if matches!(transport, QueryTransport::Quic(..)) {
+        // RFC 9250 §4.2.1: queries sent over DoQ MUST set the DNS Message ID to 0.
+        0
+    } else {
+        let mut random = [0u8; 2];
+        aws_lc_rs::rand::fill(&mut random)
+            .map_err(|_| anyhow::anyhow!("DNS query ID generation failed"))?;
+        u16::from_ne_bytes(random)
+    };
     let mut message = Message::new(id, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
     message.add_query(query.clone());
@@ -1110,6 +1509,9 @@ async fn exchange(
                 let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
                 checked_reply(&answer, id, &query)?
             }
+        }
+        QueryTransport::Quic(upstream, config) => {
+            doq_exchange(upstream, config, &bytes, &query, &allow_udp).await?
         }
     };
     ensure!(
@@ -1735,6 +2137,793 @@ mod pool_tests {
                 .await?,
             vec!["1.1.1.1".parse::<IpAddr>()?]
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod doq_tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hickory_proto::rr::{
+        RData, Record,
+        rdata::{A, AAAA},
+    };
+    use quinn::crypto::rustls::QuicServerConfig;
+    use quinn::rustls as quic_tls;
+    use quinn::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use super::*;
+
+    fn test_doq_configs(
+        allow_early_data: bool,
+    ) -> Result<(
+        quinn::ServerConfig,
+        quinn::ClientConfig,
+        rcgen::CertifiedKey<rcgen::KeyPair>,
+    )> {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".into(),
+            "::1".into(),
+            "localhost".into(),
+        ])?;
+        let server = build_server_config_from_cert(&certified, allow_early_data)?;
+        let mut roots = quic_tls::RootCertStore::empty();
+        roots.add(certified.cert.der().clone())?;
+        let client = build_doq_client_config(roots)?;
+        Ok((server, client, certified))
+    }
+
+    fn build_server_config_from_cert(
+        certified: &rcgen::CertifiedKey<rcgen::KeyPair>,
+        allow_early_data: bool,
+    ) -> Result<quinn::ServerConfig> {
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let provider = Arc::new(quic_tls::crypto::aws_lc_rs::default_provider());
+        let mut server_tls = quic_tls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&quic_tls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)?;
+        server_tls.alpn_protocols = vec![b"doq".to_vec()];
+        server_tls.max_early_data_size = if allow_early_data { u32::MAX } else { 0 };
+        let quic_server = QuicServerConfig::try_from(server_tls)?;
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
+            .max_concurrent_bidi_streams(100u32.into());
+        server.transport_config(Arc::new(transport));
+        Ok(server)
+    }
+
+    struct DoqServerState {
+        accepts: AtomicUsize,
+        streams: AtomicUsize,
+        alpns: Mutex<Vec<Option<Vec<u8>>>>,
+        query_ids: Mutex<Vec<u16>>,
+        subnets: Mutex<Vec<Option<ClientSubnet>>>,
+    }
+
+    impl DoqServerState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                accepts: AtomicUsize::new(0),
+                streams: AtomicUsize::new(0),
+                alpns: Mutex::default(),
+                query_ids: Mutex::default(),
+                subnets: Mutex::default(),
+            })
+        }
+    }
+
+    struct TestDoqServer {
+        addr: SocketAddr,
+        endpoint: quinn::Endpoint,
+        state: Arc<DoqServerState>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestDoqServer {
+        fn drop(&mut self) {
+            self.task.abort();
+            self.endpoint.close(DOQ_NO_ERROR.into(), b"shutdown");
+        }
+    }
+
+    fn spawn_doq_server<F>(
+        bind: SocketAddr,
+        server_config: quinn::ServerConfig,
+        close_after_streams: Option<usize>,
+        responder: F,
+    ) -> Result<TestDoqServer>
+    where
+        F: Fn(&str, RecordType) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) + Send + Sync + 'static,
+    {
+        let endpoint = quinn::Endpoint::server(server_config, bind)?;
+        let addr = endpoint.local_addr()?;
+        let state = DoqServerState::new();
+        let state_srv = state.clone();
+        let endpoint_srv = endpoint.clone();
+        let responder = Arc::new(responder);
+
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = endpoint_srv.accept().await {
+                let state = state_srv.clone();
+                let responder = responder.clone();
+                tokio::spawn(async move {
+                    let Ok(connecting) = incoming.accept() else {
+                        return;
+                    };
+                    let conn = match connecting.into_0rtt() {
+                        Ok((conn, _established)) => conn,
+                        Err(connecting) => match connecting.await {
+                            Ok(conn) => conn,
+                            Err(_) => return,
+                        },
+                    };
+                    state.accepts.fetch_add(1, Ordering::Relaxed);
+                    let alpn = conn
+                        .handshake_data()
+                        .and_then(|data| {
+                            data.downcast::<quinn::crypto::rustls::HandshakeData>().ok()
+                        })
+                        .and_then(|hd| hd.protocol);
+                    state.alpns.lock().unwrap().push(alpn);
+
+                    let mut handled_on_conn = 0usize;
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let mut len_buf = [0u8; 2];
+                        if recv.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let len = usize::from(u16::from_be_bytes(len_buf));
+                        let mut req = vec![0u8; len];
+                        if recv.read_exact(&mut req).await.is_err() {
+                            break;
+                        }
+                        let Ok(mut msg) = Message::from_vec(&req) else {
+                            break;
+                        };
+                        state.streams.fetch_add(1, Ordering::Relaxed);
+                        state.query_ids.lock().unwrap().push(msg.metadata.id);
+                        let subnet = msg.edns.as_ref().and_then(|edns| {
+                            edns.options().as_ref().iter().find_map(|(_, opt)| {
+                                if let EdnsOption::Subnet(subnet) = opt {
+                                    Some(*subnet)
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        state.subnets.lock().unwrap().push(subnet);
+
+                        let Some(question) = msg.queries.first().cloned() else {
+                            break;
+                        };
+                        let qname = question.name().to_utf8();
+                        let qname_trimmed = qname.trim_end_matches('.');
+                        let qtype = question.query_type();
+                        let (v4, v6) = responder(qname_trimmed, qtype);
+                        msg.metadata.message_type = MessageType::Response;
+                        msg.metadata.recursion_available = true;
+                        msg.metadata.response_code = ResponseCode::NoError;
+                        match qtype {
+                            RecordType::A => {
+                                if let Some(ip) = v4 {
+                                    msg.add_answer(Record::from_rdata(
+                                        question.name().clone(),
+                                        60,
+                                        RData::A(A(ip)),
+                                    ));
+                                }
+                            }
+                            RecordType::AAAA => {
+                                if let Some(ip) = v6 {
+                                    msg.add_answer(Record::from_rdata(
+                                        question.name().clone(),
+                                        60,
+                                        RData::AAAA(AAAA(ip)),
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                        let Ok(resp) = msg.to_vec() else {
+                            break;
+                        };
+                        let mut framed = Vec::with_capacity(2 + resp.len());
+                        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&resp);
+                        if send.write_all(&framed).await.is_err() {
+                            break;
+                        }
+                        let _ = send.finish();
+
+                        handled_on_conn += 1;
+                        if close_after_streams.is_some_and(|limit| handled_on_conn >= limit) {
+                            // Wait briefly so the response stream flushes before CONNECTION_CLOSE.
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            conn.close(DOQ_NO_ERROR.into(), b"test-close");
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(TestDoqServer {
+            addr,
+            endpoint,
+            state,
+            task,
+        })
+    }
+
+    #[test]
+    fn parses_doq_urls_and_object_servers() -> Result<()> {
+        let host = QuicUpstream::parse("DNS.AdGuard-DNS.com.", None, false)?;
+        assert_eq!((host.host.as_str(), host.port, host.local), ("dns.adguard-dns.com", 853, false));
+
+        let with_path = QuicUpstream::parse("dns.nextdns.io:8853/dns-query", None, true)?;
+        assert_eq!((with_path.host.as_str(), with_path.port, with_path.local), ("dns.nextdns.io", 8853, true));
+
+        let trailing_slash = QuicUpstream::parse("94.140.14.14/", None, false)?;
+        assert_eq!((trailing_slash.host.as_str(), trailing_slash.port), ("94.140.14.14", 853));
+
+        let v4_port = QuicUpstream::parse("127.0.0.1", Some(8853), true)?;
+        assert_eq!((v4_port.host.as_str(), v4_port.port), ("127.0.0.1", 8853));
+
+        let v4_same_port = QuicUpstream::parse("127.0.0.1:8853", Some(8853), false)?;
+        assert_eq!((v4_same_port.host.as_str(), v4_same_port.port), ("127.0.0.1", 8853));
+
+        let v6_default = QuicUpstream::parse("[::1]", None, true)?;
+        assert_eq!((v6_default.host.as_str(), v6_default.port), ("::1", 853));
+
+        let v6_port = QuicUpstream::parse("[2620:fe::fe]:8853/dns-query", None, false)?;
+        assert_eq!((v6_port.host.as_str(), v6_port.port), ("2620:fe::fe", 8853));
+
+        let v6_bare = QuicUpstream::parse("2620:fe::fe", None, false)?;
+        assert_eq!((v6_bare.host.as_str(), v6_bare.port), ("2620:fe::fe", 853));
+
+        // Invalid DoQ endpoints
+        assert!(QuicUpstream::parse("dns.adguard-dns.com:853", Some(8853), false).is_err());
+        assert!(QuicUpstream::parse("dns.adguard-dns.com:0", None, false).is_err());
+        assert!(QuicUpstream::parse("dns.adguard-dns.com", Some(0), false).is_err());
+        assert!(QuicUpstream::parse("", None, false).is_err());
+        assert!(QuicUpstream::parse("/dns-query", None, false).is_err());
+        assert!(QuicUpstream::parse("[::1", None, false).is_err());
+        assert!(QuicUpstream::parse("dns.adguard-dns.com?foo=bar", None, false).is_err());
+        assert!(QuicUpstream::parse("dns.adguard-dns.com/path#frag", None, false).is_err());
+
+        // Full object config parsing with all DNS options
+        let config: Config = serde_json::from_str(
+            r#"{
+                "servers": [
+                    "quic://dns.adguard-dns.com",
+                    {
+                        "address": "quic+local://[::1]",
+                        "port": 8853,
+                        "domains": ["domain:example.org"],
+                        "expectIPs": ["10.0.0.0/8"],
+                        "skipFallback": true,
+                        "clientIp": "203.0.113.5",
+                        "disableCache": true,
+                        "tag": "doq-local"
+                    }
+                ],
+                "queryStrategy": "UseIP"
+            }"#,
+        )?;
+        let resolver = Resolver::compile(config, &mut Geodata::default())?;
+        assert_eq!(resolver.servers.len(), 2);
+        assert!(resolver.doq.is_some());
+        match &resolver.servers[0].address {
+            ServerAddress::Quic(u) => {
+                assert_eq!(u.host, "dns.adguard-dns.com");
+                assert_eq!(u.port, 853);
+                assert!(!u.local);
+            }
+            _ => bail!("expected Quic upstream for first server"),
+        }
+        match &resolver.servers[1].address {
+            ServerAddress::Quic(u) => {
+                assert_eq!(u.host, "::1");
+                assert_eq!(u.port, 8853);
+                assert!(u.local);
+            }
+            _ => bail!("expected Quic upstream for second server"),
+        }
+        assert!(resolver.servers[1].skip_fallback);
+        assert!(resolver.servers[1].disable_cache);
+        assert_eq!(resolver.servers[1].tag, "doq-local");
+        assert!(resolver.servers[1].client_subnet.is_some());
+        assert_eq!(resolver.servers[1].expect_ips.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_a_and_aaaa_wire_protocol_alpn_and_local_routing() -> Result<()> {
+        let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
+        let ip4 = Ipv4Addr::new(10, 42, 0, 1);
+        let ip6 = "2001:db8:42::1".parse::<Ipv6Addr>()?;
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg,
+            None,
+            move |_, _| (Some(ip4), Some(ip6)),
+        )?;
+
+        // 1. quic+local:// resolves both A and AAAA and bypasses allow_udp = false.
+        let mut local_resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic+local://127.0.0.1:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: true,
+                query_strategy: Strategy::UseIP,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        local_resolver.doq = Some(client_cfg.clone());
+
+        let ips = local_resolver
+            .lookup("dual.test", false, |_, _| false, |_, _| false)
+            .await?;
+        assert_eq!(ips, vec![IpAddr::V4(ip4), IpAddr::V6(ip6)]);
+
+        // Verify ALPN "doq" and RFC 9250 §4.2.1 Message ID == 0.
+        let alpns = srv.state.alpns.lock().unwrap().clone();
+        assert!(!alpns.is_empty());
+        assert!(alpns.iter().all(|a| a.as_deref() == Some(b"doq".as_slice())));
+        let ids = srv.state.query_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|&id| id == 0));
+
+        // 2. quic:// respects allow_udp routing policy.
+        let mut routed_resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic://127.0.0.1:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: true,
+                query_strategy: Strategy::UseIPv4,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        routed_resolver.doq = Some(client_cfg);
+
+        assert!(
+            routed_resolver
+                .lookup("blocked.test", false, |_, _| false, |_, _| true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            routed_resolver
+                .lookup("allowed.test", false, |_, _| true, |_, _| false)
+                .await?,
+            vec![IpAddr::V4(ip4)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_reuses_connection_across_sequential_and_concurrent_queries() -> Result<()> {
+        let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
+        let ip4 = Ipv4Addr::new(10, 42, 1, 1);
+        let ip6 = "2001:db8:42::2".parse::<Ipv6Addr>()?;
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg,
+            None,
+            move |_, _| (Some(ip4), Some(ip6)),
+        )?;
+
+        let mut resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic+local://127.0.0.1:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: true,
+                query_strategy: Strategy::UseIP,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        resolver.doq = Some(client_cfg);
+
+        // Concurrent cold-start queries (each issuing A + AAAA = 6 streams total) must coalesce onto 1 QUIC connection.
+        let (r1, r2, r3) = tokio::join!(
+            resolver.lookup("c1.test", false, |_, _| true, |_, _| true),
+            resolver.lookup("c2.test", false, |_, _| true, |_, _| true),
+            resolver.lookup("c3.test", false, |_, _| true, |_, _| true),
+        );
+        for res in [r1, r2, r3] {
+            assert_eq!(res?, vec![IpAddr::V4(ip4), IpAddr::V6(ip6)]);
+        }
+
+        // Sequential queries reuse the same connection.
+        for name in ["s1.test", "s2.test"] {
+            assert_eq!(
+                resolver
+                    .lookup(name, true, |_, _| true, |_, _| true)
+                    .await?,
+                vec![IpAddr::V4(ip4)]
+            );
+        }
+
+        assert_eq!(srv.state.accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(srv.state.streams.load(Ordering::Relaxed), 8);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_reconnects_after_server_closes_connection() -> Result<()> {
+        let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
+        let ip = Ipv4Addr::new(10, 42, 2, 1);
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg,
+            Some(1),
+            move |_, _| (Some(ip), None),
+        )?;
+
+        let mut resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic://127.0.0.1:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: true,
+                query_strategy: Strategy::UseIPv4,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        resolver.doq = Some(client_cfg);
+
+        assert_eq!(
+            resolver
+                .lookup("first.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        // Wait for server CONNECTION_CLOSE to reach client.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            resolver
+                .lookup("second.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+
+        assert_eq!(srv.state.accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(srv.state.streams.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_zero_rtt_resumption_and_rejection_fallback() -> Result<()> {
+        let (server_cfg_0rtt, client_cfg, certified) = test_doq_configs(true)?;
+        let ip = Ipv4Addr::new(10, 42, 3, 1);
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg_0rtt,
+            Some(1),
+            move |_, _| (Some(ip), None),
+        )?;
+
+        let mut resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic+local://127.0.0.1:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: true,
+                query_strategy: Strategy::UseIPv4,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        resolver.doq = Some(client_cfg);
+
+        // Connection #1: full 1-RTT handshake; server issues a 0-RTT-capable NewSessionTicket and then closes.
+        assert_eq!(
+            resolver
+                .lookup("ticket.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Connection #2: resumes via 0-RTT and server accepts early data.
+        assert_eq!(
+            resolver
+                .lookup("zero-rtt-ok.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let upstream = match &resolver.servers[0].address {
+            ServerAddress::Quic(u) => u,
+            _ => bail!("expected Quic upstream"),
+        };
+        assert_eq!(srv.state.accepts.load(Ordering::Relaxed), 2);
+        assert!(
+            upstream.zero_rtt_accepted.load(Ordering::Relaxed) >= 1,
+            "expected 0-RTT resumption to be accepted on reconnect"
+        );
+
+        // Swap server config to a fresh config with max_early_data_size = 0 (rejects 0-RTT).
+        let reject_cfg = build_server_config_from_cert(&certified, false)?;
+        srv.endpoint.set_server_config(Some(reject_cfg));
+
+        // Connection #3: client attempts 0-RTT with cached ticket, server rejects 0-RTT,
+        // client cleanly retries over the established 1-RTT connection.
+        assert_eq!(
+            resolver
+                .lookup("zero-rtt-reject.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(srv.state.accepts.load(Ordering::Relaxed), 3);
+        assert!(
+            upstream.zero_rtt_rejected.load(Ordering::Relaxed) >= 1,
+            "expected 0-RTT rejection fallback to be exercised"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_sends_client_ip_edns_subnet() -> Result<()> {
+        let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
+        let ip = Ipv4Addr::new(10, 42, 4, 1);
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg,
+            None,
+            move |_, _| (Some(ip), None),
+        )?;
+
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "clientIp": "198.51.100.7",
+            "disableCache": true,
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                {
+                    "address": format!("quic+local://127.0.0.1:{}", srv.addr.port())
+                },
+                {
+                    "address": format!("quic+local://127.0.0.1:{}", srv.addr.port()),
+                    "domains": ["domain:override.test"],
+                    "clientIp": "203.0.113.42"
+                }
+            ]
+        }))?;
+        let mut resolver = Resolver::compile(config, &mut Geodata::default())?;
+        resolver.doq = Some(client_cfg);
+
+        assert_eq!(
+            resolver
+                .lookup("sub.override.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(
+            resolver
+                .lookup("default.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+
+        let subnets = srv.state.subnets.lock().unwrap().clone();
+        assert_eq!(subnets.len(), 2);
+        let s0 = subnets[0].expect("expected server-level ECS option");
+        // RFC 7871 §6 masks host bits beyond source_prefix (/24) on the wire.
+        assert_eq!(s0.addr(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)));
+        assert_eq!(s0.source_prefix(), 24);
+        let s1 = subnets[1].expect("expected global clientIp ECS option");
+        assert_eq!(s1.addr(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)));
+        assert_eq!(s1.source_prefix(), 24);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_domains_expect_ips_and_skip_fallback() -> Result<()> {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let mut roots = quic_tls::RootCertStore::empty();
+        roots.add(certified.cert.der().clone())?;
+        let client_cfg = build_doq_client_config(roots)?;
+
+        let fallback_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let special_ok_ip = Ipv4Addr::new(10, 99, 1, 1);
+        let special_bad_ip = Ipv4Addr::new(192, 0, 2, 99);
+        let skip_ip = Ipv4Addr::new(10, 88, 1, 1);
+
+        let fallback_srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            build_server_config_from_cert(&certified, false)?,
+            None,
+            move |_, _| (Some(fallback_ip), None),
+        )?;
+        let special_srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            build_server_config_from_cert(&certified, false)?,
+            None,
+            move |name, _| {
+                if name.starts_with("ok.") {
+                    (Some(special_ok_ip), None)
+                } else {
+                    (Some(special_bad_ip), None)
+                }
+            },
+        )?;
+        let skip_srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            build_server_config_from_cert(&certified, false)?,
+            None,
+            move |_, _| (Some(skip_ip), None),
+        )?;
+
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "disableCache": true,
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                {
+                    "address": format!("quic+local://127.0.0.1:{}", fallback_srv.addr.port())
+                },
+                {
+                    "address": format!("quic+local://127.0.0.1:{}", special_srv.addr.port()),
+                    "domains": ["domain:special.test"],
+                    "expectIPs": ["10.99.0.0/16"]
+                },
+                {
+                    "address": format!("quic+local://127.0.0.1:{}", skip_srv.addr.port()),
+                    "domains": ["domain:only.test"],
+                    "skipFallback": true
+                }
+            ]
+        }))?;
+        let mut resolver = Resolver::compile(config, &mut Geodata::default())?;
+        resolver.doq = Some(client_cfg);
+
+        // Matches special_srv and satisfies expectIPs.
+        assert_eq!(
+            resolver
+                .lookup("ok.special.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(special_ok_ip)]
+        );
+        // Matches special_srv, fails expectIPs -> falls back to fallback_srv (skipping skip_srv).
+        assert_eq!(
+            resolver
+                .lookup("mismatch.special.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(fallback_ip)]
+        );
+        // Unmatched domain uses fallback_srv and never queries skip_srv.
+        assert_eq!(
+            resolver
+                .lookup("general.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(fallback_ip)]
+        );
+        assert_eq!(skip_srv.state.streams.load(Ordering::Relaxed), 0);
+
+        // Domain explicitly matching skip_srv still queries it.
+        assert_eq!(
+            resolver
+                .lookup("a.only.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(skip_ip)]
+        );
+        assert_eq!(skip_srv.state.streams.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doq_hostname_bootstrap_ipv6_and_reset_pools() -> Result<()> {
+        let (server_cfg, client_cfg, certified) = test_doq_configs(false)?;
+        let ip = Ipv4Addr::new(10, 42, 5, 1);
+        let srv = spawn_doq_server(
+            "127.0.0.1:0".parse()?,
+            server_cfg,
+            None,
+            move |_, _| (Some(ip), None),
+        )?;
+
+        // Hostname bootstrap ("localhost") resolves via system DNS without recursing into Resolver.
+        let mut resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(format!(
+                    "quic+local://localhost:{}",
+                    srv.addr.port()
+                ))],
+                disable_cache: true,
+                query_strategy: Strategy::UseIPv4,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        resolver.doq = Some(client_cfg.clone());
+
+        assert_eq!(
+            resolver
+                .lookup("boot1.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(srv.state.accepts.load(Ordering::Relaxed), 1);
+
+        // reset_pools() closes the pooled QUIC connection so the next query establishes a new one.
+        resolver.reset_pools();
+        assert_eq!(
+            resolver
+                .lookup("boot2.test", false, |_, _| true, |_, _| true)
+                .await?,
+            vec![IpAddr::V4(ip)]
+        );
+        assert_eq!(srv.state.accepts.load(Ordering::Relaxed), 2);
+
+        // IPv6 loopback test when IPv6 is enabled on the host.
+        if let Ok(srv6) = spawn_doq_server(
+            "[::1]:0".parse()?,
+            build_server_config_from_cert(&certified, false)?,
+            None,
+            move |_, _| (Some(ip), None),
+        ) {
+            let mut resolver6 = Resolver::compile(
+                Config {
+                    servers: vec![ServerConfig::Address(format!(
+                        "quic+local://[::1]:{}",
+                        srv6.addr.port()
+                    ))],
+                    disable_cache: true,
+                    query_strategy: Strategy::UseIPv4,
+                    ..Default::default()
+                },
+                &mut Geodata::default(),
+            )?;
+            resolver6.doq = Some(client_cfg);
+            assert_eq!(
+                resolver6
+                    .lookup("v6.test", false, |_, _| true, |_, _| true)
+                    .await?,
+                vec![IpAddr::V4(ip)]
+            );
+            assert_eq!(srv6.state.accepts.load(Ordering::Relaxed), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires external internet access to public DoQ server"]
+    async fn doq_live_public_adguard_smoke() -> Result<()> {
+        let resolver = Resolver::compile(
+            Config {
+                servers: vec![ServerConfig::Address(
+                    "quic+local://dns.adguard-dns.com".into(),
+                )],
+                disable_cache: true,
+                query_strategy: Strategy::UseIP,
+                ..Default::default()
+            },
+            &mut Geodata::default(),
+        )?;
+        let ips = resolver
+            .lookup("example.com", false, |_, _| true, |_, _| true)
+            .await?;
+        assert!(!ips.is_empty(), "expected at least one IP from public DoQ");
         Ok(())
     }
 }
