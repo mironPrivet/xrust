@@ -19,7 +19,7 @@ use crate::domain_trie::{DomainTrie, is_indexable};
 use crate::egress::Egress;
 pub use crate::egress::Outbound;
 use crate::geodata::{DomainKind, Geodata};
-use crate::ip_set::{IpRangeSet, IpRangeSetBuilder};
+use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 use crate::sniff::{Detected, Sniffing};
 use crate::tblocker::RuleAction;
 use crate::webhook::{Webhook, WebhookConfig};

@@ -39,9 +39,9 @@ use crate::finalmask::xmc::{XmcConfig, XmcSettings};
 use crate::finalmask::{FilterMask, parse_ip_net};
 use crate::xhttp_config::Range;
 
-const SALT: usize = 8;
-const GECKO_HEADER: usize = 5;
-const REASSEMBLY_TTL: Duration = Duration::from_secs(8);
+use xcommon::gecko;
+
+const SALT: usize = gecko::SALAMANDER_SALT_LEN;
 const MAX_REASSEMBLY: usize = 4096;
 const MAX_PER_SOURCE: usize = 8;
 
@@ -622,15 +622,12 @@ struct Reassembly {
 impl Reassembly {
     /// Takes one frame; the whole packet once its last fragment is in.
     fn push(&mut self, from: SocketAddr, frame: &[u8]) -> Option<Vec<u8>> {
-        if frame.len() < GECKO_HEADER {
-            return None;
-        }
-        let (id, index, total) = (frame[1], frame[2] >> 4, frame[2] & 0x0f);
-        let padding = usize::from(u16::from_be_bytes([frame[3], frame[4]]));
-        if !(2..=8).contains(&total) || index >= total {
-            return None;
-        }
-        let data = frame.get(GECKO_HEADER + padding..)?;
+        let gecko::Frame {
+            msg_id: id,
+            index,
+            total,
+            chunk: data,
+        } = gecko::parse_frame(frame)?;
         let key = (from, id);
         if !self.packets.contains_key(&key) {
             let now = Instant::now();
@@ -647,7 +644,7 @@ impl Reassembly {
                 key,
                 Partial {
                     chunks: vec![None; usize::from(total)],
-                    deadline: now + REASSEMBLY_TTL,
+                    deadline: now + gecko::REASSEMBLY_TTL,
                 },
             );
         }
@@ -750,35 +747,23 @@ impl Masked {
             })
         };
         // Only long headers, the handshake, are cut up.
-        if packet.first().is_none_or(|first| first & 0x80 == 0) {
+        if !gecko::is_fragmented(packet) {
             out.clear();
             obfs.seal(packet, out);
             return send(out);
         }
-        let count = 2 + random(7) as usize;
-        let size = packet.len() / count;
+        let count = gecko::chunk_count(random(7));
         let id = self.message.fetch_add(1, Relaxed).wrapping_add(1);
         let mut frame = Vec::new();
         for index in 0..count {
-            let end = if index + 1 == count {
-                packet.len()
-            } else {
-                (index + 1) * size
-            };
-            let chunk = &packet[index * size..end];
-            let base = SALT + GECKO_HEADER + chunk.len();
-            let low = low.max(base);
-            let padding = if low > high {
-                0
-            } else {
-                low - base + random((high - low + 1) as u64) as usize
-            };
+            let chunk = &packet[gecko::chunk_range(packet.len(), count, index)];
+            let padding = gecko::pad_len(low, high, chunk.len(), |low, high| {
+                low + random((high - low + 1) as u64) as usize
+            });
             frame.clear();
-            frame.extend_from_slice(&[0x80, id, (index as u8) << 4 | count as u8]);
-            frame.extend_from_slice(&(padding as u16).to_be_bytes());
-            frame.resize(GECKO_HEADER + padding, 0);
-            let _ = aws_lc_rs::rand::fill(&mut frame[GECKO_HEADER..]);
-            frame.extend_from_slice(chunk);
+            gecko::write_frame(&mut frame, id, index, count, padding, chunk, |pad| {
+                let _ = aws_lc_rs::rand::fill(pad);
+            });
             out.clear();
             obfs.seal(&frame, out);
             send(out)?;
@@ -811,7 +796,7 @@ impl Masked {
             let packet = &buffer[at..at + size];
             match packet.first() {
                 None => {}
-                Some(first) if first & 0x80 == 0 => ready.push(packet.to_vec()),
+                Some(_) if !gecko::is_fragmented(packet) => ready.push(packet.to_vec()),
                 Some(_) => {
                     ready.extend(self.reassembly.lock().unwrap().push(meta.addr, packet));
                 }

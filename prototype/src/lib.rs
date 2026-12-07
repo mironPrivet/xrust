@@ -28,7 +28,6 @@ mod half_close;
 mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
-mod ip_set;
 mod log;
 mod masquerade;
 pub mod metrics;

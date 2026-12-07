@@ -1,0 +1,2 @@
+# Same formatting in both repositories, whatever their own rustfmt.toml says.
+edition = "2021"

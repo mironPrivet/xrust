@@ -1,0 +1,40 @@
+//! Primitives shared by the two proxy cores, xrust (Xray-compatible) and
+//! crust (mihomo-compatible).
+//!
+//! Each core used to carry its own copy of these pieces, and the copies had
+//! drifted (`RandBetween` was inclusive in one core and did not order its
+//! bounds in the other; Go does neither).
+//!
+//! | Module | What | Used by |
+//! | --- | --- | --- |
+//! | [`ip_set`] | Coalesced IPv4/IPv6 interval sets for GeoIP / CIDR rules | xrust `routing.rs`; crust `meow-rules` (re-exported as `meow_rules::ip_set`) |
+//! | [`blake3_ctx`] | Go-compatible BLAKE3 `DeriveKey` over a byte context | VLESS Encryption in both |
+//! | [`vless_enc`] | VLESS Encryption record framing, `ParsePadding`, `CreatPadding`, Go `RandBetween` | VLESS Encryption in both |
+//! | [`gecko`] | Gecko (Salamander + handshake fragmentation) frame format and sizes | xrust `udpmask.rs`; crust `hysteria2/obfs.rs` |
+//!
+//! Rules for what goes in:
+//!
+//! - No async runtime, TLS stack or crypto backend. Randomness comes in as a
+//!   closure, so each core keeps its own CSPRNG (aws-lc in xrust, `rand` in
+//!   crust).
+//! - Edition 2021, MSRV 1.88: crust pins rustc 1.98, xrust 1.99.
+//! - The crate has its own empty `[workspace]`: in both repositories it is a
+//!   path dependency, not a workspace member. Test it standalone with
+//!   `cargo test --manifest-path crates/xcommon/Cargo.toml`.
+//!
+//! # One source, two copies
+//!
+//! The canonical copy is `xrust/XRUST/crates/xcommon`; crust holds a
+//! byte-identical copy at `crates/xcommon`. Edit only the canonical copy,
+//! then run `python3 crates/xcommon/sync.py --write` from xrust and commit in
+//! both repositories. `python3 crates/xcommon/sync.py --check` (from either
+//! repository) exits non-zero on any difference. Repository paths default to
+//! `/mnt/data/rwvpn/xrust/XRUST` and `/home/miron/crust/src`; override them
+//! with `--xrust` / `--crust` or `XRUST_DIR` / `CRUST_DIR`.
+
+#![forbid(unsafe_code)]
+
+pub mod blake3_ctx;
+pub mod gecko;
+pub mod ip_set;
+pub mod vless_enc;

@@ -49,6 +49,8 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
+# Shared verbatim with crust (sync: ../crates/xcommon/sync.py --check).
+xcommon = { path = "../crates/xcommon" }
 
 # musl's allocator gives pages back on every large free and serialises threads
 # doing it: WebSocket upload ran 2-3x slower. For 64 KiB-page aarch64 hosts,

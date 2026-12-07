@@ -23,214 +23,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 const MAX_NONCE: [u8; 12] = [255; 12];
 const MAX_RECORD_PLAIN: usize = 8192;
 
-// ============================================================================
-// Pure-Rust BLAKE3 derive_key supporting arbitrary non-UTF-8 context bytes
-// (matches Go's `blake3.DeriveKey(out, string(ctx), key)` byte-for-byte).
-// ============================================================================
-
-const BLAKE3_IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-const CHUNK_START: u32 = 1 << 0;
-const CHUNK_END: u32 = 1 << 1;
-const PARENT: u32 = 1 << 2;
-const ROOT: u32 = 1 << 3;
-const DERIVE_KEY_CONTEXT: u32 = 1 << 5;
-const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
-
-fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
-    state[d] = (state[d] ^ state[a]).rotate_right(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(12);
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
-    state[d] = (state[d] ^ state[a]).rotate_right(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(7);
-}
-
-fn round(state: &mut [u32; 16], m: &[u32; 16]) {
-    g(state, 0, 4, 8, 12, m[0], m[1]);
-    g(state, 1, 5, 9, 13, m[2], m[3]);
-    g(state, 2, 6, 10, 14, m[4], m[5]);
-    g(state, 3, 7, 11, 15, m[6], m[7]);
-    g(state, 0, 5, 10, 15, m[8], m[9]);
-    g(state, 1, 6, 11, 12, m[10], m[11]);
-    g(state, 2, 7, 8, 13, m[12], m[13]);
-    g(state, 3, 4, 9, 14, m[14], m[15]);
-}
-
-fn compress(
-    cv: &[u32; 8],
-    block_words: &[u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
-    let mut state = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
-        BLAKE3_IV[0],
-        BLAKE3_IV[1],
-        BLAKE3_IV[2],
-        BLAKE3_IV[3],
-        counter as u32,
-        (counter >> 32) as u32,
-        block_len,
-        flags,
-    ];
-    let mut block = *block_words;
-    for r in 0..7 {
-        round(&mut state, &block);
-        if r < 6 {
-            let mut permuted = [0u32; 16];
-            for i in 0..16 {
-                permuted[i] = block[MSG_PERMUTATION[i]];
-            }
-            block = permuted;
-        }
-    }
-    for i in 0..8 {
-        state[i] ^= state[i + 8];
-        state[i + 8] ^= cv[i];
-    }
-    state
-}
-
-fn first_8_words(out: [u32; 16]) -> [u32; 8] {
-    [
-        out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
-    ]
-}
-
-fn words_from_le_bytes(bytes: &[u8]) -> [u32; 16] {
-    let mut padded = [0u8; 64];
-    padded[..bytes.len()].copy_from_slice(bytes);
-    let mut words = [0u32; 16];
-    for (i, chunk) in padded.chunks_exact(4).enumerate() {
-        words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    words
-}
-
-fn blake3_hash_with_flags(key: [u32; 8], input: &[u8], flags: u32) -> [u32; 8] {
-    struct Output {
-        cv: [u32; 8],
-        block_words: [u32; 16],
-        counter: u64,
-        block_len: u32,
-        flags: u32,
-    }
-    impl Output {
-        fn chaining_value(&self) -> [u32; 8] {
-            first_8_words(compress(
-                &self.cv,
-                &self.block_words,
-                self.counter,
-                self.block_len,
-                self.flags,
-            ))
-        }
-        fn root_words(&self) -> [u32; 8] {
-            first_8_words(compress(
-                &self.cv,
-                &self.block_words,
-                self.counter,
-                self.block_len,
-                self.flags | ROOT,
-            ))
-        }
-    }
-
-    let chunk_output = |chunk: &[u8], chunk_counter: u64| -> Output {
-        let mut cv = key;
-        if chunk.is_empty() {
-            return Output {
-                cv,
-                block_words: [0u32; 16],
-                counter: chunk_counter,
-                block_len: 0,
-                flags: flags | CHUNK_START | CHUNK_END,
-            };
-        }
-        let mut offset = 0;
-        let mut blocks_compressed = 0u32;
-        while chunk.len() - offset > 64 {
-            let block = words_from_le_bytes(&chunk[offset..offset + 64]);
-            let start = if blocks_compressed == 0 { CHUNK_START } else { 0 };
-            cv = first_8_words(compress(&cv, &block, chunk_counter, 64, flags | start));
-            offset += 64;
-            blocks_compressed += 1;
-        }
-        let rem = &chunk[offset..];
-        let start = if blocks_compressed == 0 { CHUNK_START } else { 0 };
-        Output {
-            cv,
-            block_words: words_from_le_bytes(rem),
-            counter: chunk_counter,
-            block_len: rem.len() as u32,
-            flags: flags | start | CHUNK_END,
-        }
-    };
-
-    let parent_output = |left: [u32; 8], right: [u32; 8]| -> Output {
-        let mut block_words = [0u32; 16];
-        block_words[..8].copy_from_slice(&left);
-        block_words[8..].copy_from_slice(&right);
-        Output {
-            cv: key,
-            block_words,
-            counter: 0,
-            block_len: 64,
-            flags: flags | PARENT,
-        }
-    };
-
-    let mut cv_stack: Vec<[u32; 8]> = Vec::new();
-    let mut chunk_counter: u64 = 0;
-    let mut offset = 0;
-
-    let last_output = loop {
-        let rem = input.len() - offset;
-        if rem <= 1024 {
-            break chunk_output(&input[offset..], chunk_counter);
-        }
-        let mut new_cv = chunk_output(&input[offset..offset + 1024], chunk_counter).chaining_value();
-        chunk_counter += 1;
-        offset += 1024;
-        let mut total_chunks = chunk_counter;
-        while total_chunks & 1 == 0 {
-            let left = cv_stack.pop().unwrap();
-            new_cv = parent_output(left, new_cv).chaining_value();
-            total_chunks >>= 1;
-        }
-        cv_stack.push(new_cv);
-    };
-
-    let mut output = last_output;
-    while let Some(left) = cv_stack.pop() {
-        output = parent_output(left, output.chaining_value());
-    }
-    output.root_words()
-}
-
-pub(crate) fn blake3_derive_key_raw(context: &[u8], key_material: &[u8]) -> [u8; 32] {
-    let context_key = blake3_hash_with_flags(BLAKE3_IV, context, DERIVE_KEY_CONTEXT);
-    let out_words = blake3_hash_with_flags(context_key, key_material, DERIVE_KEY_MATERIAL);
-    let mut out = [0u8; 32];
-    for (i, w) in out_words.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
+/// Go's `blake3.DeriveKey(out, string(ctx), key)` over a byte context.
+pub(crate) use xcommon::blake3_ctx::derive_key as blake3_derive_key_raw;
+use xcommon::vless_enc::{Padding, encode_header};
 
 // ============================================================================
 // ML-KEM-768 64-byte FIPS 203 seed expansion via AWS-LC EVP_HPKE_KEY
@@ -371,99 +166,27 @@ impl AesCtr {
     }
 }
 
-fn encode_header(l: usize) -> [u8; 5] {
-    [23, 3, 3, (l >> 8) as u8, l as u8]
-}
-
 fn decode_header(h: &[u8; 5]) -> Result<usize> {
-    let l = if h[0] == 23 && h[1] == 3 && h[2] == 3 {
-        ((h[3] as usize) << 8) | (h[4] as usize)
-    } else {
-        0
-    };
-    if !(17..=16640).contains(&l) {
-        bail!("invalid header: {h:?}");
-    }
-    Ok(l)
+    xcommon::vless_enc::decode_header(h).ok_or_else(|| anyhow!("invalid header: {h:?}"))
 }
 
-fn rand_between(from: i64, to: i64) -> i64 {
-    let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
-    if lo == hi {
-        return lo;
-    }
+fn next_u64() -> u64 {
     let mut b = [0u8; 8];
     let _ = rand::fill(&mut b);
-    let span = (hi - lo) as u64 + 1;
-    lo + (u64::from_le_bytes(b) % span) as i64
+    u64::from_le_bytes(b)
 }
 
-// ============================================================================
-// Padding config
-// ============================================================================
-
-fn parse_padding(padding: &str) -> Result<(Vec<[i32; 3]>, Vec<[i32; 3]>)> {
-    let mut lens = Vec::new();
-    let mut gaps = Vec::new();
-    if padding.is_empty() {
-        return Ok((lens, gaps));
-    }
-    let mut max_len: i32 = 0;
-    for (i, s) in padding.split('.').enumerate() {
-        let parts: Vec<&str> = s.split('-').collect();
-        ensure!(
-            parts.len() >= 3 && !parts[0].is_empty() && !parts[1].is_empty() && !parts[2].is_empty(),
-            "invalid padding length/gap parameter: {s}"
-        );
-        let y = [
-            parts[0].parse::<i32>()?,
-            parts[1].parse::<i32>()?,
-            parts[2].parse::<i32>()?,
-        ];
-        if i == 0 && (y[0] < 100 || y[1] < 35 || y[2] < 35) {
-            bail!("first padding length must not be smaller than 35");
-        }
-        if i % 2 == 0 {
-            lens.push(y);
-            max_len += y[1].max(y[2]);
-        } else {
-            gaps.push(y);
-        }
-    }
-    ensure!(
-        max_len <= 18 + 65535,
-        "total padding length must not be larger than 65553"
-    );
-    Ok((lens, gaps))
+/// Go's `crypto.RandBetween`: `[from, to)`.
+fn rand_between(from: i64, to: i64) -> i64 {
+    xcommon::vless_enc::rand_between(from, to, &mut next_u64)
 }
 
-fn create_padding(lens_cfg: &[[i32; 3]], gaps_cfg: &[[i32; 3]]) -> (usize, Vec<usize>, Vec<Duration>) {
-    let default_lens = [[100, 111, 1111], [50, 0, 3333]];
-    let default_gaps = [[75, 0, 111]];
-    let (lens_src, gaps_src): (&[[i32; 3]], &[[i32; 3]]) = if lens_cfg.is_empty() {
-        (&default_lens, &default_gaps)
-    } else {
-        (lens_cfg, gaps_cfg)
-    };
-    let mut total = 0usize;
-    let mut lens = Vec::with_capacity(lens_src.len());
-    for y in lens_src {
-        let mut l = 0usize;
-        if y[0] as i64 >= rand_between(0, 100) {
-            l = rand_between(y[1] as i64, y[2] as i64).max(0) as usize;
-        }
-        lens.push(l);
-        total += l;
-    }
-    let mut gaps = Vec::with_capacity(gaps_src.len());
-    for y in gaps_src {
-        let mut g = 0u64;
-        if y[0] as i64 >= rand_between(0, 100) {
-            g = rand_between(y[1] as i64, y[2] as i64).max(0) as u64;
-        }
-        gaps.push(Duration::from_millis(g));
-    }
-    (total, lens, gaps)
+fn parse_padding(padding: &str) -> Result<Padding> {
+    Ok(xcommon::vless_enc::parse_padding(padding)?)
+}
+
+fn create_padding(padding: &Padding) -> (usize, Vec<usize>, Vec<Duration>) {
+    xcommon::vless_enc::create_padding(padding, &mut next_u64)
 }
 
 // ============================================================================
@@ -562,8 +285,7 @@ pub struct ClientInstance {
     relays_length: usize,
     xor_mode: u32,
     seconds: u32,
-    padding_lens: Vec<[i32; 3]>,
-    padding_gaps: Vec<[i32; 3]>,
+    padding: Padding,
     state: RwLock<ClientTicketState>,
 }
 
@@ -612,7 +334,7 @@ impl ClientInstance {
         }
         ensure!(!raw_keys.is_empty(), "missing keys in VLESS encryption");
         let padding_str = padding_parts.join(".");
-        let (padding_lens, padding_gaps) = parse_padding(&padding_str)?;
+        let padding = parse_padding(&padding_str)?;
 
         let mut keys = Vec::with_capacity(raw_keys.len());
         let mut hash32s = Vec::with_capacity(raw_keys.len());
@@ -641,8 +363,7 @@ impl ClientInstance {
             relays_length,
             xor_mode,
             seconds,
-            padding_lens,
-            padding_gaps,
+            padding,
             state: RwLock::new(ClientTicketState {
                 expire: None,
                 pfs_key: Vec::new(),
@@ -659,7 +380,7 @@ impl ClientInstance {
         let iv_and_relays_len = 16 + self.relays_length;
         let pfs_kex_len = 18 + 1184 + 32 + 16;
         let (padding_len, mut padding_lens, padding_gaps) =
-            create_padding(&self.padding_lens, &self.padding_gaps);
+            create_padding(&self.padding);
 
         let mut iv = [0u8; 16];
         rand::fill(&mut iv).map_err(|_| anyhow!("CSPRNG failed"))?;
@@ -923,8 +644,7 @@ pub struct ServerInstance {
     xor_mode: u32,
     seconds_from: i64,
     seconds_to: i64,
-    padding_lens: Vec<[i32; 3]>,
-    padding_gaps: Vec<[i32; 3]>,
+    padding: Padding,
     sessions: RwLock<HashMap<[u8; 16], Arc<ServerSession>>>,
 }
 
@@ -974,7 +694,7 @@ impl ServerInstance {
         }
         ensure!(!raw_keys.is_empty(), "missing keys in VLESS decryption");
         let padding_str = padding_parts.join(".");
-        let (padding_lens, padding_gaps) = parse_padding(&padding_str)?;
+        let padding = parse_padding(&padding_str)?;
 
         let mut keys = Vec::with_capacity(raw_keys.len());
         let mut pub_keys_bytes = Vec::with_capacity(raw_keys.len());
@@ -1015,8 +735,7 @@ impl ServerInstance {
             xor_mode,
             seconds_from,
             seconds_to,
-            padding_lens,
-            padding_gaps,
+            padding,
             sessions: RwLock::new(HashMap::new()),
         })))
     }
@@ -1247,7 +966,7 @@ impl ServerInstance {
         let pfs_kex_len = 1088 + 32 + 16;
         let enc_ticket_len = 32;
         let (padding_len, mut padding_lens, padding_gaps) =
-            create_padding(&self.padding_lens, &self.padding_gaps);
+            create_padding(&self.padding);
 
         let mut enc_server_pfs = server_pfs_pub;
         nfs_aead.seal_in_place(Some(MAX_NONCE), &[], &mut enc_server_pfs)?;
