@@ -356,7 +356,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for MaskedTcpStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.session.transforms_reads() {
+        if this.read_pos >= this.read_decoded.len() && !this.session.transforms_reads() {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
