@@ -12,7 +12,7 @@ use aws_lc_rs::{aead, digest, hkdf, rand};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
@@ -24,7 +24,7 @@ use crate::sniff::{Detected, Sniffing};
 use crate::ss2022::{self, Keys, Method};
 use crate::state::{Traffic, User};
 use crate::udp::{self, ContextInfo, Packet};
-use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+use crate::{CONNECT_TIMEOUT, canonical_address};
 
 const SALT_SIZE: usize = 32;
 const TAG_SIZE: usize = 16;
@@ -615,35 +615,44 @@ async fn serve_tcp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    let proto = if inbound.modern.is_some() {
+        "ss2022"
+    } else {
+        "shadowsocks"
+    };
+    let mut acceptor = crate::inbound_pipeline::TcpAcceptor::new(
+        listener,
+        inbound.tag.clone(),
+        proto,
+        traffic.clone(),
+        shutdown,
+    );
     println!(
         "Shadowsocks TCP listener ready on {}",
-        listener.local_addr()?
+        acceptor.local_addr()?
     );
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    loop {
-        let (socket, peer) = tokio::select! {
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
+    while let Some(accepted) = acceptor.next().await? {
+        let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
+        tokio::spawn(async move {
+            let _slot = accepted._slot;
+            let _active = accepted._active;
+            if let Err(error) =
+                tcp_session(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            {
+                crate::inbound_pipeline::log_inbound_event(
+                    &inbound.tag,
+                    proto,
+                    Some(accepted.peer),
+                    "tcp",
+                    crate::log::Level::Debug,
+                    &format!("closed: {error:#}"),
+                );
             }
-            accepted = accept_tcp(&listener) => accepted?,
-        };
-        let peer = canonical_address(peer);
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        if let Ok(permit) = slots.clone().try_acquire_owned() {
-            let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = tcp_session(socket, peer, &inbound, &backend, traffic).await;
-            });
-        }
+        });
     }
+    Ok(())
 }
 
 async fn tcp_session(

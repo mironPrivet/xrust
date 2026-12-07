@@ -327,7 +327,7 @@ mod unix {
         inbound: Arc<Inbound>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         // SAFETY: `fd` is an `OwnedFd` moved into `AsyncFd`, so it stays open and valid for the lifetime of `async_fd`.
         let async_fd =
@@ -373,6 +373,8 @@ mod unix {
         let mut pool = PacketPool::new(max_frame);
         let mut next_maintenance = Instant::now() + Duration::from_secs(2);
         let counters = traffic.metrics.inbound_counters(&inbound.tag, "tun");
+
+        let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
 
         println!(
             "TUN inbound '{}' ready (name={}, mtu={}, fd_mode={})",
@@ -452,11 +454,7 @@ mod unix {
 
             tokio::select! {
                 biased;
-                res = shutdown.changed() => {
-                    if res.is_err() || *shutdown.borrow() {
-                        return Ok(());
-                    }
-                }
+                _ = shutdown.cancelled() => return Ok(()),
                 Ok(mut guard) = async_fd.writable(), if tx_blocked => {
                     guard.clear_ready();
                 }
@@ -675,10 +673,13 @@ mod unix {
                         )
                         .await
                         {
-                            crate::log::emit_inbound(
+                            crate::inbound_pipeline::log_inbound_event(
                                 &inbound.tag,
+                                "tun",
+                                Some(src),
+                                "tcp",
                                 crate::log::Level::Debug,
-                                &format!("tun tcp {src} -> {dst} closed: {err:#}"),
+                                &format!("dst={dst} closed: {err:#}"),
                             );
                         }
                     });

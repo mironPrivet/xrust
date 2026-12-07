@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::routing::{Host, Target, validate_domain};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::Traffic;
 use crate::udp::{self, ContextInfo, Packet};
-use crate::{MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+use crate::canonical_address;
 
 const MAX_DATAGRAM: usize = 65_535;
 const UDP_IDLE: Duration = Duration::from_secs(120);
@@ -267,37 +267,35 @@ async fn serve_tcp(
     inbound: Arc<Inbound>,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    loop {
-        let (socket, peer) = tokio::select! {
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
-            accepted = accept_tcp(&listener) => accepted?,
-        };
-        let peer = canonical_address(peer);
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
+    let mut acceptor = crate::inbound_pipeline::TcpAcceptor::new(
+        listener,
+        inbound.tag.clone(),
+        "dokodemo",
+        traffic.clone(),
+        shutdown,
+    );
+    while let Some(accepted) = acceptor.next().await? {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
         tokio::spawn(async move {
-            let _slot = slot;
-            if let Err(error) = handle_tcp(socket, peer, &inbound, &backend, traffic).await {
-                crate::log::emit(
+            let _slot = accepted._slot;
+            let _active = accepted._active;
+            if let Err(error) =
+                handle_tcp(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            {
+                crate::inbound_pipeline::log_inbound_event(
+                    &inbound.tag,
+                    "dokodemo",
+                    Some(accepted.peer),
+                    "tcp",
                     crate::log::Level::Debug,
-                    &format!("dokodemo-door tcp closed: {error:#}"),
+                    &format!("closed: {error:#}"),
                 );
             }
         });
     }
+    Ok(())
 }
 
 async fn handle_tcp(

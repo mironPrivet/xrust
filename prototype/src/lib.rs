@@ -33,6 +33,7 @@ mod hints_e2e_tests;
 mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
+mod inbound_pipeline;
 mod log;
 mod masquerade;
 pub mod metrics;
@@ -81,7 +82,7 @@ use anyhow::{Context, Result, bail, ensure};
 use backend::{Backend, Flow, Tunnel};
 use config::{Inbound, RealityTarget, Transport, VerifyServerName};
 use rustls::server::RealityClientHelloProbe;
-use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use state::{Meter, Metered, Traffic};
 use subtle::ConstantTimeEq;
 use tls_stream::{DirectWrite, SpliceReader, TlsStream};
@@ -1028,44 +1029,36 @@ pub(crate) async fn serve(
     live: LiveInbound,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     let (tag, label) = {
         let cur = live.read().unwrap();
         (cur.tag.clone(), cur.transport.label())
     };
-    let counters = traffic.metrics.inbound_counters(&tag, label);
-    println!("VLESS listener ready on {}", listener.local_addr()?);
-    loop {
-        let (socket, peer) = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
-            accepted = accept_tcp(&listener) => accepted?,
-        };
-        let peer = canonical_address(peer);
-        if tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
+    let mut acceptor =
+        inbound_pipeline::TcpAcceptor::new(listener, tag, label, traffic.clone(), shutdown);
+    println!("VLESS listener ready on {}", acceptor.local_addr()?);
+    while let Some(accepted) = acceptor.next().await? {
         let inbound = live.read().unwrap().clone();
         let backend = backend.clone();
         let traffic = traffic.clone();
-        let counters = counters.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            let _active = traffic.metrics.track_connection(&counters);
-            if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {
-                eprintln!("Session rejected or closed: {error:#}");
+            let _slot = accepted._slot;
+            let _active = accepted._active;
+            if let Err(error) =
+                session(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            {
+                inbound_pipeline::log_inbound_error(
+                    &inbound.tag,
+                    inbound.transport.label(),
+                    Some(accepted.peer),
+                    "session",
+                    &error,
+                );
             }
         });
     }
+    Ok(())
 }
 async fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
     loop {
@@ -1109,16 +1102,11 @@ async fn session(
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    let idle = inbound.socket_options.tcp_keep_alive_idle;
-    let interval = inbound.socket_options.tcp_keep_alive_interval;
-    if idle != 0 || interval != 0 {
-        let delay = if idle == 0 { interval } else { idle };
-        let mut keepalive = TcpKeepalive::new().with_time(Duration::from_secs(delay));
-        if interval != 0 {
-            keepalive = keepalive.with_interval(Duration::from_secs(interval));
-        }
-        SockRef::from(&socket).set_tcp_keepalive(&keepalive)?;
-    }
+    inbound_pipeline::apply_tcp_keepalive(
+        &socket,
+        inbound.socket_options.tcp_keep_alive_idle,
+        inbound.socket_options.tcp_keep_alive_interval,
+    )?;
     let local_listener = canonical_address(socket.local_addr()?);
     if let Some(mask) = &inbound.fragment {
         ensure!(
@@ -1127,18 +1115,14 @@ async fn session(
         );
     }
     let (peer, listener) = if inbound.socket_options.accept_proxy_protocol {
-        let trusted = &inbound.socket_options.trusted_proxy_protocol_sources;
-        ensure!(
-            (inbound.address.ip().is_loopback() && peer.ip().is_loopback())
-                || trusted.iter().any(|network| network.contains(&peer.ip())),
-            "PROXY protocol sender is not trusted"
-        );
-        let (source, destination) = timeout(
-            CONNECT_TIMEOUT,
-            proxy_protocol::addresses(&mut socket, peer, local_listener),
+        inbound_pipeline::read_proxy_protocol(
+            &mut socket,
+            peer,
+            local_listener,
+            inbound.address,
+            &inbound.socket_options.trusted_proxy_protocol_sources,
         )
-        .await??;
-        (canonical_address(source), canonical_address(destination))
+        .await?
     } else {
         (peer, local_listener)
     };
@@ -1172,10 +1156,25 @@ async fn session(
                         }
                         Ok(None) => {
                             traffic.metrics.inc_reality_fallback();
+                            inbound_pipeline::log_inbound_event(
+                                &inbound.tag,
+                                "reality",
+                                Some(peer),
+                                "fallback",
+                                log::Level::Debug,
+                                "non-REALITY client passed through to fallback destination",
+                            );
                             return Ok(());
                         }
                         Err(err) => {
                             traffic.metrics.inc_reality_error();
+                            inbound_pipeline::log_inbound_error(
+                                &inbound.tag,
+                                "reality",
+                                Some(peer),
+                                "handshake",
+                                &err,
+                            );
                             return Err(err);
                         }
                     }

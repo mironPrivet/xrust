@@ -267,7 +267,7 @@ impl Inbound {
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         let endpoint = quic::listen(
             self.address,
@@ -278,14 +278,12 @@ impl Inbound {
         Ok(tokio::spawn(async move {
             println!("Hysteria listener ready on {}", endpoint.local_addr()?);
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+            let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
+            let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
             loop {
                 let incoming = tokio::select! {
-                    res = shutdown.changed() => {
-                        if res.is_err() || *shutdown.borrow() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
                     next = endpoint.accept() => {
                         let Some(incoming) = next else {
                             break;
@@ -293,19 +291,33 @@ impl Inbound {
                         incoming
                     }
                 };
+                let peer = canonical_address(incoming.remote_address());
+                if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                    incoming.refuse();
+                    continue;
+                }
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     incoming.refuse();
                     continue;
                 };
+                let active = traffic.metrics.track_connection(&counters);
                 let (inbound, backend, traffic) =
                     (inbound.clone(), backend.clone(), traffic.clone());
                 let listener = canonical_address(endpoint.local_addr()?);
                 tokio::spawn(async move {
                     let _slot = slot;
+                    let _active = active;
+                    let tag = inbound.tag.clone();
                     if let Err(error) =
                         connection(incoming, listener, inbound, backend, traffic).await
                     {
-                        eprintln!("Hysteria connection closed: {error:#}");
+                        crate::inbound_pipeline::log_inbound_error(
+                            &tag,
+                            "hysteria2",
+                            Some(peer),
+                            "session",
+                            &error,
+                        );
                     }
                 });
             }

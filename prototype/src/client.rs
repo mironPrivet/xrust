@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ use crate::routing::{Host, Target, validate_domain};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::Traffic;
 use crate::udp::{self, ContextInfo, Packet};
-use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+use crate::{CONNECT_TIMEOUT, canonical_address};
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_DATAGRAM: usize = 65_535;
@@ -168,36 +168,39 @@ pub async fn serve_live(
     live: LiveInbound,
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    println!("local proxy ready on {}", listener.local_addr()?);
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    loop {
-        let (socket, peer) = tokio::select! {
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
-            accepted = accept_tcp(&listener) => accepted?,
+    let (tag, proto) = {
+        let cur = live.read().unwrap();
+        let proto = match cur.protocol {
+            Protocol::Socks => "socks",
+            Protocol::Http => "http",
         };
-        let peer = canonical_address(peer);
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
+        (cur.tag.clone(), proto)
+    };
+    let mut acceptor =
+        crate::inbound_pipeline::TcpAcceptor::new(listener, tag, proto, traffic.clone(), shutdown);
+    println!("local proxy ready on {}", acceptor.local_addr()?);
+    while let Some(accepted) = acceptor.next().await? {
         let inbound = live.read().unwrap().clone();
         let (backend, traffic) = (backend.clone(), traffic.clone());
         tokio::spawn(async move {
-            let _slot = slot;
-            if let Err(error) = session(socket, peer, &inbound, &backend, traffic).await {
-                eprintln!("local session closed: {error:#}");
+            let _slot = accepted._slot;
+            let _active = accepted._active;
+            if let Err(error) =
+                session(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            {
+                crate::inbound_pipeline::log_inbound_error(
+                    &inbound.tag,
+                    proto,
+                    Some(accepted.peer),
+                    "session",
+                    &error,
+                );
             }
         });
     }
+    Ok(())
 }
 
 struct Handshake {

@@ -1476,7 +1476,10 @@ async fn handle_inbound_wire_packet(
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         let traffic = traffic.clone();
+                        let wg_counters = traffic.metrics.inbound_counters(&inbound.tag, "wireguard");
                         tokio::spawn(async move {
+                            let _active = traffic.metrics.track_connection(&wg_counters);
+                            let tag = inbound.tag.clone();
                             if let Err(err) = serve_inbound_tcp(
                                 stream,
                                 src,
@@ -1489,7 +1492,14 @@ async fn handle_inbound_wire_packet(
                             )
                             .await
                             {
-                                eprintln!("WireGuard inbound TCP session closed: {err:#}");
+                                crate::inbound_pipeline::log_inbound_event(
+                                    &tag,
+                                    "wireguard",
+                                    Some(src),
+                                    "tcp",
+                                    crate::log::Level::Debug,
+                                    &format!("dst={dst} closed: {err:#}"),
+                                );
                             }
                         });
                     }

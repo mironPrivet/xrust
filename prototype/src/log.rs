@@ -356,6 +356,22 @@ pub fn emit_inbound(inbound: &str, level: Level, message: &str) {
     emit_for(Some(inbound), level, message);
 }
 
+/// Masks `ip` using the configured `maskAddress` policy for `inbound` (or global default).
+pub fn mask_ip_for_inbound(inbound: &str, ip: IpAddr) -> String {
+    let mask = LOGGER
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|logger| {
+            logger
+                .inbounds
+                .get(inbound)
+                .map_or(logger.global.mask, |cfg| cfg.mask)
+        })
+        .unwrap_or(MaskAddress::None);
+    mask_ip(ip, mask)
+}
+
 fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
     let guard = LOGGER.read().unwrap();
     match guard.as_ref() {
