@@ -1286,6 +1286,27 @@ pub(crate) struct ReloadConfig {
 
 /// Parses and validates an Xray/XRUST JSON profile for hot-reload without
 /// mutating global logger, router, or listener state.
+/// Inbound tags that serve the gRPC API: the one named like `api.tag` and, as in
+/// Xray's classic setup, any a routing rule sends to `api.tag`.
+fn api_inbound_tags(
+    api_tag: Option<&str>,
+    routing: &serde_json::Value,
+) -> std::collections::HashSet<String> {
+    let Some(api_tag) = api_tag else {
+        return Default::default();
+    };
+    let rules = routing["rules"].as_array().into_iter().flatten();
+    rules
+        .filter(|rule| rule["outboundTag"] == api_tag)
+        .flat_map(|rule| match &rule["inboundTag"] {
+            serde_json::Value::Array(tags) => tags.iter().filter_map(|t| t.as_str()).collect(),
+            tag => tag.as_str().into_iter().collect::<Vec<_>>(),
+        })
+        .chain([api_tag])
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
     refuse_retired(&value)?;
@@ -1306,13 +1327,12 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         .map(|a| a.tag.as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
     for value in profile.inbounds {
         match value["protocol"].as_str() {
             Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {}
             Some("dokodemo-door" | "tunnel")
-                if api_tag
-                    .as_deref()
-                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) => {}
+                if value["tag"].as_str().is_some_and(|tag| api_inbounds.contains(tag)) => {}
             Some("vless") => {
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
@@ -1563,6 +1583,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .map(|a| a.tag.as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
     if let Some(api_cfg) = &profile.api
         && !api_cfg.listen.is_empty()
     {
@@ -1589,9 +1610,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 );
             }
             Some("dokodemo-door" | "tunnel")
-                if api_tag
-                    .as_deref()
-                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) =>
+                if value["tag"].as_str().is_some_and(|tag| api_inbounds.contains(tag)) =>
             {
                 let listen_ip = value["listen"]
                     .as_str()
@@ -2888,5 +2907,27 @@ mod client_profile_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod api_inbound_tests {
+    /// Old-style Xray API: any dokodemo inbound routed to `api.tag` serves the
+    /// API, whatever the inbound itself is called.
+    #[tokio::test]
+    async fn dokodemo_routed_to_api_tag_serves_the_api() {
+        let config = super::load_json(
+            r#"{"api":{"tag":"API","services":["RoutingService"]},
+            "inbounds":[
+              {"tag":"socks","listen":"127.0.0.1","port":1080,"protocol":"socks"},
+              {"tag":"API_IN","listen":"127.0.0.1","port":10090,"protocol":"dokodemo-door",
+               "settings":{"address":"127.0.0.1"}}],
+            "outbounds":[{"tag":"DIRECT","protocol":"freedom"}],
+            "routing":{"rules":[{"type":"field","inboundTag":["API_IN"],"outboundTag":"API"}]}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.api_tcp, Some("127.0.0.1:10090".parse().unwrap()));
+        assert!(config.dokodemo.is_empty());
     }
 }

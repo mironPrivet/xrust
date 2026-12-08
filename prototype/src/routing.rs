@@ -149,7 +149,7 @@ pub(crate) struct RuleConfig {
     #[serde(default)]
     pub(crate) protocol: StringList,
     #[serde(default)]
-    webhook: Option<WebhookConfig>,
+    pub(crate) webhook: Option<WebhookConfig>,
     #[serde(default)]
     pub(crate) outbound_tag: String,
     #[serde(default)]
@@ -1388,59 +1388,25 @@ impl Router {
     }
 
     pub(crate) fn add_rules(&self, configs: Vec<RuleConfig>, should_append: bool) -> Result<()> {
+        // Compile before locking: reading geodata takes long enough that holding
+        // the write lock would stall routing on every worker thread.
         let mut geodata = Geodata::default();
-        let mut policy = self.policy.write().unwrap();
-        let policy = &mut *policy;
-        if !should_append {
-            let mut domain_index = DomainTrie::new();
-            let mut rules = Vec::new();
-            let mut non_trie_rules = Vec::new();
-            let mut ip_rules = Vec::new();
-            for cfg in configs
-                .into_iter()
-                .filter(|r| r.outbound_tag != "REMNAWAVE_API")
-                .filter(|r| r.enabled.unwrap_or(true))
-            {
-                let rule_idx = u32::try_from(rules.len()).context("routing rule count overflow")?;
-                let (rule, fully_trie_owned) =
-                    Rule::compile(cfg, rule_idx, &mut geodata, Some(&mut domain_index))?;
-                match &rule.tag {
-                    Destination::Outbound(tag) => ensure!(
-                        policy.outbounds.contains_key(tag),
-                        "rule references unknown outbound {tag:?}"
-                    ),
-                    Destination::Balancer(tag) => ensure!(
-                        policy.balancers.contains_key(tag),
-                        "rule references unknown balancer {tag:?}"
-                    ),
-                    Destination::Block => {}
-                }
-                if !fully_trie_owned {
-                    non_trie_rules.push(rule_idx);
-                }
-                if rule.present_mask & FIELD_IP != 0 {
-                    ip_rules.push(rule_idx);
-                }
-                rules.push(rule);
-            }
-            domain_index.seal();
-            policy.rules = rules;
-            policy.domain_index = domain_index;
-            policy.non_trie_rules = non_trie_rules;
-            policy.ip_rules = ip_rules;
-            return Ok(());
-        }
-
+        let mut domain_index = DomainTrie::new();
         let mut compiled = Vec::new();
-        let base = policy.rules.len();
         for cfg in configs
             .into_iter()
             .filter(|r| r.outbound_tag != "REMNAWAVE_API")
             .filter(|r| r.enabled.unwrap_or(true))
         {
-            let rule_idx =
-                u32::try_from(base + compiled.len()).context("routing rule count overflow")?;
-            let (rule, _) = Rule::compile(cfg, rule_idx, &mut geodata, None)?;
+            let rule_idx = u32::try_from(compiled.len()).context("routing rule count overflow")?;
+            // Only a replaced policy gets a fresh domain index to absorb into.
+            let index = (!should_append).then_some(&mut domain_index);
+            compiled.push(Rule::compile(cfg, rule_idx, &mut geodata, index)?);
+        }
+
+        let mut policy = self.policy.write().unwrap();
+        let policy = &mut *policy;
+        for (rule, _) in &compiled {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
                     policy.outbounds.contains_key(tag),
@@ -1452,10 +1418,21 @@ impl Router {
                 ),
                 Destination::Block => {}
             }
-            compiled.push((rule_idx, rule));
         }
-        for (rule_idx, rule) in compiled {
-            policy.non_trie_rules.push(rule_idx);
+        let base = if should_append { policy.rules.len() } else { 0 };
+        u32::try_from(base + compiled.len()).context("routing rule count overflow")?;
+        if !should_append {
+            domain_index.seal();
+            policy.domain_index = domain_index;
+            policy.rules.clear();
+            policy.non_trie_rules.clear();
+            policy.ip_rules.clear();
+        }
+        for (rule, fully_trie_owned) in compiled {
+            let rule_idx = policy.rules.len() as u32;
+            if !fully_trie_owned {
+                policy.non_trie_rules.push(rule_idx);
+            }
             if rule.present_mask & FIELD_IP != 0 {
                 policy.ip_rules.push(rule_idx);
             }
