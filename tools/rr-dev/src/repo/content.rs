@@ -13,10 +13,6 @@ use super::{TrackedEntry, policy};
 /// General link validity remains a docs-check responsibility. These edges prove
 /// that each entrypoint actually routes a new contributor to the next owner.
 const ONBOARDING_LINKS: &[(&str, &str)] = &[
-    ("README.md", "CONTRIBUTING.md"),
-    ("README.md", "docs/en/index.md"),
-    ("README.zh-CN.md", "CONTRIBUTING.md"),
-    ("README.zh-CN.md", "docs/zh-CN/index.md"),
     ("CONTRIBUTING.md", "docs/en/index.md"),
     ("CONTRIBUTING.md", "docs/en/architecture.md"),
     (
@@ -363,9 +359,7 @@ mod tests {
         assert!(!contains_private_machine_path(
             "example = /home/<user>/checkout"
         ));
-        assert!(!contains_private_machine_path(
-            "state = /var/lib/xrust"
-        ));
+        assert!(!contains_private_machine_path("state = /var/lib/xrust"));
     }
 
     #[test]

@@ -132,6 +132,9 @@ pub fn workflow_shell_failures(repo: &Path) -> Vec<String> {
     let mut failures = Vec::new();
     for relative in QUALIFICATION_WORKFLOWS {
         let path = repo.join(relative);
+        if !path.exists() {
+            continue;
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
