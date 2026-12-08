@@ -128,14 +128,9 @@ impl Lease {
     pub async fn renew(&self) -> Option<Result<(xhttp_link::Link, Lease)>> {
         let dial = self.pool.0.redial.lock().unwrap().clone()?;
         let keep_alive = self.pool.0.xmux.keep_alive();
-        let next = self.pool.get(|| {
-            let dial = dial.clone();
-            async move {
-                let io = dial().await?;
-                let (sender, received) = connect_h2(io, keep_alive).await?;
-                Ok(xhttp_link::Link::H2(sender, received))
-            }
-        });
+        let next = self
+            .pool
+            .get(|| xhttp_link::Link::h2(dial.clone(), keep_alive));
         Some(next.await)
     }
 
@@ -620,6 +615,7 @@ pub fn xhttp_builder() -> h2::client::Builder {
     builder
         .initial_window_size(XHTTP_WINDOW)
         .initial_connection_window_size(4 * XHTTP_WINDOW)
+        .initial_max_send_streams(xhttp_link::H2_INITIAL_STREAMS)
         .enable_push(false);
     builder
 }
@@ -663,11 +659,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let (client, server) = tokio::io::duplex(1 << 16);
         peers.lock().unwrap().push(server);
-        let (sender, connection) = h2::client::Builder::new()
-            .handshake::<_, Bytes>(client)
-            .await?;
-        tokio::spawn(connection);
-        Ok(xhttp_link::Link::H2(sender, Default::default()))
+        let client = std::sync::Mutex::new(Some(client));
+        let dial: xhttp_link::Dial = Arc::new(move || {
+            let client = client.lock().unwrap().take();
+            Box::pin(async move {
+                let client = client.ok_or_else(|| anyhow::anyhow!("dialled twice"))?;
+                Ok(Box::new(client) as Box<dyn crate::backend::Tunnel>)
+            })
+        });
+        xhttp_link::Link::h2(dial, None).await
     }
 
     fn pool(xmux: serde_json::Value) -> Pool {
@@ -741,6 +741,93 @@ mod tests {
         let (_, next) = lease.renew().await.unwrap().unwrap();
         assert!(!next.spent());
         assert_eq!(peers.lock().unwrap().len(), 2);
+    }
+
+    /// An XHTTP server allowing `limit` streams a connection, and the dialer to it.
+    /// It answers every request and holds the stream until the client lets go.
+    fn limited_server(limit: u32) -> (xhttp_link::Dial, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (dialled, live) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counts = (dialled.clone(), live.clone());
+        let dial: xhttp_link::Dial = Arc::new(move || {
+            let (dialled, live) = counts.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let (client, server) = tokio::io::duplex(1 << 16);
+                dialled.fetch_add(1, Relaxed);
+                live.fetch_add(1, Relaxed);
+                tokio::spawn(async move {
+                    let mut connection = h2::server::Builder::new()
+                        .max_concurrent_streams(limit)
+                        .handshake::<_, Bytes>(server)
+                        .await
+                        .unwrap();
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        tokio::spawn(async move {
+                            let _request = request;
+                            let ok = http::Response::new(());
+                            if let Ok(mut send) = respond.send_response(ok, false) {
+                                let _ = std::future::poll_fn(|cx| send.poll_reset(cx)).await;
+                            }
+                        });
+                    }
+                    live.fetch_sub(1, Relaxed);
+                });
+                Ok(Box::new(client) as Box<dyn crate::backend::Tunnel>)
+            })
+        });
+        (dial, dialled, live)
+    }
+
+    /// A stream-up tunnel: a download and an upload, both answered and kept open.
+    async fn stream_up(pool: &Pool, dial: &xhttp_link::Dial) -> impl Sized + use<> {
+        let (link, lease) = pool
+            .get(|| xhttp_link::Link::h2(dial.clone(), None))
+            .await
+            .unwrap();
+        let down = Request::get("http://a.test/d").body(()).unwrap();
+        let (down, _) = link.open(down, false).await.unwrap();
+        let up = Request::post("http://a.test/u").body(()).unwrap();
+        let (up, upload) = link.open(up, true).await.unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(2), async {
+            (down.await.unwrap(), up.await.unwrap())
+        });
+        let bodies = answered
+            .await
+            .expect("a stream queued behind a full connection");
+        (bodies, upload, link, lease)
+    }
+
+    // The server's stream limit is not a limit on tunnels: Xray's HTTP/2 transport
+    // dials another connection instead of queueing behind a full one.
+    #[tokio::test]
+    async fn tunnels_past_the_servers_stream_limit_get_more_connections() {
+        let (dial, dialled, live) = limited_server(4);
+        let pool = pool(serde_json::json!({}));
+        let mut tunnels = Vec::new();
+        for _ in 0..20 {
+            tunnels.push(stream_up(&pool, &dial).await);
+        }
+        // 40 streams at 4 a connection.
+        assert!(live.load(Relaxed) >= 10, "{}", live.load(Relaxed));
+        assert_eq!(pool.len(), 3);
+        // Once idle, each of Xray's three is back to a single connection.
+        drop(tunnels);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(live.load(Relaxed), 3);
+        // Which the next tunnel takes without dialling.
+        let before = dialled.load(Relaxed);
+        let _tunnel = stream_up(&pool, &dial).await;
+        assert_eq!(dialled.load(Relaxed), before);
+    }
+
+    // Many tunnels may pick the connection before any of them has opened a stream.
+    #[tokio::test]
+    async fn a_burst_past_the_stream_limit_does_not_queue() {
+        let (dial, dialled, _) = limited_server(100);
+        let pool = pool(serde_json::json!({"maxConnections": 1}));
+        let burst = (0..150).map(|_| stream_up(&pool, &dial));
+        let _tunnels = futures_util::future::join_all(burst).await;
+        assert_eq!(dialled.load(Relaxed), 3);
     }
 
     #[test]
