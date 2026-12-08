@@ -493,8 +493,10 @@ impl UserShaper {
             self.any_enabled.store(true, Ordering::Release);
         }
 
-        // Fast path: bucket already exists (read lock).
-        if let Some(bucket) = self.buckets.read().unwrap().get(user_key) {
+        // Fast path: bucket already exists (read lock). The guard must end here:
+        // `recompute_enabled` takes `policy` and then `buckets` again.
+        let existing = self.buckets.read().unwrap().get(user_key).cloned();
+        if let Some(bucket) = existing {
             bucket.level.store(level, Ordering::Relaxed);
             *bucket.override_limit.lock().unwrap() = override_limit;
             bucket.apply_effective(effective);
@@ -577,6 +579,39 @@ impl UserShaper {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    /// `configure_user` on an existing bucket must not still hold the bucket
+    /// map when it recomputes: a writer queued in between deadlocks both.
+    #[test]
+    fn reconfiguring_a_user_beside_map_writers_does_not_deadlock() {
+        let shaper = Arc::new(UserShaper::default());
+        let limit = SpeedLimit {
+            uplink_bps: 8000,
+            downlink_bps: 8000,
+            burst_bytes: 1000,
+        };
+        shaper.configure_user("limited", 0, Some(limit));
+        shaper.configure_user("plain", 0, None);
+        let (done, finished) = std::sync::mpsc::channel();
+        for writer in [false, true] {
+            let (shaper, done) = (shaper.clone(), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..200_000 {
+                    if writer {
+                        shaper.remove_user("absent");
+                    } else {
+                        shaper.configure_user("plain", 0, None);
+                    }
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("shaper deadlocked");
+        }
+    }
 
     #[test]
     fn parse_speed_supports_mbit_gbit_and_synonyms() {
