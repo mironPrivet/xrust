@@ -236,6 +236,15 @@ mod imp {
     pub async fn copy(
         input: &TcpStream,
         output: &TcpStream,
+        written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        copy_shaped(input, output, None, written).await
+    }
+
+    pub async fn copy_shaped(
+        input: &TcpStream,
+        output: &TcpStream,
+        shaper: Option<(&crate::state::Meter, bool)>,
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
         let mut lease = match Lease::acquire() {
@@ -245,9 +254,12 @@ mod imp {
         let pipe_in = lease.pipe().write.as_raw_fd();
         let pipe_out = lease.pipe().read.as_raw_fd();
         loop {
+            let chunk = shaper
+                .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
+                .map_or(CHUNK, |limit| limit.min(CHUNK));
             let n = input
                 .async_io(Interest::READABLE, || {
-                    move_bytes(input.as_raw_fd(), pipe_in, CHUNK)
+                    move_bytes(input.as_raw_fd(), pipe_in, chunk)
                 })
                 .await;
             lease.pending = match n {
@@ -256,6 +268,7 @@ mod imp {
                 Err(error) if unsupported(&error) => return Ok(Transfer::Buffered(Vec::new())),
                 Err(error) => return Err(error),
             };
+            let moved = lease.pending;
             while lease.pending != 0 {
                 let n = output
                     .async_io(Interest::WRITABLE, || {
@@ -272,7 +285,15 @@ mod imp {
                 };
                 lease.pending -= size;
                 written(size);
-                lease.record(size);
+                if chunk > SMALL {
+                    lease.record(size);
+                }
+            }
+            if let Some((meter, uplink)) = shaper {
+                let wait = meter.reserve_shape(moved, uplink);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
             }
         }
     }
@@ -375,11 +396,184 @@ mod imp {
             tokio::try_join!(send, receive, relay)?;
             Ok(())
         }
+
+        #[tokio::test]
+        async fn shaped_splice_enforces_rate_limit_and_shares_bucket() -> io::Result<()> {
+            use std::collections::HashMap;
+            use std::net::{IpAddr, Ipv4Addr};
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            use crate::shaper::SpeedLimit;
+            use crate::state::{LevelPolicy, Meter, Traffic};
+
+            let traffic = Arc::new(Traffic::default());
+            let mut default_policy = LevelPolicy::default();
+            // 8 Mbit/s = 1_000_000 B/s, 32 KiB burst
+            default_policy.speed_limit = SpeedLimit {
+                uplink_bps: 1_000_000,
+                downlink_bps: 1_000_000,
+                burst_bytes: 32 * 1024,
+            };
+            traffic
+                .shaper
+                .apply_policy(&default_policy, &HashMap::new());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+
+            let streams = 4usize;
+            let per_stream = 256 * 1024usize;
+            let total_bytes = streams * per_stream;
+            let start = Instant::now();
+
+            let mut tasks = Vec::new();
+            for _ in 0..streams {
+                let traffic = Arc::clone(&traffic);
+                let (mut client, (input, _)) =
+                    tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+                let (mut output, (mut origin, _)) =
+                    tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+                let meter = Meter::new(
+                    traffic,
+                    "in",
+                    Some("out"),
+                    "alice",
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                );
+
+                tasks.push(tokio::spawn(async move {
+                    let payload = vec![0x5a_u8; per_stream];
+                    let send = async {
+                        client.write_all(&payload).await?;
+                        client.shutdown().await
+                    };
+                    let receive = async {
+                        let mut got = 0usize;
+                        let mut buf = vec![0u8; 32 * 1024];
+                        loop {
+                            let n = origin.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            got += n;
+                        }
+                        assert_eq!(got, per_stream);
+                        Ok::<_, io::Error>(())
+                    };
+                    let relay = async {
+                        let mut counted = 0usize;
+                        let res = copy_shaped(
+                            &input,
+                            &output,
+                            Some((&meter, false)),
+                            |n| counted += n,
+                        )
+                        .await?;
+                        assert!(matches!(res, Transfer::Complete));
+                        assert_eq!(counted, per_stream);
+                        output.shutdown().await
+                    };
+                    tokio::try_join!(send, receive, relay)?;
+                    Ok::<_, io::Error>(())
+                }));
+            }
+
+            for task in tasks {
+                task.await.unwrap()?;
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let actual_bps = total_bytes as f64 / elapsed;
+            // 1 MiB at 1 MB/s with 32 KiB burst -> ~1.016s; allow generous CI margin [0.75, 1.35] MB/s.
+            assert!(
+                (750_000.0..=1_350_000.0).contains(&actual_bps),
+                "expected ~1_000_000 B/s across {streams} spliced streams, got {actual_bps:.0} B/s in {elapsed:.3}s"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn shaped_splice_applies_hot_reload_on_open_connection() -> io::Result<()> {
+            use std::collections::HashMap;
+            use std::net::{IpAddr, Ipv4Addr};
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            use crate::shaper::SpeedLimit;
+            use crate::state::{LevelPolicy, Meter, Traffic};
+
+            let traffic = Arc::new(Traffic::default());
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (mut client, (input, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let (mut output, (mut origin, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let meter = Meter::new(
+                Arc::clone(&traffic),
+                "in",
+                Some("out"),
+                "bob",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            );
+
+            let relay = tokio::spawn(async move {
+                let res = copy_shaped(&input, &output, Some((&meter, true)), |_| {}).await?;
+                assert!(matches!(res, Transfer::Complete));
+                output.shutdown().await
+            });
+
+            // Phase 1: unlimited -> 256 KiB should fly through quickly.
+            let chunk = vec![0x33_u8; 256 * 1024];
+            let t0 = Instant::now();
+            let mut rx = vec![0u8; chunk.len()];
+            tokio::try_join!(client.write_all(&chunk), origin.read_exact(&mut rx))?;
+            assert!(
+                t0.elapsed().as_secs_f64() < 0.5,
+                "unshaped splice took too long: {:?}",
+                t0.elapsed()
+            );
+
+            // Phase 2: hot-reload enables 4 Mbit/s (500_000 B/s, 16 KiB burst) on the open connection.
+            let mut limited = LevelPolicy::default();
+            limited.speed_limit = SpeedLimit {
+                uplink_bps: 500_000,
+                downlink_bps: 500_000,
+                burst_bytes: 16 * 1024,
+            };
+            traffic.shaper.apply_policy(&limited, &HashMap::new());
+
+            let chunk2 = vec![0x44_u8; 512 * 1024];
+            let mut rx2 = vec![0u8; chunk2.len()];
+            let t1 = Instant::now();
+            tokio::try_join!(client.write_all(&chunk2), origin.read_exact(&mut rx2))?;
+            let d1 = t1.elapsed().as_secs_f64();
+            assert!(
+                d1 >= 0.70,
+                "hot-reloaded limit did not throttle open splice connection: {d1:.3}s for 512 KiB at 500 KB/s"
+            );
+
+            // Phase 3: hot-reload removes limit -> 512 KiB should complete quickly again.
+            traffic
+                .shaper
+                .apply_policy(&LevelPolicy::default(), &HashMap::new());
+            let t2 = Instant::now();
+            tokio::try_join!(client.write_all(&chunk2), origin.read_exact(&mut rx2))?;
+            let d2 = t2.elapsed().as_secs_f64();
+            assert!(
+                d2 < 0.5,
+                "removing limit via hot-reload did not unthrottle open splice connection: {d2:.3}s"
+            );
+
+            client.shutdown().await?;
+            relay.await.unwrap()?;
+            Ok(())
+        }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use imp::{Transfer, clone_socket, copy, copy_tcp, enabled};
+pub use imp::{Transfer, clone_socket, copy_shaped, copy_tcp, enabled};
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod imp {
@@ -404,6 +598,15 @@ mod imp {
         Ok(Transfer::Buffered(Vec::new()))
     }
 
+    pub async fn copy_shaped(
+        _input: &TcpStream,
+        _output: &TcpStream,
+        _shaper: Option<(&crate::state::Meter, bool)>,
+        _written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        Ok(Transfer::Buffered(Vec::new()))
+    }
+
     pub fn clone_socket(_socket: &TcpStream) -> io::Result<TcpStream> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -418,4 +621,4 @@ mod imp {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub use imp::{Transfer, clone_socket, copy, copy_tcp, enabled};
+pub use imp::{Transfer, clone_socket, copy_shaped, copy_tcp, enabled};

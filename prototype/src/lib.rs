@@ -2241,9 +2241,6 @@ fn split_stream<S: Tunnel>(
 }
 
 fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
-    if origin.meter().is_shaped() {
-        return None;
-    }
     let socket = (&**origin.inner() as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
     Some((splice::clone_socket(socket).ok()?, origin.meter().clone()))
 }
@@ -2277,7 +2274,7 @@ async fn relay_raw_uplink(
         if splice::enabled() {
             progress.spliced();
         }
-        match splice::copy(&read, &socket, |size| {
+        match splice::copy_shaped(&read, &socket, Some((&meter, true)), |size| {
             meter.add(size, true);
             progress.add(size);
         })
@@ -2296,7 +2293,6 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
     if splice::enabled()
-        && !origin.meter().is_shaped()
         && (&stream as &dyn std::any::Any).is::<TcpStream>()
         && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
     {
@@ -2348,36 +2344,49 @@ async fn relay_spliced_tcp(
     let up_progress = progress.clone();
     let down_progress = progress.clone();
     let uplink = async {
-        if let splice::Transfer::Buffered(leftover) =
-            splice::copy(c_read.as_ref(), r_write.as_ref(), |size| {
+        if let splice::Transfer::Buffered(leftover) = splice::copy_shaped(
+            c_read.as_ref(),
+            r_write.as_ref(),
+            Some((&up_meter, true)),
+            |size| {
                 up_meter.add(size, true);
                 up_progress.add(size);
-            })
-            .await?
+            },
+        )
+        .await?
         {
             if !leftover.is_empty() {
                 r_write.write_all(&leftover).await?;
                 up_meter.add(leftover.len(), true);
                 up_progress.add(leftover.len());
+                up_meter.shape(leftover.len(), true).await;
             }
-            let mut r = up_progress.reader(Metered::new(c_read, up_meter.clone()));
-            half_close::copy(&mut r, &mut r_write).await?;
+            let mut r = up_progress.reader(c_read);
+            let mut w = Metered::new(r_write, up_meter.clone());
+            half_close::copy(&mut r, &mut w).await?;
+            w.shutdown().await?;
+            return Ok::<_, anyhow::Error>(());
         }
         r_write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        if let splice::Transfer::Buffered(leftover) =
-            splice::copy(r_read.as_ref(), c_write.as_ref(), |size| {
+        if let splice::Transfer::Buffered(leftover) = splice::copy_shaped(
+            r_read.as_ref(),
+            c_write.as_ref(),
+            Some((&down_meter, false)),
+            |size| {
                 down_meter.add(size, false);
                 down_progress.add(size);
-            })
-            .await?
+            },
+        )
+        .await?
         {
             if !leftover.is_empty() {
                 c_write.write_all(&leftover).await?;
                 down_meter.add(leftover.len(), false);
                 down_progress.add(leftover.len());
+                down_meter.shape(leftover.len(), false).await;
             }
             let mut r = down_progress.reader(Metered::new(r_read, down_meter.clone()));
             half_close::copy(&mut r, &mut c_write).await?;
@@ -2440,14 +2449,21 @@ async fn relay_vision_padded(
                 (splice::enabled(), &direct.socket, &origin)
             {
                 progress.spliced();
-                match splice::copy(origin, client, |size| {
+                match splice::copy_shaped(origin, client, Some((meter, false)), |size| {
                     meter.add(size, false);
                     progress.add(size);
                 })
                 .await?
                 {
                     splice::Transfer::Complete => return Ok(write.shutdown().await?),
-                    splice::Transfer::Buffered(tail) => write.write_all(&tail).await?,
+                    splice::Transfer::Buffered(tail) => {
+                        if !tail.is_empty() {
+                            meter.add(tail.len(), false);
+                            progress.add(tail.len());
+                            write.write_all(&tail).await?;
+                            meter.shape(tail.len(), false).await;
+                        }
+                    }
                 }
             }
             break;

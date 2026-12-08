@@ -589,11 +589,6 @@ impl Meter {
     }
 
     #[inline]
-    pub fn is_shaped(&self) -> bool {
-        self.bucket().is_some_and(|b| b.is_shaped())
-    }
-
-    #[inline]
     pub fn shape_chunk_limit(&self, uplink: bool) -> Option<usize> {
         self.bucket().and_then(|b| b.max_chunk(uplink))
     }
