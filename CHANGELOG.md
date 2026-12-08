@@ -12,9 +12,11 @@ All notable user-facing changes to this project are documented in this file.
 - Неверный выбор маршрута, если правила менялись во время DNS-запроса.
 - Переполнение стека в reverse-прокси.
 - Загрузка правил и перезагрузка конфига больше не задерживают обработку трафика.
+- Завышенное потребление памяти (~+10 MiB RSS на простое) на Linux с `transparent_hugepage=always`: при запуске отключён THP для стеков потоков (`PR_SET_THP_DISABLE`), `AnonHugePages` снизился с 10 MiB до 0 MiB.
 
 #### Улучшено
 - Соединения с лимитом скорости используют `splice(2)` (Vision и прямой TCP): нагрузка на CPU на них ниже на 46–71% по замеру на loopback, точность лимита прежняя.
+- Fast Rebind при смене сети теперь использует нативные уведомления ОС на Windows (`NotifyIpInterfaceChange` / `NotifyRouteChange2`) и macOS (`PF_ROUTE`) в дополнение к Linux `rtnetlink` и ручному вызову `on_network_changed()`.
 
 #### При обновлении
 - TCP-маски `finalmask` теперь применяются и под TLS / REALITY (раньше там игнорировались). Если такая маска указана в профиле, она должна быть и у клиентов.

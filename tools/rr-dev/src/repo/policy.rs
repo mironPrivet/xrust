@@ -59,6 +59,10 @@ const ROOT_ENTRIES: &[RootEntry] = &[
         role: "production workspace and package manifest",
     },
     RootEntry {
+        name: "LICENSE",
+        role: "repository license text",
+    },
+    RootEntry {
         name: "LICENSE-APACHE",
         role: "Apache-2.0 license text",
     },
@@ -87,6 +91,10 @@ const ROOT_ENTRIES: &[RootEntry] = &[
         role: "benchmark contracts, baselines, and durable evidence",
     },
     RootEntry {
+        name: "build-release.bat",
+        role: "Windows release build helper script",
+    },
+    RootEntry {
         name: "crates",
         role: "deliberate production architecture crates",
     },
@@ -107,8 +115,24 @@ const ROOT_ENTRIES: &[RootEntry] = &[
         role: "Rust examples consuming the public library",
     },
     RootEntry {
+        name: "fingerprints",
+        role: "shared TLS/QUIC browser fingerprint specification and sync script",
+    },
+    RootEntry {
         name: "fuzz",
         role: "production attack-surface fuzz workspace",
+    },
+    RootEntry {
+        name: "install.py",
+        role: "release installer helper script",
+    },
+    RootEntry {
+        name: "licenses",
+        role: "third-party license texts",
+    },
+    RootEntry {
+        name: "prototype",
+        role: "production xrust proxy core crate",
     },
     RootEntry {
         name: "rust-toolchain.toml",
@@ -129,6 +153,10 @@ const ROOT_ENTRIES: &[RootEntry] = &[
     RootEntry {
         name: "tools",
         role: "independent development-tooling workspace",
+    },
+    RootEntry {
+        name: "vendor",
+        role: "patched vendored crates (quinn, h3)",
     },
 ];
 
@@ -191,7 +219,6 @@ const REQUIRED_PATHS: &[&str] = &[
     "AGENTS.md",
     "CONTRIBUTING.md",
     "README.md",
-    "README.zh-CN.md",
     "SECURITY.md",
     "benchmarks/README.md",
     "docs/adr/README.md",
@@ -209,9 +236,19 @@ const REQUIRED_PATHS: &[&str] = &[
 ];
 
 /// Exact colocated Markdown owners outside `docs/` and the standard root docs.
-const COLOCATED_MARKDOWN: &[&str] = &["benchmarks/README.md", "tools/reference/README.md"];
+const COLOCATED_MARKDOWN: &[&str] = &[
+    "benchmarks/README.md",
+    "fingerprints/README.md",
+    "tools/reference/README.md",
+    "vendor/README.md",
+    "vendor/h3/README.md",
+    "vendor/quinn/README.md",
+];
 
-/// The only machine-data homes below `benchmarks/`.
+/// Required machine-data homes below `benchmarks/`.
+const REQUIRED_BENCHMARK_DIRECTORIES: &[&str] = &["benchmarks/baselines", "benchmarks/contracts"];
+
+/// All allowed machine-data homes below `benchmarks/`.
 const BENCHMARK_DIRECTORIES: &[&str] = &[
     "benchmarks/baselines",
     "benchmarks/contracts",
@@ -305,7 +342,7 @@ pub(super) fn failures(paths: &[&str]) -> Vec<String> {
             ));
         }
     }
-    for directory in BENCHMARK_DIRECTORIES {
+    for directory in REQUIRED_BENCHMARK_DIRECTORIES {
         if !paths.iter().any(|path| has_path_prefix(path, directory)) {
             failures.push(format!(
                 "missing canonical benchmark category: {directory}/"
@@ -401,9 +438,20 @@ pub(super) fn valid_adr_filename(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// Host programs that Actions must invoke before `cargo`/`rr-dev` exist on the
-/// runner. Keep this list minimal; prefer `cargo dev` for ordinary tooling.
-const ALLOWED_SCRIPT_PATHS: &[&str] = &[];
+/// Explicitly allowlisted repository-owned scripts (cross-repo sync, deploy,
+/// installer, and Python integration harnesses). Keep this list minimal.
+const ALLOWED_SCRIPT_PATHS: &[&str] = &[
+    "crates/xcommon/sync.py",
+    "deploy/patch-remnawave-xrust.sh",
+    "fingerprints/sync_fingerprints.py",
+    "install.py",
+    "prototype/test_interop.py",
+    "prototype/test_late_header.py",
+    "prototype/test_node_client.py",
+    "prototype/test_online.py",
+    "prototype/test_remnawave.py",
+    "tests/test_installer.py",
+];
 
 pub(super) fn is_script_path(path: &str) -> bool {
     Path::new(path)

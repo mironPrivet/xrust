@@ -4,8 +4,14 @@
 //!   socket for `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE`, `RTM_DELROUTE`,
 //!   `RTM_NEWLINK`, and `RTM_DELLINK` events via Tokio's `AsyncFd`, without
 //!   modifying any host network configuration.
-//! - Windows / macOS / other OS: compiles cleanly with platform hook stubs
-//!   while manual `on_network_changed()` triggers work identically everywhere.
+//! - Windows: registers IP Helper API callbacks (`NotifyIpInterfaceChange` and
+//!   `NotifyRouteChange2` from `iphlpapi.dll`, cancelled via `CancelMibChangeNotify2`
+//!   on shutdown).
+//! - macOS: listens on a non-blocking `PF_ROUTE` (`AF_ROUTE`) raw routing socket
+//!   via Tokio's `AsyncFd` for `RTM_ADD`/`RTM_DELETE`/`RTM_CHANGE`/`RTM_NEWADDR`/
+//!   `RTM_DELADDR`/`RTM_IFINFO`/`RTM_IFANNOUNCE` kernel notifications.
+//! - Other OS: compiles cleanly with a fallback stub while manual
+//!   `on_network_changed()` triggers work identically everywhere.
 //! - OS bursts are coalesced/debounced (default 75 ms trailing-edge, 150 ms
 //!   max-wait cap) so a single Wi-Fi <-> LTE handover fires one rebind.
 //!   Manual calls via `embed::on_network_changed()` bypass debounce (0 ms).
@@ -299,43 +305,334 @@ mod platform {
     }
 }
 
+/// Parses one or more BSD `PF_ROUTE` (`rt_msghdr` / `if_msghdr` / `ifa_msghdr`)
+/// messages from `buf` and returns the most specific network-change kind found.
+///
+/// Every BSD routing message starts with `[rtm_msglen: u16, rtm_version: u8, rtm_type: u8]`
+/// in native byte order.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn parse_bsd_route_messages(buf: &[u8]) -> Option<ChangeKind> {
+    // BSD <net/route.h> message types on macOS/Darwin.
+    const RTM_ADD: u8 = 0x1;
+    const RTM_DELETE: u8 = 0x2;
+    const RTM_CHANGE: u8 = 0x3;
+    const RTM_REDIRECT: u8 = 0x6;
+    const RTM_NEWADDR: u8 = 0xc;
+    const RTM_DELADDR: u8 = 0xd;
+    const RTM_IFINFO: u8 = 0xe;
+    const RTM_IFANNOUNCE: u8 = 0x11;
+
+    let mut offset = 0usize;
+    let mut found: Option<ChangeKind> = None;
+
+    while offset + 4 <= buf.len() {
+        let msg_len = u16::from_ne_bytes([buf[offset], buf[offset + 1]]) as usize;
+        let msg_type = buf[offset + 3];
+        if msg_len < 4 || offset.saturating_add(msg_len) > buf.len() {
+            break;
+        }
+        match msg_type {
+            RTM_NEWADDR | RTM_DELADDR => found = Some(ChangeKind::Address),
+            RTM_ADD | RTM_DELETE | RTM_CHANGE | RTM_REDIRECT => {
+                if found != Some(ChangeKind::Address) {
+                    found = Some(ChangeKind::Route);
+                }
+            }
+            RTM_IFINFO | RTM_IFANNOUNCE => {
+                if found.is_none() {
+                    found = Some(ChangeKind::Link);
+                }
+            }
+            _ => {}
+        }
+        offset = offset.saturating_add(msg_len);
+    }
+    found
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::ffi::c_void;
+    use std::ptr;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
 
-    use super::ChangeKind;
+    use super::{ChangeKind, DEFAULT_MAX_DEBOUNCE, run_debouncer};
 
-    // Platform stub for Windows (IP Helper `NotifyIpInterfaceChange` / `NotifyRouteChange2`).
-    // Manual `embed::on_network_changed()` works immediately on all platforms.
-    pub(super) async fn run_platform_monitor(
-        _debounce: Duration,
-        mut shutdown: watch::Receiver<bool>,
-        _on_change: Arc<dyn Fn(ChangeKind) + Send + Sync>,
+    const AF_UNSPEC: u16 = 0;
+    const NO_ERROR: u32 = 0;
+
+    type Handle = *mut c_void;
+    type InterfaceCb =
+        unsafe extern "system" fn(caller_context: *const c_void, row: *const c_void, notif: u32);
+    type RouteCb =
+        unsafe extern "system" fn(caller_context: *const c_void, row: *const c_void, notif: u32);
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn NotifyIpInterfaceChange(
+            family: u16,
+            callback: InterfaceCb,
+            caller_context: *const c_void,
+            initial_notification: u8,
+            notification_handle: *mut Handle,
+        ) -> u32;
+
+        fn NotifyRouteChange2(
+            address_family: u16,
+            callback: RouteCb,
+            caller_context: *const c_void,
+            initial_notification: u8,
+            notification_handle: *mut Handle,
+        ) -> u32;
+
+        fn CancelMibChangeNotify2(notification_handle: Handle) -> u32;
+    }
+
+    struct CallbackCtx {
+        tx: mpsc::Sender<ChangeKind>,
+    }
+
+    unsafe extern "system" fn on_ip_interface_change(
+        caller_context: *const c_void,
+        _row: *const c_void,
+        _notif: u32,
     ) {
-        let _ = shutdown.wait_for(|&v| v).await;
+        if caller_context.is_null() {
+            return;
+        }
+        // SAFETY: `caller_context` points to a heap-allocated `CallbackCtx` kept
+        // alive until `CancelMibChangeNotify2` completes in `NotifyGuard::drop`.
+        let ctx = unsafe { &*(caller_context as *const CallbackCtx) };
+        let _ = ctx.tx.try_send(ChangeKind::Address);
+    }
+
+    unsafe extern "system" fn on_route_change(
+        caller_context: *const c_void,
+        _row: *const c_void,
+        _notif: u32,
+    ) {
+        if caller_context.is_null() {
+            return;
+        }
+        // SAFETY: `caller_context` points to a heap-allocated `CallbackCtx` kept
+        // alive until `CancelMibChangeNotify2` completes in `NotifyGuard::drop`.
+        let ctx = unsafe { &*(caller_context as *const CallbackCtx) };
+        let _ = ctx.tx.try_send(ChangeKind::Route);
+    }
+
+    struct NotifyGuard {
+        iface_handle: Handle,
+        route_handle: Handle,
+        ctx_ptr: *mut CallbackCtx,
+    }
+
+    // SAFETY: Handles are OS notification tokens cancelled via `CancelMibChangeNotify2`;
+    // `CallbackCtx` contains only `mpsc::Sender<ChangeKind>` which is `Send + Sync`.
+    unsafe impl Send for NotifyGuard {}
+
+    impl Drop for NotifyGuard {
+        fn drop(&mut self) {
+            // Cancel both notifications FIRST; MSDN guarantees `CancelMibChangeNotify2`
+            // waits for any in-flight callback to return before returning.
+            if !self.iface_handle.is_null() {
+                unsafe {
+                    CancelMibChangeNotify2(self.iface_handle);
+                }
+                self.iface_handle = ptr::null_mut();
+            }
+            if !self.route_handle.is_null() {
+                unsafe {
+                    CancelMibChangeNotify2(self.route_handle);
+                }
+                self.route_handle = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                // SAFETY: all callbacks using `ctx_ptr` have been cancelled above.
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) async fn run_platform_monitor(
+        debounce: Duration,
+        mut shutdown: watch::Receiver<bool>,
+        on_change: Arc<dyn Fn(ChangeKind) + Send + Sync>,
+    ) {
+        let (tx, rx) = mpsc::channel::<ChangeKind>(32);
+        let ctx_ptr = Box::into_raw(Box::new(CallbackCtx { tx }));
+        let mut guard = NotifyGuard {
+            iface_handle: ptr::null_mut(),
+            route_handle: ptr::null_mut(),
+            ctx_ptr,
+        };
+
+        let rc_iface = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                on_ip_interface_change,
+                ctx_ptr.cast::<c_void>(),
+                0,
+                &mut guard.iface_handle,
+            )
+        };
+        if rc_iface != NO_ERROR {
+            eprintln!("net_monitor: NotifyIpInterfaceChange failed with error {rc_iface}");
+        }
+
+        let rc_route = unsafe {
+            NotifyRouteChange2(
+                AF_UNSPEC,
+                on_route_change,
+                ctx_ptr.cast::<c_void>(),
+                0,
+                &mut guard.route_handle,
+            )
+        };
+        if rc_route != NO_ERROR {
+            eprintln!("net_monitor: NotifyRouteChange2 failed with error {rc_route}");
+        }
+
+        if guard.iface_handle.is_null() && guard.route_handle.is_null() {
+            drop(guard);
+            let _ = shutdown.wait_for(|&v| v).await;
+            return;
+        }
+
+        let max_wait = DEFAULT_MAX_DEBOUNCE.max(debounce);
+        run_debouncer(rx, debounce, max_wait, shutdown, on_change).await;
+        drop(guard);
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::sync::watch;
+    use tokio::io::unix::AsyncFd;
+    use tokio::sync::{mpsc, watch};
 
-    use super::ChangeKind;
+    use super::{ChangeKind, DEFAULT_MAX_DEBOUNCE, parse_bsd_route_messages, run_debouncer};
 
-    // Platform stub for macOS (`SCDynamicStore` / `nw_path_monitor`).
-    // Manual `embed::on_network_changed()` works immediately on all platforms.
+    fn open_route_socket() -> io::Result<OwnedFd> {
+        let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly created valid file descriptor owned by us.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+        if fd_flags >= 0 {
+            let _ = unsafe {
+                libc::fcntl(
+                    owned.as_raw_fd(),
+                    libc::F_SETFD,
+                    fd_flags | libc::FD_CLOEXEC,
+                )
+            };
+        }
+        Ok(owned)
+    }
+
     pub(super) async fn run_platform_monitor(
-        _debounce: Duration,
+        debounce: Duration,
         mut shutdown: watch::Receiver<bool>,
-        _on_change: Arc<dyn Fn(ChangeKind) + Send + Sync>,
+        on_change: Arc<dyn Fn(ChangeKind) + Send + Sync>,
     ) {
-        let _ = shutdown.wait_for(|&v| v).await;
+        let owned = match open_route_socket() {
+            Ok(fd) => fd,
+            Err(err) => {
+                eprintln!("net_monitor: failed to open PF_ROUTE socket: {err}");
+                let _ = shutdown.wait_for(|&v| v).await;
+                return;
+            }
+        };
+        // SAFETY: `owned` is a valid non-blocking PF_ROUTE fd exclusively owned by this `AsyncFd`.
+        let async_fd = match unsafe { AsyncFd::register(owned) } {
+            Ok(fd) => fd,
+            Err(err) => {
+                eprintln!("net_monitor: failed to register PF_ROUTE fd with Tokio: {err}");
+                let _ = shutdown.wait_for(|&v| v).await;
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel::<ChangeKind>(32);
+        let max_wait = DEFAULT_MAX_DEBOUNCE.max(debounce);
+        let debouncer_shutdown = shutdown.clone();
+        let debouncer = tokio::spawn(run_debouncer(
+            rx,
+            debounce,
+            max_wait,
+            debouncer_shutdown,
+            on_change,
+        ));
+
+        let mut buf = vec![0u8; 8192];
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let mut guard = tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                ready = async_fd.readable() => match ready {
+                    Ok(g) => g,
+                    Err(_) => break,
+                }
+            };
+
+            let n = unsafe {
+                libc::read(
+                    async_fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                if let Some(kind) = parse_bsd_route_messages(&buf[..n as usize]) {
+                    let _ = tx.try_send(kind);
+                }
+            } else if n < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EAGAIN) => {
+                        guard.clear_ready();
+                    }
+                    Some(libc::EINTR) => {}
+                    Some(libc::ENOBUFS) => {
+                        let _ = tx.try_send(ChangeKind::Overflow);
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+
+        drop(tx);
+        let _ = debouncer.await;
     }
 }
 
@@ -499,5 +796,38 @@ mod tests {
             platform::parse_netlink_messages(&batch),
             Some(ChangeKind::Address)
         );
+    }
+
+    #[test]
+    fn parses_bsd_route_headers() {
+        fn make_bsd_msg(msg_type: u8, total_len: u16) -> Vec<u8> {
+            let mut buf = vec![0u8; total_len as usize];
+            buf[..2].copy_from_slice(&total_len.to_ne_bytes());
+            buf[2] = 5; // RTM_VERSION
+            buf[3] = msg_type;
+            buf
+        }
+
+        // Ignore unrelated RTM_GET (0x4) and truncated buffers.
+        assert_eq!(parse_bsd_route_messages(&make_bsd_msg(0x4, 16)), None);
+        assert_eq!(parse_bsd_route_messages(&[4, 0]), None);
+        // Recognize link/route/addr events.
+        assert_eq!(
+            parse_bsd_route_messages(&make_bsd_msg(0xe, 24)),
+            Some(ChangeKind::Link)
+        );
+        assert_eq!(
+            parse_bsd_route_messages(&make_bsd_msg(0x1, 32)),
+            Some(ChangeKind::Route)
+        );
+        assert_eq!(
+            parse_bsd_route_messages(&make_bsd_msg(0xc, 20)),
+            Some(ChangeKind::Address)
+        );
+        // Multi-message batch: Link + Route + Address -> Address wins.
+        let mut batch = make_bsd_msg(0xe, 16);
+        batch.extend_from_slice(&make_bsd_msg(0x3, 16));
+        batch.extend_from_slice(&make_bsd_msg(0xd, 16));
+        assert_eq!(parse_bsd_route_messages(&batch), Some(ChangeKind::Address));
     }
 }
