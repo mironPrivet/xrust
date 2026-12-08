@@ -94,10 +94,7 @@ impl MetricsRegistry {
 
     /// Records a newly accepted connection and returns an RAII guard that decrements
     /// active counts when dropped.
-    pub fn track_connection(
-        self: &Arc<Self>,
-        counters: &Arc<InboundCounters>,
-    ) -> ActiveConnGuard {
+    pub fn track_connection(self: &Arc<Self>, counters: &Arc<InboundCounters>) -> ActiveConnGuard {
         counters.active.fetch_add(1, Ordering::Relaxed);
         counters.total.fetch_add(1, Ordering::Relaxed);
         self.total_active.fetch_add(1, Ordering::AcqRel);
@@ -173,7 +170,9 @@ impl MetricsRegistry {
                 .collect()
         };
 
-        out.push_str("# HELP xrust_active_connections Current number of active inbound connections.\n");
+        out.push_str(
+            "# HELP xrust_active_connections Current number of active inbound connections.\n",
+        );
         out.push_str("# TYPE xrust_active_connections gauge\n");
         for (inbound, transport, active, _) in &snapshot {
             let _ = writeln!(
@@ -185,7 +184,9 @@ impl MetricsRegistry {
             );
         }
 
-        out.push_str("# HELP xrust_connections_total Total number of accepted inbound connections.\n");
+        out.push_str(
+            "# HELP xrust_connections_total Total number of accepted inbound connections.\n",
+        );
         out.push_str("# TYPE xrust_connections_total counter\n");
         for (inbound, transport, _, total) in &snapshot {
             let _ = writeln!(
@@ -294,7 +295,10 @@ pub async fn serve(
     registry: Arc<MetricsRegistry>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    println!("Prometheus metrics ready on http://{}/metrics", listener.local_addr()?);
+    println!(
+        "Prometheus metrics ready on http://{}/metrics",
+        listener.local_addr()?
+    );
     loop {
         let stream = tokio::select! {
             _ = shutdown.changed() => {
@@ -330,7 +334,9 @@ async fn handle_http(mut stream: tokio::net::TcpStream, registry: &MetricsRegist
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
-    let response = if matches!(method, "GET" | "HEAD") && (path == "/metrics" || path.starts_with("/metrics?")) {
+    let response = if matches!(method, "GET" | "HEAD")
+        && (path == "/metrics" || path.starts_with("/metrics?"))
+    {
         let body = registry.render();
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -374,8 +380,16 @@ mod tests {
         reg.inc_reality_error();
 
         let text = reg.render();
-        assert!(text.contains("xrust_active_connections{inbound=\"vless-in\",transport=\"reality\"} 1\n"));
-        assert!(text.contains("xrust_connections_total{inbound=\"vless-in\",transport=\"reality\"} 2\n"));
+        assert!(
+            text.contains(
+                "xrust_active_connections{inbound=\"vless-in\",transport=\"reality\"} 1\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "xrust_connections_total{inbound=\"vless-in\",transport=\"reality\"} 2\n"
+            )
+        );
         assert!(text.contains("xrust_bytes_total{direction=\"uplink\"} 1234\n"));
         assert!(text.contains("xrust_bytes_total{direction=\"downlink\"} 5678\n"));
         assert!(text.contains("xrust_reality_handshakes_total{result=\"ok\"} 2\n"));
@@ -411,7 +425,9 @@ mod tests {
 
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.contains("Content-Type: text/plain; version=0.0.4"));
-        assert!(resp.contains("xrust_active_connections{inbound=\"tls-in\",transport=\"tls\"} 1\n"));
+        assert!(
+            resp.contains("xrust_active_connections{inbound=\"tls-in\",transport=\"tls\"} 1\n")
+        );
         assert!(resp.contains("xrust_connections_total{inbound=\"tls-in\",transport=\"tls\"} 1\n"));
         assert!(resp.contains("xrust_bytes_total{direction=\"uplink\"} 42\n"));
         assert!(resp.contains("xrust_reality_handshakes_total{result=\"ok\"} 1\n"));
@@ -428,9 +444,7 @@ mod tests {
         assert_eq!(reg.total_active_connections(), 1);
 
         let drain_reg = reg.clone();
-        let drain_task = tokio::spawn(async move {
-            drain_reg.drain(Duration::from_secs(2)).await
-        });
+        let drain_task = tokio::spawn(async move { drain_reg.drain(Duration::from_secs(2)).await });
 
         // Give drain_task a moment to park on the Notify, then release the connection.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -438,6 +452,9 @@ mod tests {
         drop(guard);
 
         let drained = drain_task.await.unwrap();
-        assert!(drained, "drain should return true once active connections reach 0");
+        assert!(
+            drained,
+            "drain should return true once active connections reach 0"
+        );
     }
 }

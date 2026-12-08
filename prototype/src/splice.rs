@@ -463,13 +463,9 @@ mod imp {
                     };
                     let relay = async {
                         let mut counted = 0usize;
-                        let res = copy_shaped(
-                            &input,
-                            &output,
-                            Some((&meter, false)),
-                            |n| counted += n,
-                        )
-                        .await?;
+                        let res =
+                            copy_shaped(&input, &output, Some((&meter, false)), |n| counted += n)
+                                .await?;
                         assert!(matches!(res, Transfer::Complete));
                         assert_eq!(counted, per_stream);
                         output.shutdown().await

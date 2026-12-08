@@ -177,7 +177,9 @@ fn is_rtt_spike(baseline: Duration, sample: Duration) -> bool {
 fn recovery_backoff(consecutive_failures: u32, max_interval: Duration) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(5);
     let factor = 1u32 << shift;
-    let cap = max_interval.min(RECOVERY_MAX_BACKOFF).max(RECOVERY_INITIAL_BACKOFF);
+    let cap = max_interval
+        .min(RECOVERY_MAX_BACKOFF)
+        .max(RECOVERY_INITIAL_BACKOFF);
     RECOVERY_INITIAL_BACKOFF.saturating_mul(factor).min(cap)
 }
 
@@ -366,7 +368,12 @@ impl ReactiveTracker {
         earliest
     }
 
-    fn take_due_probes(&self, now: Instant, allowed_tags: &[String], max_interval: Duration) -> Vec<String> {
+    fn take_due_probes(
+        &self,
+        now: Instant,
+        allowed_tags: &[String],
+        max_interval: Duration,
+    ) -> Vec<String> {
         let mut nodes = self.nodes.write().unwrap();
         let mut due = Vec::new();
         for tag in allowed_tags {
@@ -653,7 +660,8 @@ impl LeastLoad {
                     rtt_deviation_cost: self.apply_cost(tag, eff_dev),
                 });
             } else {
-                let eff_delay = hints.map_or(health.delay, |h| h.effective_delay(tag, health.delay));
+                let eff_delay =
+                    hints.map_or(health.delay, |h| h.effective_delay(tag, health.delay));
                 nodes.push(Node {
                     tag,
                     count_all: 1,
@@ -767,9 +775,7 @@ impl Balancer {
 
     /// Returns true if this balancer has at least one candidate outside `excluded`.
     pub fn has_alternative(&self, excluded: &[String]) -> bool {
-        self.tags
-            .iter()
-            .any(|t| !excluded.iter().any(|e| e == t))
+        self.tags.iter().any(|t| !excluded.iter().any(|e| e == t))
             || self
                 .fallback
                 .as_ref()
@@ -2115,7 +2121,10 @@ mod tests {
         let hints = HintCache::new();
 
         // Without hints, lower ping (x-1, 30ms) wins.
-        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-1"));
+        assert_eq!(
+            b.pick(Some(&observatory), Some(&hints)).as_deref(),
+            Some("x-1")
+        );
 
         // Light load on both: lower ping (x-1) still wins!
         hints.record(
@@ -2126,26 +2135,41 @@ mod tests {
             "x-2",
             NodeHint::from_metrics(Some(0.10), 0.10, 0.10, 0.10, false, 15, 1),
         );
-        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-1"));
+        assert_eq!(
+            b.pick(Some(&observatory), Some(&hints)).as_deref(),
+            Some("x-1")
+        );
 
         // Hardware overload (CPU/RAM) on x-1 shifts selection to x-2 despite higher ping.
         hints.record(
             "x-1",
             NodeHint::from_metrics(Some(0.10), 0.94, 0.85, 0.20, false, 15, 2),
         );
-        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+        assert_eq!(
+            b.pick(Some(&observatory), Some(&hints)).as_deref(),
+            Some("x-2")
+        );
 
         // Bandwidth overload on x-1 also shifts selection to x-2.
         hints.record(
             "x-1",
             NodeHint::from_metrics(Some(0.95), 0.10, 0.15, 0.10, false, 15, 3),
         );
-        assert_eq!(b.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+        assert_eq!(
+            b.pick(Some(&observatory), Some(&hints)).as_deref(),
+            Some("x-2")
+        );
 
         // RoundRobin avoids overloaded x-1 when healthy x-2 is available.
         let rr = balancer("roundRobin", "");
-        assert_eq!(rr.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
-        assert_eq!(rr.pick(Some(&observatory), Some(&hints)).as_deref(), Some("x-2"));
+        assert_eq!(
+            rr.pick(Some(&observatory), Some(&hints)).as_deref(),
+            Some("x-2")
+        );
+        assert_eq!(
+            rr.pick(Some(&observatory), Some(&hints)).as_deref(),
+            Some("x-2")
+        );
     }
 
     #[test]
@@ -2479,10 +2503,9 @@ mod tests {
                 let (inbound, backend, traffic) =
                     (inbound.clone(), backend.clone(), traffic.clone());
                 tokio::spawn(async move {
-                    let _ = crate::vless_session(
-                        stream, peer, addr, &inbound, &backend, traffic, None,
-                    )
-                    .await;
+                    let _ =
+                        crate::vless_session(stream, peer, addr, &inbound, &backend, traffic, None)
+                            .await;
                 });
             }
         });
@@ -2576,7 +2599,10 @@ mod tests {
         obs.record("node-b".into(), Ok(Duration::from_millis(60)));
 
         // Healthy baseline: node-a wins.
-        assert_eq!(echo_through(&backend, echo_addr, b"before-crash").await, "node-a");
+        assert_eq!(
+            echo_through(&backend, echo_addr, b"before-crash").await,
+            "node-a"
+        );
 
         // Crash node-a!
         abort_a.abort();
@@ -2595,7 +2621,10 @@ mod tests {
         assert!(observer.is_evicted("node-a"));
 
         // Subsequent connections go directly to node-b.
-        assert_eq!(echo_through(&backend, echo_addr, b"stay-on-b").await, "node-b");
+        assert_eq!(
+            echo_through(&backend, echo_addr, b"stay-on-b").await,
+            "node-b"
+        );
 
         echo_abort.abort();
         abort_b.abort();
@@ -2679,19 +2708,17 @@ mod tests {
 
         // Start background observe_supervise with 60s regular interval.
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let obs_task = tokio::spawn(observe_supervise(
-            backend.clone(),
-            None,
-            None,
-            shutdown_rx,
-        ));
+        let obs_task = tokio::spawn(observe_supervise(backend.clone(), None, None, shutdown_rx));
         // Let initial full probe round finish cleanly.
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         // 1. Evict node-a as if a transient failure occurred -> traffic immediately shifts to node-b.
         observer.record_dial_failure("node-a");
         assert!(observer.is_evicted("node-a"));
-        assert_eq!(echo_through(&backend, echo_addr, b"evicted-a").await, "node-b");
+        assert_eq!(
+            echo_through(&backend, echo_addr, b"evicted-a").await,
+            "node-b"
+        );
 
         // 2. Accelerated recovery probes (500ms + 500ms hysteresis) restore node-a in < 3s
         //    despite the 60s burstObservatory interval!
@@ -2741,7 +2768,10 @@ mod tests {
         stream_a.write_all(b"hi").await.unwrap();
         let mut r = [0u8; 2];
         stream_a.read_exact(&mut r).await.unwrap();
-        assert_eq!(echo_through(&backend, echo_addr, b"overload-shift").await, "node-b");
+        assert_eq!(
+            echo_through(&backend, echo_addr, b"overload-shift").await,
+            "node-b"
+        );
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), obs_task).await;

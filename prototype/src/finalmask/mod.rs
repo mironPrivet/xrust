@@ -566,7 +566,10 @@ mod tests {
                 "tcp": [{"type": "fragment", "settings": {"packets": bad, "length": "10-20"}}]
             }))
             .unwrap();
-            assert!(mask.compile().is_err(), "expected error for packets={bad:?}");
+            assert!(
+                mask.compile().is_err(),
+                "expected error for packets={bad:?}"
+            );
         }
     }
 
@@ -611,7 +614,8 @@ mod tests {
             all
         };
         let (_, received) = tokio::join!(writer, reader);
-        let expected_http = b"GET /api HTTP/1.1\r\nHost: cdn.example\r\nConnection: keep-alive\r\n\r\n";
+        let expected_http =
+            b"GET /api HTTP/1.1\r\nHost: cdn.example\r\nConnection: keep-alive\r\n\r\n";
         let mut expected = Vec::new();
         expected.extend_from_slice(b"NOISE!");
         expected.extend_from_slice(expected_http);
@@ -639,7 +643,10 @@ mod tests {
         server_io.read_to_end(&mut out).await.unwrap();
         let dns_len = u16::from_be_bytes([out[0], out[1]]) as usize;
         assert!(dns_len > 12);
-        assert_eq!(&out[2 + dns_len..2 + dns_len + 4], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            &out[2 + dns_len..2 + dns_len + 4],
+            &[0xde, 0xad, 0xbe, 0xef]
+        );
         assert_eq!(&out[2 + dns_len + 4..], b"PAYLOAD");
 
         // And the server takes both off again.
@@ -721,8 +728,8 @@ mod tests {
         assert_eq!(cfg.id, "room-42");
 
         // Direct Go-compatible punch packet encode/decode
-        let wire = realm::encode_punch_packet(CRYPTO, realm::PunchPacketType::Hello, &cfg.meta)
-            .unwrap();
+        let wire =
+            realm::encode_punch_packet(CRYPTO, realm::PunchPacketType::Hello, &cfg.meta).unwrap();
         let decoded = realm::decode_punch_packet(CRYPTO, &wire, &cfg.meta).unwrap();
         assert_eq!(decoded.packet_type, realm::PunchPacketType::Hello);
 

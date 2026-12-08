@@ -381,7 +381,9 @@ mod tests {
                     if let Some(limit) = reject_after {
                         if seen_bytes / CCS_RECORD.len() > limit {
                             // Send TLS Alert (0x15, 0x03, 0x03, 0x00, 0x02, fatal, unexpected_message)
-                            let _ = server.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 2, 10]).await;
+                            let _ = server
+                                .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 2, 10])
+                                .await;
                             let _ = server.flush().await;
                             break;
                         }
@@ -396,8 +398,17 @@ mod tests {
 
         // Verify PostHandshake caches max_useless_records per (name, class).
         let cache = PostHandshake::default();
-        assert_eq!(cache.max_useless_records("b.test", 2, async { 16 }).await, 16);
-        assert_eq!(cache.max_useless_records("B.test", 2, async { 1 }).await, 16);
-        assert_eq!(cache.max_useless_records("b.test", 1, async { 32 }).await, 32);
+        assert_eq!(
+            cache.max_useless_records("b.test", 2, async { 16 }).await,
+            16
+        );
+        assert_eq!(
+            cache.max_useless_records("B.test", 2, async { 1 }).await,
+            16
+        );
+        assert_eq!(
+            cache.max_useless_records("b.test", 1, async { 32 }).await,
+            32
+        );
     }
 }

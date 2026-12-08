@@ -104,7 +104,12 @@ impl AeadState {
         self.nonce
     }
 
-    fn seal_in_place(&mut self, explicit_nonce: Option<[u8; 12]>, aad: &[u8], buf: &mut Vec<u8>) -> Result<()> {
+    fn seal_in_place(
+        &mut self,
+        explicit_nonce: Option<[u8; 12]>,
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let n = match explicit_nonce {
             Some(n) => n,
             None => self.next_nonce(),
@@ -142,11 +147,9 @@ impl AesCtr {
             .map_err(|_| anyhow!("invalid AES-256 key"))?;
         let mut iv_arr = [0u8; 16];
         iv_arr.copy_from_slice(iv);
-        let cipher = StreamingEncryptingKey::less_safe_ctr(
-            unbound,
-            EncryptionContext::Iv128(iv_arr.into()),
-        )
-        .map_err(|_| anyhow!("AES-256-CTR init failed"))?;
+        let cipher =
+            StreamingEncryptingKey::less_safe_ctr(unbound, EncryptionContext::Iv128(iv_arr.into()))
+                .map_err(|_| anyhow!("AES-256-CTR init failed"))?;
         Ok(Self { cipher })
     }
 
@@ -379,8 +382,7 @@ impl ClientInstance {
         let use_aes = true;
         let iv_and_relays_len = 16 + self.relays_length;
         let pfs_kex_len = 18 + 1184 + 32 + 16;
-        let (padding_len, mut padding_lens, padding_gaps) =
-            create_padding(&self.padding);
+        let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
 
         let mut iv = [0u8; 16];
         rand::fill(&mut iv).map_err(|_| anyhow!("CSPRNG failed"))?;
@@ -465,7 +467,10 @@ impl ClientInstance {
 
                 let aead = AeadState::new(&enc_ticket, &united_key, use_aes);
                 let out_xor = if self.xor_mode == 2 {
-                    Some(XorHalf::new(AesCtr::new(&united_key, &iv)?, pre_write.len()))
+                    Some(XorHalf::new(
+                        AesCtr::new(&united_key, &iv)?,
+                        pre_write.len(),
+                    ))
                 } else {
                     None
                 };
@@ -855,7 +860,10 @@ impl ServerInstance {
                 let mut nfs_arr = [0u8; 32];
                 nfs_arr.copy_from_slice(&nfs_key[..32]);
                 let mut seen = session.seen_nfs_keys.lock().unwrap();
-                ensure!(seen.insert(nfs_arr), "VLESS encryption 0-RTT replay detected");
+                ensure!(
+                    seen.insert(nfs_arr),
+                    "VLESS encryption 0-RTT replay detected"
+                );
             }
 
             let mut united_key = Vec::with_capacity(session.pfs_key.len() + nfs_key.len());
@@ -899,7 +907,10 @@ impl ServerInstance {
         }
 
         // 1-RTT handshake
-        ensure!(length >= 1184 + 32 + 16, "VLESS encryption PFS key too short");
+        ensure!(
+            length >= 1184 + 32 + 16,
+            "VLESS encryption PFS key too short"
+        );
         let mut enc_client_pfs = vec![0u8; length];
         conn.read_exact(&mut enc_client_pfs).await?;
         let client_pfs_plain = nfs_aead.open_in_place(None, &[], &mut enc_client_pfs)?;
@@ -965,8 +976,7 @@ impl ServerInstance {
 
         let pfs_kex_len = 1088 + 32 + 16;
         let enc_ticket_len = 32;
-        let (padding_len, mut padding_lens, padding_gaps) =
-            create_padding(&self.padding);
+        let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
 
         let mut enc_server_pfs = server_pfs_pub;
         nfs_aead.seal_in_place(Some(MAX_NONCE), &[], &mut enc_server_pfs)?;
@@ -1075,8 +1085,9 @@ pub struct EncryptedStream<S> {
 impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.write_pos < self.write_buf.len() {
-            let n = ready!(Pin::new(&mut self.inner)
-                .poll_write(cx, &self.write_buf[self.write_pos..]))?;
+            let n = ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..])
+            )?;
             if n == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -1324,12 +1335,7 @@ mod tests {
 
     #[test]
     fn blake3_derive_key_raw_matches_crate_for_utf8_and_handles_binary() {
-        for ctx in [
-            "VLESS",
-            "",
-            "short context",
-            &"a".repeat(2500),
-        ] {
+        for ctx in ["VLESS", "", "short context", &"a".repeat(2500)] {
             for key in [b"secret".as_slice(), &[0x42u8; 96], &[0x11u8; 3000]] {
                 assert_eq!(
                     blake3_derive_key_raw(ctx.as_bytes(), key),

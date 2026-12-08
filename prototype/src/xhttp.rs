@@ -101,9 +101,7 @@ fn try_reserve_budget(counter: &AtomicUsize, amount: usize, limit: usize) -> boo
     }
     counter
         .try_update(Relaxed, Relaxed, |current| {
-            current
-                .checked_add(amount)
-                .filter(|&next| next <= limit)
+            current.checked_add(amount).filter(|&next| next <= limit)
         })
         .is_ok()
 }
@@ -1262,7 +1260,11 @@ mod window_tests {
         let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
         let mut byte = [0u8; 1];
         // The sender stays alive, as the session's does: nothing ends the read.
-        assert!(timeout(Duration::from_millis(50), stream.read(&mut byte)).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(50), stream.read(&mut byte))
+                .await
+                .is_err()
+        );
         stream.shutdown().await.unwrap();
         let read = timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
         assert_eq!(read.unwrap().unwrap(), 0);

@@ -154,7 +154,9 @@ impl QuicUpstream {
             !rest.contains('?') && !rest.contains('#'),
             "DoQ URL query/fragment is unsupported"
         );
-        let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
+        let authority = rest
+            .split_once('/')
+            .map_or(rest, |(authority, _)| authority);
         ensure!(!authority.is_empty(), "DoQ URL lacks authority");
         let (host, explicit_port) = if let Some(bracketed) = authority.strip_prefix('[') {
             let (host, suffix) = bracketed
@@ -340,7 +342,10 @@ fn load_system_certificates() -> Result<Vec<CertificateDer<'static>>> {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bundle)
             .filter_map(Result::ok)
             .collect();
-        ensure!(!certs.is_empty(), "configured SSL_CERT_FILE has no usable certificates");
+        ensure!(
+            !certs.is_empty(),
+            "configured SSL_CERT_FILE has no usable certificates"
+        );
         return Ok(certs);
     }
 
@@ -439,9 +444,7 @@ fn system_tls_config() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(config))
 }
 
-fn build_doq_client_config(
-    roots: quinn::rustls::RootCertStore,
-) -> Result<quinn::ClientConfig> {
+fn build_doq_client_config(roots: quinn::rustls::RootCertStore) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider());
     let mut crypto = quinn::rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
@@ -505,7 +508,11 @@ pub struct Resolver {
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
 }
 
-fn parse_ip_endpoint(text: &str, explicit_port: Option<u16>, default_port: u16) -> Result<SocketAddr> {
+fn parse_ip_endpoint(
+    text: &str,
+    explicit_port: Option<u16>,
+    default_port: u16,
+) -> Result<SocketAddr> {
     let text = text.trim().trim_end_matches('/');
     if let Ok(addr) = text.parse::<SocketAddr>() {
         let port = explicit_port.unwrap_or(addr.port());
@@ -647,7 +654,10 @@ impl Resolver {
                 {
                     ServerAddress::Tls(TlsUpstream::parse(authority, obj.port)?)
                 } else if let Some(rest) = obj.address.strip_prefix("https+local://") {
-                    ServerAddress::Https(HttpsUpstream::parse(&format!("https://{rest}"), obj.port)?)
+                    ServerAddress::Https(HttpsUpstream::parse(
+                        &format!("https://{rest}"),
+                        obj.port,
+                    )?)
                 } else if obj.address.starts_with("https://") {
                     ServerAddress::Https(HttpsUpstream::parse(&obj.address, obj.port)?)
                 } else if let Some(rest) = obj.address.strip_prefix("quic+local://") {
@@ -1084,7 +1094,10 @@ async fn resolve_records(
             None
         }
     };
-    let (a, aaaa) = tokio::join!(find(options.v4, RecordType::A), find(options.v6, RecordType::AAAA));
+    let (a, aaaa) = tokio::join!(
+        find(options.v4, RecordType::A),
+        find(options.v6, RecordType::AAAA)
+    );
     let mut ips = Vec::new();
     let mut ttl = u32::MAX;
     for (mut records, expires) in [a, aaaa].into_iter().flatten() {
@@ -1329,7 +1342,9 @@ async fn doq_exchange(
         let mut guard = upstream.pool.lock().await;
         if let Some(conn) = guard.as_mut()
             && conn.generation == dial_gen
-            && pooled.as_ref().is_none_or(|(tried_id, _)| conn.id != *tried_id)
+            && pooled
+                .as_ref()
+                .is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
             && (upstream.local || allow_udp(conn.peer))
@@ -1404,9 +1419,7 @@ async fn doq_exchange(
         }
     };
 
-    if conn.close_reason().is_none()
-        && upstream.generation.load(Ordering::Relaxed) == dial_gen
-    {
+    if conn.close_reason().is_none() && upstream.generation.load(Ordering::Relaxed) == dial_gen {
         let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = upstream.pool.lock().await;
         if let Some(prev) = guard.replace(PooledQuic {
@@ -1547,17 +1560,13 @@ async fn exchange(
                         crate::address::connect_tcp_any(addresses.as_slice()).await?,
                     )?;
                     let peer = socket.peer_addr()?;
-                    let stream = TlsStream::connect(
-                        socket,
-                        tls.clone(),
-                        upstream.tls.server_name.clone(),
-                    )
-                    .await
-                    .context("DoH TLS handshake failed")?;
+                    let stream =
+                        TlsStream::connect(socket, tls.clone(), upstream.tls.server_name.clone())
+                            .await
+                            .context("DoH TLS handshake failed")?;
                     let mut builder = h2::client::Builder::new();
                     builder.enable_push(false).max_send_buffer_size(64 * 1024);
-                    let (sender, connection) =
-                        builder.handshake::<_, bytes::Bytes>(stream).await?;
+                    let (sender, connection) = builder.handshake::<_, bytes::Bytes>(stream).await?;
                     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut guard = upstream.pool.lock().await;
                     if let Some(existing) = guard.as_mut()
@@ -1670,7 +1679,8 @@ pub async fn handle_dns_packet(
         match outbound.non_ip_query.as_str() {
             "drop" => return Ok(None),
             "reject" => {
-                let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                let mut resp =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
                 resp.metadata.recursion_desired = request.metadata.recursion_desired;
                 resp.metadata.recursion_available = true;
                 resp.metadata.response_code = ResponseCode::Refused;
@@ -1692,7 +1702,8 @@ pub async fn handle_dns_packet(
                     buf.truncate(n);
                     return Ok(Some(buf));
                 }
-                let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                let mut resp =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
                 resp.metadata.recursion_desired = request.metadata.recursion_desired;
                 resp.metadata.recursion_available = true;
                 resp.metadata.response_code = ResponseCode::NoError;
@@ -2441,19 +2452,31 @@ mod doq_tests {
     #[test]
     fn parses_doq_urls_and_object_servers() -> Result<()> {
         let host = QuicUpstream::parse("DNS.AdGuard-DNS.com.", None, false)?;
-        assert_eq!((host.host.as_str(), host.port, host.local), ("dns.adguard-dns.com", 853, false));
+        assert_eq!(
+            (host.host.as_str(), host.port, host.local),
+            ("dns.adguard-dns.com", 853, false)
+        );
 
         let with_path = QuicUpstream::parse("dns.nextdns.io:8853/dns-query", None, true)?;
-        assert_eq!((with_path.host.as_str(), with_path.port, with_path.local), ("dns.nextdns.io", 8853, true));
+        assert_eq!(
+            (with_path.host.as_str(), with_path.port, with_path.local),
+            ("dns.nextdns.io", 8853, true)
+        );
 
         let trailing_slash = QuicUpstream::parse("94.140.14.14/", None, false)?;
-        assert_eq!((trailing_slash.host.as_str(), trailing_slash.port), ("94.140.14.14", 853));
+        assert_eq!(
+            (trailing_slash.host.as_str(), trailing_slash.port),
+            ("94.140.14.14", 853)
+        );
 
         let v4_port = QuicUpstream::parse("127.0.0.1", Some(8853), true)?;
         assert_eq!((v4_port.host.as_str(), v4_port.port), ("127.0.0.1", 8853));
 
         let v4_same_port = QuicUpstream::parse("127.0.0.1:8853", Some(8853), false)?;
-        assert_eq!((v4_same_port.host.as_str(), v4_same_port.port), ("127.0.0.1", 8853));
+        assert_eq!(
+            (v4_same_port.host.as_str(), v4_same_port.port),
+            ("127.0.0.1", 8853)
+        );
 
         let v6_default = QuicUpstream::parse("[::1]", None, true)?;
         assert_eq!((v6_default.host.as_str(), v6_default.port), ("::1", 853));
@@ -2525,12 +2548,9 @@ mod doq_tests {
         let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
         let ip4 = Ipv4Addr::new(10, 42, 0, 1);
         let ip6 = "2001:db8:42::1".parse::<Ipv6Addr>()?;
-        let srv = spawn_doq_server(
-            "127.0.0.1:0".parse()?,
-            server_cfg,
-            None,
-            move |_, _| (Some(ip4), Some(ip6)),
-        )?;
+        let srv = spawn_doq_server("127.0.0.1:0".parse()?, server_cfg, None, move |_, _| {
+            (Some(ip4), Some(ip6))
+        })?;
 
         // 1. quic+local:// resolves both A and AAAA and bypasses allow_udp = false.
         let mut local_resolver = Resolver::compile(
@@ -2555,7 +2575,11 @@ mod doq_tests {
         // Verify ALPN "doq" and RFC 9250 §4.2.1 Message ID == 0.
         let alpns = srv.state.alpns.lock().unwrap().clone();
         assert!(!alpns.is_empty());
-        assert!(alpns.iter().all(|a| a.as_deref() == Some(b"doq".as_slice())));
+        assert!(
+            alpns
+                .iter()
+                .all(|a| a.as_deref() == Some(b"doq".as_slice()))
+        );
         let ids = srv.state.query_ids.lock().unwrap().clone();
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().all(|&id| id == 0));
@@ -2595,12 +2619,9 @@ mod doq_tests {
         let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
         let ip4 = Ipv4Addr::new(10, 42, 1, 1);
         let ip6 = "2001:db8:42::2".parse::<Ipv6Addr>()?;
-        let srv = spawn_doq_server(
-            "127.0.0.1:0".parse()?,
-            server_cfg,
-            None,
-            move |_, _| (Some(ip4), Some(ip6)),
-        )?;
+        let srv = spawn_doq_server("127.0.0.1:0".parse()?, server_cfg, None, move |_, _| {
+            (Some(ip4), Some(ip6))
+        })?;
 
         let mut resolver = Resolver::compile(
             Config {
@@ -2645,12 +2666,9 @@ mod doq_tests {
     async fn doq_reconnects_after_server_closes_connection() -> Result<()> {
         let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
         let ip = Ipv4Addr::new(10, 42, 2, 1);
-        let srv = spawn_doq_server(
-            "127.0.0.1:0".parse()?,
-            server_cfg,
-            Some(1),
-            move |_, _| (Some(ip), None),
-        )?;
+        let srv = spawn_doq_server("127.0.0.1:0".parse()?, server_cfg, Some(1), move |_, _| {
+            (Some(ip), None)
+        })?;
 
         let mut resolver = Resolver::compile(
             Config {
@@ -2763,12 +2781,9 @@ mod doq_tests {
     async fn doq_sends_client_ip_edns_subnet() -> Result<()> {
         let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
         let ip = Ipv4Addr::new(10, 42, 4, 1);
-        let srv = spawn_doq_server(
-            "127.0.0.1:0".parse()?,
-            server_cfg,
-            None,
-            move |_, _| (Some(ip), None),
-        )?;
+        let srv = spawn_doq_server("127.0.0.1:0".parse()?, server_cfg, None, move |_, _| {
+            (Some(ip), None)
+        })?;
 
         let config: Config = serde_json::from_value(serde_json::json!({
             "clientIp": "198.51.100.7",
@@ -2910,12 +2925,9 @@ mod doq_tests {
     async fn doq_hostname_bootstrap_ipv6_and_reset_pools() -> Result<()> {
         let (server_cfg, client_cfg, certified) = test_doq_configs(false)?;
         let ip = Ipv4Addr::new(10, 42, 5, 1);
-        let srv = spawn_doq_server(
-            "127.0.0.1:0".parse()?,
-            server_cfg,
-            None,
-            move |_, _| (Some(ip), None),
-        )?;
+        let srv = spawn_doq_server("127.0.0.1:0".parse()?, server_cfg, None, move |_, _| {
+            (Some(ip), None)
+        })?;
 
         // Hostname bootstrap ("localhost") resolves via system DNS without recursing into Resolver.
         let mut resolver = Resolver::compile(
@@ -2985,12 +2997,9 @@ mod doq_tests {
     async fn doq_on_network_changed_rebinds_and_flushes_cache_fast() -> Result<()> {
         let (server_cfg, client_cfg, _certified) = test_doq_configs(false)?;
         let ip = Ipv4Addr::new(10, 42, 9, 1);
-        let srv = spawn_doq_server(
-            "127.0.0.1:0".parse()?,
-            server_cfg,
-            None,
-            move |_, _| (Some(ip), None),
-        )?;
+        let srv = spawn_doq_server("127.0.0.1:0".parse()?, server_cfg, None, move |_, _| {
+            (Some(ip), None)
+        })?;
 
         let mut resolver = Resolver::compile(
             Config {

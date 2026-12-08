@@ -20,10 +20,10 @@ use crate::domain_trie::{DomainTrie, is_indexable};
 use crate::egress::Egress;
 pub use crate::egress::Outbound;
 use crate::geodata::{DomainKind, Geodata};
-use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 use crate::sniff::{Detected, Sniffing};
 use crate::tblocker::RuleAction;
 use crate::webhook::{Webhook, WebhookConfig};
+use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Target {
@@ -280,7 +280,8 @@ impl Domains {
                 if text.is_empty() {
                     self.match_all = true;
                 } else {
-                    self.keywords.push(Box::<str>::from(text.to_ascii_lowercase()));
+                    self.keywords
+                        .push(Box::<str>::from(text.to_ascii_lowercase()));
                 }
             }
         }
@@ -313,7 +314,8 @@ impl Domains {
                     Some(("keyword" | "plain", text)) => acc.add_keyword(text),
                     Some(("dotless", text)) => {
                         ensure!(!text.contains('.'), "dotless rule cannot contain '.'");
-                        acc.dotless.push(Box::<str>::from(text.to_ascii_lowercase()));
+                        acc.dotless
+                            .push(Box::<str>::from(text.to_ascii_lowercase()));
                     }
                     Some(("regexp", text)) => acc.patterns.push(text.to_owned()),
                     Some(_) => bail!("unsupported domain matcher"),
@@ -1760,7 +1762,14 @@ impl Router {
                 user: flow.email,
                 protocol: detected.protocol,
             };
-            let resolve_matched = |policy: &Policy, matched_rule_idx: Option<usize>| -> Result<(String, Arc<Egress>, Option<crate::tblocker::RuleAction>, Option<String>)> {
+            let resolve_matched = |policy: &Policy,
+                                   matched_rule_idx: Option<usize>|
+             -> Result<(
+                String,
+                Arc<Egress>,
+                Option<crate::tblocker::RuleAction>,
+                Option<String>,
+            )> {
                 let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
                 let balancer_tag = match rule.map(|r| &r.tag) {
                     Some(Destination::Balancer(b)) => Some(b.clone()),
@@ -1794,16 +1803,12 @@ impl Router {
                 let first_pass = {
                     let policy = self.policy.read().unwrap();
                     let trie_hit = policy.trie_hit(&query);
-                    match policy.match_on_demand_pass(
-                        &query,
-                        0,
-                        trie_hit,
-                        resolved_ips.as_deref(),
-                    ) {
-                        OnDemandStep::Matched(matched) => {
-                            Ok(resolve_matched(&policy, matched)?)
+                    match policy.match_on_demand_pass(&query, 0, trie_hit, resolved_ips.as_deref())
+                    {
+                        OnDemandStep::Matched(matched) => Ok(resolve_matched(&policy, matched)?),
+                        OnDemandStep::NeedsDns { resume_rule_idx } => {
+                            Err((resume_rule_idx, trie_hit))
                         }
-                        OnDemandStep::NeedsDns { resume_rule_idx } => Err((resume_rule_idx, trie_hit)),
                     }
                 };
                 match first_pass {
@@ -1918,8 +1923,8 @@ impl Router {
         {
             // The private-network guard protects a server from its users, not a
             // client from the applications on its own host.
-            let open = self.allow.is_some()
-                || self.policy.read().unwrap().local.contains(flow.inbound);
+            let open =
+                self.allow.is_some() || self.policy.read().unwrap().local.contains(flow.inbound);
             addresses = direct.addresses(self, connect_target, open).await?;
             addresses.retain(|address| {
                 self.allow
@@ -2749,12 +2754,16 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
-        let tlds = ["com", "net", "org", "io", "dev", "ru", "cn", "de", "uk", "jp"];
+        let tlds = [
+            "com", "net", "org", "io", "dev", "ru", "cn", "de", "uk", "jp",
+        ];
         let mut rules_json: Vec<serde_json::Value> = Vec::new();
 
         // 10 metadata rules (port / protocol / inbound / network)
-        rules_json.push(json!({"type": "field", "protocol": ["bittorrent"], "outboundTag": "EXIT"}));
-        rules_json.push(json!({"type": "field", "network": "udp", "port": 53, "outboundTag": "DIRECT"}));
+        rules_json
+            .push(json!({"type": "field", "protocol": ["bittorrent"], "outboundTag": "EXIT"}));
+        rules_json
+            .push(json!({"type": "field", "network": "udp", "port": 53, "outboundTag": "DIRECT"}));
         for i in 0..8 {
             rules_json.push(json!({
                 "type": "field",

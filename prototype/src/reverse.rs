@@ -150,7 +150,10 @@ impl RevFrame {
         let id = metadata.read_u16().await?;
         let status = metadata.read_u8().await?;
         let options = metadata.read_u8().await?;
-        ensure!(options & !(DATA | ERROR) == 0, "invalid reverse Mux options");
+        ensure!(
+            options & !(DATA | ERROR) == 0,
+            "invalid reverse Mux options"
+        );
 
         let (network, target) = match status {
             NEW => {
@@ -264,7 +267,12 @@ fn encode_end(id: u16, error: bool) -> Vec<u8> {
     frame
 }
 
-fn encode_response(id: u16, target: Option<&Target>, payload: Option<&[u8]>, failed: bool) -> Vec<u8> {
+fn encode_response(
+    id: u16,
+    target: Option<&Target>,
+    payload: Option<&[u8]>,
+    failed: bool,
+) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
     frame.extend_from_slice(&[0, 0]);
     frame.extend_from_slice(&id.to_be_bytes());
@@ -344,11 +352,7 @@ impl Portal {
     /// end is owned by a newly spawned `PortalWorker` registered in the picker.
     pub async fn accept_bridge(&self) -> Result<Box<dyn Tunnel>> {
         let (bridge_end, portal_end) = tokio::io::duplex(64 * 1024);
-        let worker = PortalWorker::spawn(
-            portal_end,
-            self.drain_threshold,
-            self.heartbeat_interval,
-        );
+        let worker = PortalWorker::spawn(portal_end, self.drain_threshold, self.heartbeat_interval);
         self.picker.add_worker(worker);
         Ok(Box::new(bridge_end))
     }
@@ -466,11 +470,7 @@ struct PortalWorker {
 }
 
 impl PortalWorker {
-    fn spawn<S>(
-        stream: S,
-        drain_threshold: usize,
-        heartbeat_interval: Duration,
-    ) -> Arc<Self>
+    fn spawn<S>(stream: S, drain_threshold: usize, heartbeat_interval: Duration) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -525,9 +525,8 @@ impl PortalWorker {
                                 match map.get(&frame.id) {
                                     Some(PortalSession::Tcp(tx)) => Some(Dispatch::Tcp(tx.clone())),
                                     Some(PortalSession::Udp { tx, default_target }) => {
-                                        let target = frame
-                                            .target
-                                            .unwrap_or_else(|| default_target.clone());
+                                        let target =
+                                            frame.target.unwrap_or_else(|| default_target.clone());
                                         Some(Dispatch::Udp(tx.clone(), target))
                                     }
                                     None => None,
@@ -1593,9 +1592,7 @@ mod tests {
             if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", portal_ext_tcp_port)).await {
                 if conn.write_all(b"hello reverse tcp").await.is_ok() {
                     let mut buf = [0u8; 32];
-                    if let Ok(Ok(n)) =
-                        timeout(Duration::from_secs(2), conn.read(&mut buf)).await
-                    {
+                    if let Ok(Ok(n)) = timeout(Duration::from_secs(2), conn.read(&mut buf)).await {
                         if &buf[..n] == b"hello reverse tcp" {
                             tcp_ok = true;
                             break;
@@ -1646,22 +1643,23 @@ mod tests {
         )
         .unwrap();
 
-        let routing_cfg: crate::routing::RoutingConfig = serde_json::from_value(serde_json::json!({
-            "rules": [
-                {
-                    "type": "field",
-                    "inboundTag": ["bridge"],
-                    "domain": ["full:drain.test"],
-                    "outboundTag": "portal"
-                },
-                {
-                    "type": "field",
-                    "inboundTag": ["bridge"],
-                    "outboundTag": "direct"
-                }
-            ]
-        }))
-        .unwrap();
+        let routing_cfg: crate::routing::RoutingConfig =
+            serde_json::from_value(serde_json::json!({
+                "rules": [
+                    {
+                        "type": "field",
+                        "inboundTag": ["bridge"],
+                        "domain": ["full:drain.test"],
+                        "outboundTag": "portal"
+                    },
+                    {
+                        "type": "field",
+                        "inboundTag": ["bridge"],
+                        "outboundTag": "direct"
+                    }
+                ]
+            }))
+            .unwrap();
         let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
             { "tag": "direct", "protocol": "freedom" }
         ]))
@@ -1780,14 +1778,10 @@ mod tests {
         let mut base = config.clone();
         let rev_val = base.as_object_mut().and_then(|m| m.remove("reverse"));
 
-        let json_path = std::env::temp_dir().join(format!(
-            "xrust-reverse-test-{}.json",
-            Uuid::new_v4()
-        ));
-        let pb_path = std::env::temp_dir().join(format!(
-            "xrust-reverse-test-{}.pb",
-            Uuid::new_v4()
-        ));
+        let json_path =
+            std::env::temp_dir().join(format!("xrust-reverse-test-{}.json", Uuid::new_v4()));
+        let pb_path =
+            std::env::temp_dir().join(format!("xrust-reverse-test-{}.pb", Uuid::new_v4()));
         std::fs::write(&json_path, serde_json::to_vec_pretty(&base).unwrap()).unwrap();
 
         // Go Xray 26.11.9 still ships `app/reverse` (loaded via protobuf), while its JSON
@@ -1979,16 +1973,19 @@ mod tests {
             }
         });
 
-        let bridge_inst = crate::embed::Instance::start_json(&xrust_bridge_cfg.to_string()).unwrap();
+        let bridge_inst =
+            crate::embed::Instance::start_json(&xrust_bridge_cfg.to_string()).unwrap();
 
         let mut tcp_ok = false;
         for _ in 0..40 {
             if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", portal_ext_tcp_port)).await {
-                if conn.write_all(b"xrust-bridge-to-go-portal-tcp").await.is_ok() {
+                if conn
+                    .write_all(b"xrust-bridge-to-go-portal-tcp")
+                    .await
+                    .is_ok()
+                {
                     let mut buf = [0u8; 64];
-                    if let Ok(Ok(n)) =
-                        timeout(Duration::from_secs(2), conn.read(&mut buf)).await
-                    {
+                    if let Ok(Ok(n)) = timeout(Duration::from_secs(2), conn.read(&mut buf)).await {
                         if &buf[..n] == b"xrust-bridge-to-go-portal-tcp" {
                             tcp_ok = true;
                             break;
@@ -2103,7 +2100,8 @@ mod tests {
             }
         });
 
-        let portal_inst = crate::embed::Instance::start_json(&xrust_portal_cfg.to_string()).unwrap();
+        let portal_inst =
+            crate::embed::Instance::start_json(&xrust_portal_cfg.to_string()).unwrap();
 
         let go_bridge_cfg = serde_json::json!({
             "log": { "loglevel": "warning" },
@@ -2149,11 +2147,13 @@ mod tests {
         let mut tcp_ok = false;
         for _ in 0..40 {
             if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", portal_ext_tcp_port)).await {
-                if conn.write_all(b"go-bridge-to-xrust-portal-tcp").await.is_ok() {
+                if conn
+                    .write_all(b"go-bridge-to-xrust-portal-tcp")
+                    .await
+                    .is_ok()
+                {
                     let mut buf = [0u8; 64];
-                    if let Ok(Ok(n)) =
-                        timeout(Duration::from_secs(2), conn.read(&mut buf)).await
-                    {
+                    if let Ok(Ok(n)) = timeout(Duration::from_secs(2), conn.read(&mut buf)).await {
                         if &buf[..n] == b"go-bridge-to-xrust-portal-tcp" {
                             tcp_ok = true;
                             break;

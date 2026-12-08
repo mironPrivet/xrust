@@ -595,13 +595,7 @@ mod tests {
     fn exhaustive_equivalence_against_hashset() {
         use std::collections::HashSet;
 
-        let exact_list = [
-            "a.com",
-            "b.a.com",
-            "x.y.z",
-            "single",
-            "sub.domain.co.uk",
-        ];
+        let exact_list = ["a.com", "b.a.com", "x.y.z", "single", "sub.domain.co.uk"];
         let suffix_list = ["example.com", "sub.example.org", "net", "cdn.test.io"];
 
         let mut exact_set = HashSet::new();
@@ -649,7 +643,8 @@ mod tests {
         for q in queries {
             let expected = exact_set.contains(q)
                 || suffix_set.contains(q)
-                || q.match_indices('.').any(|(dot, _)| suffix_set.contains(&q[dot + 1..]));
+                || q.match_indices('.')
+                    .any(|(dot, _)| suffix_set.contains(&q[dot + 1..]));
             assert_eq!(
                 trie.contains_normalized(q),
                 expected,

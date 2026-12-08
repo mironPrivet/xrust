@@ -190,7 +190,12 @@ fn dummy_flow() -> Flow<'static> {
 async fn send_echo_via_balancer(backend: &Backend, echo_addr: SocketAddr, msg: &[u8]) -> String {
     let target = Target::socket(echo_addr);
     let (mut stream, tag) = backend
-        .open_tcp(dummy_flow(), &target, &Sniffing::default(), &Detected::default())
+        .open_tcp(
+            dummy_flow(),
+            &target,
+            &Sniffing::default(),
+            &Detected::default(),
+        )
         .await
         .unwrap();
     stream.write_all(msg).await.unwrap();
@@ -258,7 +263,11 @@ async fn e2e_overload_shifts_sessions_from_node_a_to_node_b_while_respecting_pin
     // Phase 1: Both nodes healthy -> lower-ping Node A wins and delivers its hint in-band.
     let picked = send_echo_via_balancer(&backend, echo_addr, b"phase1-ping-a").await;
     assert_eq!(picked, "node-a");
-    let hint_a = r.hints().get("node-a").expect("hint cached for node-a").hint;
+    let hint_a = r
+        .hints()
+        .get("node-a")
+        .expect("hint cached for node-a")
+        .hint;
     assert!(!hint_a.is_overloaded());
     assert!(hint_a.has_bandwidth());
 

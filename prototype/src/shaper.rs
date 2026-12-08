@@ -297,7 +297,10 @@ impl AtomicBucket {
         if rate == 0 {
             return None;
         }
-        let burst = self.burst_bytes.load(Ordering::Relaxed).max(MIN_SHAPED_CHUNK as u64);
+        let burst = self
+            .burst_bytes
+            .load(Ordering::Relaxed)
+            .max(MIN_SHAPED_CHUNK as u64);
         // ~20 ms of traffic per chunk, clamped to [1 KiB, 64 KiB] and <= burst.
         let chunk = (rate / 50)
             .clamp(MIN_SHAPED_CHUNK as u64, MAX_SHAPED_CHUNK as u64)
@@ -367,11 +370,7 @@ impl UserBucket {
 
     #[inline]
     pub fn direction(&self, uplink: bool) -> &AtomicBucket {
-        if uplink {
-            &self.uplink
-        } else {
-            &self.downlink
-        }
+        if uplink { &self.uplink } else { &self.downlink }
     }
 
     #[inline]
@@ -947,8 +946,7 @@ mod tests {
             let elapsed = start.elapsed().as_secs_f64();
             let shaped_mbps =
                 (shaped_total.load(Ordering::Relaxed) as f64 * 8.0) / elapsed / 1_000_000.0;
-            let vip_mbps =
-                (vip_total.load(Ordering::Relaxed) as f64 * 8.0) / elapsed / 1_000_000.0;
+            let vip_mbps = (vip_total.load(Ordering::Relaxed) as f64 * 8.0) / elapsed / 1_000_000.0;
 
             assert!(
                 (16.0..=25.0).contains(&shaped_mbps),

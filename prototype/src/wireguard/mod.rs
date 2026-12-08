@@ -32,9 +32,9 @@ use crate::udp::{self, ContextInfo, Packet};
 use crate::{CONNECT_TIMEOUT, canonical_address};
 
 use self::noise::{
-    COOKIE_REPLY_LEN, HANDSHAKE_INIT_LEN, HANDSHAKE_RESP_LEN, MSG_COOKIE_REPLY,
-    MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA, PeerCrypto,
-    parse_handshake_initiation, public_from_private,
+    COOKIE_REPLY_LEN, HANDSHAKE_INIT_LEN, HANDSHAKE_RESP_LEN, MSG_COOKIE_REPLY, MSG_HANDSHAKE_INIT,
+    MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA, PeerCrypto, parse_handshake_initiation,
+    public_from_private,
 };
 use self::stack::{
     ChannelDevice, TcpBridge, WgTcpStream, build_interface, build_udp_packet, new_tcp_socket,
@@ -115,11 +115,13 @@ impl AllowedIpsTable {
             IpNet::V4(v4) => {
                 self.v4.push((v4.trunc(), peer_idx));
                 // Sort descending by prefix length so first match is longest prefix.
-                self.v4.sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
+                self.v4
+                    .sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
             }
             IpNet::V6(v6) => {
                 self.v6.push((v6.trunc(), peer_idx));
-                self.v6.sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
+                self.v6
+                    .sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
             }
         }
     }
@@ -253,7 +255,10 @@ impl DeviceConfig {
         };
 
         if is_client {
-            ensure!(!raw.peers.is_empty(), "WireGuard outbound requires at least one peer");
+            ensure!(
+                !raw.peers.is_empty(),
+                "WireGuard outbound requires at least one peer"
+            );
         }
 
         let mut peers = Vec::with_capacity(raw.peers.len());
@@ -282,7 +287,8 @@ impl DeviceConfig {
                     "::/0".parse::<IpNet>().unwrap(),
                 ],
             };
-            let keepalive = (p.keep_alive > 0).then(|| Duration::from_secs(u64::from(p.keep_alive)));
+            let keepalive =
+                (p.keep_alive > 0).then(|| Duration::from_secs(u64::from(p.keep_alive)));
             peers.push(PeerConfig {
                 public_key: peer_pub,
                 preshared_key: psk,
@@ -442,22 +448,24 @@ impl Outbound {
 
     #[cfg(test)]
     pub(crate) fn rebind_count(&self) -> u64 {
-        self.runtime
-            .get()
-            .map_or(0, |h| h.rebind_count.load(std::sync::atomic::Ordering::Relaxed))
+        self.runtime.get().map_or(0, |h| {
+            h.rebind_count.load(std::sync::atomic::Ordering::Relaxed)
+        })
     }
 
     async fn resolve_target(&self, router: &Router, target: &Target) -> Result<SocketAddr> {
         let addrs = match &target.host {
             Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
-            Host::Name(_) => {
-                router
-                    .resolve_as(target, self.config.domain_strategy)
-                    .await
-                    .with_context(|| format!("WireGuard DNS resolve failed for {:?}", target.host))?
-            }
+            Host::Name(_) => router
+                .resolve_as(target, self.config.domain_strategy)
+                .await
+                .with_context(|| format!("WireGuard DNS resolve failed for {:?}", target.host))?,
         };
-        ensure!(!addrs.is_empty(), "no IP address resolved for {:?}", target.host);
+        ensure!(
+            !addrs.is_empty(),
+            "no IP address resolved for {:?}",
+            target.host
+        );
         let has_v4 = self.config.local_v4().is_some();
         let has_v6 = self.config.local_v6().is_some();
         // Prefer an address whose family matches a configured local tunnel address.
@@ -562,9 +570,7 @@ impl Outbound {
             .await
             .map_err(|_| anyhow::anyhow!("WireGuard outbound closed"))?;
         handle.wake.notify_one();
-        let (local_port, pkt_rx) = rx
-            .await
-            .context("WireGuard outbound closed")??;
+        let (local_port, pkt_rx) = rx.await.context("WireGuard outbound closed")??;
         let sender = UdpSender {
             local_port,
             cmd_tx: handle.cmd_tx.clone(),
@@ -680,7 +686,9 @@ async fn run_outbound_actor(
                     i += 1;
                 }
             }
-            if !iface.poll(smol_now, &mut device, &mut sockets).eq(&smoltcp::iface::PollResult::SocketStateChanged)
+            if !iface
+                .poll(smol_now, &mut device, &mut sockets)
+                .eq(&smoltcp::iface::PollResult::SocketStateChanged)
                 && device.rx_queue.is_empty()
             {
                 break;
@@ -730,7 +738,8 @@ async fn run_outbound_actor(
             .map(|d| Duration::from_micros(d.total_micros()))
             .unwrap_or(Duration::from_millis(250))
             .min(Duration::from_millis(250));
-        let sleep_dur = poll_wait.min(next_keepalive_check.saturating_duration_since(Instant::now()));
+        let sleep_dur =
+            poll_wait.min(next_keepalive_check.saturating_duration_since(Instant::now()));
 
         tokio::select! {
             biased;
@@ -1476,7 +1485,8 @@ async fn handle_inbound_wire_packet(
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         let traffic = traffic.clone();
-                        let wg_counters = traffic.metrics.inbound_counters(&inbound.tag, "wireguard");
+                        let wg_counters =
+                            traffic.metrics.inbound_counters(&inbound.tag, "wireguard");
                         tokio::spawn(async move {
                             let _active = traffic.metrics.track_connection(&wg_counters);
                             let tag = inbound.tag.clone();

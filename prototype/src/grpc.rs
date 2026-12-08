@@ -116,11 +116,7 @@ pub struct Settings {
         alias = "permitWithoutStream"
     )]
     pub permit_without_stream: bool,
-    #[serde(
-        default,
-        rename = "initial_windows_size",
-        alias = "initialWindowsSize"
-    )]
+    #[serde(default, rename = "initial_windows_size", alias = "initialWindowsSize")]
     pub initial_windows_size: i32,
     #[serde(default, rename = "user_agent", alias = "userAgent")]
     pub user_agent: String,
@@ -1675,7 +1671,13 @@ mod tests {
             .header("content-type", "application/grpc")
             .body(())
             .unwrap();
-        let (resp, _send) = sender.clone().ready().await.unwrap().send_request(req, true).unwrap();
+        let (resp, _send) = sender
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(req, true)
+            .unwrap();
         let mut body = resp.await.unwrap().into_body();
         let mut raw_single = Vec::new();
         while let Some(chunk) = body.data().await {
@@ -1698,7 +1700,12 @@ mod tests {
             .header("content-type", "application/grpc")
             .body(())
             .unwrap();
-        let (resp, _send) = sender.ready().await.unwrap().send_request(req, true).unwrap();
+        let (resp, _send) = sender
+            .ready()
+            .await
+            .unwrap()
+            .send_request(req, true)
+            .unwrap();
         let mut body = resp.await.unwrap().into_body();
         let mut raw_multi = Vec::new();
         while let Some(chunk) = body.data().await {
@@ -1845,8 +1852,10 @@ mod tests {
                 service_name: "svc".into(),
                 ..Settings::default()
             };
-            serve_with_keepalive(server_io, &settings, false, keepalive, |_, _| async { Ok(()) })
-                .await
+            serve_with_keepalive(server_io, &settings, false, keepalive, |_, _| async {
+                Ok(())
+            })
+            .await
         });
 
         // Complete H2 client preface and empty SETTINGS.
@@ -1870,7 +1879,10 @@ mod tests {
         })
         .await
         .expect("server did not send 2 keepalive pings");
-        assert!(!server_task.is_finished(), "healthy peer must stay connected");
+        assert!(
+            !server_task.is_finished(),
+            "healthy peer must stay connected"
+        );
 
         // Now receive the 3rd PING and deliberately do NOT reply with PONG.
         timeout(Duration::from_secs(2), async {
@@ -1943,10 +1955,9 @@ mod tests {
                 }
             }
         });
-        let (_sender, _arrived) =
-            crate::transport::connect_grpc(client_io, None, Some(131_072))
-                .await
-                .unwrap();
+        let (_sender, _arrived) = crate::transport::connect_grpc(client_io, None, Some(131_072))
+            .await
+            .unwrap();
         let client_win = timeout(Duration::from_secs(2), server_side)
             .await
             .unwrap()

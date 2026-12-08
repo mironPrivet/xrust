@@ -192,10 +192,7 @@ impl FakeDns {
 
     /// Compiles a new FakeDNS pool table and copies over any valid IP -> domain
     /// mappings from `previous` whose fake IP still falls inside a new pool.
-    pub fn compile_preserving(
-        configs: Vec<PoolConfig>,
-        previous: Option<&Self>,
-    ) -> Result<Self> {
+    pub fn compile_preserving(configs: Vec<PoolConfig>, previous: Option<&Self>) -> Result<Self> {
         let configs = if configs.is_empty() {
             vec![
                 PoolConfig {

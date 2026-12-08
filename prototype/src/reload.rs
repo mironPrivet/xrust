@@ -301,8 +301,8 @@ impl ConfigReloader {
         // so we know which new listeners can be pre-bound right now vs after drain.
         let mut ports_to_be_freed: HashSet<SocketAddr> = HashSet::new();
         for (tag, running) in &mgr.running {
-            let will_stop = !desired_tags.contains(tag)
-                || will_recreate_running(tag, running, &parsed);
+            let will_stop =
+                !desired_tags.contains(tag) || will_recreate_running(tag, running, &parsed);
             if will_stop && let Some(addr) = running_addr(&running.kind) {
                 ports_to_be_freed.insert(addr);
             }
@@ -316,7 +316,8 @@ impl ConfigReloader {
                 mgr.running.get(&inbound.tag).map(|r| &r.kind),
                 Some(RunningKind::Vless { key, .. }) if *key == VlessBindKey::from_inbound(inbound)
             );
-            if !can_live && !ports_to_be_freed.contains(&inbound.address) && inbound.unix.is_none() {
+            if !can_live && !ports_to_be_freed.contains(&inbound.address) && inbound.unix.is_none()
+            {
                 let pre = prebind_vless(inbound)?;
                 prebound_vless.insert(inbound.tag.clone(), pre);
             }
@@ -646,11 +647,8 @@ impl ConfigReloader {
         let tag = inbound.tag.clone();
         let key = inbound.bind_key();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let tasks = inbound.start_handles(
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        )?;
+        let tasks =
+            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -672,11 +670,8 @@ impl ConfigReloader {
         let users = inbound.users.clone();
         let modern_method = inbound.modern.as_ref().map(|m| m.method);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let tasks = inbound.start_handles(
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        )?;
+        let tasks =
+            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .shadowsocks
@@ -712,11 +707,8 @@ impl ConfigReloader {
         let address = inbound.address;
         let users = inbound.users.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = inbound.start_handle(
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        )?;
+        let handle =
+            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .hysteria
@@ -742,11 +734,8 @@ impl ConfigReloader {
         let tag = inbound.tag.clone();
         let address = inbound.address;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = inbound.start_handle(
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        )?;
+        let handle =
+            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -762,11 +751,8 @@ impl ConfigReloader {
         let tag = inbound.tag.clone();
         let key = inbound.bind_key();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = inbound.start_handle(
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        )?;
+        let handle =
+            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -781,11 +767,8 @@ impl ConfigReloader {
     fn start_reverse_bridge(&self, mgr: &mut InboundManager, bridge: crate::reverse::Bridge) {
         let tag = bridge.tag.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = tokio::spawn(bridge.run(
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        ));
+        let handle =
+            tokio::spawn(bridge.run(self.backend.clone(), self.state.stats.clone(), shutdown_rx));
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -1046,11 +1029,9 @@ fn sync_vless_users(existing: &Users, next: &Users, stats: &crate::state::Traffi
                 } else {
                     new_user.email.clone()
                 };
-                stats.shaper.configure_user(
-                    &shaper_key,
-                    new_user.level,
-                    new_user.speed_limit,
-                );
+                stats
+                    .shaper
+                    .configure_user(&shaper_key, new_user.level, new_user.speed_limit);
             }
             continue;
         }
@@ -1222,7 +1203,9 @@ mod tests {
         Ok(s)
     }
 
-    async fn start_reloader_from_json(json: &serde_json::Value) -> (Arc<ConfigReloader>, Arc<State>, Arc<Backend>) {
+    async fn start_reloader_from_json(
+        json: &serde_json::Value,
+    ) -> (Arc<ConfigReloader>, Arc<State>, Arc<Backend>) {
         let mut cfg = config::load_json(&json.to_string()).await.unwrap();
         let state = cfg.state.clone();
         let backend = cfg.backend.clone();
@@ -1248,7 +1231,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hot_reload_routing_outbounds_balancers_observatory_and_tblocker_under_active_traffic() {
+    async fn hot_reload_routing_outbounds_balancers_observatory_and_tblocker_under_active_traffic()
+    {
         let _log = LOG_GUARD.lock().await;
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
@@ -1435,7 +1419,16 @@ mod tests {
         assert_echo(&mut active, b"before-log-reload").await;
 
         let ip: std::net::IpAddr = "203.0.113.55".parse().unwrap();
-        crate::log::access(ip, 1000, "tcp", "a.test:443", "global-in", "direct", "", false);
+        crate::log::access(
+            ip,
+            1000,
+            "tcp",
+            "a.test:443",
+            "global-in",
+            "direct",
+            "",
+            false,
+        );
         assert!(
             std::fs::read_to_string(&access_a)
                 .unwrap()
@@ -1471,8 +1464,26 @@ mod tests {
         // Active connection stays alive!
         assert_echo(&mut active, b"after-log-reload").await;
 
-        crate::log::access(ip, 1001, "tcp", "b.test:443", "global-in", "direct", "", false);
-        crate::log::access(ip, 1002, "tcp", "c.test:443", "special-in", "direct", "", false);
+        crate::log::access(
+            ip,
+            1001,
+            "tcp",
+            "b.test:443",
+            "global-in",
+            "direct",
+            "",
+            false,
+        );
+        crate::log::access(
+            ip,
+            1002,
+            "tcp",
+            "c.test:443",
+            "special-in",
+            "direct",
+            "",
+            false,
+        );
 
         let new_a = std::fs::read_to_string(&access_a).unwrap();
         let new_b = std::fs::read_to_string(&access_b).unwrap();
@@ -1524,10 +1535,22 @@ mod tests {
         let mut active = socks5_connect(proxy_addr, echo_addr).await.unwrap();
         assert_echo(&mut active, b"before-policy-reload").await;
 
-        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(30));
-        assert_eq!(state.stats.policy.conn_idle_timeout(), Duration::from_secs(120));
-        assert_eq!(state.stats.policy.uplink_only_timeout(), Duration::from_secs(10));
-        assert_eq!(state.stats.policy.downlink_only_timeout(), Duration::from_secs(15));
+        assert_eq!(
+            state.stats.policy.handshake_timeout(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            state.stats.policy.conn_idle_timeout(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            state.stats.policy.uplink_only_timeout(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            state.stats.policy.downlink_only_timeout(),
+            Duration::from_secs(15)
+        );
         assert_eq!(state.stats.user_limiter.max_per_user(), 5);
         assert_eq!(state.stats.policy.level(1).max_connections_per_user, 2);
 
@@ -1561,15 +1584,31 @@ mod tests {
 
         assert_echo(&mut active, b"after-policy-reload").await;
 
-        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(12));
-        assert_eq!(state.stats.policy.conn_idle_timeout(), Duration::from_secs(45));
-        assert_eq!(state.stats.policy.uplink_only_timeout(), Duration::from_secs(3));
-        assert_eq!(state.stats.policy.downlink_only_timeout(), Duration::from_secs(4));
+        assert_eq!(
+            state.stats.policy.handshake_timeout(),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            state.stats.policy.conn_idle_timeout(),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            state.stats.policy.uplink_only_timeout(),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            state.stats.policy.downlink_only_timeout(),
+            Duration::from_secs(4)
+        );
         assert_eq!(state.stats.user_limiter.max_per_user(), 1);
         assert_eq!(state.stats.policy.level(1).handshake_secs, 8);
         assert_eq!(state.stats.policy.level(1).max_connections_per_user, 7);
 
-        let g1 = state.stats.user_limiter.acquire("u@test").expect("1st allowed");
+        let g1 = state
+            .stats
+            .user_limiter
+            .acquire("u@test")
+            .expect("1st allowed");
         assert!(
             state.stats.user_limiter.acquire("u@test").is_none(),
             "2nd rejected under new cap=1"
@@ -1642,8 +1681,14 @@ mod tests {
             .unwrap();
         let alpha_ip = alpha_addrs[0].ip();
         let beta_ip = beta_addrs[0].ip();
-        assert_eq!(router.fakedns_lookup(alpha_ip).as_deref(), Some("alpha.example"));
-        assert_eq!(router.fakedns_lookup(beta_ip).as_deref(), Some("beta.example"));
+        assert_eq!(
+            router.fakedns_lookup(alpha_ip).as_deref(),
+            Some("alpha.example")
+        );
+        assert_eq!(
+            router.fakedns_lookup(beta_ip).as_deref(),
+            Some("beta.example")
+        );
 
         // Verify host-a.example resolves from hosts.
         let host_a = router
@@ -1657,7 +1702,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(host_a[0].ip(), "127.0.0.11".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(
+            host_a[0].ip(),
+            "127.0.0.11".parse::<std::net::IpAddr>().unwrap()
+        );
 
         // Reload DNS hosts + queryStrategy + expanded FakeDNS supernet.
         let cfg2 = serde_json::json!({
@@ -1687,8 +1735,14 @@ mod tests {
         assert_echo(&mut active, b"after-dns-reload").await;
 
         // Preserved FakeDNS mappings still reverse-resolve to the exact same domains!
-        assert_eq!(router.fakedns_lookup(alpha_ip).as_deref(), Some("alpha.example"));
-        assert_eq!(router.fakedns_lookup(beta_ip).as_deref(), Some("beta.example"));
+        assert_eq!(
+            router.fakedns_lookup(alpha_ip).as_deref(),
+            Some("alpha.example")
+        );
+        assert_eq!(
+            router.fakedns_lookup(beta_ip).as_deref(),
+            Some("beta.example")
+        );
 
         // New hosts entry works immediately.
         let host_b = router
@@ -1702,7 +1756,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(host_b[0].ip(), "127.0.0.22".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(
+            host_b[0].ip(),
+            "127.0.0.22".parse::<std::net::IpAddr>().unwrap()
+        );
 
         reloader.stop_all().await;
         echo_task.abort();
@@ -1812,9 +1869,8 @@ mod tests {
         // Send payload; VLESS server responds with [0, 0] header + echo bytes.
         // Note: VLESS server enforces private-network guard unless allowed; test user_a stays
         // in users map without being cancelled (generation watch not triggered).
-        let alice_handle = state.inbounds.read().unwrap()["vless-main"]
-            .read()
-            .unwrap()[&crate::state::user_key(user_a)]
+        let alice_handle = state.inbounds.read().unwrap()["vless-main"].read().unwrap()
+            [&crate::state::user_key(user_a)]
             .clone();
         drop(active_vless);
 
@@ -1944,7 +2000,8 @@ mod tests {
         };
         let tls_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tls_port));
         let tcp_fail = TcpStream::connect(tls_addr).await.unwrap();
-        let sni_a = rustls::pki_types::ServerName::try_from("tls-a.example.test".to_owned()).unwrap();
+        let sni_a =
+            rustls::pki_types::ServerName::try_from("tls-a.example.test".to_owned()).unwrap();
         assert!(
             crate::tls_stream::TlsStream::<rustls::client::ClientSide, TcpStream>::connect(
                 tcp_fail,
@@ -1955,7 +2012,8 @@ mod tests {
             .is_err()
         );
         let tcp_ok = TcpStream::connect(tls_addr).await.unwrap();
-        let sni_b = rustls::pki_types::ServerName::try_from("tls-b.example.test".to_owned()).unwrap();
+        let sni_b =
+            rustls::pki_types::ServerName::try_from("tls-b.example.test".to_owned()).unwrap();
         let _tls_stream =
             crate::tls_stream::TlsStream::<rustls::client::ClientSide, TcpStream>::connect(
                 tcp_ok,
@@ -2081,7 +2139,10 @@ mod tests {
 
         // Policy MUST still be the old values (clean rollback!).
         assert_eq!(state.stats.user_limiter.max_per_user(), 4);
-        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(25));
+        assert_eq!(
+            state.stats.policy.handshake_timeout(),
+            Duration::from_secs(25)
+        );
 
         // Existing AND new connections still work on old config!
         assert_echo(&mut active, b"still-alive-after-rollback").await;
@@ -2163,7 +2224,10 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(resp.reloaded);
-        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(15));
+        assert_eq!(
+            state.stats.policy.handshake_timeout(),
+            Duration::from_secs(15)
+        );
         assert_eq!(state.stats.user_limiter.max_per_user(), 7);
         assert_echo(&mut active, b"after-grpc-reload").await;
 
@@ -2176,7 +2240,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert_eq!(state.stats.policy.handshake_timeout(), Duration::from_secs(15));
+        assert_eq!(
+            state.stats.policy.handshake_timeout(),
+            Duration::from_secs(15)
+        );
 
         // 2. Optional config mtime watcher.
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -2281,7 +2348,12 @@ mod tests {
         let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
         let id = uuid::Uuid::new_v4();
 
-        let make_cfg = |speed0: &str, up1: &str, down1: &str, burst1: &str, user_level: u32, user_override: Option<&str>| {
+        let make_cfg = |speed0: &str,
+                        up1: &str,
+                        down1: &str,
+                        burst1: &str,
+                        user_level: u32,
+                        user_override: Option<&str>| {
             let mut client = serde_json::json!({
                 "id": id.to_string(),
                 "email": "alice@test",
@@ -2330,16 +2402,30 @@ mod tests {
         let cfg1 = make_cfg("50Mbit", "250Mbps", "1Gbit", "2MiB", 0, None);
         let (reloader, state, _backend) = start_reloader_from_json(&cfg1).await;
         assert!(state.stats.shaper.is_enabled());
-        assert_eq!(state.stats.policy.level(0).speed_limit.uplink_bps, 6_250_000);
-        assert_eq!(state.stats.policy.level(0).speed_limit.downlink_bps, 6_250_000);
-        assert_eq!(state.stats.policy.level(1).speed_limit.uplink_bps, 31_250_000);
-        assert_eq!(state.stats.policy.level(1).speed_limit.downlink_bps, 125_000_000);
-        assert_eq!(state.stats.policy.level(1).speed_limit.burst_bytes, 2 * 1024 * 1024);
+        assert_eq!(
+            state.stats.policy.level(0).speed_limit.uplink_bps,
+            6_250_000
+        );
+        assert_eq!(
+            state.stats.policy.level(0).speed_limit.downlink_bps,
+            6_250_000
+        );
+        assert_eq!(
+            state.stats.policy.level(1).speed_limit.uplink_bps,
+            31_250_000
+        );
+        assert_eq!(
+            state.stats.policy.level(1).speed_limit.downlink_bps,
+            125_000_000
+        );
+        assert_eq!(
+            state.stats.policy.level(1).speed_limit.burst_bytes,
+            2 * 1024 * 1024
+        );
 
         // Keep a handle to alice's User to verify hot-reload does not revoke active sessions.
-        let alice_handle = state.inbounds.read().unwrap()["vless-in"]
-            .read()
-            .unwrap()[&crate::state::user_key(id)]
+        let alice_handle = state.inbounds.read().unwrap()["vless-in"].read().unwrap()
+            [&crate::state::user_key(id)]
             .clone();
         let bucket = state.stats.shaper.bucket_for("alice@test").unwrap();
         assert_eq!(bucket.downlink.rate_bps(), 6_250_000);
@@ -2356,7 +2442,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(state.stats.policy.level(0).speed_limit.downlink_bps, 6_250_000);
+        assert_eq!(
+            state.stats.policy.level(0).speed_limit.downlink_bps,
+            6_250_000
+        );
         assert_echo(&mut active, b"after-failed-speed-reload").await;
 
         // Valid hot-reload updates policy AND alice's level (0 -> 1) in place without revoking alice.
@@ -2366,8 +2455,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(state.stats.policy.level(0).speed_limit.downlink_bps, 31_250_000);
-        assert_eq!(state.stats.policy.level(1).speed_limit.downlink_bps, 187_500_000);
+        assert_eq!(
+            state.stats.policy.level(0).speed_limit.downlink_bps,
+            31_250_000
+        );
+        assert_eq!(
+            state.stats.policy.level(1).speed_limit.downlink_bps,
+            187_500_000
+        );
         assert_eq!(bucket.uplink.rate_bps(), 12_500_000);
         assert_eq!(bucket.downlink.rate_bps(), 187_500_000);
         assert_echo(&mut active, b"after-valid-speed-reload").await;

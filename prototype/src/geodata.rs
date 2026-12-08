@@ -82,7 +82,8 @@ fn extract_entry_code(mut entry: &[u8]) -> Result<Option<&str>> {
 }
 
 fn read_bytes<'a>(buf: &mut &'a [u8], what: &str) -> Result<&'a [u8]> {
-    let len = usize::try_from(decode_varint(buf)?).with_context(|| format!("{what} length overflow"))?;
+    let len =
+        usize::try_from(decode_varint(buf)?).with_context(|| format!("{what} length overflow"))?;
     ensure!(len <= buf.len(), "truncated {what}");
     let slice = &buf[..len];
     *buf = &buf[len..];
@@ -114,8 +115,8 @@ fn stream_site_domains(
                     }
                     (2, WireType::LengthDelimited) => {
                         let bytes = read_bytes(&mut dom_buf, "geodata domain value")?;
-                        value = std::str::from_utf8(bytes)
-                            .context("invalid UTF-8 geodata domain")?;
+                        value =
+                            std::str::from_utf8(bytes).context("invalid UTF-8 geodata domain")?;
                     }
                     (3, WireType::LengthDelimited) => {
                         let mut attr_buf = read_bytes(&mut dom_buf, "geodata attribute")?;
@@ -123,13 +124,17 @@ fn stream_site_domains(
                             while !attr_buf.is_empty() {
                                 let (atag, awire) = decode_key(&mut attr_buf)?;
                                 if atag == 1 && awire == WireType::LengthDelimited {
-                                    let bytes =
-                                        read_bytes(&mut attr_buf, "geodata attribute key")?;
+                                    let bytes = read_bytes(&mut attr_buf, "geodata attribute key")?;
                                     let key = std::str::from_utf8(bytes)
                                         .context("invalid UTF-8 geodata attribute")?;
                                     domain_attrs.push(key);
                                 } else {
-                                    skip_field(awire, atag, &mut attr_buf, DecodeContext::default())?;
+                                    skip_field(
+                                        awire,
+                                        atag,
+                                        &mut attr_buf,
+                                        DecodeContext::default(),
+                                    )?;
                                 }
                             }
                         }
@@ -166,10 +171,7 @@ fn stream_site_domains(
 
 /// Streams a protobuf `IpGroup` message (tag 2 = repeated `Cidr`, tag 3 = bool `inverse`).
 /// Returns `(count, group_inverse)`.
-fn stream_ip_group(
-    mut group_buf: &[u8],
-    mut visit: impl FnMut(IpNet),
-) -> Result<(usize, bool)> {
+fn stream_ip_group(mut group_buf: &[u8], mut visit: impl FnMut(IpNet)) -> Result<(usize, bool)> {
     let mut count = 0usize;
     let mut inverse = false;
     while !group_buf.is_empty() {
@@ -471,10 +473,7 @@ mod tests {
                 "regexp:^yt[0-9]+\\.ggpht\\.com$",
             ]
         );
-        let cn_no_ads = geodata
-            .domains("geosite:google@cn@!ads")
-            .unwrap()
-            .unwrap();
+        let cn_no_ads = geodata.domains("geosite:google@cn@!ads").unwrap().unwrap();
         assert_eq!(cn_no_ads, vec!["domain:google.com"]);
 
         let cn = geodata.domains("geosite:cn").unwrap().unwrap();

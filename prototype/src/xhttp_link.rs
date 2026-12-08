@@ -409,9 +409,11 @@ impl Link {
     /// A pooled connection that can still take a request.
     pub async fn ready(self) -> Option<Self> {
         match self {
-            Self::H2(sender, received) => {
-                sender.ready().await.ok().map(|sender| Self::H2(sender, received))
-            }
+            Self::H2(sender, received) => sender
+                .ready()
+                .await
+                .ok()
+                .map(|sender| Self::H2(sender, received)),
             Self::H3 { ref connection, .. } => connection.close_reason().is_none().then_some(self),
             Self::H1 { .. } => Some(self),
         }

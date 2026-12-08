@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -78,7 +78,11 @@ impl Backend {
                     };
                     match first_res {
                         Ok(stream) => {
-                            router.report_dial_success(&route.tag, &route.egress, started.elapsed());
+                            router.report_dial_success(
+                                &route.tag,
+                                &route.egress,
+                                started.elapsed(),
+                            );
                             Ok((stream, Some(route.tag)))
                         }
                         Err(first_err) => {

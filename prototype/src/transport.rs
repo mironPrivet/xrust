@@ -913,9 +913,15 @@ mod tests {
         // 2. gRPC/h2 shared pool eviction + generation bump.
         let grpc_settings: GrpcSettings =
             serde_json::from_value(serde_json::json!({"serviceName": "s"})).unwrap();
-        let grpc_transport =
-            Transport::compile("grpc", "example.test", None, Some(grpc_settings), None, None)
-                .unwrap();
+        let grpc_transport = Transport::compile(
+            "grpc",
+            "example.test",
+            None,
+            Some(grpc_settings),
+            None,
+            None,
+        )
+        .unwrap();
         let Transport::Grpc {
             shared, generation, ..
         } = &grpc_transport
@@ -965,11 +971,18 @@ mod tests {
             false,
         )
         .unwrap();
-        let server_cfg =
-            quic::server_config(Arc::new(certificates), b"h3", quinn::TransportConfig::default())
-                .unwrap();
-        let server = quic::listen("127.0.0.1:0".parse().unwrap(), server_cfg, &UdpMask::default())
-            .unwrap();
+        let server_cfg = quic::server_config(
+            Arc::new(certificates),
+            b"h3",
+            quinn::TransportConfig::default(),
+        )
+        .unwrap();
+        let server = quic::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            &UdpMask::default(),
+        )
+        .unwrap();
         let server_addr = server.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
@@ -1023,13 +1036,25 @@ mod tests {
             .await
             .unwrap();
         drop(lease);
-        let addr_before = ep_slot.lock().unwrap().as_ref().unwrap().local_addr().unwrap();
+        let addr_before = ep_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap();
 
         // Trigger network change: H3 link should rebind its UDP socket live and stay pooled.
         let start = Instant::now();
         pool.on_network_changed();
         assert_eq!(pool.len(), 1, "rebound H3 connection should stay pooled");
-        let addr_after = ep_slot.lock().unwrap().as_ref().unwrap().local_addr().unwrap();
+        let addr_after = ep_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap();
         assert_ne!(
             addr_before.port(),
             addr_after.port(),

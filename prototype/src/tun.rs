@@ -442,7 +442,8 @@ mod unix {
             if now >= next_maintenance {
                 next_maintenance = now + Duration::from_secs(2);
                 let idle_limit = inbound.udp_timeout;
-                udp_sessions.retain(|_, s| now.saturating_duration_since(s.last_active) < idle_limit);
+                udp_sessions
+                    .retain(|_, s| now.saturating_duration_since(s.last_active) < idle_limit);
             }
 
             let poll_wait = iface
@@ -450,7 +451,8 @@ mod unix {
                 .map(|d| Duration::from_micros(d.total_micros()))
                 .unwrap_or(Duration::from_millis(250))
                 .min(Duration::from_millis(250));
-            let sleep_dur = poll_wait.min(next_maintenance.saturating_duration_since(Instant::now()));
+            let sleep_dur =
+                poll_wait.min(next_maintenance.saturating_duration_since(Instant::now()));
 
             tokio::select! {
                 biased;
@@ -733,13 +735,7 @@ mod unix {
         .await
         .context("TUN upstream dial timed out")??;
 
-        let meter = Meter::new(
-            traffic,
-            &inbound.tag,
-            outbound_tag.as_deref(),
-            "",
-            src.ip(),
-        );
+        let meter = Meter::new(traffic, &inbound.tag, outbound_tag.as_deref(), "", src.ip());
         let idle = meter.policy().conn_idle_timeout();
         if !prefix.is_empty() {
             meter.add(prefix.len(), true);
@@ -919,9 +915,8 @@ mod unix {
                             ifr6_prefixlen: u32::from(v6.prefix_len()),
                             ifr6_ifindex: ifindex as libc::c_int,
                         };
-                        if unsafe {
-                            libc::ioctl(sock6.as_raw_fd(), libc::SIOCSIFADDR as _, &req6)
-                        } < 0
+                        if unsafe { libc::ioctl(sock6.as_raw_fd(), libc::SIOCSIFADDR as _, &req6) }
+                            < 0
                         {
                             let err = io::Error::last_os_error();
                             if err.raw_os_error() != Some(libc::EEXIST) {
@@ -1059,35 +1054,37 @@ mod tests {
         let tun_raw = tun_fd.as_raw_fd();
         std::mem::forget(tun_fd); // Ownership transferred to tun::Inbound.
 
-        let cfg = crate::config::load_json(&serde_json::json!({
-            "dns": {
-                "hosts": {
-                    "example.test": "127.0.0.1"
+        let cfg = crate::config::load_json(
+            &serde_json::json!({
+                "dns": {
+                    "hosts": {
+                        "example.test": "127.0.0.1"
+                    },
+                    "servers": ["localhost"]
                 },
-                "servers": ["localhost"]
-            },
-            "inbounds": [{
-                "tag": "tun-test",
-                "protocol": "tun",
-                "settings": {
-                    "mtu": 1500,
-                    "tunFd": tun_raw,
-                    "address": ["198.18.0.1/30", "fdfe:dcba:9876::1/126"]
-                },
-                "sniffing": {
-                    "enabled": true,
-                    "destOverride": ["http", "tls", "quic", "fakedns"]
-                }
-            }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom",
-                "settings": {
-                    "domainStrategy": "UseIPv4"
-                }
-            }]
-        })
-        .to_string())
+                "inbounds": [{
+                    "tag": "tun-test",
+                    "protocol": "tun",
+                    "settings": {
+                        "mtu": 1500,
+                        "tunFd": tun_raw,
+                        "address": ["198.18.0.1/30", "fdfe:dcba:9876::1/126"]
+                    },
+                    "sniffing": {
+                        "enabled": true,
+                        "destOverride": ["http", "tls", "quic", "fakedns"]
+                    }
+                }],
+                "outbounds": [{
+                    "tag": "direct",
+                    "protocol": "freedom",
+                    "settings": {
+                        "domainStrategy": "UseIPv4"
+                    }
+                }]
+            })
+            .to_string(),
+        )
         .await?;
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1098,13 +1095,7 @@ mod tests {
         // 3. Test IPv4 UDP roundtrip over peer_fd.
         let client_v4: SocketAddr = "198.18.0.2:41234".parse()?;
         let udp_pkt = build_udp_packet(client_v4, udp4_addr, b"hello-tun-udp4").unwrap();
-        let n = unsafe {
-            libc::write(
-                peer_fd.as_raw_fd(),
-                udp_pkt.as_ptr().cast(),
-                udp_pkt.len(),
-            )
-        };
+        let n = unsafe { libc::write(peer_fd.as_raw_fd(), udp_pkt.as_ptr().cast(), udp_pkt.len()) };
         assert_eq!(n as usize, udp_pkt.len());
 
         let async_peer = unsafe { tokio::io::unix::AsyncFd::register(peer_fd) }?;
@@ -1158,9 +1149,8 @@ mod tests {
                 &mut sockets,
             );
             while let Some(pkt) = dev.pop_tx() {
-                let _ = unsafe {
-                    libc::write(async_peer.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
-                };
+                let _ =
+                    unsafe { libc::write(async_peer.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
             }
             {
                 let s = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
@@ -1177,9 +1167,8 @@ mod tests {
             }
             // Read any reply packets from TUN.
             let mut buf = vec![0u8; 2048];
-            let rc = unsafe {
-                libc::read(async_peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-            };
+            let rc =
+                unsafe { libc::read(async_peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if rc > 0 {
                 buf.truncate(rc as usize);
                 dev.push_rx(buf);
@@ -1221,45 +1210,48 @@ mod tests {
         // Configure FakeDNS + static host mapping `fake-echo.test -> 127.0.0.1`
         // so that connecting to the allocated FakeDNS IP resolves back to
         // `fake-echo.test` and dials `127.0.0.1:{tcp_port}`!
-        let cfg = crate::config::load_json(&serde_json::json!({
-            "fakedns": [{
-                "ipPool": "198.18.0.0/16",
-                "poolSize": 256
-            }],
-            "dns": {
-                "hosts": {
-                    "fake-echo.test": "127.0.0.1"
+        let cfg = crate::config::load_json(
+            &serde_json::json!({
+                "fakedns": [{
+                    "ipPool": "198.18.0.0/16",
+                    "poolSize": 256
+                }],
+                "dns": {
+                    "hosts": {
+                        "fake-echo.test": "127.0.0.1"
+                    },
+                    "servers": ["localhost"]
                 },
-                "servers": ["localhost"]
-            },
-            "inbounds": [{
-                "tag": "tun-fakedns",
-                "protocol": "tun",
-                "settings": {
-                    "mtu": 1500,
-                    "tunFd": tun_raw
-                },
-                "sniffing": {
-                    "enabled": true,
-                    "destOverride": ["fakedns"]
-                }
-            }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom",
-                "settings": {
-                    "domainStrategy": "UseIPv4"
-                }
-            }]
-        })
-        .to_string())
+                "inbounds": [{
+                    "tag": "tun-fakedns",
+                    "protocol": "tun",
+                    "settings": {
+                        "mtu": 1500,
+                        "tunFd": tun_raw
+                    },
+                    "sniffing": {
+                        "enabled": true,
+                        "destOverride": ["fakedns"]
+                    }
+                }],
+                "outbounds": [{
+                    "tag": "direct",
+                    "protocol": "freedom",
+                    "settings": {
+                        "domainStrategy": "UseIPv4"
+                    }
+                }]
+            })
+            .to_string(),
+        )
         .await?;
 
         let fake_ip = match cfg.backend.as_ref() {
-            Backend::Native(router) => router
-                .fakedns()
-                .expect("fakedns pool configured")
-                .resolve("fake-echo.test", true, false)[0],
+            Backend::Native(router) => router.fakedns().expect("fakedns pool configured").resolve(
+                "fake-echo.test",
+                true,
+                false,
+            )[0],
             Backend::Go(_) => unreachable!(),
         };
 
@@ -1298,9 +1290,8 @@ mod tests {
                 &mut sockets,
             );
             while let Some(pkt) = dev.pop_tx() {
-                let _ = unsafe {
-                    libc::write(async_peer.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
-                };
+                let _ =
+                    unsafe { libc::write(async_peer.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
             }
             {
                 let s = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
@@ -1316,9 +1307,8 @@ mod tests {
                 }
             }
             let mut buf = vec![0u8; 2048];
-            let rc = unsafe {
-                libc::read(async_peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-            };
+            let rc =
+                unsafe { libc::read(async_peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if rc > 0 {
                 buf.truncate(rc as usize);
                 dev.push_rx(buf);
@@ -1367,22 +1357,24 @@ mod tests {
         let tun_raw = tun_fd.as_raw_fd();
         std::mem::forget(tun_fd);
 
-        let cfg = crate::config::load_json(&serde_json::json!({
-            "inbounds": [{
-                "tag": "tun-v6",
-                "protocol": "tun",
-                "settings": {
-                    "mtu": 1420,
-                    "tunFd": tun_raw,
-                    "address": ["fdfe:dcba:9876::1/126"]
-                }
-            }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
-        })
-        .to_string())
+        let cfg = crate::config::load_json(
+            &serde_json::json!({
+                "inbounds": [{
+                    "tag": "tun-v6",
+                    "protocol": "tun",
+                    "settings": {
+                        "mtu": 1420,
+                        "tunFd": tun_raw,
+                        "address": ["fdfe:dcba:9876::1/126"]
+                    }
+                }],
+                "outbounds": [{
+                    "tag": "direct",
+                    "protocol": "freedom"
+                }]
+            })
+            .to_string(),
+        )
         .await?;
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1393,13 +1385,7 @@ mod tests {
         // IPv6 UDP roundtrip
         let client_v6: SocketAddr = "[fdfe:dcba:9876::2]:51234".parse()?;
         let udp_pkt = build_udp_packet(client_v6, udp6_addr, b"hello-tun-udp6").unwrap();
-        let n = unsafe {
-            libc::write(
-                peer_fd.as_raw_fd(),
-                udp_pkt.as_ptr().cast(),
-                udp_pkt.len(),
-            )
-        };
+        let n = unsafe { libc::write(peer_fd.as_raw_fd(), udp_pkt.as_ptr().cast(), udp_pkt.len()) };
         assert_eq!(n as usize, udp_pkt.len());
 
         let async_peer = unsafe { tokio::io::unix::AsyncFd::register(peer_fd) }?;
@@ -1453,9 +1439,8 @@ mod tests {
                 &mut sockets,
             );
             while let Some(pkt) = dev.pop_tx() {
-                let _ = unsafe {
-                    libc::write(async_peer.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
-                };
+                let _ =
+                    unsafe { libc::write(async_peer.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
             }
             {
                 let s = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
@@ -1471,9 +1456,8 @@ mod tests {
                 }
             }
             let mut buf = vec![0u8; 2048];
-            let rc = unsafe {
-                libc::read(async_peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-            };
+            let rc =
+                unsafe { libc::read(async_peer.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if rc > 0 {
                 buf.truncate(rc as usize);
                 dev.push_rx(buf);

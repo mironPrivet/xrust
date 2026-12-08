@@ -227,7 +227,13 @@ impl Api {
     }
 
     fn is_inbound_active(&self, tag: &str) -> bool {
-        if self.state.dynamic_inbounds.read().unwrap().contains_key(tag) {
+        if self
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .contains_key(tag)
+        {
             return true;
         }
         if self.is_removed(tag) {
@@ -264,7 +270,10 @@ impl Api {
     fn shadowsocks_inbound(
         &self,
         tag: &str,
-    ) -> Option<(Arc<crate::shadowsocks::Users>, Option<crate::ss2022::Method>)> {
+    ) -> Option<(
+        Arc<crate::shadowsocks::Users>,
+        Option<crate::ss2022::Method>,
+    )> {
         if let Some(dyn_in) = self.state.dynamic_inbounds.read().unwrap().get(tag)
             && let Some(users) = &dyn_in.ss_users
         {
@@ -286,7 +295,9 @@ fn build_server(api: Api) -> tonic::transport::server::Router {
         .add_service(StatsServiceServer::new(api.clone()))
         .add_service(LoggerServiceServer::new(api.clone()))
         .add_service(ConfigServiceServer::new(api.clone()))
-        .add_service(reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()))
+        .add_service(
+            reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()),
+        )
         .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
 }
 
@@ -714,7 +725,10 @@ fn pb_ips_to_list(rules: &[Vec<u8>]) -> Result<StringList, Status> {
 fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Status> {
     let is_json = typed.r#type.eq_ignore_ascii_case("json")
         || typed.r#type.contains("json")
-        || typed.value.first().is_some_and(|b| matches!(*b, b'{' | b'['));
+        || typed
+            .value
+            .first()
+            .is_some_and(|b| matches!(*b, b'{' | b'['));
     if is_json {
         let val: serde_json::Value = serde_json::from_slice(&typed.value)
             .map_err(|err| Status::invalid_argument(format!("invalid JSON rule config: {err}")))?;
@@ -925,11 +939,7 @@ fn event_to_proto(event: &RoutingEvent, selectors: &[String]) -> routing::Routin
         } else {
             0
         },
-        vless_route: if all {
-            u32::from(event.vless_route)
-        } else {
-            0
-        },
+        vless_route: if all { u32::from(event.vless_route) } else { 0 },
     }
 }
 
@@ -1182,10 +1192,9 @@ impl HandlerService for Api {
                         .and_then(|c| c.as_array())
                     {
                         for c in clients {
-                            let id_str = c
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .ok_or_else(|| Status::invalid_argument("vless client missing id"))?;
+                            let id_str = c.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                                Status::invalid_argument("vless client missing id")
+                            })?;
                             let id = uuid::Uuid::parse_str(id_str)
                                 .map_err(|_| Status::invalid_argument("invalid vless uuid"))?;
                             let email = c
@@ -1497,7 +1506,9 @@ impl HandlerService for Api {
         if router.egress(&req.tag).is_none() {
             return Err(Status::not_found("unknown outbound"));
         }
-        Err(Status::unimplemented("outbound does not support AlterOutbound"))
+        Err(Status::unimplemented(
+            "outbound does not support AlterOutbound",
+        ))
     }
 
     async fn list_outbounds(
@@ -1549,7 +1560,13 @@ impl HandlerService for Api {
             return self.alter_shadowsocks(&users, modern, op);
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
+            && let Some(users) = self
+                .state
+                .hysteria
+                .read()
+                .unwrap()
+                .get(&request.tag)
+                .cloned()
         {
             return self.alter_hysteria(&users, op);
         }
@@ -1651,7 +1668,13 @@ impl HandlerService for Api {
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
+            && let Some(users) = self
+                .state
+                .hysteria
+                .read()
+                .unwrap()
+                .get(&request.tag)
+                .cloned()
         {
             let users = users
                 .read()
@@ -2229,13 +2252,21 @@ mod tests {
         let reversed = field(2, &[cidr, vec![0x10, 1]].concat());
         // GeoIPRule{file, code}
         let geoip = field(1, &[field(1, b"geoip.dat"), field(2, b"PRIVATE")].concat());
-        let ext = field(1, &[field(1, b"my.dat"), field(2, b"LAN"), vec![0x18, 1]].concat());
+        let ext = field(
+            1,
+            &[field(1, b"my.dat"), field(2, b"LAN"), vec![0x18, 1]].concat(),
+        );
         // DomainRule{custom: Domain{type, value}} and {geosite: GeoSiteRule}
         let full = field(2, &[vec![0x08, 3], field(2, b"full.test")].concat());
         let keyword = field(2, &field(2, b"keyw"));
         let site = field(
             1,
-            &[field(1, b"geosite.dat"), field(2, b"GOOGLE"), field(3, b"cn@!ads")].concat(),
+            &[
+                field(1, b"geosite.dat"),
+                field(2, b"GOOGLE"),
+                field(3, b"cn@!ads"),
+            ]
+            .concat(),
         );
         let extra = [
             field(11, &custom),
@@ -2284,9 +2315,15 @@ mod tests {
     fn add_rule_rejects_conditions_it_would_drop() {
         let cases = [
             ("empty IPRule", field(11, &[])),
-            ("bad CIDR", field(11, &field(2, &field(1, &field(1, &[1, 2, 3]))))),
+            (
+                "bad CIDR",
+                field(11, &field(2, &field(1, &field(1, &[1, 2, 3])))),
+            ),
             ("empty DomainRule", field(2, &[])),
-            ("attributes", field(15, &[field(1, b"k"), field(2, b"v")].concat())),
+            (
+                "attributes",
+                field(15, &[field(1, b"k"), field(2, b"v")].concat()),
+            ),
             ("process", field(21, b"curl")),
             ("local OS", field(23, b"linux")),
             ("unix network", field(13, &[4])),
@@ -2464,7 +2501,8 @@ mod tests {
             .unwrap();
 
         // 1. LoggerService.RestartLogger (with file rotation check)
-        let log_path = std::env::temp_dir().join(format!("xrust-api-log-{}.log", uuid::Uuid::new_v4()));
+        let log_path =
+            std::env::temp_dir().join(format!("xrust-api-log-{}.log", uuid::Uuid::new_v4()));
         let log_cfg: crate::log::LogConfig = serde_json::from_value(serde_json::json!({
             "access": log_path.to_str().unwrap(),
             "error": "none",
@@ -2521,7 +2559,12 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(full_list.inbounds.len(), 2);
-        assert!(full_list.inbounds.iter().all(|i| i.proxy_settings.is_some()));
+        assert!(
+            full_list
+                .inbounds
+                .iter()
+                .all(|i| i.proxy_settings.is_some())
+        );
 
         let cnt = h_client
             .get_inbound_users_count(GetInboundUserRequest {
@@ -2711,7 +2754,10 @@ mod tests {
         assert_eq!(pushed.inbound_tag, "vless-in");
         assert_eq!(pushed.target_domain, "blocked.example");
         assert_eq!(pushed.outbound_tag, "PROXY_A");
-        assert_eq!(pushed.target_port, 0, "field selector must omit unselected port");
+        assert_eq!(
+            pushed.target_port, 0,
+            "field selector must omit unselected port"
+        );
 
         // RemoveRule
         r_client
@@ -2738,8 +2784,7 @@ mod tests {
         assert_eq!(tested_after.outbound_tag, "DIRECT");
 
         // 5. StatsService.GetSysStats
-        let mut s_client =
-            stats::stats_service_client::StatsServiceClient::new(channel.clone());
+        let mut s_client = stats::stats_service_client::StatsServiceClient::new(channel.clone());
         let _sys = s_client
             .get_sys_stats(SysStatsRequest {})
             .await
@@ -2773,9 +2818,9 @@ mod tests {
             .unwrap()
             .into_inner();
         let r1 = resp_stream.message().await.unwrap().unwrap();
-        let Some(
-            reflection_v1::server_reflection_response::MessageResponse::ListServicesResponse(svcs),
-        ) = r1.message_response
+        let Some(reflection_v1::server_reflection_response::MessageResponse::ListServicesResponse(
+            svcs,
+        )) = r1.message_response
         else {
             panic!("expected ListServicesResponse");
         };

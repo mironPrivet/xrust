@@ -17,9 +17,9 @@ mod dokodemo;
 mod domain_trie;
 mod egress;
 pub mod embed;
+mod fakedns;
 mod fallback;
 mod fallback_limit;
-mod fakedns;
 mod finalmask;
 mod geodata;
 mod go_router;
@@ -273,7 +273,10 @@ enum CliAction {
     Api(Vec<String>),
     Tls(Vec<String>),
     Uuid(Vec<String>),
-    X25519 { args: Vec<String>, std_encoding: bool },
+    X25519 {
+        args: Vec<String>,
+        std_encoding: bool,
+    },
     Ed25519(Vec<String>),
     Mldsa65(Vec<String>),
     Mlkem768(Vec<String>),
@@ -1758,8 +1761,8 @@ pub(crate) async fn vless_session(
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     if let Some(decryption) = &inbound.decryption {
-        let deadline =
-            request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
+        let deadline = request_timeout(&inbound.transport, &traffic.policy)
+            .map(|limit| Instant::now() + limit);
         let encrypted = before(deadline, decryption.handshake(stream)).await??;
         return vless_session_inner(encrypted, peer, listener, inbound, backend, traffic, None)
             .await;

@@ -200,7 +200,11 @@ pub fn log_inbound_event(
     detail: &str,
 ) {
     let peer_str = match peer {
-        Some(addr) => format!("{}:{}", log::mask_ip_for_inbound(tag, addr.ip()), addr.port()),
+        Some(addr) => format!(
+            "{}:{}",
+            log::mask_ip_for_inbound(tag, addr.ip()),
+            addr.port()
+        ),
         None => "-".to_owned(),
     };
     let tag_display = if tag.is_empty() { "-" } else { tag };
@@ -239,7 +243,8 @@ mod tests {
         let addr = listener.local_addr()?;
         let traffic = Arc::new(Traffic::default());
         let (tx, rx) = watch::channel(false);
-        let mut acceptor = TcpAcceptor::with_limit(listener, "test-in", "test", traffic.clone(), rx, 1);
+        let mut acceptor =
+            TcpAcceptor::with_limit(listener, "test-in", "test", traffic.clone(), rx, 1);
 
         let client1 = TcpStream::connect(addr).await?;
         let accepted1 = acceptor.next().await?.expect("first connection admitted");

@@ -10,8 +10,8 @@ use anyhow::{Result, bail, ensure};
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{PrivateKey, UnparsedPublicKey, X25519, agree};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use blake2::digest::consts::U16;
 use blake2::digest::Mac;
+use blake2::digest::consts::U16;
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use subtle::ConstantTimeEq;
 
@@ -250,7 +250,12 @@ fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
     out
 }
 
-fn xaead_open(key: &[u8; 32], nonce24: &[u8; 24], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+fn xaead_open(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     ensure!(ciphertext.len() >= AEAD_TAG_LEN, "ciphertext too short");
     let subkey = hchacha20(key, nonce24[..16].try_into().unwrap());
     let mut n12 = [0u8; 12];
@@ -344,8 +349,8 @@ impl AntiReplay {
                 }
                 if bit_shift > 0 {
                     for i in (1..32).rev() {
-                        self.bitmap[i] =
-                            (self.bitmap[i] << bit_shift) | (self.bitmap[i - 1] >> (64 - bit_shift));
+                        self.bitmap[i] = (self.bitmap[i] << bit_shift)
+                            | (self.bitmap[i - 1] >> (64 - bit_shift));
                     }
                     self.bitmap[0] <<= bit_shift;
                 }
@@ -721,10 +726,7 @@ impl PeerCrypto {
 
     /// Completes a responder handshake after `decrypt_initiation_static` identified this peer.
     /// Returns `(response_packet, new_local_index)`.
-    pub fn accept_initiation(
-        &mut self,
-        parsed: ParsedInitiation,
-    ) -> Result<(Vec<u8>, u32)> {
+    pub fn accept_initiation(&mut self, parsed: ParsedInitiation) -> Result<(Vec<u8>, u32)> {
         let (ck, k2) = kdf2(&parsed.chaining_key, &self.static_static);
         let ts_vec = aead_open(&k2, 0, &parsed.encrypted_timestamp, &parsed.hash)?;
         ensure!(ts_vec.len() == 12, "invalid TAI64N timestamp length");
@@ -904,7 +906,10 @@ pub fn parse_handshake_initiation(
     ck = new_ck;
 
     let peer_pub_vec = aead_open(&k1, 0, &msg[40..88], &h)?;
-    ensure!(peer_pub_vec.len() == 32, "invalid decrypted static key length");
+    ensure!(
+        peer_pub_vec.len() == 32,
+        "invalid decrypted static key length"
+    );
     let mut peer_pub = [0u8; 32];
     peer_pub.copy_from_slice(&peer_pub_vec);
     h = hash2(&h, &msg[40..88]);

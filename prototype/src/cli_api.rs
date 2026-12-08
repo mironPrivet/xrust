@@ -22,9 +22,7 @@ use crate::api::handler::{
     RemoveUserOperation, TypedMessage as HandlerTypedMessage, User,
     handler_service_client::HandlerServiceClient,
 };
-use crate::api::logger::{
-    RestartLoggerRequest, logger_service_client::LoggerServiceClient,
-};
+use crate::api::logger::{RestartLoggerRequest, logger_service_client::LoggerServiceClient};
 use crate::api::routing::{
     AddRuleRequest, GetBalancerInfoRequest, ListRuleRequest, OverrideBalancerTargetRequest,
     RemoveRuleRequest, TypedMessage as RoutingTypedMessage,
@@ -207,9 +205,7 @@ fn try_parse_common(
                 Some(v) => v.to_owned(),
                 None => {
                     *idx += 1;
-                    args.get(*idx)
-                        .context("missing value for -server")?
-                        .clone()
+                    args.get(*idx).context("missing value for -server")?.clone()
                 }
             };
             common.server = v;
@@ -283,16 +279,15 @@ async fn connect_unix(server: &str, timeout: Duration) -> Result<Channel> {
             let stream = if let Some(abs_name) = target.strip_prefix('@') {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
-                    #[cfg(target_os = "linux")]
-                    use std::os::linux::net::SocketAddrExt;
                     #[cfg(target_os = "android")]
                     use std::os::android::net::SocketAddrExt;
+                    #[cfg(target_os = "linux")]
+                    use std::os::linux::net::SocketAddrExt;
 
                     let name = abs_name.to_owned();
                     let std_stream = tokio::task::spawn_blocking(move || {
-                        let addr = std::os::unix::net::SocketAddr::from_abstract_name(
-                            name.as_bytes(),
-                        )?;
+                        let addr =
+                            std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
                         std::os::unix::net::UnixStream::connect_addr(&addr)
                     })
                     .await
@@ -624,7 +619,10 @@ async fn cmd_stats_get_all_online_users(args: &[String]) -> Result<String> {
                 bail!("unknown flag for statsgetallonlineusers: {}", args[i]);
             }
         } else {
-            bail!("unexpected argument for statsgetallonlineusers: {}", args[i]);
+            bail!(
+                "unexpected argument for statsgetallonlineusers: {}",
+                args[i]
+            );
         }
         i += 1;
     }
@@ -813,7 +811,10 @@ async fn cmd_remove_inbounds(args: &[String]) -> Result<String> {
         }
         i += 1;
     }
-    ensure!(!targets.is_empty(), "supply at least one inbound tag or JSON file");
+    ensure!(
+        !targets.is_empty(),
+        "supply at least one inbound tag or JSON file"
+    );
     let mut tags = Vec::new();
     for t in targets {
         if Path::new(&t).is_file() {
@@ -900,7 +901,10 @@ async fn cmd_remove_outbounds(args: &[String]) -> Result<String> {
         }
         i += 1;
     }
-    ensure!(!targets.is_empty(), "supply at least one outbound tag or JSON file");
+    ensure!(
+        !targets.is_empty(),
+        "supply at least one outbound tag or JSON file"
+    );
     let mut tags = Vec::new();
     for t in targets {
         if Path::new(&t).is_file() {
@@ -925,7 +929,10 @@ async fn cmd_remove_outbounds(args: &[String]) -> Result<String> {
     pretty(&json!({ "removed": tags }))
 }
 
-fn build_add_user_typed(protocol: &str, client: &Value) -> Result<(String, u32, HandlerTypedMessage)> {
+fn build_add_user_typed(
+    protocol: &str,
+    client: &Value,
+) -> Result<(String, u32, HandlerTypedMessage)> {
     let email = client
         .get("email")
         .and_then(Value::as_str)
@@ -1159,7 +1166,10 @@ async fn cmd_add_users(args: &[String]) -> Result<String> {
             })
             .await
             .map_err(|s| {
-                anyhow::anyhow!("AlterInbound(AddUser tag={tag} email={email}) failed: {}", s.message())
+                anyhow::anyhow!(
+                    "AlterInbound(AddUser tag={tag} email={email}) failed: {}",
+                    s.message()
+                )
             })?;
         added += 1;
     }
@@ -1186,7 +1196,10 @@ async fn cmd_remove_users(args: &[String]) -> Result<String> {
         i += 1;
     }
     ensure!(!tag.is_empty(), "inbound tag is required (-tag)");
-    ensure!(!emails.is_empty(), "supply at least one user email to remove");
+    ensure!(
+        !emails.is_empty(),
+        "supply at least one user email to remove"
+    );
     let ch = connect(&common).await?;
     let mut client = HandlerServiceClient::new(ch);
     for email in &emails {
@@ -1203,7 +1216,10 @@ async fn cmd_remove_users(args: &[String]) -> Result<String> {
             })
             .await
             .map_err(|s| {
-                anyhow::anyhow!("AlterInbound(RemoveUser tag={tag} email={email}) failed: {}", s.message())
+                anyhow::anyhow!(
+                    "AlterInbound(RemoveUser tag={tag} email={email}) failed: {}",
+                    s.message()
+                )
             })?;
     }
     pretty(&json!({ "removed": emails }))
@@ -1354,7 +1370,10 @@ async fn cmd_add_rules(args: &[String]) -> Result<String> {
         }
         i += 1;
     }
-    ensure!(!files.is_empty(), "supply at least one routing config JSON file");
+    ensure!(
+        !files.is_empty(),
+        "supply at least one routing config JSON file"
+    );
     let mut all_rules = Vec::new();
     for file in files {
         let doc = read_json_file(&file)?;
@@ -1404,7 +1423,10 @@ async fn cmd_remove_rules(args: &[String]) -> Result<String> {
         }
         i += 1;
     }
-    ensure!(!rule_tags.is_empty(), "supply at least one ruleTag to remove");
+    ensure!(
+        !rule_tags.is_empty(),
+        "supply at least one ruleTag to remove"
+    );
     let ch = connect(&common).await?;
     let mut client = RoutingServiceClient::new(ch);
     for rule_tag in &rule_tags {
@@ -1579,7 +1601,10 @@ async fn cmd_source_ip_block(args: &[String]) -> Result<String> {
         Value::Array(ips.iter().cloned().map(Value::String).collect()),
     );
     if !inbound.is_empty() {
-        rule.insert("inboundTag".into(), Value::Array(vec![Value::String(inbound)]));
+        rule.insert(
+            "inboundTag".into(),
+            Value::Array(vec![Value::String(inbound)]),
+        );
     }
     let payload = serde_json::to_vec(&json!({ "rules": [Value::Object(rule)] }))?;
     let ch = connect(&common).await?;
@@ -1659,7 +1684,10 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
-                Arc::new(RwLock::new(HashMap::from([(user_key(seed_uid), seed_user)]))),
+                Arc::new(RwLock::new(HashMap::from([(
+                    user_key(seed_uid),
+                    seed_user,
+                )]))),
             )])),
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),
@@ -1708,9 +1736,14 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["stat"]["value"], 1024);
 
-        let out = execute_api(&sv(&["statsquery", "-s", &addr, "-pattern=seed@example.com"]))
-            .await
-            .unwrap();
+        let out = execute_api(&sv(&[
+            "statsquery",
+            "-s",
+            &addr,
+            "-pattern=seed@example.com",
+        ]))
+        .await
+        .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["stat"].as_array().unwrap().len(), 2);
 
@@ -1724,9 +1757,13 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["stat"]["value"], 1);
 
-        let out = execute_api(&sv(&["statsonlineiplist", &sflag, "-email=seed@example.com"]))
-            .await
-            .unwrap();
+        let out = execute_api(&sv(&[
+            "statsonlineiplist",
+            &sflag,
+            "-email=seed@example.com",
+        ]))
+        .await
+        .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["ips"].get("198.51.100.7").is_some());
 
@@ -1855,7 +1892,9 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["rules"].as_array().unwrap().len(), 2);
 
-        execute_api(&sv(&["rmrules", &sflag, "r-cli"])).await.unwrap();
+        execute_api(&sv(&["rmrules", &sflag, "r-cli"]))
+            .await
+            .unwrap();
         let out = execute_api(&sv(&["lsrules", &sflag])).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["rules"]
