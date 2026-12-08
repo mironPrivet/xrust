@@ -26,10 +26,11 @@ pub const BROWSER: &str =
 /// window wide prevents unread streams from stalling healthy ones on the same link.
 pub const H2_CONNECTION_WINDOW: u32 = 1 << 30;
 /// Where an XHTTP download stream window starts, and where adaptive growth stops
-/// (4 MiB, matching Go's `http2.Transport` per-stream window).
-const XHTTP_WINDOW: u32 = 1 << 20;
-const XHTTP_WINDOW_LIMIT: u32 = 4 << 20;
-const GRPC_WINDOW: u32 = 1 << 20;
+/// (64 KiB base, up to 4 MiB under the process-wide window budget).
+const XHTTP_WINDOW: u32 = bdp::H2_BASE_WINDOW;
+const XHTTP_WINDOW_LIMIT: u32 = bdp::STREAM_WINDOW_LIMIT;
+const GRPC_WINDOW: u32 = bdp::H2_BASE_WINDOW;
+const GRPC_WINDOW_LIMIT: u32 = bdp::STREAM_WINDOW_LIMIT;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -489,10 +490,11 @@ where
 
 /// Runs the HTTP/2 handshake of an XHTTP connection and drives it. Pings every
 /// `keep_alive` so that a dead connection does not go on collecting tunnels, and the
-/// download windows follow the bandwidth-delay product.
-pub async fn connect_h2<S>(
+/// download windows follow the bandwidth-delay product within `budget`.
+pub(crate) async fn connect_h2_with_budget<S>(
     io: S,
     keep_alive: Option<Duration>,
+    budget: Arc<bdp::WindowBudget>,
 ) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -509,6 +511,7 @@ where
         XHTTP_WINDOW_LIMIT,
         keepalive,
         true,
+        budget,
     )
     .await
 }
@@ -522,6 +525,18 @@ pub async fn connect_grpc<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    connect_grpc_with_budget(io, keepalive, initial_window, bdp::WindowBudget::global()).await
+}
+
+async fn connect_grpc_with_budget<S>(
+    io: S,
+    keepalive: Option<bdp::Keepalive>,
+    initial_window: Option<u32>,
+    budget: Arc<bdp::WindowBudget>,
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let base = initial_window.unwrap_or(GRPC_WINDOW);
     let adaptive = initial_window.is_none();
     let mut builder = h2::client::Builder::new();
@@ -530,7 +545,16 @@ where
         .initial_connection_window_size(H2_CONNECTION_WINDOW.max(base))
         .max_send_buffer_size(64 * 1024)
         .enable_push(false);
-    connect_adaptive(io, builder, base, bdp::LIMIT, keepalive, adaptive).await
+    connect_adaptive(
+        io,
+        builder,
+        base,
+        GRPC_WINDOW_LIMIT,
+        keepalive,
+        adaptive,
+        budget,
+    )
+    .await
 }
 
 /// A client connection whose per-stream receive window starts at `base` and
@@ -542,12 +566,13 @@ async fn connect_adaptive<S>(
     limit: u32,
     keepalive: Option<bdp::Keepalive>,
     adaptive: bool,
+    budget: Arc<bdp::WindowBudget>,
 ) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
-    let received = Arc::new(bdp::Received::default());
+    let received = Arc::new(bdp::Received::with_budget(budget));
     let (grown, mut window) = watch::channel(base);
     let ping_pong = connection.ping_pong();
     let measured = received.clone();
@@ -884,7 +909,13 @@ mod tests {
             let client = client.lock().unwrap().take().unwrap();
             Box::pin(async move { Ok(Box::new(client) as Box<dyn crate::backend::Tunnel>) })
         });
-        (xhttp_link::Link::h2(dial, None).await.unwrap(), sent)
+        let budget = bdp::WindowBudget::new(bdp::PROCESS_WINDOW_BUDGET);
+        (
+            xhttp_link::Link::h2_with_budget(dial, None, budget)
+                .await
+                .unwrap(),
+            sent,
+        )
     }
 
     async fn download(link: &xhttp_link::Link) -> xhttp_link::Download {
@@ -915,7 +946,10 @@ mod tests {
     async fn unread_grpc_downloads_do_not_stop_the_others() {
         let (client, server) = tokio::io::duplex(1 << 20);
         flooding_server(server);
-        let (sender, _) = connect_grpc(client, None, None).await.unwrap();
+        let budget = bdp::WindowBudget::new(bdp::PROCESS_WINDOW_BUDGET);
+        let (sender, _) = connect_grpc_with_budget(client, None, None, budget)
+            .await
+            .unwrap();
         let open = || async {
             let mut sender = sender.clone().ready().await.unwrap();
             let request = Request::get("http://a.test/d").body(()).unwrap();
@@ -949,6 +983,81 @@ mod tests {
         let held = sent.lock().unwrap()[1];
         assert!(held <= 4 << 20, "{held}");
         assert!(held >= 1 << 20, "{held}");
+    }
+
+    // Even after a fast stream grows the window, opening many unread downloads
+    // must pull the per-stream window back down within the process budget instead
+    // of letting every unread stream buffer 4 MiB.
+    #[tokio::test]
+    async fn many_unread_xhttp_downloads_stay_within_memory_budget() {
+        let (link, sent) = flooded_link().await;
+        let mut fast = download(&link).await;
+        let mut taken = 0;
+        while taken < 64 << 20 {
+            let data = fast.next().await.unwrap().unwrap();
+            taken += data.len();
+            fast.consumed(data.len()).unwrap();
+        }
+        drop(fast);
+
+        let mut unread = Vec::new();
+        for _ in 0..40 {
+            unread.push(download(&link).await);
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let counts = sent.lock().unwrap().clone();
+        let buffered: usize = counts[1..].iter().sum();
+        let last = *counts.last().unwrap();
+        assert!(
+            buffered <= 64 << 20,
+            "40 unread XHTTP streams buffered {buffered} bytes (expected <= 64 MiB)"
+        );
+        assert!(
+            last <= 1 << 20,
+            "40th unread XHTTP stream still had grown window: {last} bytes"
+        );
+        // And a fresh stream must still not stall behind the unread ones.
+        let mut fresh = download(&link).await;
+        let data = tokio::time::timeout(Duration::from_secs(2), fresh.next()).await;
+        assert!(
+            data.expect("stalled behind unread streams")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn many_unread_grpc_downloads_stay_within_memory_budget() {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let sent = flooding_server(server);
+        let budget = bdp::WindowBudget::new(bdp::PROCESS_WINDOW_BUDGET);
+        let (sender, arrived) = connect_grpc_with_budget(client, None, None, budget)
+            .await
+            .unwrap();
+        let open = || {
+            let sender = sender.clone();
+            let arrived = arrived.clone();
+            async move {
+                let mut sender = sender.ready().await.unwrap();
+                let request = Request::get("http://a.test/d").body(()).unwrap();
+                let (response, _) = sender.send_request(request, true).unwrap();
+                let guard = arrived.track_stream();
+                (response.await.unwrap().into_body(), guard)
+            }
+        };
+        let mut unread = Vec::new();
+        for _ in 0..40 {
+            unread.push(open().await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let buffered: usize = sent.lock().unwrap().iter().sum();
+        assert!(
+            buffered <= 16 << 20,
+            "40 unread gRPC streams buffered {buffered} bytes (expected <= 16 MiB)"
+        );
+        let (mut fresh, _guard) = open().await;
+        let data = tokio::time::timeout(Duration::from_secs(2), fresh.data()).await;
+        assert!(data.expect("stalled behind unread streams").is_some());
     }
 
     #[test]

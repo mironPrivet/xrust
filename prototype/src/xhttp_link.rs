@@ -23,7 +23,7 @@ use hyper_util::rt::TokioIo;
 use tokio::sync::{OnceCell, mpsc};
 
 use crate::backend::Tunnel;
-use crate::bdp::Received;
+use crate::bdp::{Received, StreamGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Version {
@@ -65,6 +65,7 @@ pub const H2_INITIAL_STREAMS: usize = 100;
 pub struct Connections {
     dial: Dial,
     keep_alive: Option<Duration>,
+    budget: Arc<crate::bdp::WindowBudget>,
     open: Mutex<Vec<Arc<Connection>>>,
 }
 
@@ -117,7 +118,12 @@ impl Drop for Slot {
 
 impl Connections {
     async fn connect(&self) -> Result<(SendRequest<Bytes>, Arc<Received>)> {
-        crate::transport::connect_h2((self.dial)().await?, self.keep_alive).await
+        crate::transport::connect_h2_with_budget(
+            (self.dial)().await?,
+            self.keep_alive,
+            self.budget.clone(),
+        )
+        .await
     }
 
     /// Takes a place on the first connection with one free, adding a connection
@@ -263,6 +269,7 @@ pub enum Download {
         RecvStream,
         Arc<Received>,
         #[expect(dead_code, reason = "held while the stream lives")] Arc<Slot>,
+        #[expect(dead_code, reason = "counts this stream in the window budget")] Arc<StreamGuard>,
     ),
     H1(Incoming),
     H3(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
@@ -274,7 +281,7 @@ impl Download {
     /// The next bytes; `consumed` tells the peer once they have gone on.
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
         match self {
-            Self::H2(body, received, _) => {
+            Self::H2(body, received, _, _) => {
                 let data = body.data().await.transpose()?;
                 if let Some(data) = &data {
                     received.add(data.len());
@@ -376,11 +383,12 @@ async fn h2_open(
     let slot = Arc::new(slot);
     let mut sender = sender.ready().await?;
     let (response, stream) = sender.send_request(request, end)?;
+    let guard = received.track_stream();
     let upload = Upload::H2(stream, slot.clone());
     let answer = Box::pin(async move {
         let response = response.await?;
         accepted(response.status())?;
-        Ok(Download::H2(response.into_body(), received, slot))
+        Ok(Download::H2(response.into_body(), received, slot, guard))
     });
     Ok((answer, upload))
 }
@@ -388,9 +396,18 @@ async fn h2_open(
 impl Link {
     /// Dials the first HTTP/2 connection; `dial` also opens any further ones.
     pub async fn h2(dial: Dial, keep_alive: Option<Duration>) -> Result<Self> {
+        Self::h2_with_budget(dial, keep_alive, crate::bdp::WindowBudget::global()).await
+    }
+
+    pub(crate) async fn h2_with_budget(
+        dial: Dial,
+        keep_alive: Option<Duration>,
+        budget: Arc<crate::bdp::WindowBudget>,
+    ) -> Result<Self> {
         let connections = Connections {
             dial,
             keep_alive,
+            budget,
             open: Mutex::default(),
         };
         let first = Connection::default();

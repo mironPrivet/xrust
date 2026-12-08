@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use crate::bdp;
 
 /// Receive window of a stream until the estimator finds the path needs more.
-const WINDOW: u32 = 1 << 20;
+const WINDOW: u32 = bdp::H2_BASE_WINDOW;
 const CHUNK: usize = 16 * 1024;
 /// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
 /// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
@@ -248,7 +248,7 @@ where
             ping_pong,
             received.clone(),
             base_window,
-            bdp::LIMIT,
+            bdp::STREAM_WINDOW_LIMIT,
             grown,
             keepalive,
             adaptive,
@@ -1980,13 +1980,13 @@ mod tests {
             .unwrap();
         let driver = tokio::spawn(connection);
         let mut held = Vec::new();
-        for stream in 0..8 {
+        for stream in 0..40 {
             let mut client = client.clone().ready().await.unwrap();
             let request = http::Request::post("http://example.test/svc/Tun")
                 .body(())
                 .unwrap();
             let (response, mut send) = client.send_request(request, false).unwrap();
-            let mut left = 1 << 20;
+            let mut left = WINDOW as usize;
             while left > 0 {
                 send.reserve_capacity(left);
                 let capacity =
