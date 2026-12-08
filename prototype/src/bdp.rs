@@ -21,15 +21,17 @@ const GAMMA: u64 = 2;
 
 pub struct Estimator {
     window: u32,
+    limit: u32,
     samples: u32,
     rtt: f64,
     max_bandwidth: f64,
 }
 
 impl Estimator {
-    pub fn new(window: u32) -> Self {
+    pub fn new(window: u32, limit: u32) -> Self {
         Self {
             window,
+            limit: limit.max(window),
             samples: 0,
             rtt: 0.0,
             max_bandwidth: 0.0,
@@ -39,7 +41,7 @@ impl Estimator {
     /// `bytes` arrived between a ping and its acknowledgement, `rtt` apart.
     /// Returns the new window when it has to grow.
     pub fn sample(&mut self, bytes: u64, rtt: Duration) -> Option<u32> {
-        if self.window == LIMIT {
+        if self.window >= self.limit {
             return None;
         }
         self.samples = self.samples.saturating_add(1);
@@ -56,7 +58,7 @@ impl Estimator {
             self.max_bandwidth = bandwidth;
         }
         if fastest && bytes as f64 >= BETA * f64::from(self.window) {
-            let grown = bytes.saturating_mul(GAMMA).min(u64::from(LIMIT)) as u32;
+            let grown = bytes.saturating_mul(GAMMA).min(u64::from(self.limit)) as u32;
             if grown > self.window {
                 self.window = grown;
                 return Some(grown);
@@ -123,14 +125,15 @@ pub async fn run(
     mut ping_pong: PingPong,
     received: Arc<Received>,
     window: u32,
+    limit: u32,
     grown: watch::Sender<u32>,
     keepalive: Option<Keepalive>,
     adaptive: bool,
 ) {
-    let mut estimator = Estimator::new(if adaptive { window } else { LIMIT });
+    let mut estimator = Estimator::new(if adaptive { window } else { limit }, limit);
     let mut seen = received.bytes.load(Relaxed);
     loop {
-        let can_grow = adaptive && estimator.window < LIMIT;
+        let can_grow = adaptive && estimator.window < estimator.limit;
         if !can_grow && keepalive.is_none() {
             return;
         }
@@ -216,7 +219,7 @@ mod tests {
 
     #[test]
     fn the_window_doubles_a_sample_that_nearly_fills_it() {
-        let mut estimator = Estimator::new(1 << 20);
+        let mut estimator = Estimator::new(1 << 20, LIMIT);
         assert_eq!(estimator.sample(100_000, RTT), None);
         assert_eq!(estimator.sample(900_000, RTT), Some(1_800_000));
         // Not the fastest sample seen: the path, not the window, was the limit.
@@ -253,6 +256,7 @@ mod tests {
             ping_pong,
             Arc::default(),
             1 << 20,
+            LIMIT,
             grown,
             Some(keepalive),
             true,
@@ -290,6 +294,7 @@ mod tests {
             ping_pong,
             received.clone(),
             1 << 20,
+            LIMIT,
             grown,
             Some(keepalive),
             true,
@@ -313,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_small_sample_leaves_the_window_alone() {
-        let mut estimator = Estimator::new(1 << 20);
+        let mut estimator = Estimator::new(1 << 20, LIMIT);
         assert_eq!(estimator.sample(600_000, RTT), None);
     }
 }

@@ -21,10 +21,14 @@ use crate::{bdp, grpc, ws, xhttp_config, xhttp_link};
 /// Matches the only ClientHello the outbound offers.
 pub const BROWSER: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0";
-/// Where an XHTTP download window starts. Go's transport opens at 4 MiB per stream and
-/// 16 MiB per connection, which a fast server fills in a burst and a phone then holds
-/// resident; here the windows follow the bandwidth-delay product from 1 MiB (`bdp`).
+/// Connection-level HTTP/2 receive window (1 GiB, matching Go's `http2.Transport`).
+/// Per-stream windows bound memory for each stream; keeping the shared connection
+/// window wide prevents unread streams from stalling healthy ones on the same link.
+pub const H2_CONNECTION_WINDOW: u32 = 1 << 30;
+/// Where an XHTTP download stream window starts, and where adaptive growth stops
+/// (4 MiB, matching Go's `http2.Transport` per-stream window).
 const XHTTP_WINDOW: u32 = 1 << 20;
+const XHTTP_WINDOW_LIMIT: u32 = 4 << 20;
 const GRPC_WINDOW: u32 = 1 << 20;
 
 #[derive(Clone, Default, Deserialize)]
@@ -498,7 +502,15 @@ where
         timeout: PING_TIMEOUT,
         permit_without_stream: true,
     });
-    connect_adaptive(io, xhttp_builder(), XHTTP_WINDOW, keepalive, true).await
+    connect_adaptive(
+        io,
+        xhttp_builder(),
+        XHTTP_WINDOW,
+        XHTTP_WINDOW_LIMIT,
+        keepalive,
+        true,
+    )
+    .await
 }
 
 /// As `connect_adaptive`, for gRPC.
@@ -515,18 +527,19 @@ where
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(base)
-        .initial_connection_window_size(base.saturating_mul(4).min(i32::MAX as u32))
+        .initial_connection_window_size(H2_CONNECTION_WINDOW.max(base))
         .max_send_buffer_size(64 * 1024)
         .enable_push(false);
-    connect_adaptive(io, builder, base, keepalive, adaptive).await
+    connect_adaptive(io, builder, base, bdp::LIMIT, keepalive, adaptive).await
 }
 
-/// A client connection whose receive windows start at `base` and follow the
-/// bandwidth-delay product when `adaptive` is true.
+/// A client connection whose per-stream receive window starts at `base` and
+/// follows the bandwidth-delay product up to `limit` when `adaptive` is true.
 async fn connect_adaptive<S>(
     io: S,
     builder: h2::client::Builder,
     base: u32,
+    limit: u32,
     keepalive: Option<bdp::Keepalive>,
     adaptive: bool,
 ) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
@@ -542,7 +555,7 @@ where
         let estimate = async {
             match ping_pong {
                 Some(ping_pong) => {
-                    bdp::run(ping_pong, measured, base, grown, keepalive, adaptive).await
+                    bdp::run(ping_pong, measured, base, limit, grown, keepalive, adaptive).await
                 }
                 None => std::future::pending().await,
             }
@@ -576,12 +589,7 @@ where
                         growing = false;
                         continue;
                     }
-                    let size = *window.borrow_and_update();
-                    connection.set_target_window_size(
-                        size.saturating_add(3u32.saturating_mul(base))
-                            .min(i32::MAX as u32),
-                    );
-                    unsent = Some(size);
+                    unsent = Some(*window.borrow_and_update());
                 }
             }
         }
@@ -614,7 +622,7 @@ pub fn xhttp_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(XHTTP_WINDOW)
-        .initial_connection_window_size(4 * XHTTP_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .initial_max_send_streams(xhttp_link::H2_INITIAL_STREAMS)
         .enable_push(false);
     builder
@@ -828,6 +836,119 @@ mod tests {
         let burst = (0..150).map(|_| stream_up(&pool, &dial));
         let _tunnels = futures_util::future::join_all(burst).await;
         assert_eq!(dialled.load(Relaxed), 3);
+    }
+
+    /// A server sending on every stream as much as flow control lets it, and
+    /// counting what each took, in the order the requests came.
+    fn flooding_server(server: tokio::io::DuplexStream) -> Arc<std::sync::Mutex<Vec<usize>>> {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counted = sent.clone();
+        tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                let sent = counted.clone();
+                let stream = {
+                    let mut sent = sent.lock().unwrap();
+                    sent.push(0);
+                    sent.len() - 1
+                };
+                let ok = http::Response::new(());
+                let mut send = respond.send_response(ok, false).unwrap();
+                tokio::spawn(async move {
+                    loop {
+                        send.reserve_capacity(16 * 1024);
+                        let Some(Ok(size)) =
+                            std::future::poll_fn(|cx| send.poll_capacity(cx)).await
+                        else {
+                            break;
+                        };
+                        if send.send_data(vec![0; size].into(), false).is_err() {
+                            break;
+                        }
+                        sent.lock().unwrap()[stream] += size;
+                    }
+                });
+            }
+        });
+        sent
+    }
+
+    async fn flooded_link() -> (xhttp_link::Link, Arc<std::sync::Mutex<Vec<usize>>>) {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let sent = flooding_server(server);
+        let client = std::sync::Mutex::new(Some(client));
+        let dial: xhttp_link::Dial = Arc::new(move || {
+            let client = client.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(Box::new(client) as Box<dyn crate::backend::Tunnel>) })
+        });
+        (xhttp_link::Link::h2(dial, None).await.unwrap(), sent)
+    }
+
+    async fn download(link: &xhttp_link::Link) -> xhttp_link::Download {
+        let request = Request::get("http://a.test/d").body(()).unwrap();
+        link.open(request, false).await.unwrap().0.await.unwrap()
+    }
+
+    // The connection's window is shared: as small as a few streams', downloads that
+    // nobody reads would freeze every other stream on it.
+    #[tokio::test]
+    async fn unread_xhttp_downloads_do_not_stop_the_others() {
+        let (link, _) = flooded_link().await;
+        let mut unread = Vec::new();
+        for _ in 0..40 {
+            unread.push(download(&link).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut fresh = download(&link).await;
+        let data = tokio::time::timeout(Duration::from_secs(2), fresh.next()).await;
+        assert!(
+            data.expect("stalled behind unread streams")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_grpc_downloads_do_not_stop_the_others() {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        flooding_server(server);
+        let (sender, _) = connect_grpc(client, None, None).await.unwrap();
+        let open = || async {
+            let mut sender = sender.clone().ready().await.unwrap();
+            let request = Request::get("http://a.test/d").body(()).unwrap();
+            let (response, _) = sender.send_request(request, true).unwrap();
+            response.await.unwrap().into_body()
+        };
+        let mut unread = Vec::new();
+        for _ in 0..8 {
+            unread.push(open().await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut fresh = open().await;
+        let data = tokio::time::timeout(Duration::from_secs(2), fresh.data()).await;
+        assert!(data.expect("stalled behind unread streams").is_some());
+    }
+
+    // With the connection's window out of the way a stream's window is all that
+    // bounds what an unread download holds, so it grows no further than Go's.
+    #[tokio::test]
+    async fn a_grown_stream_window_stays_within_gos() {
+        let (link, sent) = flooded_link().await;
+        let mut read = download(&link).await;
+        let mut taken = 0;
+        while taken < 256 << 20 {
+            let data = read.next().await.unwrap().unwrap();
+            taken += data.len();
+            read.consumed(data.len()).unwrap();
+        }
+        let _unread = download(&link).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let held = sent.lock().unwrap()[1];
+        assert!(held <= 4 << 20, "{held}");
+        assert!(held >= 1 << 20, "{held}");
     }
 
     #[test]

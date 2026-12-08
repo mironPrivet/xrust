@@ -701,7 +701,7 @@ pub fn server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(WINDOW)
-        .initial_connection_window_size(WINDOW)
+        .initial_connection_window_size(crate::transport::H2_CONNECTION_WINDOW)
         // Go's default; a client holding one connection puts every flow on it.
         .max_concurrent_streams(250)
         .max_header_list_size(16 * 1024)
@@ -1221,6 +1221,54 @@ mod window_tests {
         let limit = connection.max_concurrent_send_streams();
         server.abort();
         limit
+    }
+
+    // An upload whose target reads nothing keeps its stream's window; the connection
+    // must have room left for the other streams.
+    #[tokio::test]
+    async fn unread_uploads_do_not_stop_the_others() {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut connection = server_builder()
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            let mut unread = Vec::new();
+            while let Some(request) = connection.accept().await {
+                unread.push(request);
+            }
+        });
+        let (client, connection) = h2::client::Builder::new()
+            .max_send_buffer_size(32 << 20)
+            .handshake::<_, Bytes>(client)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let mut held = Vec::new();
+        // The last of these must still be able to send.
+        for stream in 0..5 {
+            let mut client = client.clone().ready().await.unwrap();
+            let request = http::Request::post("http://example.test/x")
+                .body(())
+                .unwrap();
+            let (response, mut send) = client.send_request(request, false).unwrap();
+            let mut left = 2 << 20;
+            while left > 0 {
+                send.reserve_capacity(left);
+                let capacity =
+                    timeout(Duration::from_secs(2), poll_fn(|cx| send.poll_capacity(cx)))
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("stream {stream} stalled behind unread uploads")
+                        });
+                let size = capacity.unwrap().unwrap().min(left);
+                send.send_data(vec![0; size].into(), false).unwrap();
+                left -= size;
+            }
+            held.push((response, send));
+        }
+        driver.abort();
+        server.abort();
     }
 
     // A client holding one connection (XMUX, gRPC) puts every flow on it.
