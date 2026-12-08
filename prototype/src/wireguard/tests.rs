@@ -301,7 +301,10 @@ async fn loopback_xrust_outbound_to_xrust_inbound_tcp_and_udp() {
         host: Host::Ip(tcp_echo_addr.ip()),
         port: tcp_echo_addr.port(),
     };
-    let stream = outbound.open_tcp(&client_router, &tcp_target).await.unwrap();
+    let stream = outbound
+        .open_tcp(&client_router, &tcp_target)
+        .await
+        .unwrap();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let payload: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
     let write_payload = payload.clone();
@@ -328,7 +331,10 @@ async fn loopback_xrust_outbound_to_xrust_inbound_tcp_and_udp() {
         host: Host::Ip(udp_echo_addr.ip()),
         port: udp_echo_addr.port(),
     };
-    let (udp_tx, mut udp_rx) = outbound.open_udp(&client_router, &udp_target).await.unwrap();
+    let (udp_tx, mut udp_rx) = outbound
+        .open_udp(&client_router, &udp_target)
+        .await
+        .unwrap();
     udp_tx.send(b"hello-wg-udp").await.unwrap();
     let (from, data) = timeout(Duration::from_secs(5), udp_rx.recv())
         .await
@@ -571,7 +577,10 @@ async fn interop_go_xray_outbound_to_xrust_inbound() {
     // 1. TCP echo through Go Xray WG outbound -> xrust WG inbound
     let mut tcp = timeout(
         Duration::from_secs(5),
-        TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), doko_tcp_port)),
+        TcpStream::connect(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            doko_tcp_port,
+        )),
     )
     .await
     .unwrap()
@@ -686,7 +695,9 @@ async fn wireguard_outbound_rebind_switches_socket_and_resumes_fast() {
     .await
     .expect("WG outbound must process Rebind promptly");
 
-    let after_addr = outbound.local_addr().expect("WG outbound should be rebound");
+    let after_addr = outbound
+        .local_addr()
+        .expect("WG outbound should be rebound");
     assert_ne!(
         before_addr.port(),
         after_addr.port(),

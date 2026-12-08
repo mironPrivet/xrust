@@ -104,7 +104,12 @@ impl AeadState {
         self.nonce
     }
 
-    fn seal_in_place(&mut self, explicit_nonce: Option<[u8; 12]>, aad: &[u8], buf: &mut Vec<u8>) -> Result<()> {
+    fn seal_in_place(
+        &mut self,
+        explicit_nonce: Option<[u8; 12]>,
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let n = match explicit_nonce {
             Some(n) => n,
             None => self.next_nonce(),
@@ -142,11 +147,9 @@ impl AesCtr {
             .map_err(|_| anyhow!("invalid AES-256 key"))?;
         let mut iv_arr = [0u8; 16];
         iv_arr.copy_from_slice(iv);
-        let cipher = StreamingEncryptingKey::less_safe_ctr(
-            unbound,
-            EncryptionContext::Iv128(iv_arr.into()),
-        )
-        .map_err(|_| anyhow!("AES-256-CTR init failed"))?;
+        let cipher =
+            StreamingEncryptingKey::less_safe_ctr(unbound, EncryptionContext::Iv128(iv_arr.into()))
+                .map_err(|_| anyhow!("AES-256-CTR init failed"))?;
         Ok(Self { cipher })
     }
 
@@ -379,8 +382,7 @@ impl ClientInstance {
         let use_aes = true;
         let iv_and_relays_len = 16 + self.relays_length;
         let pfs_kex_len = 18 + 1184 + 32 + 16;
-        let (padding_len, mut padding_lens, padding_gaps) =
-            create_padding(&self.padding);
+        let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
 
         let mut iv = [0u8; 16];
         rand::fill(&mut iv).map_err(|_| anyhow!("CSPRNG failed"))?;
@@ -465,7 +467,10 @@ impl ClientInstance {
 
                 let aead = AeadState::new(&enc_ticket, &united_key, use_aes);
                 let out_xor = if self.xor_mode == 2 {
-                    Some(XorHalf::new(AesCtr::new(&united_key, &iv)?, pre_write.len()))
+                    Some(XorHalf::new(
+                        AesCtr::new(&united_key, &iv)?,
+                        pre_write.len(),
+                    ))
                 } else {
                     None
                 };
@@ -630,10 +635,37 @@ enum ServerRelayKey {
     MlKem768(DecapsulationKey),
 }
 
+// Go Xray bounds neither; these only stop unbounded growth, far above real use.
+const MAX_SERVER_SESSIONS: usize = 65_536;
+const MAX_SEEN_NFS_KEYS_PER_SESSION: usize = 16_384;
+
 struct ServerSession {
     pfs_key: Vec<u8>,
     expire: Instant,
     seen_nfs_keys: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+}
+
+impl ServerSession {
+    /// A session that can still be resumed. A full one counts as expired, so the
+    /// client is told to drop its ticket instead of having the connection cut.
+    fn is_resumable(&self, now: Instant) -> bool {
+        now < self.expire
+            && self.seen_nfs_keys.lock().unwrap().len() < MAX_SEEN_NFS_KEYS_PER_SESSION
+    }
+
+    fn record_nfs_key(&self, nfs_arr: [u8; 32]) -> Result<()> {
+        let mut seen = self.seen_nfs_keys.lock().unwrap();
+        ensure!(
+            !seen.contains(&nfs_arr),
+            "VLESS encryption 0-RTT replay detected"
+        );
+        ensure!(
+            seen.len() < MAX_SEEN_NFS_KEYS_PER_SESSION,
+            "VLESS encryption 0-RTT session nfs_key limit exceeded"
+        );
+        seen.insert(nfs_arr);
+        Ok(())
+    }
 }
 
 pub struct ServerInstance {
@@ -649,6 +681,27 @@ pub struct ServerInstance {
 }
 
 impl ServerInstance {
+    fn store_session(&self, ticket: [u8; 16], pfs_key: Vec<u8>, now: Instant, expire: Instant) {
+        let mut map = self.sessions.write().unwrap();
+        if map.len() >= 2048 && map.len() % 1024 == 0 || map.len() >= MAX_SERVER_SESSIONS {
+            map.retain(|_, s| now < s.expire);
+        }
+        if map.len() >= MAX_SERVER_SESSIONS {
+            // Drop the oldest sixteenth at once rather than scanning per handshake.
+            let mut expiries: Vec<Instant> = map.values().map(|s| s.expire).collect();
+            let cut = *expiries.select_nth_unstable(MAX_SERVER_SESSIONS / 16).1;
+            map.retain(|_, s| s.expire > cut);
+        }
+        map.insert(
+            ticket,
+            Arc::new(ServerSession {
+                pfs_key,
+                expire,
+                seen_nfs_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            }),
+        );
+    }
+
     /// Parses a VLESS `decryption` string (`"none"` -> `Ok(None)`, `"mlkem768x25519plus...."` -> `Ok(Some(...))`).
     pub fn parse(spec: &str) -> Result<Option<Arc<Self>>> {
         if spec == "none" {
@@ -835,7 +888,7 @@ impl ServerInstance {
             let session = {
                 let now = Instant::now();
                 let map = self.sessions.read().unwrap();
-                map.get(&ticket).filter(|s| now < s.expire).cloned()
+                map.get(&ticket).filter(|s| s.is_resumable(now)).cloned()
             };
             let Some(session) = session else {
                 let noise_len = rand_between(1279, 2279) as usize;
@@ -854,8 +907,7 @@ impl ServerInstance {
             {
                 let mut nfs_arr = [0u8; 32];
                 nfs_arr.copy_from_slice(&nfs_key[..32]);
-                let mut seen = session.seen_nfs_keys.lock().unwrap();
-                ensure!(seen.insert(nfs_arr), "VLESS encryption 0-RTT replay detected");
+                session.record_nfs_key(nfs_arr)?;
             }
 
             let mut united_key = Vec::with_capacity(session.pfs_key.len() + nfs_key.len());
@@ -899,7 +951,10 @@ impl ServerInstance {
         }
 
         // 1-RTT handshake
-        ensure!(length >= 1184 + 32 + 16, "VLESS encryption PFS key too short");
+        ensure!(
+            length >= 1184 + 32 + 16,
+            "VLESS encryption PFS key too short"
+        );
         let mut enc_client_pfs = vec![0u8; length];
         conn.read_exact(&mut enc_client_pfs).await?;
         let client_pfs_plain = nfs_aead.open_in_place(None, &[], &mut enc_client_pfs)?;
@@ -949,24 +1004,12 @@ impl ServerInstance {
         if seconds > 0 {
             let now = Instant::now();
             let expire = now + Duration::from_secs(seconds as u64 + 120);
-            let mut map = self.sessions.write().unwrap();
-            if map.len() > 2048 {
-                map.retain(|_, s| now < s.expire);
-            }
-            map.insert(
-                ticket,
-                Arc::new(ServerSession {
-                    pfs_key,
-                    expire,
-                    seen_nfs_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
-                }),
-            );
+            self.store_session(ticket, pfs_key, now, expire);
         }
 
         let pfs_kex_len = 1088 + 32 + 16;
         let enc_ticket_len = 32;
-        let (padding_len, mut padding_lens, padding_gaps) =
-            create_padding(&self.padding);
+        let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
 
         let mut enc_server_pfs = server_pfs_pub;
         nfs_aead.seal_in_place(Some(MAX_NONCE), &[], &mut enc_server_pfs)?;
@@ -1075,8 +1118,9 @@ pub struct EncryptedStream<S> {
 impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.write_pos < self.write_buf.len() {
-            let n = ready!(Pin::new(&mut self.inner)
-                .poll_write(cx, &self.write_buf[self.write_pos..]))?;
+            let n = ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..])
+            )?;
             if n == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -1324,12 +1368,7 @@ mod tests {
 
     #[test]
     fn blake3_derive_key_raw_matches_crate_for_utf8_and_handles_binary() {
-        for ctx in [
-            "VLESS",
-            "",
-            "short context",
-            &"a".repeat(2500),
-        ] {
+        for ctx in ["VLESS", "", "short context", &"a".repeat(2500)] {
             for key in [b"secret".as_slice(), &[0x42u8; 96], &[0x11u8; 3000]] {
                 assert_eq!(
                     blake3_derive_key_raw(ctx.as_bytes(), key),
@@ -1405,5 +1444,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn server_sessions_and_seen_nfs_keys_are_bounded() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        let dec_str = format!(
+            "mlkem768x25519plus.native.600s.100-35-50.{}",
+            x25519.private_key
+        );
+        let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
+        let now = Instant::now();
+        for i in 0..(MAX_SERVER_SESSIONS + 64) {
+            let mut ticket = [0u8; 16];
+            ticket[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let expire = now + Duration::from_secs(600 + i as u64);
+            server.store_session(ticket, vec![0u8; 64], now, expire);
+        }
+        assert!(server.sessions.read().unwrap().len() <= MAX_SERVER_SESSIONS);
+
+        let session = ServerSession {
+            pfs_key: vec![0u8; 64],
+            expire: now + Duration::from_secs(600),
+            seen_nfs_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+        };
+        for i in 0..MAX_SEEN_NFS_KEYS_PER_SESSION {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(session.record_nfs_key(key).is_ok());
+        }
+        // Replay is rejected.
+        assert!(session.record_nfs_key([0u8; 32]).is_err());
+        // A full session is no longer offered for resumption.
+        assert!(!session.is_resumable(now));
+        // Beyond cap is rejected.
+        let mut extra = [0u8; 32];
+        extra[..8].copy_from_slice(&(MAX_SEEN_NFS_KEYS_PER_SESSION as u64).to_be_bytes());
+        assert!(session.record_nfs_key(extra).is_err());
+        assert_eq!(
+            session.seen_nfs_keys.lock().unwrap().len(),
+            MAX_SEEN_NFS_KEYS_PER_SESSION
+        );
     }
 }

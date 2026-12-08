@@ -251,11 +251,25 @@ impl NodeLoadSampler {
                 settings = next;
 
                 let now = Instant::now();
-                let dt_secs = now.saturating_duration_since(prev_at).as_secs_f64().max(0.05);
+                let dt_secs = now
+                    .saturating_duration_since(prev_at)
+                    .as_secs_f64()
+                    .max(0.05);
                 prev_at = now;
 
+                // Sample /proc/* off the Tokio worker threads.
+                let iface_name = settings.interface.clone();
+                let (cur_cpu, mem_util, cur_iface_bytes) = tokio::task::spawn_blocking(move || {
+                    (
+                        read_cpu_jiffies(),
+                        read_mem_util().unwrap_or(0.0),
+                        read_iface_bytes(iface_name.as_deref()),
+                    )
+                })
+                .await
+                .unwrap_or((None, 0.0, None));
+
                 // 1. Hardware: CPU utilization via /proc/stat delta.
-                let cur_cpu = read_cpu_jiffies();
                 let cpu_util = match (prev_cpu, cur_cpu) {
                     (Some((p_idle, p_total)), Some((c_idle, c_total))) if c_total > p_total => {
                         let d_total = (c_total - p_total) as f64;
@@ -267,18 +281,19 @@ impl NodeLoadSampler {
                 prev_cpu = cur_cpu;
 
                 // 2. Hardware: RAM / memory pressure via /proc/meminfo (+ cgroup v2 if set).
-                let mem_util = read_mem_util().unwrap_or(0.0);
+                // (sampled above in `mem_util`)
 
                 // 3. Hardware: Active connections / socket count relative to configured max.
                 let active_conns = metrics.total_active_connections().max(0) as f64;
-                let conn_util = (active_conns / settings.max_connections as f64).clamp(0.0, 1.0) as f32;
+                let conn_util =
+                    (active_conns / settings.max_connections as f64).clamp(0.0, 1.0) as f32;
 
                 // 4. Bandwidth / channel utilization relative to configured link capacity.
                 let cur_proc_bytes = metrics.total_bytes();
-                let proc_bps = (cur_proc_bytes.saturating_sub(prev_proc_bytes) as f64 * 8.0) / dt_secs;
+                let proc_bps =
+                    (cur_proc_bytes.saturating_sub(prev_proc_bytes) as f64 * 8.0) / dt_secs;
                 prev_proc_bytes = cur_proc_bytes;
 
-                let cur_iface_bytes = read_iface_bytes(settings.interface.as_deref());
                 let iface_bps = match (prev_iface_bytes, cur_iface_bytes) {
                     (Some(prev), Some(cur)) => (cur.saturating_sub(prev) as f64 * 8.0) / dt_secs,
                     _ => 0.0,
@@ -362,7 +377,10 @@ impl HintCache {
 
     pub fn get_at(&self, tag: &str, now: Instant) -> Option<CachedHint> {
         let entry = *self.entries.read().unwrap().get(tag)?;
-        let decay = hint_decay(now.saturating_duration_since(entry.received_at), entry.hint.ttl());
+        let decay = hint_decay(
+            now.saturating_duration_since(entry.received_at),
+            entry.hint.ttl(),
+        );
         (decay > 0.0).then_some(entry)
     }
 
@@ -373,7 +391,10 @@ impl HintCache {
 
     pub fn effective_hint_at(&self, tag: &str, now: Instant) -> Option<(NodeHint, f64)> {
         let entry = *self.entries.read().unwrap().get(tag)?;
-        let decay = hint_decay(now.saturating_duration_since(entry.received_at), entry.hint.ttl());
+        let decay = hint_decay(
+            now.saturating_duration_since(entry.received_at),
+            entry.hint.ttl(),
+        );
         (decay > 0.0).then_some((entry.hint, decay))
     }
 
@@ -575,17 +596,36 @@ mod tests {
         cache.record_at("node-a", hot, t0);
 
         // Within TTL (5s <= 10s): full penalty.
-        let eff_fresh = cache.effective_delay_at("node-a", Duration::from_millis(30), t0 + Duration::from_secs(5));
+        let eff_fresh = cache.effective_delay_at(
+            "node-a",
+            Duration::from_millis(30),
+            t0 + Duration::from_secs(5),
+        );
         assert!(eff_fresh > Duration::from_millis(400), "got {eff_fresh:?}");
 
         // Halfway through decay (15s = ttl + 0.5*ttl): partial penalty, still > raw ping.
-        let eff_mid = cache.effective_delay_at("node-a", Duration::from_millis(30), t0 + Duration::from_secs(15));
-        assert!(eff_mid > Duration::from_millis(30) && eff_mid < eff_fresh, "got {eff_mid:?}");
+        let eff_mid = cache.effective_delay_at(
+            "node-a",
+            Duration::from_millis(30),
+            t0 + Duration::from_secs(15),
+        );
+        assert!(
+            eff_mid > Duration::from_millis(30) && eff_mid < eff_fresh,
+            "got {eff_mid:?}"
+        );
 
         // Expired (20s >= 2*ttl): returns raw ping unchanged.
-        let eff_expired = cache.effective_delay_at("node-a", Duration::from_millis(30), t0 + Duration::from_secs(20));
+        let eff_expired = cache.effective_delay_at(
+            "node-a",
+            Duration::from_millis(30),
+            t0 + Duration::from_secs(20),
+        );
         assert_eq!(eff_expired, Duration::from_millis(30));
-        assert!(cache.get_at("node-a", t0 + Duration::from_secs(20)).is_none());
+        assert!(
+            cache
+                .get_at("node-a", t0 + Duration::from_secs(20))
+                .is_none()
+        );
     }
 
     #[test]

@@ -253,7 +253,10 @@ mod tests {
         (cert.pem(), key.serialize_pem(), cert.der().to_vec())
     }
 
-    fn build_server_config(cert_path: &std::path::Path, key_path: &std::path::Path) -> Result<Arc<ServerConfig>> {
+    fn build_server_config(
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+    ) -> Result<Arc<ServerConfig>> {
         let cert_pem = std::fs::read(cert_path)?;
         let key_pem = std::fs::read(key_path)?;
         let chain = CertificateDer::pem_slice_iter(&cert_pem)
@@ -358,9 +361,13 @@ mod tests {
         });
 
         // Connection 1 connects with cert A (verified exclusively against cert A root) and stays open.
-        let mut conn1 = connect_tls(addr, "cert-a.example.test", build_client_config(&cert_a_der))
-            .await
-            .expect("conn1 should verify against cert A");
+        let mut conn1 = connect_tls(
+            addr,
+            "cert-a.example.test",
+            build_client_config(&cert_a_der),
+        )
+        .await
+        .expect("conn1 should verify against cert A");
         conn1.write_all(b"ping-1").await.unwrap();
         let mut reply = [0u8; 6];
         conn1.read_exact(&mut reply).await.unwrap();
@@ -369,10 +376,13 @@ mod tests {
         // Half-written / corrupt cert file must fail reload and keep serving cert A.
         std::fs::write(&cert_path, b"-----BEGIN CERTIFICATE-----\ntruncated").unwrap();
         assert!(acceptor.reload_now().is_err());
-        let _conn_still_a =
-            connect_tls(addr, "cert-a.example.test", build_client_config(&cert_a_der))
-                .await
-                .expect("server must keep serving cert A after failed reload");
+        let _conn_still_a = connect_tls(
+            addr,
+            "cert-a.example.test",
+            build_client_config(&cert_a_der),
+        )
+        .await
+        .expect("server must keep serving cert A after failed reload");
 
         // Now overwrite with cert B + key B and trigger reload.
         std::fs::write(&cert_path, &cert_b_pem).unwrap();
@@ -381,14 +391,22 @@ mod tests {
 
         // Connection trusting only cert A must now fail, while connection 2 trusting cert B succeeds.
         assert!(
-            connect_tls(addr, "cert-a.example.test", build_client_config(&cert_a_der))
-                .await
-                .is_err(),
+            connect_tls(
+                addr,
+                "cert-a.example.test",
+                build_client_config(&cert_a_der)
+            )
+            .await
+            .is_err(),
             "new handshake should no longer present cert A"
         );
-        let mut conn2 = connect_tls(addr, "cert-b.example.test", build_client_config(&cert_b_der))
-            .await
-            .expect("conn2 should immediately verify against rotated cert B");
+        let mut conn2 = connect_tls(
+            addr,
+            "cert-b.example.test",
+            build_client_config(&cert_b_der),
+        )
+        .await
+        .expect("conn2 should immediately verify against rotated cert B");
         conn2.write_all(b"ping-2").await.unwrap();
         conn2.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"ping-2");

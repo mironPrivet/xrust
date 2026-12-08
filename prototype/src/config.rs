@@ -305,9 +305,7 @@ impl CompiledPolicy {
         stats
             .user_limiter
             .set_max_per_user(self.max_connections_per_user);
-        stats
-            .shaper
-            .apply_policy(&self.default_level, &self.levels);
+        stats.shaper.apply_policy(&self.default_level, &self.levels);
     }
 }
 
@@ -1048,8 +1046,7 @@ fn strip_nulls(value: &mut serde_json::Value) {
 }
 
 pub async fn load_json(json: &str) -> Result<Config> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).context("decode config JSON")?;
+    let value: serde_json::Value = serde_json::from_str(json).context("decode config JSON")?;
     load_value(value).await
 }
 
@@ -1286,6 +1283,27 @@ pub(crate) struct ReloadConfig {
 
 /// Parses and validates an Xray/XRUST JSON profile for hot-reload without
 /// mutating global logger, router, or listener state.
+/// Inbound tags that serve the gRPC API: the one named like `api.tag` and, as in
+/// Xray's classic setup, any a routing rule sends to `api.tag`.
+fn api_inbound_tags(
+    api_tag: Option<&str>,
+    routing: &serde_json::Value,
+) -> std::collections::HashSet<String> {
+    let Some(api_tag) = api_tag else {
+        return Default::default();
+    };
+    let rules = routing["rules"].as_array().into_iter().flatten();
+    rules
+        .filter(|rule| rule["outboundTag"] == api_tag)
+        .flat_map(|rule| match &rule["inboundTag"] {
+            serde_json::Value::Array(tags) => tags.iter().filter_map(|t| t.as_str()).collect(),
+            tag => tag.as_str().into_iter().collect::<Vec<_>>(),
+        })
+        .chain([api_tag])
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
     refuse_retired(&value)?;
@@ -1306,13 +1324,14 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         .map(|a| a.tag.as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
     for value in profile.inbounds {
         match value["protocol"].as_str() {
             Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {}
             Some("dokodemo-door" | "tunnel")
-                if api_tag
-                    .as_deref()
-                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) => {}
+                if value["tag"]
+                    .as_str()
+                    .is_some_and(|tag| api_inbounds.contains(tag)) => {}
             Some("vless") => {
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
@@ -1563,6 +1582,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .map(|a| a.tag.as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
     if let Some(api_cfg) = &profile.api
         && !api_cfg.listen.is_empty()
     {
@@ -1589,9 +1609,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 );
             }
             Some("dokodemo-door" | "tunnel")
-                if api_tag
-                    .as_deref()
-                    .is_some_and(|tag| value["tag"].as_str() == Some(tag)) =>
+                if value["tag"]
+                    .as_str()
+                    .is_some_and(|tag| api_inbounds.contains(tag)) =>
             {
                 let listen_ip = value["listen"]
                     .as_str()
@@ -1609,7 +1629,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("vless") => {
                 let config: VlessInbound =
                     serde_json::from_value(value).context("unsupported VLESS inbound")?;
-                let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
+                let decryption =
+                    crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
                 let default_flow = config.settings.flow;
                 ensure!(
                     matches!(default_flow.as_str(), "" | VISION),
@@ -1650,7 +1671,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                         client.downlink_speed_limit.as_deref(),
                         client.speed_burst.as_deref(),
                     )
-                    .with_context(|| format!("invalid speed limit for client {:?}", client.email))?;
+                    .with_context(|| {
+                        format!("invalid speed limit for client {:?}", client.email)
+                    })?;
                     ensure!(
                         users
                             .insert(
@@ -2258,10 +2281,11 @@ fn resolve_metrics_listen(metrics: Option<&MetricsConfig>) -> Result<Option<Sock
                 .filter(|s| !s.is_empty())
         });
     match raw {
-        Some(addr) => Ok(Some(
-            addr.parse::<SocketAddr>()
-                .with_context(|| format!("invalid metrics listen address: {addr}"))?,
-        )),
+        Some(addr) => {
+            Ok(Some(addr.parse::<SocketAddr>().with_context(|| {
+                format!("invalid metrics listen address: {addr}")
+            })?))
+        }
         None => Ok(None),
     }
 }
@@ -2586,10 +2610,8 @@ mod reality_require_mlkem_tests {
     #[test]
     fn client_hello_mlkem_key_share_detection_is_strict() {
         // Valid X25519MLKEM768 key share (1216 bytes) alongside X25519.
-        let hybrid = client_hello_with_extensions(&key_share_ext(&[
-            (0x11ec, 1184 + 32),
-            (0x001d, 32),
-        ]));
+        let hybrid =
+            client_hello_with_extensions(&key_share_ext(&[(0x11ec, 1184 + 32), (0x001d, 32)]));
         assert!(client_hello_has_mlkem768_share(&hybrid));
 
         // Only X25519 key share -> false.
@@ -2607,7 +2629,12 @@ mod reality_require_mlkem_tests {
         assert!(!client_hello_has_mlkem768_share(&bad_len));
 
         // Malformed / truncated / non-ClientHello inputs -> false, no panic.
-        for bad in [&[][..], &[1, 0, 0, 0][..], &[2, 0, 0, 4, 0, 0, 0, 0][..], &hybrid[..20]] {
+        for bad in [
+            &[][..],
+            &[1, 0, 0, 0][..],
+            &[2, 0, 0, 4, 0, 0, 0, 0][..],
+            &hybrid[..20],
+        ] {
             assert!(!client_hello_has_mlkem768_share(bad));
         }
     }
@@ -2816,7 +2843,9 @@ mod client_profile_tests {
         std::fs::write(&cert_path, cert.cert.pem()).unwrap();
         std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
-        for (network, settings_key) in [("ws", "wsSettings"), ("httpupgrade", "httpupgradeSettings")] {
+        for (network, settings_key) in
+            [("ws", "wsSettings"), ("httpupgrade", "httpupgradeSettings")]
+        {
             // Loopback listener with acceptProxyProtocol on transport settings succeeds.
             let ok_cfg = json!({
                 "inbounds": [{
@@ -2884,9 +2913,35 @@ mod client_profile_tests {
                 "outbounds": [{"tag": "direct", "protocol": "freedom"}]
             });
             let loaded_trusted = super::from_profile(trusted_cfg).await.unwrap();
-            assert!(loaded_trusted.inbounds[0].socket_options.accept_proxy_protocol);
+            assert!(
+                loaded_trusted.inbounds[0]
+                    .socket_options
+                    .accept_proxy_protocol
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod api_inbound_tests {
+    /// Old-style Xray API: any dokodemo inbound routed to `api.tag` serves the
+    /// API, whatever the inbound itself is called.
+    #[tokio::test]
+    async fn dokodemo_routed_to_api_tag_serves_the_api() {
+        let config = super::load_json(
+            r#"{"api":{"tag":"API","services":["RoutingService"]},
+            "inbounds":[
+              {"tag":"socks","listen":"127.0.0.1","port":1080,"protocol":"socks"},
+              {"tag":"API_IN","listen":"127.0.0.1","port":10090,"protocol":"dokodemo-door",
+               "settings":{"address":"127.0.0.1"}}],
+            "outbounds":[{"tag":"DIRECT","protocol":"freedom"}],
+            "routing":{"rules":[{"type":"field","inboundTag":["API_IN"],"outboundTag":"API"}]}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.api_tcp, Some("127.0.0.1:10090".parse().unwrap()));
+        assert!(config.dokodemo.is_empty());
     }
 }

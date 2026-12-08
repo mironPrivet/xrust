@@ -125,10 +125,7 @@ impl UdpMask {
         for mask in masks {
             match mask.kind.as_str() {
                 "salamander" => {
-                    ensure!(
-                        out.obfs.is_none(),
-                        "duplicate salamander UDP obfuscation"
-                    );
+                    ensure!(out.obfs.is_none(), "duplicate salamander UDP obfuscation");
                     let settings: SalamanderSettings =
                         serde_json::from_value(mask.settings.clone())
                             .context("unsupported salamander settings")?;
@@ -194,15 +191,13 @@ impl UdpMask {
                         },
                     });
                 }
-                kind => match UdpLayer::compile(
-                    crate::finalmask::CRYPTO,
-                    kind,
-                    &mask.settings,
-                    client,
-                )? {
-                    Some(layer) => out.layers.layers.push(layer),
-                    None => bail!("unsupported UDP finalmask {kind}"),
-                },
+                kind => {
+                    match UdpLayer::compile(crate::finalmask::CRYPTO, kind, &mask.settings, client)?
+                    {
+                        Some(layer) => out.layers.layers.push(layer),
+                        None => bail!("unsupported UDP finalmask {kind}"),
+                    }
+                }
             }
         }
         Ok(out)

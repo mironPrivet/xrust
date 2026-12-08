@@ -657,9 +657,8 @@ impl MuxWorker {
                                 match map.get(&frame.id) {
                                     Some(ClientSession::Tcp(tx)) => Some(Dispatch::Tcp(tx.clone())),
                                     Some(ClientSession::Udp { tx, default_target }) => {
-                                        let target = frame
-                                            .target
-                                            .unwrap_or_else(|| default_target.clone());
+                                        let target =
+                                            frame.target.unwrap_or_else(|| default_target.clone());
                                         Some(Dispatch::Udp(tx.clone(), target))
                                     }
                                     None => None,
@@ -1278,7 +1277,11 @@ mod tests {
         let mut s1 = client.open_tcp(&target, &dial).await.unwrap();
         let mut s2 = client.open_tcp(&target, &dial).await.unwrap();
         let mut s3 = client.open_tcp(&target, &dial).await.unwrap();
-        assert_eq!(dials.load(Ordering::SeqCst), 1, "all 3 streams share 1 mux worker");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "all 3 streams share 1 mux worker"
+        );
 
         s1.write_all(b"stream-one").await.unwrap();
         s1.shutdown().await.unwrap();
@@ -1388,17 +1391,30 @@ mod tests {
         let gid = xudp_global_id("udp:127.0.0.1:50000");
         let (mut tx1, mut rx1) = client.open_udp(&target, gid, &dial).await.unwrap();
         let (mut tx2, mut rx2) = client.open_udp(&target, gid, &dial).await.unwrap();
-        assert_eq!(dials.load(Ordering::SeqCst), 1, "both XUDP sessions share 1 mux worker");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "both XUDP sessions share 1 mux worker"
+        );
 
         tx1.send(&target, b"ping-1").await.unwrap();
         tx2.send(&target, b"ping-2").await.unwrap();
         tx1.send(&target, b"ping-1b").await.unwrap();
 
-        let p1 = timeout(Duration::from_secs(2), rx1.recv()).await.unwrap().unwrap();
+        let p1 = timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(p1.data, b"ping-1");
-        let p1b = timeout(Duration::from_secs(2), rx1.recv()).await.unwrap().unwrap();
+        let p1b = timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(p1b.data, b"ping-1b");
-        let p2 = timeout(Duration::from_secs(2), rx2.recv()).await.unwrap().unwrap();
+        let p2 = timeout(Duration::from_secs(2), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(p2.data, b"ping-2");
     }
 }

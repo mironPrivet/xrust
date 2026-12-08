@@ -32,10 +32,9 @@ pub struct Detected {
 impl Sniffing {
     pub fn wants_fakedns(&self) -> bool {
         self.enabled
-            && self
-                .dest_override
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case("fakedns") || p.eq_ignore_ascii_case("fakedns+others"))
+            && self.dest_override.iter().any(|p| {
+                p.eq_ignore_ascii_case("fakedns") || p.eq_ignore_ascii_case("fakedns+others")
+            })
     }
 
     pub fn routing_domain<'a>(&self, result: &'a Detected) -> Option<&'a str> {

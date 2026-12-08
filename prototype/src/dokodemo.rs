@@ -14,11 +14,11 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::backend::{Backend, Flow};
+use crate::canonical_address;
 use crate::routing::{Host, Target, validate_domain};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::Traffic;
 use crate::udp::{self, ContextInfo, Packet};
-use crate::canonical_address;
 
 const MAX_DATAGRAM: usize = 65_535;
 const UDP_IDLE: Duration = Duration::from_secs(120);

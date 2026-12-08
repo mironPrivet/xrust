@@ -16,11 +16,11 @@ use serde::Deserialize;
 
 use crate::bbr::{BbrConfig, Profile};
 use crate::udpmask::UdpMask;
-use xcommon::quic_fingerprint::{QuicProfile, QuicProfileSpec};
 use tls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use tls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use tls::server::{ClientHello, ResolvesServerCert};
 use tls::sign::CertifiedKey;
+use xcommon::quic_fingerprint::{QuicProfile, QuicProfileSpec};
 
 /// Xray's `finalmask.quicParams`.
 #[derive(Clone, Default, Deserialize)]
@@ -220,9 +220,8 @@ pub fn apply_quic_profile(
         ));
     }
     if params.max_incoming_streams == 0 {
-        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(
-            spec.initial_max_streams_bidi,
-        )?);
+        transport
+            .max_concurrent_bidi_streams(quinn::VarInt::from_u64(spec.initial_max_streams_bidi)?);
     }
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u64(spec.initial_max_streams_uni)?);
 
@@ -255,11 +254,7 @@ pub fn apply_quic_profile(
                 .transpose()?,
         ),
         shuffle_order: spec.shuffle_transport_parameters,
-        parameter_order: spec
-            .parameter_order
-            .iter()
-            .map(|id| id.wire_id())
-            .collect(),
+        parameter_order: spec.parameter_order.iter().map(|id| id.wire_id()).collect(),
     };
     transport.transport_parameters_profile(Some(tp_profile));
     Ok(())
@@ -586,8 +581,7 @@ pub async fn connect(
     mask: &UdpMask,
     mark: u32,
 ) -> Result<quinn::Connection> {
-    let (connection, _endpoint) =
-        connect_with_endpoint(address, name, config, mask, mark).await?;
+    let (connection, _endpoint) = connect_with_endpoint(address, name, config, mask, mark).await?;
     Ok(connection)
 }
 
@@ -896,7 +890,8 @@ mod tests {
         let mut tps = Vec::new();
         while cpos + 4 <= exts_end {
             let etype = u16::from_be_bytes([crypto_bytes[cpos], crypto_bytes[cpos + 1]]);
-            let elen = u16::from_be_bytes([crypto_bytes[cpos + 2], crypto_bytes[cpos + 3]]) as usize;
+            let elen =
+                u16::from_be_bytes([crypto_bytes[cpos + 2], crypto_bytes[cpos + 3]]) as usize;
             cpos += 4;
             let edata = &crypto_bytes[cpos..cpos + elen];
             cpos += elen;

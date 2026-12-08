@@ -17,9 +17,9 @@ mod dokodemo;
 mod domain_trie;
 mod egress;
 pub mod embed;
+mod fakedns;
 mod fallback;
 mod fallback_limit;
-mod fakedns;
 mod finalmask;
 mod geodata;
 mod go_router;
@@ -273,7 +273,10 @@ enum CliAction {
     Api(Vec<String>),
     Tls(Vec<String>),
     Uuid(Vec<String>),
-    X25519 { args: Vec<String>, std_encoding: bool },
+    X25519 {
+        args: Vec<String>,
+        std_encoding: bool,
+    },
     Ed25519(Vec<String>),
     Mldsa65(Vec<String>),
     Mlkem768(Vec<String>),
@@ -947,8 +950,8 @@ async fn xhttp_session(
 }
 
 /// What follows a TLS or REALITY handshake without a carrier transport.
-async fn raw_session(
-    mut stream: TlsStream,
+async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: TlsStream<rustls::ServerSide, Io>,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -1126,6 +1129,26 @@ async fn session(
     } else {
         (peer, local_listener)
     };
+    if let Some(mask) = inbound
+        .fragment
+        .as_ref()
+        .filter(|m| m.needs_stream_wrapper())
+    {
+        let masked = Arc::new(mask.clone()).wrap(socket, true);
+        serve_transport(masked, peer, listener, inbound, backend, traffic).await
+    } else {
+        serve_transport(socket, peer, listener, inbound, backend, traffic).await
+    }
+}
+
+async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    socket: Io,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
     match &inbound.transport {
         Transport::Reality {
             tls,
@@ -1221,32 +1244,14 @@ async fn session(
             raw_session(stream, peer, listener, inbound, backend, traffic).await
         }
         Transport::Raw => {
-            if let Some(mask) = inbound
-                .fragment
-                .as_ref()
-                .filter(|m| m.needs_stream_wrapper())
-            {
-                let masked = Arc::new(mask.clone()).wrap(socket, true);
-                vless_session(masked, peer, listener, inbound, backend, traffic, None).await
-            } else {
-                vless_session(socket, peer, listener, inbound, backend, traffic, None).await
-            }
+            vless_session(socket, peer, listener, inbound, backend, traffic, None).await
         }
         Transport::Grpc(_)
         | Transport::Xhttp(_)
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
             let trusted = peer.ip().is_loopback();
-            if let Some(mask) = inbound
-                .fragment
-                .as_ref()
-                .filter(|m| m.needs_stream_wrapper())
-            {
-                let masked = Arc::new(mask.clone()).wrap(socket, true);
-                cleartext_session(masked, trusted, peer, listener, inbound, backend, traffic).await
-            } else {
-                cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
-            }
+            cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
         }
         Transport::WebSocketTls { tls, settings } => {
             let stream = timeout(
@@ -1360,13 +1365,13 @@ impl RealitySite<'_> {
 
 /// Authenticates a REALITY client and answers like the target would. `None`
 /// means the connection was not one of ours and has been served by the target.
-async fn accept_reality(
-    mut socket: TcpStream,
+async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut socket: Io,
     site: &RealitySite<'_>,
     tls: &Arc<rustls::ServerConfig>,
     verifier: &Arc<config::VerifyServerName>,
     post_handshake: &Arc<mimic::PostHandshake>,
-) -> Result<Option<TlsStream>> {
+) -> Result<Option<TlsStream<rustls::ServerSide, Io>>> {
     let mut preface = Vec::new();
     // Anything that is not an authentic ClientHello, however malformed or slow,
     // is the target's to answer: closing here would tell it apart from the target.
@@ -1413,14 +1418,14 @@ async fn accept_reality(
     Ok(Some(stream))
 }
 
-async fn pass_through(
-    mut socket: TcpStream,
+async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut socket: Io,
     mut site: RealityConnection,
     limits: fallback_limit::Limits,
     fragment: Option<&finalmask::Fragment>,
 ) -> Result<()> {
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
-        let (mut client_read, mut client_write) = socket.split();
+        let (mut client_read, mut client_write) = tokio::io::split(socket);
         let (mut site_read, mut site_write) = tokio::io::split(site.io());
         let progress = half_close::Progress::default();
         let up = async {
@@ -1444,7 +1449,7 @@ async fn pass_through(
         return Ok(());
     }
     if limits.enabled() {
-        let (mut client_read, mut client_write) = socket.split();
+        let (mut client_read, mut client_write) = tokio::io::split(socket);
         let (mut site_read, mut site_write) = match site {
             RealityConnection::Tcp(site) => {
                 let (read, write) = site.into_split();
@@ -1472,10 +1477,13 @@ async fn pass_through(
     }
     match site {
         RealityConnection::Tcp(mut site) => {
-            if splice::enabled() {
-                splice::copy_tcp(&mut socket, &mut site).await?;
+            if splice::enabled()
+                && let Some(tcp) =
+                    (&mut socket as &mut dyn std::any::Any).downcast_mut::<TcpStream>()
+            {
+                splice::copy_tcp(tcp, &mut site).await?;
             } else {
-                let (mut cr, mut cw) = socket.split();
+                let (mut cr, mut cw) = tokio::io::split(socket);
                 let (mut sr, mut sw) = site.split();
                 let progress = half_close::Progress::default();
                 let up = async {
@@ -1495,7 +1503,7 @@ async fn pass_through(
         }
         #[cfg(unix)]
         RealityConnection::Unix(mut site) => {
-            let (mut cr, mut cw) = socket.split();
+            let (mut cr, mut cw) = tokio::io::split(socket);
             let (mut sr, mut sw) = site.split();
             let progress = half_close::Progress::default();
             let up = async {
@@ -1758,8 +1766,8 @@ pub(crate) async fn vless_session(
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     if let Some(decryption) = &inbound.decryption {
-        let deadline =
-            request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
+        let deadline = request_timeout(&inbound.transport, &traffic.policy)
+            .map(|limit| Instant::now() + limit);
         let encrypted = before(deadline, decryption.handshake(stream)).await??;
         return vless_session_inner(encrypted, peer, listener, inbound, backend, traffic, None)
             .await;
@@ -1973,8 +1981,8 @@ async fn open_sniffed_tcp(
 
 /// Reads until the ClientHello can be judged; every byte read stays in `bytes`.
 /// Returns it only for an authentic REALITY client.
-async fn client_hello(
-    socket: &mut TcpStream,
+async fn client_hello<Io: AsyncRead + Unpin>(
+    socket: &mut Io,
     bytes: &mut Vec<u8>,
     verifier: &VerifyServerName,
 ) -> Result<Option<RealityClientHelloProbe>> {
@@ -2241,9 +2249,6 @@ fn split_stream<S: Tunnel>(
 }
 
 fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
-    if origin.meter().is_shaped() {
-        return None;
-    }
     let socket = (&**origin.inner() as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
     Some((splice::clone_socket(socket).ok()?, origin.meter().clone()))
 }
@@ -2277,7 +2282,7 @@ async fn relay_raw_uplink(
         if splice::enabled() {
             progress.spliced();
         }
-        match splice::copy(&read, &socket, |size| {
+        match splice::copy_shaped(&read, &socket, Some((&meter, true)), |size| {
             meter.add(size, true);
             progress.add(size);
         })
@@ -2296,7 +2301,6 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
     if splice::enabled()
-        && !origin.meter().is_shaped()
         && (&stream as &dyn std::any::Any).is::<TcpStream>()
         && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
     {
@@ -2348,36 +2352,49 @@ async fn relay_spliced_tcp(
     let up_progress = progress.clone();
     let down_progress = progress.clone();
     let uplink = async {
-        if let splice::Transfer::Buffered(leftover) =
-            splice::copy(c_read.as_ref(), r_write.as_ref(), |size| {
+        if let splice::Transfer::Buffered(leftover) = splice::copy_shaped(
+            c_read.as_ref(),
+            r_write.as_ref(),
+            Some((&up_meter, true)),
+            |size| {
                 up_meter.add(size, true);
                 up_progress.add(size);
-            })
-            .await?
+            },
+        )
+        .await?
         {
             if !leftover.is_empty() {
                 r_write.write_all(&leftover).await?;
                 up_meter.add(leftover.len(), true);
                 up_progress.add(leftover.len());
+                up_meter.shape(leftover.len(), true).await;
             }
-            let mut r = up_progress.reader(Metered::new(c_read, up_meter.clone()));
-            half_close::copy(&mut r, &mut r_write).await?;
+            let mut r = up_progress.reader(c_read);
+            let mut w = Metered::new(r_write, up_meter.clone());
+            half_close::copy(&mut r, &mut w).await?;
+            w.shutdown().await?;
+            return Ok::<_, anyhow::Error>(());
         }
         r_write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        if let splice::Transfer::Buffered(leftover) =
-            splice::copy(r_read.as_ref(), c_write.as_ref(), |size| {
+        if let splice::Transfer::Buffered(leftover) = splice::copy_shaped(
+            r_read.as_ref(),
+            c_write.as_ref(),
+            Some((&down_meter, false)),
+            |size| {
                 down_meter.add(size, false);
                 down_progress.add(size);
-            })
-            .await?
+            },
+        )
+        .await?
         {
             if !leftover.is_empty() {
                 c_write.write_all(&leftover).await?;
                 down_meter.add(leftover.len(), false);
                 down_progress.add(leftover.len());
+                down_meter.shape(leftover.len(), false).await;
             }
             let mut r = down_progress.reader(Metered::new(r_read, down_meter.clone()));
             half_close::copy(&mut r, &mut c_write).await?;
@@ -2440,14 +2457,21 @@ async fn relay_vision_padded(
                 (splice::enabled(), &direct.socket, &origin)
             {
                 progress.spliced();
-                match splice::copy(origin, client, |size| {
+                match splice::copy_shaped(origin, client, Some((meter, false)), |size| {
                     meter.add(size, false);
                     progress.add(size);
                 })
                 .await?
                 {
                     splice::Transfer::Complete => return Ok(write.shutdown().await?),
-                    splice::Transfer::Buffered(tail) => write.write_all(&tail).await?,
+                    splice::Transfer::Buffered(tail) => {
+                        if !tail.is_empty() {
+                            meter.add(tail.len(), false);
+                            progress.add(tail.len());
+                            write.write_all(&tail).await?;
+                            meter.shape(tail.len(), false).await;
+                        }
+                    }
                 }
             }
             break;

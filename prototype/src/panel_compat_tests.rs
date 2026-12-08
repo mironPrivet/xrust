@@ -42,9 +42,11 @@ async fn reality_inbound_may_carry_client_side_fields() {
 #[tokio::test]
 async fn reality_require_mlkem_loads_on_inbound_and_outbound() {
     for flag in [false, true] {
-        let inbound = vless_in(json!({"network": "raw", "security": "reality", "realitySettings": {
+        let inbound = vless_in(
+            json!({"network": "raw", "security": "reality", "realitySettings": {
             "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"],
-            "dest": "a.test:443", "requireMlkem": flag}}));
+            "dest": "a.test:443", "requireMlkem": flag}}),
+        );
         let outbound = json!({"tag": "EXIT", "protocol": "vless",
             "settings": {"vnext": [{"address": "a.test", "port": 443,
                 "users": [{"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]}]},

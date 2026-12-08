@@ -1758,7 +1758,9 @@ impl Remote {
             None => {
                 let cipher = Cipher::parse_method(&settings.method)
                     .filter(|c| matches!(c, Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm))
-                    .with_context(|| format!("unsupported Shadowsocks cipher {}", settings.method))?;
+                    .with_context(|| {
+                        format!("unsupported Shadowsocks cipher {}", settings.method)
+                    })?;
                 (None, cipher)
             }
         };
@@ -1804,8 +1806,7 @@ impl Remote {
         target: &Target,
     ) -> Result<tokio::io::DuplexStream> {
         let addresses = self.addresses(router).await?;
-        let socket =
-            crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
+        let socket = crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
         let mut header = Vec::new();
         put_socks_target(&mut header, target)?;
         let (local, remote) = tokio::io::duplex(2 * BATCH);
@@ -1946,7 +1947,10 @@ mod remote_tests {
         let aes_remote = Remote::parse(aes).unwrap();
         let target = Target::socket("1.2.3.4:53".parse().unwrap());
         let mut pkt = aes_remote.seal_datagram(&target, b"hello-aes").unwrap();
-        assert_eq!(aes_remote.open_datagram(&mut pkt).await.unwrap(), b"hello-aes");
+        assert_eq!(
+            aes_remote.open_datagram(&mut pkt).await.unwrap(),
+            b"hello-aes"
+        );
         let mut other = server;
         other["method"] = "rc4-md5".into();
         assert!(Remote::parse(other).is_err());

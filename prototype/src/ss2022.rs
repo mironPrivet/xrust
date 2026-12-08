@@ -973,7 +973,14 @@ mod tests {
 
         let mut replies = Replies::new(method, &psk, sid).unwrap();
         let mut answer = replies.seal(&udp_target, b"dns-a").unwrap();
-        assert!(keys.open_datagram(sid + 1, &mut answer.clone()).await.is_err());
-        assert_eq!(keys.open_datagram(sid, &mut answer).await.unwrap(), b"dns-a");
+        assert!(
+            keys.open_datagram(sid + 1, &mut answer.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            keys.open_datagram(sid, &mut answer).await.unwrap(),
+            b"dns-a"
+        );
     }
 }

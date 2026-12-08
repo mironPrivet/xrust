@@ -305,7 +305,10 @@ pub enum KeyEncoding {
 
 fn decode_hex(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
-    ensure!(s.len().is_multiple_of(2), "hex string must have even length");
+    ensure!(
+        s.len().is_multiple_of(2),
+        "hex string must have even length"
+    );
     let mut out = Vec::with_capacity(s.len() / 2);
     let (pairs, _) = s.as_bytes().as_chunks::<2>();
     for pair in pairs {
@@ -530,7 +533,10 @@ impl<'a> BitReader<'a> {
 
     fn ensure_bits(&mut self, n: u32) -> Result<()> {
         while self.bit_cnt < n {
-            ensure!(self.pos < self.data.len(), "unexpected EOF in deflate stream");
+            ensure!(
+                self.pos < self.data.len(),
+                "unexpected EOF in deflate stream"
+            );
             self.bit_buf |= u64::from(self.data[self.pos]) << self.bit_cnt;
             self.pos += 1;
             self.bit_cnt += 8;
@@ -883,11 +889,7 @@ pub fn base64_decode_str(input: &str, force_gzip: bool, prefer_url: bool) -> Res
     }
     .context("invalid Base64 input")?;
 
-    if use_gzip {
-        gzip_decode(&raw)
-    } else {
-        Ok(raw)
-    }
+    if use_gzip { gzip_decode(&raw) } else { Ok(raw) }
 }
 
 pub fn execute_base64_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -1118,11 +1120,15 @@ fn decode_unknown_protobuf_wire(mut buf: &[u8]) -> Result<Value> {
             2 => {
                 let (len, _) = read_varint(&mut buf)?;
                 let len = len as usize;
-                ensure!(buf.len() >= len, "truncated length-delimited protobuf field");
+                ensure!(
+                    buf.len() >= len,
+                    "truncated length-delimited protobuf field"
+                );
                 let slice = &buf[..len];
                 buf = &buf[len..];
                 if let Ok(s) = std::str::from_utf8(slice)
-                    && s.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                    && s.chars()
+                        .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
                 {
                     Value::String(s.to_owned())
                 } else {
@@ -1177,10 +1183,7 @@ pub fn decode_typed_message_json(raw: &str, inject_type: bool) -> Result<Value> 
         .get("type")
         .and_then(Value::as_str)
         .context("TypedMessage missing \"type\" string")?;
-    let value_b64 = doc
-        .get("value")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let value_b64 = doc.get("value").and_then(Value::as_str).unwrap_or_default();
     let bytes = if value_b64.is_empty() {
         Vec::new()
     } else {
@@ -1267,7 +1270,10 @@ pub fn decode_typed_message_json(raw: &str, inject_type: bool) -> Result<Value> 
 }
 
 fn load_and_merge_jsonc_files(paths: &[String], stdin_str: Option<&str>) -> Result<Value> {
-    ensure!(!paths.is_empty(), "supply at least one config file or confdir");
+    ensure!(
+        !paths.is_empty(),
+        "supply at least one config file or confdir"
+    );
     let mut merged: Option<Value> = None;
     for path in paths {
         let raw = if path == "-" || path == "stdin:" {
@@ -1582,8 +1588,8 @@ mod tests {
         let enc = execute_base64_with_stdin(&sv(&["encode", "-"]), Some(b"hello world")).unwrap();
         assert_eq!(String::from_utf8(enc).unwrap(), "base64:aGVsbG8gd29ybGQ=\n");
 
-        let dec = execute_base64_with_stdin(&sv(&["decode", "base64:aGVsbG8gd29ybGQ="]), None)
-            .unwrap();
+        let dec =
+            execute_base64_with_stdin(&sv(&["decode", "base64:aGVsbG8gd29ybGQ="]), None).unwrap();
         assert_eq!(dec, b"hello world");
 
         // Decode real Go Xray 26.11.9 `xray base64 encode -gzip` output (dynamic/fixed Huffman)!
@@ -1592,13 +1598,16 @@ mod tests {
         assert_eq!(dec_gz, b"hello world");
 
         // Round-trip our own gzip encode -> decode (empty + larger payload)
-        for sample in [b"".as_slice(), b"hello world", &b"xrust-gzip-roundtrip!".repeat(200)] {
+        for sample in [
+            b"".as_slice(),
+            b"hello world",
+            &b"xrust-gzip-roundtrip!".repeat(200),
+        ] {
             let gz_enc =
                 execute_base64_with_stdin(&sv(&["encode", "-gzip", "-"]), Some(sample)).unwrap();
             let gz_str = String::from_utf8(gz_enc).unwrap();
             assert!(gz_str.starts_with("base64+gzip:"));
-            let gz_dec =
-                execute_base64_with_stdin(&sv(&["decode", gz_str.trim()]), None).unwrap();
+            let gz_dec = execute_base64_with_stdin(&sv(&["decode", gz_str.trim()]), None).unwrap();
             assert_eq!(gz_dec, sample);
         }
 
@@ -1664,7 +1673,13 @@ mod tests {
 
         // Also test `convert pb -debug -type`
         let pb_out = execute_convert_with_stdin(
-            &sv(&["pb", "-debug", "-type", f1.to_str().unwrap(), f2.to_str().unwrap()]),
+            &sv(&[
+                "pb",
+                "-debug",
+                "-type",
+                f1.to_str().unwrap(),
+                f2.to_str().unwrap(),
+            ]),
             None,
         )
         .unwrap();

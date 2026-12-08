@@ -297,7 +297,10 @@ impl AtomicBucket {
         if rate == 0 {
             return None;
         }
-        let burst = self.burst_bytes.load(Ordering::Relaxed).max(MIN_SHAPED_CHUNK as u64);
+        let burst = self
+            .burst_bytes
+            .load(Ordering::Relaxed)
+            .max(MIN_SHAPED_CHUNK as u64);
         // ~20 ms of traffic per chunk, clamped to [1 KiB, 64 KiB] and <= burst.
         let chunk = (rate / 50)
             .clamp(MIN_SHAPED_CHUNK as u64, MAX_SHAPED_CHUNK as u64)
@@ -367,11 +370,7 @@ impl UserBucket {
 
     #[inline]
     pub fn direction(&self, uplink: bool) -> &AtomicBucket {
-        if uplink {
-            &self.uplink
-        } else {
-            &self.downlink
-        }
+        if uplink { &self.uplink } else { &self.downlink }
     }
 
     #[inline]
@@ -484,35 +483,35 @@ impl UserShaper {
             return;
         }
 
+        // Hold `policy` read lock across the bucket update (matching `apply_policy`'s
+        // lock order: `policy` -> `buckets` -> `override_limit`) so a concurrent
+        // `apply_policy` cannot interleave and leave a stale effective limit.
         let effective = {
             let policy = self.policy.read().unwrap();
-            policy.effective_for(level, override_limit)
-        };
-
-        if !effective.is_unlimited() {
-            self.any_enabled.store(true, Ordering::Release);
-        }
-
-        // Fast path: bucket already exists (read lock).
-        if let Some(bucket) = self.buckets.read().unwrap().get(user_key) {
-            bucket.level.store(level, Ordering::Relaxed);
-            *bucket.override_limit.lock().unwrap() = override_limit;
-            bucket.apply_effective(effective);
-            if effective.is_unlimited() {
-                self.recompute_enabled();
+            let effective = policy.effective_for(level, override_limit);
+            if !effective.is_unlimited() {
+                self.any_enabled.store(true, Ordering::Release);
             }
-            return;
-        }
 
-        // Slow path: insert bucket (write lock).
-        let mut buckets = self.buckets.write().unwrap();
-        let bucket = buckets
-            .entry(user_key.to_owned())
-            .or_insert_with(|| Arc::new(UserBucket::new(level, override_limit, effective)));
-        bucket.level.store(level, Ordering::Relaxed);
-        *bucket.override_limit.lock().unwrap() = override_limit;
-        bucket.apply_effective(effective);
-        drop(buckets);
+            // Fast path: bucket already exists (read lock).
+            let existing = self.buckets.read().unwrap().get(user_key).cloned();
+            if let Some(bucket) = existing {
+                bucket.level.store(level, Ordering::Relaxed);
+                *bucket.override_limit.lock().unwrap() = override_limit;
+                bucket.apply_effective(effective);
+            } else {
+                // Slow path: insert bucket (write lock).
+                let mut buckets = self.buckets.write().unwrap();
+                let bucket = buckets
+                    .entry(user_key.to_owned())
+                    .or_insert_with(|| Arc::new(UserBucket::new(level, override_limit, effective)));
+                bucket.level.store(level, Ordering::Relaxed);
+                *bucket.override_limit.lock().unwrap() = override_limit;
+                bucket.apply_effective(effective);
+            }
+            effective
+        };
+        // Both `policy` and `buckets` guards are dropped before `recompute_enabled`.
         if effective.is_unlimited() {
             self.recompute_enabled();
         }
@@ -577,6 +576,39 @@ impl UserShaper {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    /// `configure_user` on an existing bucket must not still hold the bucket
+    /// map when it recomputes: a writer queued in between deadlocks both.
+    #[test]
+    fn reconfiguring_a_user_beside_map_writers_does_not_deadlock() {
+        let shaper = Arc::new(UserShaper::default());
+        let limit = SpeedLimit {
+            uplink_bps: 8000,
+            downlink_bps: 8000,
+            burst_bytes: 1000,
+        };
+        shaper.configure_user("limited", 0, Some(limit));
+        shaper.configure_user("plain", 0, None);
+        let (done, finished) = std::sync::mpsc::channel();
+        for writer in [false, true] {
+            let (shaper, done) = (shaper.clone(), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..200_000 {
+                    if writer {
+                        shaper.remove_user("absent");
+                    } else {
+                        shaper.configure_user("plain", 0, None);
+                    }
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("shaper deadlocked");
+        }
+    }
 
     #[test]
     fn parse_speed_supports_mbit_gbit_and_synonyms() {
@@ -912,8 +944,7 @@ mod tests {
             let elapsed = start.elapsed().as_secs_f64();
             let shaped_mbps =
                 (shaped_total.load(Ordering::Relaxed) as f64 * 8.0) / elapsed / 1_000_000.0;
-            let vip_mbps =
-                (vip_total.load(Ordering::Relaxed) as f64 * 8.0) / elapsed / 1_000_000.0;
+            let vip_mbps = (vip_total.load(Ordering::Relaxed) as f64 * 8.0) / elapsed / 1_000_000.0;
 
             assert!(
                 (16.0..=25.0).contains(&shaped_mbps),
@@ -988,6 +1019,57 @@ mod tests {
         assert!(
             (30.0..=50.0).contains(&down_mbps),
             "asymmetric downlink 40Mbit measured {down_mbps:.2} Mbit/s"
+        );
+    }
+
+    #[test]
+    fn configure_user_and_apply_policy_concurrent_consistency() {
+        let shaper = Arc::new(UserShaper::default());
+        let initial = LevelPolicy {
+            speed_limit: SpeedLimit {
+                uplink_bps: parse_speed("10Mbit").unwrap(),
+                downlink_bps: parse_speed("10Mbit").unwrap(),
+                burst_bytes: 0,
+            },
+            ..Default::default()
+        };
+        let updated = LevelPolicy {
+            speed_limit: SpeedLimit {
+                uplink_bps: parse_speed("50Mbit").unwrap(),
+                downlink_bps: parse_speed("50Mbit").unwrap(),
+                burst_bytes: 0,
+            },
+            ..Default::default()
+        };
+        shaper.apply_policy(&initial, &HashMap::new());
+        shaper.configure_user("race@test", 0, None);
+
+        let s1 = shaper.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..2000 {
+                s1.configure_user("race@test", 0, None);
+            }
+        });
+        let s2 = shaper.clone();
+        let u_clone = updated.clone();
+        let t2 = std::thread::spawn(move || {
+            for i in 0..2000 {
+                if i % 2 == 0 {
+                    s2.apply_policy(&initial, &HashMap::new());
+                } else {
+                    s2.apply_policy(&u_clone, &HashMap::new());
+                }
+            }
+            s2.apply_policy(&u_clone, &HashMap::new());
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // After both threads finish, the final policy (50Mbit) must match the bucket's rate.
+        let bucket = shaper.bucket_for("race@test").unwrap();
+        assert_eq!(
+            bucket.uplink.rate_bps.load(Ordering::Relaxed),
+            updated.speed_limit.uplink_bps
         );
     }
 }

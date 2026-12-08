@@ -179,10 +179,10 @@ impl SpliceReader {
     }
 }
 
-impl TlsStream<ServerSide> {
+impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
     /// REALITY handshake that answers with its target's ServerHello and record sizes.
     pub async fn accept_mimic(
-        socket: TcpStream,
+        socket: Io,
         config: Arc<ServerConfig>,
         preface: Vec<u8>,
         flight: crate::mimic::Flight,
@@ -207,7 +207,7 @@ impl TlsStream<ServerSide> {
 
     #[cfg(test)]
     pub async fn accept(
-        socket: TcpStream,
+        socket: Io,
         config: Arc<ServerConfig>,
         preface: Vec<u8>,
     ) -> io::Result<Self> {
@@ -216,7 +216,7 @@ impl TlsStream<ServerSide> {
 
     /// `accept`, with the ServerHello fragmented as a finalmask asks.
     pub async fn accept_masked(
-        socket: TcpStream,
+        socket: Io,
         config: Arc<ServerConfig>,
         preface: Vec<u8>,
         fragment: Option<&Fragment>,
@@ -255,7 +255,9 @@ impl TlsStream<ServerSide> {
             .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
             .unwrap_or("")
     }
+}
 
+impl TlsStream<ServerSide, TcpStream> {
     pub fn prepare_splice(&mut self) -> Option<SpliceReader> {
         let socket = crate::splice::clone_socket(&self.socket).ok()?;
         let at_boundary = Arc::new(AtomicBool::new(self.read_boundary()));
@@ -832,5 +834,67 @@ mod receive_tests {
         })
         .await;
         assert_eq!(server.input.bytes.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn accept_masked_works_over_non_fragment_tcp_finalmask() {
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let server_cfg = Arc::new(
+            ServerConfig::builder(provider.clone())
+                .with_no_client_auth()
+                .with_single_cert(
+                    Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                    key,
+                )
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder(provider)
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+                .unwrap(),
+        );
+
+        let cfg: crate::finalmask::FinalMask = serde_json::from_value(serde_json::json!({
+            "tcp": [{
+                "type": "header-custom",
+                "settings": {
+                    "clients": [[{"type": "str", "packet": "MASK-C->S"}]],
+                    "servers": [[{"type": "str", "packet": "MASK-S->C"}]]
+                }
+            }]
+        }))
+        .unwrap();
+        let mask = Arc::new(cfg.compile().unwrap().unwrap());
+        assert!(mask.needs_stream_wrapper());
+
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let c_masked = mask.clone().wrap(c_io, false);
+        let s_masked = mask.clone().wrap(s_io, true);
+
+        let (server_res, client_res) = tokio::join!(
+            TlsStream::accept_masked(s_masked, server_cfg, Vec::new(), Some(mask.as_ref())),
+            TlsStream::connect(
+                c_masked,
+                client_cfg,
+                ServerName::try_from("example.test").unwrap(),
+            ),
+        );
+        let mut server = server_res.unwrap();
+        let mut client = client_res.unwrap();
+
+        client.write_all(b"tls-over-finalmask").await.unwrap();
+        client.flush().await.unwrap();
+        let mut got = [0u8; 18];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"tls-over-finalmask");
     }
 }

@@ -629,7 +629,11 @@ fn cmd_inspect(args: &[String]) -> Result<String> {
         let _ = writeln!(
             &mut out,
             "  Status:              {}",
-            if c.is_valid_now { "valid" } else { "invalid/expired" }
+            if c.is_valid_now {
+                "valid"
+            } else {
+                "invalid/expired"
+            }
         );
         let _ = writeln!(&mut out, "  Is CA:               {}", c.is_ca);
         let _ = writeln!(&mut out, "  Signature Algorithm: {}", c.sig_alg);
@@ -789,9 +793,7 @@ async fn run_single_ping(
     let certs = stream.peer_certificates();
     let cert_count = certs.len();
     let chain_len: usize = certs.iter().map(Vec::len).sum();
-    let leaf = certs
-        .first()
-        .and_then(|der| parse_cert_summary(der).ok());
+    let leaf = certs.first().and_then(|der| parse_cert_summary(der).ok());
 
     Ok(PingOutcome {
         tls_version,
@@ -834,7 +836,11 @@ fn format_ping_outcome(out: &mut String, res: &Result<PingOutcome>) {
                     "Cert's validity:                   {} .. {} ({})",
                     leaf.not_before,
                     leaf.not_after,
-                    if leaf.is_valid_now { "valid" } else { "expired" }
+                    if leaf.is_valid_now {
+                        "valid"
+                    } else {
+                        "expired"
+                    }
                 );
                 let _ = writeln!(
                     out,
@@ -1023,7 +1029,13 @@ async fn cmd_ping(args: &[String]) -> Result<String> {
     if reality_ok {
         let pq_label = with_sni
             .as_ref()
-            .map(|p| if p.is_pq_kx { "PQ ML-KEM-768" } else { "classic X25519" })
+            .map(|p| {
+                if p.is_pq_kx {
+                    "PQ ML-KEM-768"
+                } else {
+                    "classic X25519"
+                }
+            })
             .unwrap_or("unknown");
         let _ = writeln!(
             &mut out,
@@ -1173,20 +1185,22 @@ mod tests {
 
         let target = format!("ping.test:{port}");
         let ca_str = ca_path.to_str().unwrap();
-        let out = execute_tls(&sv(&[
-            "ping",
-            "-ip",
-            "127.0.0.1",
-            "-ca",
-            ca_str,
-            &target,
-        ]))
-        .await
-        .unwrap();
-        assert!(out.contains("TLS Version:                       TLS 1.3"), "{out}");
+        let out = execute_tls(&sv(&["ping", "-ip", "127.0.0.1", "-ca", ca_str, &target]))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("TLS Version:                       TLS 1.3"),
+            "{out}"
+        );
         assert!(out.contains("X25519MLKEM768"), "{out}");
-        assert!(out.contains("ALPN:                              h2"), "{out}");
-        assert!(out.contains("REALITY dest check:                OK"), "{out}");
+        assert!(
+            out.contains("ALPN:                              h2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("REALITY dest check:                OK"),
+            "{out}"
+        );
         assert!(out.contains("TLS ping finished"), "{out}");
 
         // Also test --json mode

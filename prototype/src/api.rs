@@ -21,6 +21,7 @@ use crate::backend::Backend;
 use crate::go_router::TORRENT_OUTBOUND;
 use crate::routing::{Outbound, RoutingEvent, RuleConfig, StringList};
 use crate::state::{DynamicInbound, State, User as Client, Users, VISION, read_counter, user_key};
+use crate::webhook::WebhookConfig;
 
 pub(crate) mod handler {
     tonic::include_proto!("xray.app.proxyman.command");
@@ -226,7 +227,13 @@ impl Api {
     }
 
     fn is_inbound_active(&self, tag: &str) -> bool {
-        if self.state.dynamic_inbounds.read().unwrap().contains_key(tag) {
+        if self
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .contains_key(tag)
+        {
             return true;
         }
         if self.is_removed(tag) {
@@ -263,7 +270,10 @@ impl Api {
     fn shadowsocks_inbound(
         &self,
         tag: &str,
-    ) -> Option<(Arc<crate::shadowsocks::Users>, Option<crate::ss2022::Method>)> {
+    ) -> Option<(
+        Arc<crate::shadowsocks::Users>,
+        Option<crate::ss2022::Method>,
+    )> {
         if let Some(dyn_in) = self.state.dynamic_inbounds.read().unwrap().get(tag)
             && let Some(users) = &dyn_in.ss_users
         {
@@ -285,7 +295,9 @@ fn build_server(api: Api) -> tonic::transport::server::Router {
         .add_service(StatsServiceServer::new(api.clone()))
         .add_service(LoggerServiceServer::new(api.clone()))
         .add_service(ConfigServiceServer::new(api.clone()))
-        .add_service(reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()))
+        .add_service(
+            reflection_v1::server_reflection_server::ServerReflectionServer::new(api.clone()),
+        )
         .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
 }
 
@@ -437,14 +449,44 @@ impl ConfigService for Api {
 
 /// Minimal protobuf representations of `xray.app.router.Config` / `RoutingRule`
 /// for `RoutingService.AddRule`.
+///
+/// Two wire schemas are in use for domain and IP conditions: current Xray wraps
+/// them in `common.geodata.DomainRule` / `IPRule` oneofs, while Remnawave Node's
+/// SDK still sends the flat `app.router.Domain` / `GeoIP`. The conditions are
+/// kept as raw bytes and told apart in `pb_domain` / `pb_ip`.
 #[derive(Clone, PartialEq, prost::Message)]
-struct PbDomainRule {
+struct PbDomain {
     #[prost(int32, tag = "1")]
     r#type: i32,
     #[prost(string, tag = "2")]
     value: String,
 }
 
+/// `DomainRule.custom`, or the value of a legacy keyword `Domain`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbCustomDomain {
+    #[prost(bytes = "vec", tag = "2")]
+    custom: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbGeoSiteRule {
+    #[prost(bytes = "vec", tag = "1")]
+    geosite: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbGeoSite {
+    #[prost(string, tag = "1")]
+    file: String,
+    #[prost(string, tag = "2")]
+    code: String,
+    #[prost(string, tag = "3")]
+    attrs: String,
+}
+
+/// Current `CIDR`; read as a `CIDRRule`, `ip` holds the nested `CIDR` and
+/// `prefix` the reverse flag.
 #[derive(Clone, PartialEq, prost::Message)]
 struct PbCidr {
     #[prost(bytes = "vec", tag = "1")]
@@ -453,12 +495,34 @@ struct PbCidr {
     prefix: u32,
 }
 
+/// `IPRule { geoip = 1, custom = 2 }` or legacy
+/// `GeoIP { country_code = 1, cidr = 2, reverse_match = 3 }`.
 #[derive(Clone, PartialEq, prost::Message)]
-struct PbIpRule {
-    #[prost(repeated, message, tag = "1")]
-    cidr: Vec<PbCidr>,
+struct PbIpEntry {
+    #[prost(bytes = "vec", tag = "1")]
+    geoip: Vec<u8>,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    cidr: Vec<Vec<u8>>,
+    #[prost(bool, tag = "3")]
+    reverse_match: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbGeoIp {
+    #[prost(string, tag = "1")]
+    file: String,
     #[prost(string, tag = "2")]
-    country_code: String,
+    code: String,
+    #[prost(bool, tag = "3")]
+    reverse_match: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbWebhook {
+    #[prost(string, tag = "1")]
+    url: String,
+    #[prost(uint32, tag = "2")]
+    deduplication: u32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -483,16 +547,16 @@ struct PbRoutingRule {
     balancing_tag: String,
     #[prost(string, tag = "19")]
     rule_tag: String,
-    #[prost(repeated, message, tag = "2")]
-    domain: Vec<PbDomainRule>,
-    #[prost(repeated, message, tag = "10")]
-    ip: Vec<PbIpRule>,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    domain: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "10")]
+    ip: Vec<Vec<u8>>,
     #[prost(message, optional, tag = "14")]
     port_list: Option<PbPortList>,
     #[prost(repeated, int32, tag = "13")]
     networks: Vec<i32>,
-    #[prost(repeated, message, tag = "11")]
-    source_ip: Vec<PbIpRule>,
+    #[prost(bytes = "vec", repeated, tag = "11")]
+    source_ip: Vec<Vec<u8>>,
     #[prost(message, optional, tag = "16")]
     source_port_list: Option<PbPortList>,
     #[prost(repeated, string, tag = "7")]
@@ -501,12 +565,21 @@ struct PbRoutingRule {
     inbound_tag: Vec<String>,
     #[prost(repeated, string, tag = "9")]
     protocol: Vec<String>,
-    #[prost(repeated, message, tag = "17")]
-    local_ip: Vec<PbIpRule>,
+    #[prost(bytes = "vec", repeated, tag = "17")]
+    local_ip: Vec<Vec<u8>>,
     #[prost(message, optional, tag = "18")]
     local_port_list: Option<PbPortList>,
     #[prost(message, optional, tag = "20")]
     vless_route_list: Option<PbPortList>,
+    #[prost(message, optional, tag = "22")]
+    webhook: Option<PbWebhook>,
+    // Conditions without runtime support, read only to reject them.
+    #[prost(bytes = "vec", repeated, tag = "15")]
+    attributes: Vec<Vec<u8>>,
+    #[prost(string, repeated, tag = "21")]
+    process: Vec<String>,
+    #[prost(string, repeated, tag = "23")]
+    local_os: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -536,40 +609,126 @@ fn pb_ports_to_json(list: Option<PbPortList>) -> serde_json::Value {
     serde_json::Value::String(parts.join(","))
 }
 
-fn pb_ips_to_list(rules: Vec<PbIpRule>) -> StringList {
-    let mut out = Vec::new();
-    for r in rules {
-        if !r.country_code.is_empty() {
-            out.push(format!("geoip:{}", r.country_code.to_ascii_lowercase()));
-        }
-        for c in r.cidr {
-            if let Ok(octets) = <[u8; 4]>::try_from(c.ip.as_slice()) {
-                out.push(format!("{}/{}", std::net::Ipv4Addr::from(octets), c.prefix));
-            } else if let Ok(octets) = <[u8; 16]>::try_from(c.ip.as_slice()) {
-                out.push(format!("{}/{}", std::net::Ipv6Addr::from(octets), c.prefix));
-            }
-        }
-    }
-    StringList(out)
+fn pb_invalid(what: &str) -> Status {
+    Status::invalid_argument(format!("invalid protobuf router config: {what}"))
 }
 
-fn pb_domains_to_list(domains: Vec<PbDomainRule>) -> StringList {
-    let out = domains
-        .into_iter()
-        .map(|d| match d.r#type {
-            1 => format!("regexp:{}", d.value),
-            2 => format!("domain:{}", d.value),
-            3 => format!("full:{}", d.value),
-            _ => d.value,
-        })
-        .collect();
-    StringList(out)
+fn pb_decode<M: Message + Default>(bytes: &[u8], what: &str) -> Result<M, Status> {
+    M::decode(bytes).map_err(|_| pb_invalid(what))
+}
+
+/// A geodata reference in the `geosite:code` / `ext:file:code` config syntax.
+fn pb_geo_ref(kind: &str, file: &str, code: &str) -> String {
+    if file.is_empty() || file.strip_suffix(".dat") == Some(kind) {
+        format!("{kind}:{code}")
+    } else {
+        format!("ext:{file}:{code}")
+    }
+}
+
+/// One IP condition as config matchers. It never returns an empty list: an
+/// empty condition would be ignored by the router and widen the rule.
+fn pb_ip(bytes: &[u8]) -> Result<Vec<String>, Status> {
+    let entry: PbIpEntry = pb_decode(bytes, "IP rule")?;
+    let negate = |reverse: bool| if reverse { "!" } else { "" };
+    let mut out = Vec::new();
+    for raw in &entry.cidr {
+        let mut cidr: PbCidr = pb_decode(raw, "CIDR")?;
+        let mut reverse = entry.reverse_match;
+        // A nested `CIDR` message is never 4 or 16 bytes long.
+        if !matches!(cidr.ip.len(), 4 | 16) {
+            reverse = cidr.prefix != 0;
+            cidr = pb_decode(&cidr.ip, "CIDR rule")?;
+        }
+        let ip = if let Ok(octets) = <[u8; 4]>::try_from(cidr.ip.as_slice()) {
+            IpAddr::from(octets)
+        } else if let Ok(octets) = <[u8; 16]>::try_from(cidr.ip.as_slice()) {
+            IpAddr::from(octets)
+        } else {
+            return Err(pb_invalid("CIDR address length"));
+        };
+        out.push(format!("{}{ip}/{}", negate(reverse), cidr.prefix));
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    // `GeoIPRule` starts with a field key; a legacy country code never does.
+    let (file, code, reverse) = if matches!(entry.geoip.first(), Some(0x0a | 0x12)) {
+        let rule: PbGeoIp = pb_decode(&entry.geoip, "GeoIP rule")?;
+        (rule.file, rule.code, rule.reverse_match)
+    } else {
+        let code = String::from_utf8(entry.geoip).map_err(|_| pb_invalid("GeoIP code"))?;
+        (String::new(), code, entry.reverse_match)
+    };
+    if code.is_empty() {
+        return Err(pb_invalid("empty IP rule"));
+    }
+    Ok(vec![format!(
+        "{}{}",
+        negate(reverse),
+        pb_geo_ref("geoip", &file, &code)
+    )])
+}
+
+/// One domain condition as a config matcher.
+fn pb_domain(bytes: &[u8]) -> Result<String, Status> {
+    let domain: PbDomain = match bytes.first() {
+        // Legacy `Domain`, which starts with its type.
+        Some(0x08) => pb_decode(bytes, "domain")?,
+        Some(0x0a) => {
+            let rule: PbGeoSiteRule = pb_decode(bytes, "domain rule")?;
+            let site: PbGeoSite = pb_decode(&rule.geosite, "GeoSite rule")?;
+            if site.code.is_empty() {
+                return Err(pb_invalid("empty GeoSite code"));
+            }
+            let mut matcher = pb_geo_ref("geosite", &site.file, &site.code);
+            if !site.attrs.is_empty() {
+                matcher = format!("{matcher}@{}", site.attrs);
+            }
+            return Ok(matcher);
+        }
+        Some(0x12) => {
+            let rule: PbCustomDomain = pb_decode(bytes, "domain rule")?;
+            // `DomainRule.custom` nests a `Domain`; a legacy keyword is text.
+            if matches!(rule.custom.first(), Some(0x08 | 0x12)) {
+                pb_decode(&rule.custom, "custom domain")?
+            } else {
+                PbDomain {
+                    r#type: 0,
+                    value: String::from_utf8(rule.custom).map_err(|_| pb_invalid("domain"))?,
+                }
+            }
+        }
+        _ => return Err(pb_invalid("empty domain rule")),
+    };
+    if domain.value.is_empty() {
+        return Err(pb_invalid("empty domain value"));
+    }
+    let kind = match domain.r#type {
+        0 => "keyword",
+        1 => "regexp",
+        2 => "domain",
+        3 => "full",
+        _ => return Err(pb_invalid("domain type")),
+    };
+    Ok(format!("{kind}:{}", domain.value))
+}
+
+fn pb_ips_to_list(rules: &[Vec<u8>]) -> Result<StringList, Status> {
+    let mut out = Vec::new();
+    for rule in rules {
+        out.extend(pb_ip(rule)?);
+    }
+    Ok(StringList(out))
 }
 
 fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Status> {
     let is_json = typed.r#type.eq_ignore_ascii_case("json")
         || typed.r#type.contains("json")
-        || typed.value.first().is_some_and(|b| matches!(*b, b'{' | b'['));
+        || typed
+            .value
+            .first()
+            .is_some_and(|b| matches!(*b, b'{' | b'['));
     if is_json {
         let val: serde_json::Value = serde_json::from_slice(&typed.value)
             .map_err(|err| Status::invalid_argument(format!("invalid JSON rule config: {err}")))?;
@@ -589,19 +748,29 @@ fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Sta
         .map_err(|_| Status::invalid_argument("invalid protobuf router config"))?;
     let mut rules = Vec::with_capacity(pb_cfg.rule.len());
     for r in pb_cfg.rule {
+        if !r.attributes.is_empty() || !r.process.is_empty() || !r.local_os.is_empty() {
+            return Err(Status::invalid_argument(
+                "attrs, process and localOS rule conditions are not supported",
+            ));
+        }
         let mut nets = Vec::new();
         for n in r.networks {
             match n {
                 2 => nets.push("tcp"),
                 3 => nets.push("udp"),
-                _ => {}
+                _ => return Err(pb_invalid("network")),
             }
         }
         let mut rc = RuleConfig::default();
         rc.kind = "field".to_owned();
         rc.rule_tag = r.rule_tag;
-        rc.domain = pb_domains_to_list(r.domain);
-        rc.ip = pb_ips_to_list(r.ip);
+        rc.domain = StringList(
+            r.domain
+                .iter()
+                .map(|d| pb_domain(d))
+                .collect::<Result<_, _>>()?,
+        );
+        rc.ip = pb_ips_to_list(&r.ip)?;
         rc.network = nets.join(",");
         rc.port = pb_ports_to_json(r.port_list);
         rc.source_port = pb_ports_to_json(r.source_port_list);
@@ -611,8 +780,11 @@ fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Sta
         rc.protocol = StringList(r.protocol);
         rc.outbound_tag = r.tag;
         rc.balancer_tag = r.balancing_tag;
-        rc.source = pb_ips_to_list(r.source_ip);
-        rc.local_ip = pb_ips_to_list(r.local_ip);
+        rc.source = pb_ips_to_list(&r.source_ip)?;
+        rc.local_ip = pb_ips_to_list(&r.local_ip)?;
+        rc.webhook = r
+            .webhook
+            .map(|hook| WebhookConfig::new(hook.url, hook.deduplication.into()));
         rc.vless_route = pb_ports_to_json(r.vless_route_list);
         rules.push(rc);
     }
@@ -767,11 +939,7 @@ fn event_to_proto(event: &RoutingEvent, selectors: &[String]) -> routing::Routin
         } else {
             0
         },
-        vless_route: if all {
-            u32::from(event.vless_route)
-        } else {
-            0
-        },
+        vless_route: if all { u32::from(event.vless_route) } else { 0 },
     }
 }
 
@@ -794,15 +962,18 @@ impl RoutingService for Api {
         let (tx, out_rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        let msg = event_to_proto(&event, &selectors);
-                        if tx.send(Ok(msg)).await.is_err() {
-                            break;
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    res = rx.recv() => match res {
+                        Ok(event) => {
+                            let msg = event_to_proto(&event, &selectors);
+                            if tx.send(Ok(msg)).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -836,13 +1007,21 @@ impl RoutingService for Api {
         let config = req
             .config
             .ok_or_else(|| Status::invalid_argument("config missing"))?;
-        let Backend::Native(router) = self.backend.as_ref() else {
+        if !matches!(self.backend.as_ref(), Backend::Native(_)) {
             return Err(Status::unimplemented("add rule requires native router"));
-        };
+        }
         let rules = decode_add_rules(config)?;
-        router
-            .add_rules(rules, req.should_append)
-            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let backend = self.backend.clone();
+        let should_append = req.should_append;
+        tokio::task::spawn_blocking(move || {
+            let Backend::Native(router) = backend.as_ref() else {
+                unreachable!();
+            };
+            router.add_rules(rules, should_append)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("add rule task failed: {err}")))?
+        .map_err(|err| Status::invalid_argument(err.to_string()))?;
         Ok(Response::new(routing::AddRuleResponse {}))
     }
 
@@ -1024,10 +1203,9 @@ impl HandlerService for Api {
                         .and_then(|c| c.as_array())
                     {
                         for c in clients {
-                            let id_str = c
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .ok_or_else(|| Status::invalid_argument("vless client missing id"))?;
+                            let id_str = c.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                                Status::invalid_argument("vless client missing id")
+                            })?;
                             let id = uuid::Uuid::parse_str(id_str)
                                 .map_err(|_| Status::invalid_argument("invalid vless uuid"))?;
                             let email = c
@@ -1339,7 +1517,9 @@ impl HandlerService for Api {
         if router.egress(&req.tag).is_none() {
             return Err(Status::not_found("unknown outbound"));
         }
-        Err(Status::unimplemented("outbound does not support AlterOutbound"))
+        Err(Status::unimplemented(
+            "outbound does not support AlterOutbound",
+        ))
     }
 
     async fn list_outbounds(
@@ -1391,7 +1571,13 @@ impl HandlerService for Api {
             return self.alter_shadowsocks(&users, modern, op);
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
+            && let Some(users) = self
+                .state
+                .hysteria
+                .read()
+                .unwrap()
+                .get(&request.tag)
+                .cloned()
         {
             return self.alter_hysteria(&users, op);
         }
@@ -1493,7 +1679,13 @@ impl HandlerService for Api {
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         if !self.is_removed(&request.tag)
-            && let Some(users) = self.state.hysteria.read().unwrap().get(&request.tag).cloned()
+            && let Some(users) = self
+                .state
+                .hysteria
+                .read()
+                .unwrap()
+                .get(&request.tag)
+                .cloned()
         {
             let users = users
                 .read()
@@ -2034,6 +2226,124 @@ mod tests {
     use std::sync::RwLock;
     use std::time::{Duration, Instant};
 
+    fn typed(hex: &str) -> routing::TypedMessage {
+        routing::TypedMessage {
+            r#type: "xray.app.router.Config".into(),
+            value: (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect(),
+        }
+    }
+
+    /// One length-delimited protobuf field.
+    fn field(number: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        prost::encoding::encode_varint(u64::from(number << 3 | 2), &mut out);
+        prost::encoding::encode_varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// `Config` holding one rule with tag "BLOCK" plus `extra` rule fields.
+    fn one_rule(extra: &[u8]) -> routing::TypedMessage {
+        let rule = [field(1, b"BLOCK"), extra.to_vec()].concat();
+        routing::TypedMessage {
+            r#type: "xray.app.router.Config".into(),
+            value: field(2, &rule),
+        }
+    }
+
+    /// Current Xray: `common.geodata.IPRule` / `DomainRule` oneofs.
+    #[test]
+    fn add_rule_decodes_current_xray_schema() {
+        // CIDRRule{cidr: CIDR{192.0.2.1, 32}} and its reverse form.
+        let cidr = field(1, &[field(1, &[192, 0, 2, 1]), vec![0x10, 32]].concat());
+        let custom = field(2, &cidr);
+        let reversed = field(2, &[cidr, vec![0x10, 1]].concat());
+        // GeoIPRule{file, code}
+        let geoip = field(1, &[field(1, b"geoip.dat"), field(2, b"PRIVATE")].concat());
+        let ext = field(
+            1,
+            &[field(1, b"my.dat"), field(2, b"LAN"), vec![0x18, 1]].concat(),
+        );
+        // DomainRule{custom: Domain{type, value}} and {geosite: GeoSiteRule}
+        let full = field(2, &[vec![0x08, 3], field(2, b"full.test")].concat());
+        let keyword = field(2, &field(2, b"keyw"));
+        let site = field(
+            1,
+            &[
+                field(1, b"geosite.dat"),
+                field(2, b"GOOGLE"),
+                field(3, b"cn@!ads"),
+            ]
+            .concat(),
+        );
+        let extra = [
+            field(11, &custom),
+            field(11, &reversed),
+            field(10, &geoip),
+            field(10, &ext),
+            field(17, &custom),
+            field(2, &full),
+            field(2, &keyword),
+            field(2, &site),
+        ]
+        .concat();
+        let rule = decode_add_rules(one_rule(&extra)).unwrap().remove(0);
+        assert_eq!(rule.source.0, ["192.0.2.1/32", "!192.0.2.1/32"]);
+        assert_eq!(rule.ip.0, ["geoip:PRIVATE", "!ext:my.dat:LAN"]);
+        assert_eq!(rule.local_ip.0, ["192.0.2.1/32"]);
+        assert_eq!(
+            rule.domain.0,
+            ["full:full.test", "keyword:keyw", "geosite:GOOGLE@cn@!ads"]
+        );
+    }
+
+    /// Remnawave Node's SDK still sends the flat `app.router.GeoIP` / `Domain`.
+    /// Bytes produced by `@remnawave/xtls-sdk` 0.12.1.
+    #[test]
+    fn add_rule_decodes_legacy_schema() {
+        let hex = "12740a05424c4f434b9a01066c6567616379120d0803120966756c6c2e74657374120f0802120b7375666669782e74657374120612046b6579771208080112045e726524520b0a075052495641544518016a005a2112080a04c0000201102012150a1020010db8000000000000000000000001108001";
+        let rule = decode_add_rules(typed(hex)).unwrap().remove(0);
+        assert_eq!(rule.rule_tag, "legacy");
+        assert_eq!(rule.source.0, ["192.0.2.1/32", "2001:db8::1/128"]);
+        assert_eq!(rule.ip.0, ["!geoip:PRIVATE"]);
+        assert_eq!(
+            rule.domain.0,
+            [
+                "full:full.test",
+                "domain:suffix.test",
+                "keyword:keyw",
+                "regexp:^re$"
+            ]
+        );
+    }
+
+    /// A condition that cannot be honoured must reject the rule: dropping it
+    /// would leave a rule matching far more traffic than was asked for.
+    #[test]
+    fn add_rule_rejects_conditions_it_would_drop() {
+        let cases = [
+            ("empty IPRule", field(11, &[])),
+            (
+                "bad CIDR",
+                field(11, &field(2, &field(1, &field(1, &[1, 2, 3])))),
+            ),
+            ("empty DomainRule", field(2, &[])),
+            (
+                "attributes",
+                field(15, &[field(1, b"k"), field(2, b"v")].concat()),
+            ),
+            ("process", field(21, b"curl")),
+            ("local OS", field(23, b"linux")),
+            ("unix network", field(13, &[4])),
+        ];
+        for (name, extra) in cases {
+            assert!(decode_add_rules(one_rule(&extra)).is_err(), "{name}");
+        }
+    }
+
     fn test_api(users: HashMap<uuid::Uuid, Client>) -> Api {
         let outbounds: Vec<Outbound> =
             serde_json::from_value(serde_json::json!([{"tag": "DIRECT", "protocol": "freedom"}]))
@@ -2202,7 +2512,8 @@ mod tests {
             .unwrap();
 
         // 1. LoggerService.RestartLogger (with file rotation check)
-        let log_path = std::env::temp_dir().join(format!("xrust-api-log-{}.log", uuid::Uuid::new_v4()));
+        let log_path =
+            std::env::temp_dir().join(format!("xrust-api-log-{}.log", uuid::Uuid::new_v4()));
         let log_cfg: crate::log::LogConfig = serde_json::from_value(serde_json::json!({
             "access": log_path.to_str().unwrap(),
             "error": "none",
@@ -2259,7 +2570,12 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(full_list.inbounds.len(), 2);
-        assert!(full_list.inbounds.iter().all(|i| i.proxy_settings.is_some()));
+        assert!(
+            full_list
+                .inbounds
+                .iter()
+                .all(|i| i.proxy_settings.is_some())
+        );
 
         let cnt = h_client
             .get_inbound_users_count(GetInboundUserRequest {
@@ -2386,10 +2702,14 @@ mod tests {
             rule: vec![PbRoutingRule {
                 tag: "PROXY_A".into(),
                 rule_tag: "r-dyn".into(),
-                domain: vec![PbDomainRule {
-                    r#type: 3, // Full
-                    value: "blocked.example".into(),
-                }],
+                // Legacy flat `Domain`, type Full.
+                domain: vec![
+                    PbDomain {
+                        r#type: 3,
+                        value: "blocked.example".into(),
+                    }
+                    .encode_to_vec(),
+                ],
                 ..Default::default()
             }],
         };
@@ -2445,7 +2765,10 @@ mod tests {
         assert_eq!(pushed.inbound_tag, "vless-in");
         assert_eq!(pushed.target_domain, "blocked.example");
         assert_eq!(pushed.outbound_tag, "PROXY_A");
-        assert_eq!(pushed.target_port, 0, "field selector must omit unselected port");
+        assert_eq!(
+            pushed.target_port, 0,
+            "field selector must omit unselected port"
+        );
 
         // RemoveRule
         r_client
@@ -2472,8 +2795,7 @@ mod tests {
         assert_eq!(tested_after.outbound_tag, "DIRECT");
 
         // 5. StatsService.GetSysStats
-        let mut s_client =
-            stats::stats_service_client::StatsServiceClient::new(channel.clone());
+        let mut s_client = stats::stats_service_client::StatsServiceClient::new(channel.clone());
         let _sys = s_client
             .get_sys_stats(SysStatsRequest {})
             .await
@@ -2507,9 +2829,9 @@ mod tests {
             .unwrap()
             .into_inner();
         let r1 = resp_stream.message().await.unwrap().unwrap();
-        let Some(
-            reflection_v1::server_reflection_response::MessageResponse::ListServicesResponse(svcs),
-        ) = r1.message_response
+        let Some(reflection_v1::server_reflection_response::MessageResponse::ListServicesResponse(
+            svcs,
+        )) = r1.message_response
         else {
             panic!("expected ListServicesResponse");
         };
@@ -2751,5 +3073,31 @@ mod tests {
         let _ = sys.uptime;
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn subscribe_routing_stats_exits_on_idle_disconnect() {
+        let service = test_api(HashMap::new());
+        let Backend::Native(router) = service.backend.as_ref() else {
+            unreachable!();
+        };
+        let stream = routing::routing_service_server::RoutingService::subscribe_routing_stats(
+            &service,
+            Request::new(routing::SubscribeRoutingStatsRequest {
+                field_selectors: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(router.routing_subscriber_count(), 1);
+        drop(stream);
+        for _ in 0..50 {
+            if router.routing_subscriber_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(router.routing_subscriber_count(), 0);
     }
 }

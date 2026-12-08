@@ -489,24 +489,46 @@ async fn all_browser_fingerprints_complete_reality_e2e_and_match_live_wire() {
                     assert_eq!(ciphers.len(), 16, "Chrome 156 must send 16 cipher suites");
                     assert!(exts.contains(&0x44cd), "Chrome 156 must send ALPS 0x44cd");
                     assert!(exts.contains(&0xfe0d), "Chrome 156 must send GREASE ECH");
-                    assert!(exts.contains(&0x001b), "Chrome 156 must send CompressCertificate");
+                    assert!(
+                        exts.contains(&0x001b),
+                        "Chrome 156 must send CompressCertificate"
+                    );
                 }
                 "edge" => {
-                    assert_eq!(ciphers.len(), 16, "Chromium/Edge 156 must send 16 cipher suites");
-                    assert!(exts.contains(&0x44cd), "Chromium/Edge 156 must send ALPS 0x44cd");
-                    assert!(exts.contains(&0xfe0d), "Chromium/Edge 156 must send GREASE ECH");
+                    assert_eq!(
+                        ciphers.len(),
+                        16,
+                        "Chromium/Edge 156 must send 16 cipher suites"
+                    );
+                    assert!(
+                        exts.contains(&0x44cd),
+                        "Chromium/Edge 156 must send ALPS 0x44cd"
+                    );
+                    assert!(
+                        exts.contains(&0xfe0d),
+                        "Chromium/Edge 156 must send GREASE ECH"
+                    );
                 }
                 "firefox" => {
                     assert_eq!(ciphers.len(), 15, "Firefox 161 must send 15 cipher suites");
-                    assert!(exts.contains(&0x0023), "Firefox 161 must send session_ticket");
-                    assert!(exts.contains(&0x002d), "Firefox 161 must send psk_key_exchange_modes");
+                    assert!(
+                        exts.contains(&0x0023),
+                        "Firefox 161 must send session_ticket"
+                    );
+                    assert!(
+                        exts.contains(&0x002d),
+                        "Firefox 161 must send psk_key_exchange_modes"
+                    );
                     assert!(exts.contains(&0xfe0d), "Firefox 161 must send GREASE ECH");
                     assert_eq!(offered_shares(&raw), vec![0x11ec, 0x001d, 0x0017]);
                 }
                 "safari" => {
                     assert_eq!(ciphers.len(), 21, "Safari 27.2 must send 21 cipher suites");
                     assert_eq!(&ciphers[1..4], &[0x1302, 0x1303, 0x1301]);
-                    assert!(exts.contains(&0x001b), "Safari 27.2 must send CompressCertificate");
+                    assert!(
+                        exts.contains(&0x001b),
+                        "Safari 27.2 must send CompressCertificate"
+                    );
                 }
                 _ => {}
             }
@@ -886,7 +908,11 @@ async fn reality_server_require_mlkem_controls_classical_vs_pq_acceptance_and_fa
     for (require_mlkem, client_groups, expect_accepted) in [
         // requireMlkem = false (default): accepts both classical X25519 and ML-KEM clients.
         (false, vec![kx_group::X25519], true),
-        (false, vec![kx_group::X25519MLKEM768, kx_group::X25519], true),
+        (
+            false,
+            vec![kx_group::X25519MLKEM768, kx_group::X25519],
+            true,
+        ),
         // requireMlkem = true: redirects classical X25519 client seamlessly to fallback site,
         // while accepting ML-KEM clients (hybrid or ML-KEM-only).
         (true, vec![kx_group::X25519], false),

@@ -237,7 +237,9 @@ impl Egress {
             "sendThrough is supported only for freedom outbound"
         );
         Ok(match outbound.protocol.as_str() {
-            "freedom" | "direct" => Self::Direct(Direct::compile(settings, stream, outbound.send_through)?),
+            "freedom" | "direct" => {
+                Self::Direct(Direct::compile(settings, stream, outbound.send_through)?)
+            }
             "blackhole" | "block" => {
                 if empty(&settings) {
                     Self::Block
@@ -255,8 +257,8 @@ impl Egress {
                 struct LoopbackSettings {
                     inbound_tag: String,
                 }
-                let lb: LoopbackSettings =
-                    serde_json::from_value(settings).context("invalid loopback outbound settings")?;
+                let lb: LoopbackSettings = serde_json::from_value(settings)
+                    .context("invalid loopback outbound settings")?;
                 ensure!(!lb.inbound_tag.is_empty(), "loopback inboundTag is empty");
                 Self::Loopback(lb.inbound_tag)
             }
@@ -980,8 +982,9 @@ impl SocksProxy {
     }
 
     pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
-        let mut stream =
-            crate::nodelay(crate::address::connect_tcp_host(self.address.as_str(), self.port).await?)?;
+        let mut stream = crate::nodelay(
+            crate::address::connect_tcp_host(self.address.as_str(), self.port).await?,
+        )?;
         if let Some((user, pass)) = &self.auth {
             stream.write_all(&[5, 2, 0, 2]).await?;
             let mut hello = [0; 2];
@@ -1089,8 +1092,9 @@ impl HttpProxy {
             validate_domain(name)?;
         }
         let authority = target.authority();
-        let mut stream =
-            crate::nodelay(crate::address::connect_tcp_host(self.address.as_str(), self.port).await?)?;
+        let mut stream = crate::nodelay(
+            crate::address::connect_tcp_host(self.address.as_str(), self.port).await?,
+        )?;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = self.users.first() {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
@@ -1707,19 +1711,17 @@ impl VlessProxy {
         let hint_sink = router.hint_sink(&self.tag);
         Ok(match stream {
             VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
-            VlessStream::Tls(s) if self.vision => {
-                Box::new(crate::backend::vision_cascade(s, self.id, header, hint_sink))
-            }
-            VlessStream::TlsBoxed(s) if self.vision => {
-                Box::new(crate::backend::vision_cascade(s, self.id, header, hint_sink))
-            }
+            VlessStream::Tls(s) if self.vision => Box::new(crate::backend::vision_cascade(
+                s, self.id, header, hint_sink,
+            )),
+            VlessStream::TlsBoxed(s) if self.vision => Box::new(crate::backend::vision_cascade(
+                s, self.id, header, hint_sink,
+            )),
             VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
             VlessStream::TlsBoxed(s) => {
                 Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
             }
-            VlessStream::Wrapped(s) => {
-                Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
-            }
+            VlessStream::Wrapped(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
         })
     }
 
@@ -1734,7 +1736,11 @@ impl VlessProxy {
         let mut stream = self.connect(router).await?;
         let mut request = vec![0];
         request.extend(self.id.as_bytes());
-        let flow = if self.vision { crate::state::VISION } else { "" };
+        let flow = if self.vision {
+            crate::state::VISION
+        } else {
+            ""
+        };
         let hint_cap = if router.hints_enabled() {
             crate::hints::CAP_V1
         } else {
@@ -2542,7 +2548,8 @@ async fn query_ech_udp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn query_ech_tcp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
     let len = u16::try_from(query.len())?;
     stream.write_all(&len.to_be_bytes()).await?;
     stream.write_all(query).await?;
@@ -2571,7 +2578,8 @@ async fn query_ech_doh(url: &str, query: &[u8]) -> Result<Vec<u8>> {
     } else {
         (authority, 443)
     };
-    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port))).await??;
+    let tcp =
+        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port))).await??;
     let provider = Arc::new(crate::config::tls_provider("", "")?);
     let tls_cfg = Arc::new(
         ClientConfig::builder(provider)
@@ -3212,8 +3220,9 @@ mod send_through_tests {
             "randomized",
             "randomizednoalpn",
         ] {
-            let proxy = build(pq, Some(true))
-                .unwrap_or_else(|e| panic!("expected {pq:?} to succeed with requireMlkem=true: {e}"));
+            let proxy = build(pq, Some(true)).unwrap_or_else(|e| {
+                panic!("expected {pq:?} to succeed with requireMlkem=true: {e}")
+            });
             assert!(matches!(
                 proxy.security,
                 VlessSecurity::Tls {
@@ -3313,7 +3322,11 @@ mod send_through_tests {
         let tls_cfg = proxy.tls_client().unwrap();
         let mut wire = Vec::new();
         let _conn = tls_cfg
-            .connect(ServerName::try_from("secret.inner.example").unwrap().to_owned())
+            .connect(
+                ServerName::try_from("secret.inner.example")
+                    .unwrap()
+                    .to_owned(),
+            )
             .build(&mut wire)
             .unwrap();
         let (exts, outer_sni) = parse_client_hello_exts(&wire);
@@ -3350,7 +3363,10 @@ mod send_through_tests {
             .build(&mut wire)
             .unwrap();
         let (exts, outer_sni) = parse_client_hello_exts(&wire);
-        assert!(exts.contains(&0xfe0d), "expected GREASE ECH extension 0xfe0d");
+        assert!(
+            exts.contains(&0xfe0d),
+            "expected GREASE ECH extension 0xfe0d"
+        );
         assert_eq!(outer_sni.as_deref(), Some("example.com"));
     }
 
@@ -3428,7 +3444,9 @@ mod send_through_tests {
         else {
             panic!("expected TLS security");
         };
-        let resolver = ech_resolver.as_ref().expect("expected dynamic ECH resolver");
+        let resolver = ech_resolver
+            .as_ref()
+            .expect("expected dynamic ECH resolver");
         let resolved1 = resolver.resolve_config(config).await.unwrap();
         // Second call must hit the cache (mock server only answered once).
         let resolved2 = resolver.resolve_config(config).await.unwrap();
@@ -3436,7 +3454,11 @@ mod send_through_tests {
 
         let mut wire = Vec::new();
         let _conn = resolved1
-            .connect(ServerName::try_from("secret.example.com").unwrap().to_owned())
+            .connect(
+                ServerName::try_from("secret.example.com")
+                    .unwrap()
+                    .to_owned(),
+            )
             .build(&mut wire)
             .unwrap();
         let (exts, outer_sni) = parse_client_hello_exts(&wire);

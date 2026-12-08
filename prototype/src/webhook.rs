@@ -20,6 +20,12 @@ pub struct WebhookConfig {
     deduplication: u64,
 }
 
+impl WebhookConfig {
+    pub(crate) fn new(url: String, deduplication: u64) -> Self {
+        Self { url, deduplication }
+    }
+}
+
 pub struct Webhook {
     address: String,
     path: String,

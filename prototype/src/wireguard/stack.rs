@@ -155,9 +155,7 @@ pub enum WriteOp {
 }
 
 type PermitFuture = Pin<
-    Box<
-        dyn Future<Output = Result<mpsc::OwnedPermit<WriteOp>, mpsc::error::SendError<()>>> + Send,
-    >,
+    Box<dyn Future<Output = Result<mpsc::OwnedPermit<WriteOp>, mpsc::error::SendError<()>>> + Send>,
 >;
 
 /// Async TCP stream bridged to a `smoltcp::socket::tcp::Socket` owned by the WG actor.
@@ -294,10 +292,7 @@ impl AsyncWrite for WgTcpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if self.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
@@ -453,13 +448,15 @@ impl TcpBridge {
     }
 }
 
-/// Creates a new `smoltcp` TCP socket with our standard buffer sizes.
+/// Creates a new `smoltcp` TCP socket with our standard buffer sizes and idle timeouts.
 pub fn new_tcp_socket() -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
     let mut sock = tcp::Socket::new(rx, tx);
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
+    sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+    sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
     sock
 }
 
@@ -537,7 +534,10 @@ pub fn parse_tcp_syn(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     }
     let src_port = u16::from_be_bytes([ip.payload[0], ip.payload[1]]);
     let dst_port = u16::from_be_bytes([ip.payload[2], ip.payload[3]]);
-    Some((SocketAddr::new(ip.src, src_port), SocketAddr::new(ip.dst, dst_port)))
+    Some((
+        SocketAddr::new(ip.src, src_port),
+        SocketAddr::new(ip.dst, dst_port),
+    ))
 }
 
 /// If `pkt` is an IPv4/IPv6 UDP packet, returns `Some((src, dst, udp_payload))`.
@@ -652,5 +652,20 @@ pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Opt
             Some(pkt)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_tcp_socket_sets_timeout_and_keep_alive() {
+        let sock = new_tcp_socket();
+        assert_eq!(sock.timeout(), Some(smoltcp::time::Duration::from_secs(60)));
+        assert_eq!(
+            sock.keep_alive(),
+            Some(smoltcp::time::Duration::from_secs(30))
+        );
     }
 }
