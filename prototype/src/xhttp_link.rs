@@ -4,11 +4,14 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use bytes::{Buf, Bytes};
+use futures_util::FutureExt;
 use h2::client::SendRequest;
 use h2::{RecvStream, SendStream};
 use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING};
@@ -17,9 +20,10 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 
 use crate::backend::Tunnel;
+use crate::bdp::{Received, StreamGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Version {
@@ -51,9 +55,119 @@ pub type Idle = Arc<Mutex<Vec<http1::SendRequest<Outgoing>>>>;
 /// As many as one tunnel has uploads outstanding.
 pub const H1_IN_FLIGHT: usize = 8;
 
+/// Streams a connection is taken to allow until the server says, as in Go's
+/// HTTP/2 transport.
+pub const H2_INITIAL_STREAMS: usize = 100;
+
+/// The HTTP/2 connections behind one pooled link. Xray runs XHTTP on Go's
+/// transport, which dials another connection once the server's stream limit is
+/// reached instead of queueing the request; so does this.
+pub struct Connections {
+    dial: Dial,
+    keep_alive: Option<Duration>,
+    budget: Arc<crate::bdp::WindowBudget>,
+    open: Mutex<Vec<Arc<Connection>>>,
+}
+
+#[derive(Default)]
+struct Connection {
+    /// Empty while dialling; streams that picked this connection wait on it.
+    h2: OnceCell<(SendRequest<Bytes>, Arc<Received>)>,
+    /// Streams open or about to be. Changed only under `Connections::open`.
+    streams: AtomicUsize,
+}
+
+impl Connection {
+    fn limit(&self) -> usize {
+        self.h2.get().map_or(H2_INITIAL_STREAMS, |(sender, _)| {
+            sender.current_max_send_streams()
+        })
+    }
+
+    /// False once the connection has failed or the server has sent GOAWAY.
+    fn alive(&self) -> bool {
+        self.h2.get().is_none_or(|(sender, _)| {
+            !matches!(sender.clone().ready().now_or_never(), Some(Err(_)))
+        })
+    }
+}
+
+/// One stream's place on a connection, held until both its halves are dropped.
+pub struct Slot {
+    all: Arc<Connections>,
+    on: Arc<Connection>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.all.open.lock().unwrap();
+        if self.on.streams.fetch_sub(1, Relaxed) != 1 {
+            return;
+        }
+        // One idle connection stays as a spare; closing it too would redial
+        // each time the load crosses a connection's limit.
+        let spare = open
+            .iter()
+            .any(|other| !Arc::ptr_eq(other, &self.on) && other.streams.load(Relaxed) == 0);
+        if spare || !self.on.h2.initialized() {
+            // Dropping its last sender closes the connection.
+            open.retain(|other| !Arc::ptr_eq(other, &self.on));
+        }
+    }
+}
+
+impl Connections {
+    async fn connect(&self) -> Result<(SendRequest<Bytes>, Arc<Received>)> {
+        crate::transport::connect_h2_with_budget(
+            (self.dial)().await?,
+            self.keep_alive,
+            self.budget.clone(),
+        )
+        .await
+    }
+
+    /// Takes a place on the first connection with one free, adding a connection
+    /// where all are full. Counted at once, so a burst cannot overbook.
+    fn reserve(self: &Arc<Self>) -> Slot {
+        let mut open = self.open.lock().unwrap();
+        open.retain(|connection| connection.alive());
+        let free = open
+            .iter()
+            .find(|connection| connection.streams.load(Relaxed) < connection.limit());
+        let on = match free {
+            Some(connection) => connection.clone(),
+            None => {
+                let connection = Arc::<Connection>::default();
+                open.push(connection.clone());
+                connection
+            }
+        };
+        on.streams.fetch_add(1, Relaxed);
+        Slot {
+            all: self.clone(),
+            on,
+        }
+    }
+
+    /// A sender with room for one more stream, which the slot accounts for.
+    async fn stream(self: &Arc<Self>) -> Result<(SendRequest<Bytes>, Arc<Received>, Slot)> {
+        let slot = self.reserve();
+        match slot.on.h2.get_or_try_init(|| self.connect()).await {
+            Ok((sender, received)) => Ok((sender.clone(), received.clone(), slot)),
+            Err(error) => {
+                self.open
+                    .lock()
+                    .unwrap()
+                    .retain(|connection| !Arc::ptr_eq(connection, &slot.on));
+                Err(error)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Link {
-    H2(SendRequest<Bytes>, Arc<crate::bdp::Received>),
+    H2(Arc<Connections>),
     /// Every request takes a connection, as Go's transport does for Xray.
     H1 {
         dial: Dial,
@@ -105,7 +219,10 @@ impl Body for Outgoing {
 
 /// The sending half of a request body.
 pub enum Upload {
-    H2(SendStream<Bytes>),
+    H2(
+        SendStream<Bytes>,
+        #[expect(dead_code, reason = "held while the stream lives")] Arc<Slot>,
+    ),
     H1(mpsc::Sender<Bytes>),
     H3(h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
 }
@@ -117,7 +234,7 @@ fn broken() -> anyhow::Error {
 impl Upload {
     pub async fn send(&mut self, mut data: Bytes) -> Result<()> {
         match self {
-            Self::H2(stream) => {
+            Self::H2(stream, _) => {
                 while !data.is_empty() {
                     stream.reserve_capacity(data.len());
                     while stream.capacity() == 0 {
@@ -137,7 +254,7 @@ impl Upload {
 
     pub async fn finish(self) -> Result<()> {
         match self {
-            Self::H2(mut stream) => stream.send_data(Bytes::new(), true)?,
+            Self::H2(mut stream, _) => stream.send_data(Bytes::new(), true)?,
             Self::H3(mut stream) => stream.finish().await?,
             // Dropping the queue ends the body.
             Self::H1(_) => {}
@@ -148,7 +265,12 @@ impl Upload {
 
 /// A response body.
 pub enum Download {
-    H2(RecvStream, Arc<crate::bdp::Received>),
+    H2(
+        RecvStream,
+        Arc<Received>,
+        #[expect(dead_code, reason = "held while the stream lives")] Arc<Slot>,
+        #[expect(dead_code, reason = "counts this stream in the window budget")] Arc<StreamGuard>,
+    ),
     H1(Incoming),
     H3(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
     /// Already read to its end.
@@ -159,7 +281,7 @@ impl Download {
     /// The next bytes; `consumed` tells the peer once they have gone on.
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
         match self {
-            Self::H2(body, received) => {
+            Self::H2(body, received, _, _) => {
                 let data = body.data().await.transpose()?;
                 if let Some(data) = &data {
                     received.add(data.len());
@@ -185,7 +307,7 @@ impl Download {
     }
 
     pub fn consumed(&mut self, length: usize) -> Result<()> {
-        if let Self::H2(body, _) = self {
+        if let Self::H2(body, ..) = self {
             body.flow_control().release_capacity(length)?;
         }
         Ok(())
@@ -253,29 +375,54 @@ async fn h1_connect(dial: &Dial) -> Result<http1::SendRequest<Outgoing>> {
 }
 
 async fn h2_open(
-    sender: &SendRequest<Bytes>,
-    received: &Arc<crate::bdp::Received>,
+    connections: &Arc<Connections>,
     request: Request<()>,
     end: bool,
-) -> Result<(Answer, SendStream<Bytes>)> {
-    let mut sender = sender.clone().ready().await?;
+) -> Result<(Answer, Upload)> {
+    let (sender, received, slot) = connections.stream().await?;
+    let slot = Arc::new(slot);
+    let mut sender = sender.ready().await?;
     let (response, stream) = sender.send_request(request, end)?;
-    let received = received.clone();
+    let guard = received.track_stream();
+    let upload = Upload::H2(stream, slot.clone());
     let answer = Box::pin(async move {
         let response = response.await?;
         accepted(response.status())?;
-        Ok(Download::H2(response.into_body(), received))
+        Ok(Download::H2(response.into_body(), received, slot, guard))
     });
-    Ok((answer, stream))
+    Ok((answer, upload))
 }
 
 impl Link {
+    /// Dials the first HTTP/2 connection; `dial` also opens any further ones.
+    pub async fn h2(dial: Dial, keep_alive: Option<Duration>) -> Result<Self> {
+        Self::h2_with_budget(dial, keep_alive, crate::bdp::WindowBudget::global()).await
+    }
+
+    pub(crate) async fn h2_with_budget(
+        dial: Dial,
+        keep_alive: Option<Duration>,
+        budget: Arc<crate::bdp::WindowBudget>,
+    ) -> Result<Self> {
+        let connections = Connections {
+            dial,
+            keep_alive,
+            budget,
+            open: Mutex::default(),
+        };
+        let first = Connection::default();
+        let connected = connections.connect().await?;
+        let _ = first.h2.set(connected);
+        connections.open.lock().unwrap().push(Arc::new(first));
+        Ok(Self::H2(Arc::new(connections)))
+    }
+
     /// A request answered while its body, if it has one, is still being written.
     pub async fn open(&self, request: Request<()>, body: bool) -> Result<(Answer, Option<Upload>)> {
         match self {
-            Self::H2(sender, received) => {
-                let (answer, stream) = h2_open(sender, received, request, !body).await?;
-                Ok((answer, body.then_some(Upload::H2(stream))))
+            Self::H2(connections) => {
+                let (answer, upload) = h2_open(connections, request, !body).await?;
+                Ok((answer, body.then_some(upload)))
             }
             Self::H1 { dial, .. } => {
                 let mut sender = h1_connect(dial).await?;
@@ -321,11 +468,10 @@ impl Link {
     /// A request whose body is known; `data` empty sends none.
     pub async fn post(&self, request: Request<()>, data: Bytes) -> Result<Answer> {
         match self {
-            Self::H2(sender, received) => {
+            Self::H2(connections) => {
                 let empty = data.is_empty();
-                let (answer, stream) = h2_open(sender, received, request, empty).await?;
+                let (answer, mut upload) = h2_open(connections, request, empty).await?;
                 if !empty {
-                    let mut upload = Upload::H2(stream);
                     upload.send(data).await?;
                     upload.finish().await?;
                 }
@@ -409,11 +555,13 @@ impl Link {
     /// A pooled connection that can still take a request.
     pub async fn ready(self) -> Option<Self> {
         match self {
-            Self::H2(sender, received) => sender
-                .ready()
-                .await
-                .ok()
-                .map(|sender| Self::H2(sender, received)),
+            Self::H2(ref connections) => {
+                let mut open = connections.open.lock().unwrap();
+                open.retain(|connection| connection.alive());
+                let left = !open.is_empty();
+                drop(open);
+                left.then_some(self)
+            }
             Self::H3 { ref connection, .. } => connection.close_reason().is_none().then_some(self),
             Self::H1 { .. } => Some(self),
         }
@@ -438,7 +586,7 @@ impl Link {
                 connection.close(0u32.into(), b"network changed");
                 false
             }
-            Self::H2(_, _) | Self::H1 { .. } => false,
+            Self::H2(_) | Self::H1 { .. } => false,
         }
     }
 

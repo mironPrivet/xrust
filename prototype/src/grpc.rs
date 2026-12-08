@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use crate::bdp;
 
 /// Receive window of a stream until the estimator finds the path needs more.
-const WINDOW: u32 = 1 << 20;
+const WINDOW: u32 = bdp::H2_BASE_WINDOW;
 const CHUNK: usize = 16 * 1024;
 /// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
 /// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
@@ -191,8 +191,7 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(window)
-        // Wider than one stream, so a stalled flow cannot starve the others.
-        .initial_connection_window_size(window.saturating_mul(4).min(MAX_HTTP2_WINDOW))
+        .initial_connection_window_size(crate::transport::H2_CONNECTION_WINDOW.max(window))
         .max_send_buffer_size(64 * 1024)
         .max_header_list_size(16 * 1024);
     builder
@@ -249,6 +248,7 @@ where
             ping_pong,
             received.clone(),
             base_window,
+            bdp::STREAM_WINDOW_LIMIT,
             grown,
             keepalive,
             adaptive,
@@ -268,13 +268,7 @@ where
             request = connection.accept() => request,
             changed = window.changed(), if growing => {
                 if changed.is_ok() {
-                    let size = *window.borrow_and_update();
-                    // h2 returns stream and connection capacity together, so the connection
-                    // needs room beyond one stalled stream.
-                    connection.set_target_window_size(
-                        size.saturating_add(3u32.saturating_mul(base_window)).min(MAX_HTTP2_WINDOW),
-                    );
-                    unsent = Some(size);
+                    unsent = Some(*window.borrow_and_update());
                 } else {
                     growing = false;
                 }
@@ -1963,5 +1957,51 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(client_win, Some(131_072));
+    }
+
+    #[tokio::test]
+    async fn unread_grpc_uploads_do_not_stop_the_others() {
+        use std::future::poll_fn;
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut connection = server_builder()
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            let mut unread = Vec::new();
+            while let Some(request) = connection.accept().await {
+                unread.push(request);
+            }
+        });
+        let (client, connection) = h2::client::Builder::new()
+            .max_send_buffer_size(32 << 20)
+            .handshake::<_, Bytes>(client)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let mut held = Vec::new();
+        for stream in 0..40 {
+            let mut client = client.clone().ready().await.unwrap();
+            let request = http::Request::post("http://example.test/svc/Tun")
+                .body(())
+                .unwrap();
+            let (response, mut send) = client.send_request(request, false).unwrap();
+            let mut left = WINDOW as usize;
+            while left > 0 {
+                send.reserve_capacity(left);
+                let capacity =
+                    timeout(Duration::from_secs(2), poll_fn(|cx| send.poll_capacity(cx)))
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("stream {stream} stalled behind unread gRPC uploads")
+                        });
+                let size = capacity.unwrap().unwrap().min(left);
+                send.send_data(vec![0; size].into(), false).unwrap();
+                left -= size;
+            }
+            held.push((response, send));
+        }
+        driver.abort();
+        server.abort();
     }
 }
