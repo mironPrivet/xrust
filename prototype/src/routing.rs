@@ -2,7 +2,10 @@ use crate::address::Strategy;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -826,6 +829,8 @@ enum OnDemandStep {
 
 pub struct Router {
     policy: RwLock<Policy>,
+    /// Monotonically incremented whenever `policy.rules` or the `Policy` snapshot changes.
+    rules_gen: AtomicU64,
     allow: Option<Vec<SocketAddr>>,
     routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
     observer_changed: Arc<tokio::sync::Notify>,
@@ -1180,6 +1185,7 @@ impl Router {
         let (routing_events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
             policy: RwLock::new(policy),
+            rules_gen: AtomicU64::new(0),
             allow,
             routing_events,
             observer_changed: Arc::new(tokio::sync::Notify::new()),
@@ -1220,7 +1226,10 @@ impl Router {
 
     /// Atomically swaps in a prepared policy snapshot and wakes the observatory supervisor.
     pub fn apply_reload(&self, prepared: PreparedRouterPolicy) {
-        *self.policy.write().unwrap() = prepared.0;
+        let mut policy = self.policy.write().unwrap();
+        *policy = prepared.0;
+        self.rules_gen.fetch_add(1, Release);
+        drop(policy);
         self.observer_changed.notify_waiters();
     }
 
@@ -1385,6 +1394,7 @@ impl Router {
                 .non_trie_rules
                 .retain(|&idx| !rules[idx as usize].removed);
             policy.ip_rules.retain(|&idx| !rules[idx as usize].removed);
+            self.rules_gen.fetch_add(1, Release);
         }
         removed_any
     }
@@ -1440,6 +1450,7 @@ impl Router {
             }
             policy.rules.push(rule);
         }
+        self.rules_gen.fetch_add(1, Release);
         Ok(())
     }
 
@@ -1475,7 +1486,11 @@ impl Router {
     }
 
     pub fn remove_outbound(&self, tag: &str) -> bool {
-        self.policy.write().unwrap().outbounds.remove(tag).is_some()
+        let removed = self.policy.write().unwrap().outbounds.remove(tag).is_some();
+        if removed {
+            self.hints.clear(tag);
+        }
+        removed
     }
 
     pub fn list_outbounds(&self) -> Vec<(String, String)> {
@@ -1491,6 +1506,11 @@ impl Router {
 
     pub fn subscribe_routing_events(&self) -> tokio::sync::broadcast::Receiver<RoutingEvent> {
         self.routing_events.subscribe()
+    }
+
+    #[cfg(test)]
+    pub fn routing_subscriber_count(&self) -> usize {
+        self.routing_events.receiver_count()
     }
 
     pub fn publish_routing_event(&self, event: RoutingEvent) {
@@ -1802,18 +1822,19 @@ impl Router {
             let (tag, egress, action, balancer) = if resolve_before && initial_ip.is_none() {
                 let first_pass = {
                     let policy = self.policy.read().unwrap();
+                    let gen_before = self.rules_gen.load(Acquire);
                     let trie_hit = policy.trie_hit(&query);
                     match policy.match_on_demand_pass(&query, 0, trie_hit, resolved_ips.as_deref())
                     {
                         OnDemandStep::Matched(matched) => Ok(resolve_matched(&policy, matched)?),
                         OnDemandStep::NeedsDns { resume_rule_idx } => {
-                            Err((resume_rule_idx, trie_hit))
+                            Err((gen_before, resume_rule_idx, trie_hit))
                         }
                     }
                 };
                 match first_pass {
                     Ok(res) => res,
-                    Err((resume_rule_idx, trie_hit)) => {
+                    Err((gen_before, resume_rule_idx, trie_hit)) => {
                         let addrs = self
                             .resolve(route_target, true, false)
                             .await
@@ -1821,10 +1842,16 @@ impl Router {
                         let ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
                         resolved_ips = Some(ips);
                         let policy = self.policy.read().unwrap();
+                        let (start_idx, effective_trie_hit) =
+                            if self.rules_gen.load(Acquire) == gen_before {
+                                (resume_rule_idx, trie_hit)
+                            } else {
+                                (0, policy.trie_hit(&query))
+                            };
                         let matched = match policy.match_on_demand_pass(
                             &query,
-                            resume_rule_idx,
-                            trie_hit,
+                            start_idx,
+                            effective_trie_hit,
                             resolved_ips.as_deref(),
                         ) {
                             OnDemandStep::Matched(matched) => matched,
@@ -1836,26 +1863,33 @@ impl Router {
             } else {
                 let fast = {
                     let policy = self.policy.read().unwrap();
+                    let gen_before = self.rules_gen.load(Acquire);
                     let direct_hit = policy.match_direct(&query, initial_ip);
                     if direct_hit.is_some()
                         || !(policy.resolve_on_miss
                             && initial_ip.is_none()
                             && !policy.ip_rules.is_empty())
                     {
-                        Some(resolve_matched(&policy, direct_hit)?)
+                        Ok(resolve_matched(&policy, direct_hit)?)
                     } else {
-                        None
+                        Err(gen_before)
                     }
                 };
                 match fast {
-                    Some(res) => res,
-                    None => {
+                    Ok(res) => res,
+                    Err(gen_before) => {
                         let addrs = self
                             .resolve(route_target, true, false)
                             .await
                             .unwrap_or_default();
                         let policy = self.policy.read().unwrap();
-                        let matched_rule_idx = policy.match_ip_pass(&query, &addrs);
+                        let matched_rule_idx = if self.rules_gen.load(Acquire) == gen_before {
+                            policy.match_ip_pass(&query, &addrs)
+                        } else {
+                            policy
+                                .match_direct(&query, initial_ip)
+                                .or_else(|| policy.match_ip_pass(&query, &addrs))
+                        };
                         resolve_matched(&policy, matched_rule_idx)?
                     }
                 }
@@ -1962,6 +1996,7 @@ impl Router {
                 .non_trie_rules
                 .retain(|&idx| !rules[idx as usize].removed);
             policy.ip_rules.retain(|&idx| !rules[idx as usize].removed);
+            self.rules_gen.fetch_add(1, Release);
         }
         policy.outbounds.remove(tag);
     }
@@ -2926,5 +2961,77 @@ mod tests {
         run_bench("IPv6 CIDR hit (2k v6)", &|_| {
             policy.match_direct(black_box(&q_ip), Some(black_box(v6_hit)))
         });
+    }
+
+    #[test]
+    fn on_demand_pass_restarts_when_rules_replaced_between_passes() {
+        let outbounds: Vec<Outbound> = serde_json::from_value(json!([
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "block", "protocol": "blackhole" }
+        ]))
+        .unwrap();
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPOnDemand",
+            "rules": [
+                { "type": "field", "ip": ["10.0.0.0/8"], "outboundTag": "block" },
+                { "type": "field", "domain": ["domain:other.example"], "outboundTag": "direct" },
+                { "type": "field", "domain": ["domain:target.example"], "outboundTag": "block" }
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, None).unwrap();
+        let query = Query {
+            domain_lower: Some("target.example"),
+            dst_port: 443,
+            source: None,
+            source_port: 0,
+            local: None,
+            local_port: 0,
+            route: 0,
+            network_bit: NET_TCP,
+            inbound: "in",
+            user: "",
+            protocol: "",
+        };
+
+        // Pass 1 sees trie_hit = Some(2) and NeedsDns at rule 0.
+        let (gen_before, resume_idx, trie_hit) = {
+            let policy = router.policy.read().unwrap();
+            let gen_now = router.rules_gen.load(Acquire);
+            let th = policy.trie_hit(&query);
+            assert_eq!(th, Some(2));
+            match policy.match_on_demand_pass(&query, 0, th, None) {
+                OnDemandStep::NeedsDns { resume_rule_idx } => (gen_now, resume_rule_idx, th),
+                OnDemandStep::Matched(_) => panic!("expected NeedsDns"),
+            }
+        };
+        assert_eq!(resume_idx, 0);
+
+        // Concurrent AddRule(should_append=false) replaces rules with a single rule (len=1).
+        let replacement: Vec<RuleConfig> = serde_json::from_value(json!([
+            { "type": "field", "domain": ["domain:target.example"], "outboundTag": "direct" }
+        ]))
+        .unwrap();
+        router.add_rules(replacement, false).unwrap();
+
+        // Pass 2 detects generation change and re-evaluates cleanly without OOB panic.
+        let policy = router.policy.read().unwrap();
+        assert_ne!(router.rules_gen.load(Acquire), gen_before);
+        let (start_idx, effective_trie_hit) = if router.rules_gen.load(Acquire) == gen_before {
+            (resume_idx, trie_hit)
+        } else {
+            (0, policy.trie_hit(&query))
+        };
+        let matched = match policy.match_on_demand_pass(
+            &query,
+            start_idx,
+            effective_trie_hit,
+            Some(&["1.2.3.4".parse().unwrap()]),
+        ) {
+            OnDemandStep::Matched(m) => m,
+            OnDemandStep::NeedsDns { .. } => unreachable!(),
+        };
+        assert_eq!(matched, Some(0));
+        assert!(matches!(policy.rules[0].tag, Destination::Outbound(ref t) if t == "direct"));
     }
 }

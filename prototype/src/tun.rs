@@ -43,8 +43,6 @@ pub struct Inbound {
     pub mtu: u16,
     pub tun_fd: Option<i32>,
     pub addresses: Vec<IpNet>,
-    #[allow(dead_code)]
-    pub auto_route: bool,
     pub packet_info: bool,
     pub udp_timeout: Duration,
     pub max_tcp_sessions: usize,
@@ -93,6 +91,14 @@ impl Inbound {
             serde_json::from_value(value).context("invalid tun inbound configuration")?;
         let settings = profile.settings.unwrap_or_default();
         let _ = settings.user_level;
+
+        if settings.auto_route {
+            // Not fatal: such configs have always started, with routes set by the host.
+            crate::log::emit(
+                crate::log::Level::Warning,
+                "tun inbound autoRoute is ignored; configure routes externally",
+            );
+        }
 
         let name = if settings.name.trim().is_empty() {
             DEFAULT_TUN_NAME.to_owned()
@@ -150,7 +156,6 @@ impl Inbound {
             mtu,
             tun_fd,
             addresses,
-            auto_route: settings.auto_route,
             packet_info,
             udp_timeout,
             max_tcp_sessions,
@@ -362,7 +367,7 @@ mod unix {
             smol_instant(epoch, std::time::Instant::now()),
         );
         let mut sockets = SocketSet::new(Vec::new());
-        let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
+        let mut tcp_bridges: Vec<((SocketAddr, SocketAddr), TcpBridge)> = Vec::new();
         let mut active_tcp_tuples: HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle> =
             HashMap::new();
         let wake = Arc::new(Notify::new());
@@ -376,22 +381,28 @@ mod unix {
 
         let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
 
-        println!(
-            "TUN inbound '{}' ready (name={}, mtu={}, fd_mode={})",
-            inbound.tag,
-            inbound.name,
-            inbound.mtu,
-            inbound.tun_fd.is_some()
+        crate::inbound_pipeline::log_inbound_event(
+            &inbound.tag,
+            "tun",
+            None,
+            "tun",
+            crate::log::Level::Info,
+            &format!(
+                "ready (name={}, mtu={}, fd_mode={})",
+                inbound.name,
+                inbound.mtu,
+                inbound.tun_fd.is_some()
+            ),
         );
 
         loop {
             // 1. Pump active TCP bridges (app <-> smoltcp) and reclaim closed sockets.
             let mut idx = 0;
             while idx < tcp_bridges.len() {
-                if tcp_bridges[idx].pump(&mut sockets) {
-                    let removed = tcp_bridges.swap_remove(idx);
+                if tcp_bridges[idx].1.pump(&mut sockets) {
+                    let (tuple, removed) = tcp_bridges.swap_remove(idx);
                     sockets.remove(removed.handle);
-                    active_tcp_tuples.retain(|_, h| *h != removed.handle);
+                    active_tcp_tuples.remove(&tuple);
                 } else {
                     idx += 1;
                 }
@@ -563,7 +574,7 @@ mod unix {
         device: &mut ChannelDevice,
         iface: &mut smoltcp::iface::Interface,
         sockets: &mut SocketSet<'static>,
-        tcp_bridges: &mut Vec<TcpBridge>,
+        tcp_bridges: &mut Vec<((SocketAddr, SocketAddr), TcpBridge)>,
         active_tcp_tuples: &mut HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle>,
         wake: &Arc<Notify>,
         udp_sessions: &mut HashMap<SocketAddr, TunUdpSession>,
@@ -656,7 +667,7 @@ mod unix {
                     let handle = sockets.add(tcp_sock);
                     active_tcp_tuples.insert((src, dst), handle);
                     let (stream, to_app, from_app) = WgTcpStream::pair(wake.clone());
-                    tcp_bridges.push(TcpBridge::new(handle, to_app, from_app, None));
+                    tcp_bridges.push(((src, dst), TcpBridge::new(handle, to_app, from_app, None)));
 
                     let inbound = inbound.clone();
                     let backend = backend.clone();
@@ -1472,5 +1483,17 @@ mod tests {
         tcp6_task.abort();
         udp6_task.abort();
         Ok(())
+    }
+
+    #[test]
+    fn tun_parse_accepts_and_ignores_auto_route() {
+        assert!(
+            Inbound::parse(serde_json::json!({
+                "tag": "tun-in",
+                "protocol": "tun",
+                "settings": { "autoRoute": true }
+            }))
+            .is_ok()
+        );
     }
 }

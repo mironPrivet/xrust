@@ -483,37 +483,35 @@ impl UserShaper {
             return;
         }
 
+        // Hold `policy` read lock across the bucket update (matching `apply_policy`'s
+        // lock order: `policy` -> `buckets` -> `override_limit`) so a concurrent
+        // `apply_policy` cannot interleave and leave a stale effective limit.
         let effective = {
             let policy = self.policy.read().unwrap();
-            policy.effective_for(level, override_limit)
-        };
-
-        if !effective.is_unlimited() {
-            self.any_enabled.store(true, Ordering::Release);
-        }
-
-        // Fast path: bucket already exists (read lock). The guard must end here:
-        // `recompute_enabled` takes `policy` and then `buckets` again.
-        let existing = self.buckets.read().unwrap().get(user_key).cloned();
-        if let Some(bucket) = existing {
-            bucket.level.store(level, Ordering::Relaxed);
-            *bucket.override_limit.lock().unwrap() = override_limit;
-            bucket.apply_effective(effective);
-            if effective.is_unlimited() {
-                self.recompute_enabled();
+            let effective = policy.effective_for(level, override_limit);
+            if !effective.is_unlimited() {
+                self.any_enabled.store(true, Ordering::Release);
             }
-            return;
-        }
 
-        // Slow path: insert bucket (write lock).
-        let mut buckets = self.buckets.write().unwrap();
-        let bucket = buckets
-            .entry(user_key.to_owned())
-            .or_insert_with(|| Arc::new(UserBucket::new(level, override_limit, effective)));
-        bucket.level.store(level, Ordering::Relaxed);
-        *bucket.override_limit.lock().unwrap() = override_limit;
-        bucket.apply_effective(effective);
-        drop(buckets);
+            // Fast path: bucket already exists (read lock).
+            let existing = self.buckets.read().unwrap().get(user_key).cloned();
+            if let Some(bucket) = existing {
+                bucket.level.store(level, Ordering::Relaxed);
+                *bucket.override_limit.lock().unwrap() = override_limit;
+                bucket.apply_effective(effective);
+            } else {
+                // Slow path: insert bucket (write lock).
+                let mut buckets = self.buckets.write().unwrap();
+                let bucket = buckets
+                    .entry(user_key.to_owned())
+                    .or_insert_with(|| Arc::new(UserBucket::new(level, override_limit, effective)));
+                bucket.level.store(level, Ordering::Relaxed);
+                *bucket.override_limit.lock().unwrap() = override_limit;
+                bucket.apply_effective(effective);
+            }
+            effective
+        };
+        // Both `policy` and `buckets` guards are dropped before `recompute_enabled`.
         if effective.is_unlimited() {
             self.recompute_enabled();
         }
@@ -1021,6 +1019,57 @@ mod tests {
         assert!(
             (30.0..=50.0).contains(&down_mbps),
             "asymmetric downlink 40Mbit measured {down_mbps:.2} Mbit/s"
+        );
+    }
+
+    #[test]
+    fn configure_user_and_apply_policy_concurrent_consistency() {
+        let shaper = Arc::new(UserShaper::default());
+        let initial = LevelPolicy {
+            speed_limit: SpeedLimit {
+                uplink_bps: parse_speed("10Mbit").unwrap(),
+                downlink_bps: parse_speed("10Mbit").unwrap(),
+                burst_bytes: 0,
+            },
+            ..Default::default()
+        };
+        let updated = LevelPolicy {
+            speed_limit: SpeedLimit {
+                uplink_bps: parse_speed("50Mbit").unwrap(),
+                downlink_bps: parse_speed("50Mbit").unwrap(),
+                burst_bytes: 0,
+            },
+            ..Default::default()
+        };
+        shaper.apply_policy(&initial, &HashMap::new());
+        shaper.configure_user("race@test", 0, None);
+
+        let s1 = shaper.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..2000 {
+                s1.configure_user("race@test", 0, None);
+            }
+        });
+        let s2 = shaper.clone();
+        let u_clone = updated.clone();
+        let t2 = std::thread::spawn(move || {
+            for i in 0..2000 {
+                if i % 2 == 0 {
+                    s2.apply_policy(&initial, &HashMap::new());
+                } else {
+                    s2.apply_policy(&u_clone, &HashMap::new());
+                }
+            }
+            s2.apply_policy(&u_clone, &HashMap::new());
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // After both threads finish, the final policy (50Mbit) must match the bucket's rate.
+        let bucket = shaper.bucket_for("race@test").unwrap();
+        assert_eq!(
+            bucket.uplink.rate_bps.load(Ordering::Relaxed),
+            updated.speed_limit.uplink_bps
         );
     }
 }

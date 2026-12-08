@@ -31,8 +31,75 @@ use super::{
     Result,
 };
 
+const PER_PEER_MAX_ENTRIES: usize = 4096;
+const PER_PEER_IDLE_TTL: Duration = Duration::from_secs(120);
+
+/// Bounded per-peer state map with idle TTL eviction and hard capacity cap.
+struct BoundedPeerMap<T> {
+    entries: HashMap<SocketAddr, (Instant, T)>,
+    max_entries: usize,
+    idle_ttl: Duration,
+}
+
+impl<T> BoundedPeerMap<T> {
+    fn new() -> Self {
+        Self::with_limits(PER_PEER_MAX_ENTRIES, PER_PEER_IDLE_TTL)
+    }
+
+    fn with_limits(max_entries: usize, idle_ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            idle_ttl,
+        }
+    }
+
+    fn evict_if_needed(&mut self, peer: &SocketAddr, now: Instant) {
+        if self.entries.contains_key(peer) || self.entries.len() < self.max_entries {
+            return;
+        }
+        self.entries
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < self.idle_ttl);
+        while self.entries.len() >= self.max_entries {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get(&self, peer: &SocketAddr) -> Option<&T> {
+        self.entries.get(peer).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, peer: SocketAddr, val: T) {
+        let now = Instant::now();
+        self.evict_if_needed(&peer, now);
+        self.entries.insert(peer, (now, val));
+    }
+
+    fn get_or_insert_with(&mut self, peer: SocketAddr, f: impl FnOnce() -> T) -> &mut T {
+        let now = Instant::now();
+        self.evict_if_needed(&peer, now);
+        let entry = self.entries.entry(peer).or_insert_with(|| (now, f()));
+        entry.0 = now;
+        &mut entry.1
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// State a codec keeps per peer address.
-type PerPeer<T> = Arc<Mutex<HashMap<SocketAddr, T>>>;
+type PerPeer<T> = Arc<Mutex<BoundedPeerMap<T>>>;
 
 // ---------------------------------------------------------------------------
 // 1. mkcp-original (FNV-1a 32-bit + u16 length + 4-byte XOR cascade)
@@ -413,7 +480,7 @@ impl HeaderCustomUdp {
             server_items: convert(settings.server)?,
             is_client,
             standalone,
-            state: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(BoundedPeerMap::new())),
             crypto: c,
         })
     }
@@ -425,15 +492,19 @@ impl HeaderCustomUdp {
             &self.server_items
         };
         let mut map = self.state.lock().unwrap();
-        let vars = map.entry(peer).or_default();
+        let mut captures: HashMap<String, Vec<u8>> = HashMap::new();
         let mut hdr = Vec::new();
         for item in items {
             let seg = if !item.static_bytes.is_empty() {
                 item.static_bytes.clone()
             } else if !item.reuse.is_empty() {
-                vars.get(&item.reuse).cloned().ok_or_else(|| {
-                    Error::new(format!("header-custom udp missing var {:?}", item.reuse))
-                })?
+                captures
+                    .get(&item.reuse)
+                    .or_else(|| map.get(&peer).and_then(|vars| vars.get(&item.reuse)))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(format!("header-custom udp missing var {:?}", item.reuse))
+                    })?
             } else {
                 fill_random_bytes(
                     self.crypto,
@@ -443,9 +514,12 @@ impl HeaderCustomUdp {
                 )
             };
             if !item.capture.is_empty() {
-                vars.insert(item.capture.clone(), seg.clone());
+                captures.insert(item.capture.clone(), seg.clone());
             }
             hdr.extend_from_slice(&seg);
+        }
+        if !captures.is_empty() {
+            map.get_or_insert_with(peer, HashMap::new).extend(captures);
         }
         drop(map);
         let mut out = Vec::with_capacity(hdr.len() + plain.len());
@@ -461,15 +535,24 @@ impl HeaderCustomUdp {
             &self.client_items
         };
         let mut map = self.state.lock().unwrap();
-        let vars = map.entry(peer).or_default();
+        let mut captures: HashMap<String, Vec<u8>> = HashMap::new();
         let mut offset = 0usize;
         for item in items {
+            let expected_reuse = if !item.reuse.is_empty() {
+                let v = captures
+                    .get(&item.reuse)
+                    .or_else(|| map.get(&peer).and_then(|vars| vars.get(&item.reuse)))
+                    .ok_or_else(|| {
+                        Error::new(format!("header-custom udp missing var {:?}", item.reuse))
+                    })?;
+                Some(v.as_slice())
+            } else {
+                None
+            };
             let len = if !item.static_bytes.is_empty() {
                 item.static_bytes.len()
-            } else if !item.reuse.is_empty() {
-                vars.get(&item.reuse).map(Vec::len).ok_or_else(|| {
-                    Error::new(format!("header-custom udp missing var {:?}", item.reuse))
-                })?
+            } else if let Some(exp) = expected_reuse {
+                exp.len()
             } else {
                 item.rand_len
             };
@@ -483,17 +566,16 @@ impl HeaderCustomUdp {
                     seg == item.static_bytes.as_slice(),
                     "header-custom udp static mismatch"
                 );
-            } else if !item.reuse.is_empty() {
-                let expected = vars.get(&item.reuse).unwrap();
-                ensure!(
-                    seg == expected.as_slice(),
-                    "header-custom udp reuse mismatch"
-                );
+            } else if let Some(exp) = expected_reuse {
+                ensure!(seg == exp, "header-custom udp reuse mismatch");
             }
             if !item.capture.is_empty() {
-                vars.insert(item.capture.clone(), seg.to_vec());
+                captures.insert(item.capture.clone(), seg.to_vec());
             }
             offset += len;
+        }
+        if !captures.is_empty() {
+            map.get_or_insert_with(peer, HashMap::new).extend(captures);
         }
         Ok(wire[offset..].to_vec())
     }
@@ -540,7 +622,7 @@ pub struct UdpNoiseItem {
 pub struct UdpNoise {
     pub items: Vec<UdpNoiseItem>,
     pub reset: Range,
-    peer_next_reset: Arc<Mutex<HashMap<SocketAddr, Instant>>>,
+    peer_next_reset: PerPeer<Instant>,
     crypto: CryptoRef,
 }
 
@@ -565,7 +647,7 @@ impl UdpNoise {
         Ok(Self {
             items,
             reset: settings.reset,
-            peer_next_reset: Arc::new(Mutex::new(HashMap::new())),
+            peer_next_reset: Arc::new(Mutex::new(BoundedPeerMap::new())),
             crypto: c,
         })
     }
@@ -753,7 +835,7 @@ impl XdnsCodec {
             },
             is_client,
             crypto: c,
-            last_query: Arc::new(Mutex::new(HashMap::new())),
+            last_query: Arc::new(Mutex::new(BoundedPeerMap::new())),
         })
     }
 
@@ -962,7 +1044,7 @@ impl XicmpCodec {
             client_id,
             id: u16::from_be_bytes(id_bytes),
             seq: Arc::new(AtomicU16::new(1)),
-            peer_echo: Arc::new(Mutex::new(HashMap::new())),
+            peer_echo: Arc::new(Mutex::new(BoundedPeerMap::new())),
         })
     }
 
@@ -1365,5 +1447,38 @@ mod tests {
             assert!(got.is_none());
         }
         assert!(UdpLayer::compile(&CRYPTO, "xdns", &serde_json::json!({}), true).is_err());
+    }
+
+    #[test]
+    fn bounded_peer_map_evicts_and_caps_entries() {
+        let mut map = BoundedPeerMap::with_limits(4, Duration::from_secs(60));
+        for port in 1..=20u16 {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            map.insert(addr, port);
+            assert!(map.len() <= 4);
+        }
+        assert_eq!(map.len(), 4);
+
+        let mut ttl_map = BoundedPeerMap::with_limits(2, Duration::ZERO);
+        ttl_map.insert("127.0.0.1:1".parse().unwrap(), 1u8);
+        ttl_map.insert("127.0.0.1:2".parse().unwrap(), 2u8);
+        ttl_map.insert("127.0.0.1:3".parse().unwrap(), 3u8);
+        assert_eq!(ttl_map.len(), 1);
+        assert_eq!(ttl_map.get(&"127.0.0.1:3".parse().unwrap()), Some(&3u8));
+    }
+
+    #[test]
+    fn header_custom_rejects_invalid_packet_without_storing_peer() {
+        let settings: HeaderCustomUdpSettings = serde_json::from_value(serde_json::json!({
+            "client": [{"type": "hex", "packet": "cafebabe"}, {"rand": 4, "capture": "sid"}],
+            "server": [{"type": "str", "packet": "OK"}, {"reuse": "sid"}]
+        }))
+        .unwrap();
+        let server = HeaderCustomUdp::from_settings(&CRYPTO, settings, false).unwrap();
+        for port in 1..=10u16 {
+            let peer: SocketAddr = format!("10.0.0.1:{port}").parse().unwrap();
+            assert!(server.open(peer, b"deadbeef1234payload").is_err());
+        }
+        assert_eq!(server.state.lock().unwrap().len(), 0);
     }
 }

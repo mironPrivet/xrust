@@ -962,15 +962,18 @@ impl RoutingService for Api {
         let (tx, out_rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        let msg = event_to_proto(&event, &selectors);
-                        if tx.send(Ok(msg)).await.is_err() {
-                            break;
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    res = rx.recv() => match res {
+                        Ok(event) => {
+                            let msg = event_to_proto(&event, &selectors);
+                            if tx.send(Ok(msg)).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -1004,13 +1007,21 @@ impl RoutingService for Api {
         let config = req
             .config
             .ok_or_else(|| Status::invalid_argument("config missing"))?;
-        let Backend::Native(router) = self.backend.as_ref() else {
+        if !matches!(self.backend.as_ref(), Backend::Native(_)) {
             return Err(Status::unimplemented("add rule requires native router"));
-        };
+        }
         let rules = decode_add_rules(config)?;
-        router
-            .add_rules(rules, req.should_append)
-            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let backend = self.backend.clone();
+        let should_append = req.should_append;
+        tokio::task::spawn_blocking(move || {
+            let Backend::Native(router) = backend.as_ref() else {
+                unreachable!();
+            };
+            router.add_rules(rules, should_append)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("add rule task failed: {err}")))?
+        .map_err(|err| Status::invalid_argument(err.to_string()))?;
         Ok(Response::new(routing::AddRuleResponse {}))
     }
 
@@ -3062,5 +3073,31 @@ mod tests {
         let _ = sys.uptime;
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn subscribe_routing_stats_exits_on_idle_disconnect() {
+        let service = test_api(HashMap::new());
+        let Backend::Native(router) = service.backend.as_ref() else {
+            unreachable!();
+        };
+        let stream = routing::routing_service_server::RoutingService::subscribe_routing_stats(
+            &service,
+            Request::new(routing::SubscribeRoutingStatsRequest {
+                field_selectors: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(router.routing_subscriber_count(), 1);
+        drop(stream);
+        for _ in 0..50 {
+            if router.routing_subscriber_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(router.routing_subscriber_count(), 0);
     }
 }

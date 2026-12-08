@@ -950,8 +950,8 @@ async fn xhttp_session(
 }
 
 /// What follows a TLS or REALITY handshake without a carrier transport.
-async fn raw_session(
-    mut stream: TlsStream,
+async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: TlsStream<rustls::ServerSide, Io>,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -1129,6 +1129,26 @@ async fn session(
     } else {
         (peer, local_listener)
     };
+    if let Some(mask) = inbound
+        .fragment
+        .as_ref()
+        .filter(|m| m.needs_stream_wrapper())
+    {
+        let masked = Arc::new(mask.clone()).wrap(socket, true);
+        serve_transport(masked, peer, listener, inbound, backend, traffic).await
+    } else {
+        serve_transport(socket, peer, listener, inbound, backend, traffic).await
+    }
+}
+
+async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    socket: Io,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
     match &inbound.transport {
         Transport::Reality {
             tls,
@@ -1224,32 +1244,14 @@ async fn session(
             raw_session(stream, peer, listener, inbound, backend, traffic).await
         }
         Transport::Raw => {
-            if let Some(mask) = inbound
-                .fragment
-                .as_ref()
-                .filter(|m| m.needs_stream_wrapper())
-            {
-                let masked = Arc::new(mask.clone()).wrap(socket, true);
-                vless_session(masked, peer, listener, inbound, backend, traffic, None).await
-            } else {
-                vless_session(socket, peer, listener, inbound, backend, traffic, None).await
-            }
+            vless_session(socket, peer, listener, inbound, backend, traffic, None).await
         }
         Transport::Grpc(_)
         | Transport::Xhttp(_)
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
             let trusted = peer.ip().is_loopback();
-            if let Some(mask) = inbound
-                .fragment
-                .as_ref()
-                .filter(|m| m.needs_stream_wrapper())
-            {
-                let masked = Arc::new(mask.clone()).wrap(socket, true);
-                cleartext_session(masked, trusted, peer, listener, inbound, backend, traffic).await
-            } else {
-                cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
-            }
+            cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
         }
         Transport::WebSocketTls { tls, settings } => {
             let stream = timeout(
@@ -1363,13 +1365,13 @@ impl RealitySite<'_> {
 
 /// Authenticates a REALITY client and answers like the target would. `None`
 /// means the connection was not one of ours and has been served by the target.
-async fn accept_reality(
-    mut socket: TcpStream,
+async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut socket: Io,
     site: &RealitySite<'_>,
     tls: &Arc<rustls::ServerConfig>,
     verifier: &Arc<config::VerifyServerName>,
     post_handshake: &Arc<mimic::PostHandshake>,
-) -> Result<Option<TlsStream>> {
+) -> Result<Option<TlsStream<rustls::ServerSide, Io>>> {
     let mut preface = Vec::new();
     // Anything that is not an authentic ClientHello, however malformed or slow,
     // is the target's to answer: closing here would tell it apart from the target.
@@ -1416,14 +1418,14 @@ async fn accept_reality(
     Ok(Some(stream))
 }
 
-async fn pass_through(
-    mut socket: TcpStream,
+async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut socket: Io,
     mut site: RealityConnection,
     limits: fallback_limit::Limits,
     fragment: Option<&finalmask::Fragment>,
 ) -> Result<()> {
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
-        let (mut client_read, mut client_write) = socket.split();
+        let (mut client_read, mut client_write) = tokio::io::split(socket);
         let (mut site_read, mut site_write) = tokio::io::split(site.io());
         let progress = half_close::Progress::default();
         let up = async {
@@ -1447,7 +1449,7 @@ async fn pass_through(
         return Ok(());
     }
     if limits.enabled() {
-        let (mut client_read, mut client_write) = socket.split();
+        let (mut client_read, mut client_write) = tokio::io::split(socket);
         let (mut site_read, mut site_write) = match site {
             RealityConnection::Tcp(site) => {
                 let (read, write) = site.into_split();
@@ -1475,10 +1477,13 @@ async fn pass_through(
     }
     match site {
         RealityConnection::Tcp(mut site) => {
-            if splice::enabled() {
-                splice::copy_tcp(&mut socket, &mut site).await?;
+            if splice::enabled()
+                && let Some(tcp) =
+                    (&mut socket as &mut dyn std::any::Any).downcast_mut::<TcpStream>()
+            {
+                splice::copy_tcp(tcp, &mut site).await?;
             } else {
-                let (mut cr, mut cw) = socket.split();
+                let (mut cr, mut cw) = tokio::io::split(socket);
                 let (mut sr, mut sw) = site.split();
                 let progress = half_close::Progress::default();
                 let up = async {
@@ -1498,7 +1503,7 @@ async fn pass_through(
         }
         #[cfg(unix)]
         RealityConnection::Unix(mut site) => {
-            let (mut cr, mut cw) = socket.split();
+            let (mut cr, mut cw) = tokio::io::split(socket);
             let (mut sr, mut sw) = site.split();
             let progress = half_close::Progress::default();
             let up = async {
@@ -1976,8 +1981,8 @@ async fn open_sniffed_tcp(
 
 /// Reads until the ClientHello can be judged; every byte read stays in `bytes`.
 /// Returns it only for an authentic REALITY client.
-async fn client_hello(
-    socket: &mut TcpStream,
+async fn client_hello<Io: AsyncRead + Unpin>(
+    socket: &mut Io,
     bytes: &mut Vec<u8>,
     verifier: &VerifyServerName,
 ) -> Result<Option<RealityClientHelloProbe>> {

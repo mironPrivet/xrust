@@ -257,8 +257,19 @@ impl NodeLoadSampler {
                     .max(0.05);
                 prev_at = now;
 
+                // Sample /proc/* off the Tokio worker threads.
+                let iface_name = settings.interface.clone();
+                let (cur_cpu, mem_util, cur_iface_bytes) = tokio::task::spawn_blocking(move || {
+                    (
+                        read_cpu_jiffies(),
+                        read_mem_util().unwrap_or(0.0),
+                        read_iface_bytes(iface_name.as_deref()),
+                    )
+                })
+                .await
+                .unwrap_or((None, 0.0, None));
+
                 // 1. Hardware: CPU utilization via /proc/stat delta.
-                let cur_cpu = read_cpu_jiffies();
                 let cpu_util = match (prev_cpu, cur_cpu) {
                     (Some((p_idle, p_total)), Some((c_idle, c_total))) if c_total > p_total => {
                         let d_total = (c_total - p_total) as f64;
@@ -270,7 +281,7 @@ impl NodeLoadSampler {
                 prev_cpu = cur_cpu;
 
                 // 2. Hardware: RAM / memory pressure via /proc/meminfo (+ cgroup v2 if set).
-                let mem_util = read_mem_util().unwrap_or(0.0);
+                // (sampled above in `mem_util`)
 
                 // 3. Hardware: Active connections / socket count relative to configured max.
                 let active_conns = metrics.total_active_connections().max(0) as f64;
@@ -283,7 +294,6 @@ impl NodeLoadSampler {
                     (cur_proc_bytes.saturating_sub(prev_proc_bytes) as f64 * 8.0) / dt_secs;
                 prev_proc_bytes = cur_proc_bytes;
 
-                let cur_iface_bytes = read_iface_bytes(settings.interface.as_deref());
                 let iface_bps = match (prev_iface_bytes, cur_iface_bytes) {
                     (Some(prev), Some(cur)) => (cur.saturating_sub(prev) as f64 * 8.0) / dt_secs,
                     _ => 0.0,

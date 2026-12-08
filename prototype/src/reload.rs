@@ -210,8 +210,14 @@ impl ConfigReloader {
     pub async fn reload_from_disk(&self) -> Result<ReloadSummary> {
         let paths = self.paths.read().unwrap().clone();
         if paths.is_empty() {
-            let certs = self.cert_reloader.reload_all() as u32;
-            crate::log::restart()?;
+            let cert_reloader = self.cert_reloader.clone();
+            let certs = tokio::task::spawn_blocking(move || -> Result<u32> {
+                let certs = cert_reloader.reload_all() as u32;
+                crate::log::restart()?;
+                Ok(certs)
+            })
+            .await
+            .context("reload_from_disk task failed")??;
             return Ok(ReloadSummary {
                 certs_reloaded: certs,
                 ..Default::default()
@@ -246,39 +252,46 @@ impl ConfigReloader {
         let mut mgr = self.inbounds.lock().await;
 
         // ── Phase 1: Validate & prepare everything without mutating live state ──
-        let mut parsed: ReloadConfig = config::parse_reload_parts(value)?;
-        let prepared_log = parsed.log.as_ref().map(crate::log::prepare).transpose()?;
+        let backend = self.backend.clone();
+        let (parsed, prepared_log, prepared_router) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut parsed: ReloadConfig = config::parse_reload_parts(value)?;
+                let prepared_log = parsed.log.as_ref().map(crate::log::prepare).transpose()?;
 
-        let local_tags: HashSet<String> = parsed
-            .local
-            .iter()
-            .map(|i| i.tag.clone())
-            .chain(parsed.dokodemo.iter().map(|i| i.tag.clone()))
-            .chain(parsed.tun.iter().map(|i| i.tag.clone()))
-            .chain(parsed.reverse_bridges.iter().map(|b| b.tag.clone()))
-            .collect();
+                let local_tags: HashSet<String> = parsed
+                    .local
+                    .iter()
+                    .map(|i| i.tag.clone())
+                    .chain(parsed.dokodemo.iter().map(|i| i.tag.clone()))
+                    .chain(parsed.tun.iter().map(|i| i.tag.clone()))
+                    .chain(parsed.reverse_bridges.iter().map(|b| b.tag.clone()))
+                    .collect();
 
-        let routing_cfg = std::mem::take(&mut parsed.routing);
-        let outbounds_cfg = std::mem::take(&mut parsed.outbounds);
-        let dns_cfg = parsed.dns.take();
-        let fakedns_cfg = parsed.fakedns.take();
-        let observatory_cfg = parsed.observatory.take();
-        let burst_observatory_cfg = parsed.burst_observatory.take();
-        let reverse_portals_cfg = std::mem::take(&mut parsed.reverse_portals);
+                let routing_cfg = std::mem::take(&mut parsed.routing);
+                let outbounds_cfg = std::mem::take(&mut parsed.outbounds);
+                let dns_cfg = parsed.dns.take();
+                let fakedns_cfg = parsed.fakedns.take();
+                let observatory_cfg = parsed.observatory.take();
+                let burst_observatory_cfg = parsed.burst_observatory.take();
+                let reverse_portals_cfg = std::mem::take(&mut parsed.reverse_portals);
 
-        let prepared_router = match self.backend.as_ref() {
-            Backend::Native(router) => Some(router.prepare_reload(
-                routing_cfg,
-                outbounds_cfg,
-                dns_cfg,
-                fakedns_cfg,
-                observatory_cfg,
-                burst_observatory_cfg,
-                reverse_portals_cfg,
-                local_tags,
-            )?),
-            Backend::Go(_) => None,
-        };
+                let prepared_router = match backend.as_ref() {
+                    Backend::Native(router) => Some(router.prepare_reload(
+                        routing_cfg,
+                        outbounds_cfg,
+                        dns_cfg,
+                        fakedns_cfg,
+                        observatory_cfg,
+                        burst_observatory_cfg,
+                        reverse_portals_cfg,
+                        local_tags,
+                    )?),
+                    Backend::Go(_) => None,
+                };
+                Ok((parsed, prepared_log, prepared_router))
+            })
+            .await
+            .context("reload preparation task failed")??;
 
         // Determine which tags are kept/live-updated vs removed/recreated vs added.
         let mut desired_tags = HashSet::new();
@@ -505,7 +518,11 @@ impl ConfigReloader {
             }
         }
 
-        summary.certs_reloaded = self.cert_reloader.reload_all() as u32;
+        let cert_reloader = self.cert_reloader.clone();
+        summary.certs_reloaded =
+            tokio::task::spawn_blocking(move || cert_reloader.reload_all() as u32)
+                .await
+                .context("cert reload task failed")?;
         Ok(summary)
     }
 

@@ -1003,7 +1003,7 @@ impl BridgeWorker {
         });
 
         tokio::spawn(async move {
-            let _ = run_bridge_worker(
+            let _ = Box::pin(run_bridge_worker(
                 stream,
                 tag,
                 backend,
@@ -1012,7 +1012,7 @@ impl BridgeWorker {
                 active_connections,
                 inactivity_timeout,
                 stop_rx,
-            )
+            ))
             .await;
             closed.store(true, Ordering::Release);
         });
@@ -1241,7 +1241,10 @@ fn spawn_bridge_session(
     let (input, worker) = if network == TCP {
         let (read, write) = tokio::io::simplex(16 * 1024);
         let worker = workers.spawn(async move {
-            let result = bridge_tcp(id, read, &tag, &backend, &traffic, &target, &replies).await;
+            let result = Box::pin(bridge_tcp(
+                id, read, &tag, &backend, &traffic, &target, &replies,
+            ))
+            .await;
             let _ = replies
                 .send(encode_response(id, None, None, result.is_err()))
                 .await;
@@ -1251,7 +1254,8 @@ fn spawn_bridge_session(
     } else {
         let (sender, receiver) = mpsc::channel(16);
         let worker = workers.spawn(async move {
-            let result = bridge_udp(id, receiver, &tag, &backend, &traffic, &replies).await;
+            let result =
+                Box::pin(bridge_udp(id, receiver, &tag, &backend, &traffic, &replies)).await;
             let _ = replies
                 .send(encode_response(id, None, None, result.is_err()))
                 .await;
@@ -1290,14 +1294,14 @@ async fn bridge_tcp(
         peer,
         listener: peer,
     };
-    let origin = crate::open_metered_tcp(
+    let origin = Box::pin(crate::open_metered_tcp(
         backend,
         target,
         &Sniffing::default(),
         flow,
         traffic.clone(),
         &Detected::default(),
-    )
+    ))
     .await?;
 
     let idle = origin.meter().policy().conn_idle_timeout();
@@ -1310,7 +1314,7 @@ async fn bridge_tcp(
         Ok::<_, anyhow::Error>(())
     };
     let download = async {
-        let mut data = [0u8; MAX_CHUNK];
+        let mut data = vec![0u8; MAX_CHUNK];
         loop {
             let size = read.read(&mut data).await?;
             if size == 0 {

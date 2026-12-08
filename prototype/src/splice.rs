@@ -257,6 +257,12 @@ mod imp {
             let chunk = shaper
                 .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
                 .map_or(CHUNK, |limit| limit.min(CHUNK));
+            if chunk <= SMALL {
+                lease.carried = 0;
+                if let Some(pipe) = lease.pipe.as_mut() {
+                    pipe.shrink();
+                }
+            }
             let n = input
                 .async_io(Interest::READABLE, || {
                     move_bytes(input.as_raw_fd(), pipe_in, chunk)

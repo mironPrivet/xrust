@@ -448,13 +448,15 @@ impl TcpBridge {
     }
 }
 
-/// Creates a new `smoltcp` TCP socket with our standard buffer sizes.
+/// Creates a new `smoltcp` TCP socket with our standard buffer sizes and idle timeouts.
 pub fn new_tcp_socket() -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
     let mut sock = tcp::Socket::new(rx, tx);
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
+    sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+    sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
     sock
 }
 
@@ -650,5 +652,20 @@ pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Opt
             Some(pkt)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_tcp_socket_sets_timeout_and_keep_alive() {
+        let sock = new_tcp_socket();
+        assert_eq!(sock.timeout(), Some(smoltcp::time::Duration::from_secs(60)));
+        assert_eq!(
+            sock.keep_alive(),
+            Some(smoltcp::time::Duration::from_secs(30))
+        );
     }
 }

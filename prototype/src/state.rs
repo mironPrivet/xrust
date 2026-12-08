@@ -355,6 +355,19 @@ impl UserConnLimiter {
             .get(user_key)
             .map_or(0, |c| c.load(Ordering::Acquire))
     }
+
+    /// Removes a user's counter entry when the account is removed.
+    pub fn remove_user(&self, user_key: &str) {
+        self.counts.lock().unwrap().remove(user_key);
+    }
+
+    /// Drops idle entries that have no active connections or live guards.
+    pub fn prune_idle(&self) {
+        self.counts
+            .lock()
+            .unwrap()
+            .retain(|_, c| Arc::strong_count(c) > 1 || c.load(Ordering::Acquire) > 0);
+    }
 }
 
 fn now() -> i64 {
@@ -384,6 +397,7 @@ impl Traffic {
                     break;
                 };
                 stats.shaper.prune_idle(Duration::from_secs(300));
+                stats.user_limiter.prune_idle();
             }
         });
     }
@@ -428,6 +442,7 @@ impl Traffic {
             counters.remove(&format!("user>>>{email}>>>traffic>>>downlink"));
             drop(counters);
             self.shaper.remove_user(email);
+            self.user_limiter.remove_user(email);
         }
     }
 
@@ -975,5 +990,36 @@ mod tests {
 
         assert_eq!(limiter.active_for("cancel@test"), 0);
         assert!(limiter.acquire("cancel@test").is_some());
+    }
+
+    #[test]
+    fn user_conn_limiter_prunes_idle_and_removes_user() {
+        let stats = Traffic::default();
+        stats.user_limiter.set_max_per_user(2);
+
+        let g_active = stats.user_limiter.acquire("active@test").unwrap();
+        let g_idle = stats.user_limiter.acquire("idle@test").unwrap();
+        let g_removed = stats.user_limiter.acquire("removed@test").unwrap();
+        drop(g_idle);
+        drop(g_removed);
+
+        stats.remove_user("removed@test");
+        assert!(
+            !stats
+                .user_limiter
+                .counts
+                .lock()
+                .unwrap()
+                .contains_key("removed@test")
+        );
+
+        stats.user_limiter.prune_idle();
+        let map = stats.user_limiter.counts.lock().unwrap();
+        assert!(map.contains_key("active@test"));
+        assert!(!map.contains_key("idle@test"));
+        drop(map);
+        drop(g_active);
+        stats.user_limiter.prune_idle();
+        assert!(stats.user_limiter.counts.lock().unwrap().is_empty());
     }
 }
