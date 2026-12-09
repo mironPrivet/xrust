@@ -301,15 +301,6 @@ fn build_server(api: Api) -> tonic::transport::server::Router {
         .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
 }
 
-#[allow(dead_code)]
-pub async fn serve_tcp(
-    address: std::net::SocketAddr,
-    state: Arc<State>,
-    backend: Arc<Backend>,
-) -> Result<()> {
-    serve_tcp_with_reloader(address, state, backend, None).await
-}
-
 pub async fn serve_tcp_with_reloader(
     address: std::net::SocketAddr,
     state: Arc<State>,

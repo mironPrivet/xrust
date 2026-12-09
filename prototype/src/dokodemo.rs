@@ -119,25 +119,6 @@ impl Inbound {
         (self.address, self.tcp, self.udp)
     }
 
-    #[allow(dead_code)]
-    pub fn start(
-        self,
-        services: &mut tokio::task::JoinSet<Result<()>>,
-        backend: Arc<Backend>,
-        traffic: Arc<Traffic>,
-    ) -> Result<()> {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let tx = Arc::new(tx);
-        for task in self.start_handles(backend, traffic, rx)? {
-            let keep_tx = tx.clone();
-            services.spawn(async move {
-                let _keep_tx = keep_tx;
-                task.await?
-            });
-        }
-        Ok(())
-    }
-
     pub fn start_handles(
         self,
         backend: Arc<Backend>,

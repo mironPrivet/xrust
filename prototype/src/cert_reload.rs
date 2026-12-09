@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use rustls::ServerConfig;
-use tokio::sync::watch;
 
 type ConfigBuilder = Arc<dyn Fn() -> Result<Arc<ServerConfig>> + Send + Sync>;
 
@@ -164,71 +163,6 @@ impl CertReloader {
         });
         live
     }
-
-    /// Spawns a background task that reloads certs on `SIGHUP` (Unix) and on periodic
-    /// mtime polling every `interval`, stopping cleanly when `shutdown` becomes `true`.
-    #[allow(dead_code)]
-    pub fn spawn_watcher(
-        self: &Arc<Self>,
-        interval: Duration,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
-        let reloader = self.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick so we wait `interval` before the first poll.
-            ticker.tick().await;
-
-            #[cfg(unix)]
-            let mut sighup =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-
-            loop {
-                #[cfg(unix)]
-                {
-                    tokio::select! {
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        _ = ticker.tick() => {
-                            let n = reloader.check_mtime_all();
-                            if n > 0 {
-                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
-                            }
-                        }
-                        _ = async {
-                            match sighup.as_mut() {
-                                Some(sig) => { sig.recv().await; }
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => {
-                            let n = reloader.reload_all();
-                            eprintln!("TLS certificate hot-reload: SIGHUP reloaded {n} inbound(s)");
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    tokio::select! {
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        _ = ticker.tick() => {
-                            let n = reloader.check_mtime_all();
-                            if n > 0 {
-                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
-                            }
-                        }
-                    }
-                }
-            }
-        })
-    }
 }
 
 #[cfg(test)]
@@ -241,6 +175,7 @@ mod tests {
     use rustls::{ClientConfig, RootCertStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
 
     fn make_self_signed(cn: &str) -> (String, String, Vec<u8>) {
         let mut params = rcgen::CertificateParams::new(vec![cn.to_owned()]).unwrap();

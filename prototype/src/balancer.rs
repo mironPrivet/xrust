@@ -1336,24 +1336,6 @@ pub async fn observe_supervise(
     }
 }
 
-/// Probes the observed outbounds for as long as the core runs.
-#[allow(dead_code)]
-pub async fn observe(backend: Arc<Backend>) -> Result<()> {
-    observe_with_controls(backend, None, None).await
-}
-
-pub async fn observe_with_controls(
-    backend: Arc<Backend>,
-    traffic: Option<Arc<crate::state::Traffic>>,
-    refresh: Option<Arc<tokio::sync::Notify>>,
-) -> Result<()> {
-    let Backend::Native(router) = backend.as_ref() else {
-        bail!("observatory needs native routing");
-    };
-    let observer = router.observer().context("no observatory")?;
-    run_observer_loop(backend, observer, traffic, refresh).await
-}
-
 async fn probe_reactive_tags(
     backend: &Arc<Backend>,
     observer: &Arc<Observer>,

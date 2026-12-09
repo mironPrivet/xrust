@@ -145,24 +145,6 @@ impl Inbound {
 
 pub type LiveInbound = Arc<std::sync::RwLock<Arc<Inbound>>>;
 
-#[allow(dead_code)]
-pub async fn serve(
-    listener: TcpListener,
-    inbound: Arc<Inbound>,
-    backend: Arc<Backend>,
-    traffic: Arc<Traffic>,
-) -> Result<()> {
-    let (_tx, rx) = tokio::sync::watch::channel(false);
-    serve_live(
-        listener,
-        Arc::new(std::sync::RwLock::new(inbound)),
-        backend,
-        traffic,
-        rx,
-    )
-    .await
-}
-
 pub async fn serve_live(
     listener: TcpListener,
     live: LiveInbound,

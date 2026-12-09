@@ -582,11 +582,6 @@ fn encode_end(id: u16, error: bool) -> Vec<u8> {
     frame
 }
 
-#[allow(dead_code)]
-fn encode_heartbeat() -> Vec<u8> {
-    vec![0, 4, 0, 0, HEARTBEAT, 0]
-}
-
 enum ClientSession {
     Tcp(mpsc::Sender<Vec<u8>>),
     Udp {
