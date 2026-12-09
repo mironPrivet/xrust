@@ -2313,6 +2313,11 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
             .unwrap();
         return relay_spliced_tcp(client, remote, meter, policy, progress).await;
     }
+    let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
+        grpc::HUNK_DATA
+    } else {
+        half_close::COPY_BUFFER
+    };
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
@@ -2323,7 +2328,7 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        half_close::copy(&mut source, &mut write).await?;
+        half_close::copy_with_capacity(&mut source, &mut write, downlink_cap).await?;
         write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };

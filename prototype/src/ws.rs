@@ -285,8 +285,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Ws<S> {
             return Poll::Ready(Ok(0));
         }
         let stream = Pin::new(&mut self.stream);
-        ready!(stream.poll_ready(cx)).map_err(io_error)?;
-        let size = bytes.len().min(16 * 1024);
+        match stream.poll_ready(cx) {
+            Poll::Ready(res) => res.map_err(io_error)?,
+            Poll::Pending => {
+                self.outgoing = BytesMut::new();
+                return Poll::Pending;
+            }
+        }
+        let size = bytes.len().min(64 * 1024);
         self.outgoing.extend_from_slice(&bytes[..size]);
         let payload = self.outgoing.split().freeze();
         Pin::new(&mut self.stream)

@@ -24,7 +24,7 @@ const WINDOW: u32 = 1 << 20;
 const CHUNK: usize = 16 * 1024;
 /// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
 /// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
-const HUNK_DATA: usize = CHUNK - 17;
+pub const HUNK_DATA: usize = CHUNK - 17;
 /// Maximum payload packed into one `MultiHunk` frame: 4 chunks + framing stay under 64 KiB.
 const MULTI_HUNK_DATA: usize = 4 * HUNK_DATA;
 const MAX_MESSAGE: usize = 1024 * 1024;
@@ -193,7 +193,7 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
         .initial_window_size(window)
         // Wider than one stream, so a stalled flow cannot starve the others.
         .initial_connection_window_size(window.saturating_mul(4).min(MAX_HTTP2_WINDOW))
-        .max_send_buffer_size(64 * 1024)
+        .max_send_buffer_size(32 * 1024)
         .max_header_list_size(16 * 1024);
     builder
 }
@@ -550,14 +550,22 @@ impl GrpcWrite {
         cx: &mut Context<'_>,
         probe_len: usize,
     ) -> Poll<io::Result<usize>> {
+        if self.send.capacity() < probe_len {
+            self.send.reserve_capacity(probe_len);
+        }
         if self.send.capacity() != 0 {
             return Poll::Ready(Ok(self.send.capacity()));
         }
-        self.send.reserve_capacity(probe_len);
-        match ready!(self.send.poll_capacity(cx)) {
-            Some(Ok(n)) => Poll::Ready(Ok(n)),
-            Some(Err(err)) => Poll::Ready(Err(io::Error::other(err))),
-            None => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+        match self.send.poll_capacity(cx) {
+            Poll::Ready(Some(Ok(n))) => Poll::Ready(Ok(n)),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Err(io::Error::other(err))),
+            Poll::Ready(None) => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+            Poll::Pending => {
+                if self.outgoing.capacity() != 0 {
+                    self.outgoing = BytesMut::new();
+                }
+                Poll::Pending
+            }
         }
     }
 
@@ -585,10 +593,18 @@ impl GrpcWrite {
             let cap = if self.send.capacity() != 0 {
                 self.send.capacity()
             } else {
-                match ready!(self.send.poll_capacity(cx)) {
-                    Some(Ok(n)) => n,
-                    Some(Err(err)) => return Poll::Ready(Err(io::Error::other(err))),
-                    None => return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+                match self.send.poll_capacity(cx) {
+                    Poll::Ready(Some(Ok(n))) => n,
+                    Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
+                    Poll::Ready(None) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+                    }
+                    Poll::Pending => {
+                        if self.outgoing.capacity() != 0 {
+                            self.outgoing = BytesMut::new();
+                        }
+                        return Poll::Pending;
+                    }
                 }
             };
             if cap != 0 {
@@ -1075,10 +1091,9 @@ impl AsyncWrite for Stream {
 /// repeated bytes field is wire-identical, so this also serves TunMulti.
 pub(crate) fn put_hunk(frame: &mut BytesMut, data: &[u8]) {
     let length = 1 + prost::length_delimiter_len(data.len()) + data.len();
+    let len_be = (length as u32).to_be_bytes();
     frame.reserve(5 + length);
-    frame.extend_from_slice(&[0]);
-    frame.extend_from_slice(&(length as u32).to_be_bytes());
-    frame.extend_from_slice(&[0x0a]);
+    frame.extend_from_slice(&[0, len_be[0], len_be[1], len_be[2], len_be[3], 0x0a]);
     // The reservation above leaves room, so encoding cannot fail.
     let _ = prost::encode_length_delimiter(data.len(), frame);
     frame.extend_from_slice(data);

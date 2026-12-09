@@ -22,7 +22,39 @@ const WRITE_RECORD: usize = 8 * 1024;
 
 /// Socket reads start this small and grow while they keep filling it.
 const MIN_READ: usize = 4 * 1024;
-const MAX_READ: usize = 32 * 1024;
+const MAX_READ: usize = 64 * 1024;
+
+const TLS_BUF_POOL_LIMIT: usize = 8;
+const TLS_BUF_MAX_CAP: usize = 96 * 1024;
+
+thread_local! {
+    static TLS_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_tls_buf(min_cap: usize) -> Vec<u8> {
+    let reused = TLS_BUF_POOL.with(|pool| pool.borrow_mut().pop());
+    if let Some(mut buf) = reused {
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve(min_cap);
+        }
+        return buf;
+    }
+    Vec::with_capacity(min_cap)
+}
+
+fn release_tls_buf(buf: &mut Vec<u8>) {
+    let mut old = std::mem::take(buf);
+    if old.capacity() >= 16 * 1024 && old.capacity() <= TLS_BUF_MAX_CAP {
+        old.clear();
+        let _ = TLS_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < TLS_BUF_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
 
 /// The one receive buffer: the socket is read ahead into it and records are
 /// decrypted in place, one at a time. rustls' `VecInput` reallocates around
@@ -422,11 +454,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
 
     fn release_idle_buffers(&mut self) {
         if self.plaintext_offset == self.plaintext.len() {
-            self.plaintext = Vec::new();
+            release_tls_buf(&mut self.plaintext);
             self.plaintext_offset = 0;
         }
         if self.write_offset == self.outgoing.len() {
-            self.outgoing = Vec::new();
+            release_tls_buf(&mut self.outgoing);
             self.write_offset = 0;
         }
         if !self.joined.is_empty() || self.joined.capacity() != 0 {
@@ -466,6 +498,9 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 return Poll::Ready(Ok(false));
             }
         };
+        if self.plaintext.capacity() == 0 {
+            self.plaintext = take_tls_buf(16 * 1024);
+        }
         self.plaintext.clear();
         self.plaintext_offset = 0;
         input.end = input.record + size;
@@ -577,7 +612,10 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write(cx, src);
         }
-        let size = src.len().min(16_384);
+        let size = src.len().min(4 * 16_384);
+        if stream.outgoing.capacity() == 0 {
+            stream.outgoing = take_tls_buf(size + 256);
+        }
         for record in src[..size].chunks(WRITE_RECORD) {
             stream
                 .conn

@@ -537,10 +537,14 @@ impl AsyncWrite for Stream {
         send.reserve_capacity(requested);
         while send.capacity() == 0 {
             stream.writing = true;
-            match ready!(send.poll_capacity(cx)) {
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            match send.poll_capacity(cx) {
+                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(io::Error::other(error))),
+                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Poll::Pending => {
+                    stream.outgoing = BytesMut::new();
+                    return Poll::Pending;
+                }
             }
         }
         stream.writing = false;

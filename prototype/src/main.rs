@@ -10,6 +10,7 @@ fn main() -> anyhow::Result<()> {
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .global_queue_interval(61)
         .build()?
         .block_on(xrust::run_cli())
 }

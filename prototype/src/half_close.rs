@@ -66,37 +66,58 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
     }
 }
 /// Large enough that one write covers several TLS records now that Nagle is off.
-pub const COPY_BUFFER: usize = 16 * 1024;
-/// Bounded per-worker-thread cache of reusable copy buffers (max 128 KiB/thread)
+pub const COPY_BUFFER: usize = 32 * 1024;
+/// Bounded per-worker-thread cache of reusable copy buffers
 /// to eliminate hot-path `malloc`/`free` churn while keeping idle flows at 0 B.
 const COPY_POOL_LIMIT: usize = 8;
+const LARGE_COPY_POOL_LIMIT: usize = 4;
+const LARGE_COPY_MAX: usize = 64 * 1024;
 
 thread_local! {
     static COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
+    static LARGE_COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take_copy_buf(cap: usize) -> BytesMut {
-    if cap == COPY_BUFFER {
+    if cap <= COPY_BUFFER {
         let reused = COPY_BUF_POOL.with(|pool| pool.borrow_mut().pop());
         if let Some(mut buf) = reused {
             buf.clear();
             return buf;
         }
+        return BytesMut::with_capacity(COPY_BUFFER);
+    }
+    if cap <= LARGE_COPY_MAX {
+        let reused = LARGE_COPY_BUF_POOL.with(|pool| pool.borrow_mut().pop());
+        if let Some(mut buf) = reused {
+            buf.clear();
+            return buf;
+        }
+        return BytesMut::with_capacity(LARGE_COPY_MAX);
     }
     BytesMut::with_capacity(cap)
 }
 
 fn release_copy_buf(slot: &mut Option<BytesMut>) {
-    if let Some(mut buf) = slot.take()
-        && buf.capacity() == COPY_BUFFER
-    {
-        buf.clear();
-        let _ = COPY_BUF_POOL.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.len() < COPY_POOL_LIMIT {
-                pool.push(buf);
-            }
-        });
+    if let Some(mut buf) = slot.take() {
+        let cap = buf.capacity();
+        if cap == COPY_BUFFER {
+            buf.clear();
+            let _ = COPY_BUF_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < COPY_POOL_LIMIT {
+                    pool.push(buf);
+                }
+            });
+        } else if cap == LARGE_COPY_MAX {
+            buf.clear();
+            let _ = LARGE_COPY_BUF_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < LARGE_COPY_POOL_LIMIT {
+                    pool.push(buf);
+                }
+            });
+        }
     }
 }
 
