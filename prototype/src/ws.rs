@@ -98,6 +98,17 @@ impl<S> Ws<S> {
     }
 }
 
+fn websocket_config() -> WebSocketConfig {
+    let max_frame_batch = crate::mode::current_profile().ws_max_frame_batch;
+    let max_write_buffer_size = max_frame_batch.saturating_mul(2).saturating_add(4096);
+    WebSocketConfig::default()
+        .read_buffer_size(8 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(max_write_buffer_size)
+        .max_message_size(Some(2 * 1024 * 1024))
+        .max_frame_size(Some(2 * 1024 * 1024))
+}
+
 pub async fn accept<S>(
     socket: S,
     settings: &Settings,
@@ -109,12 +120,7 @@ where
     let mut pending = Bytes::new();
     let mut forwarded_ip = None;
     let path = settings.path.split('?').next().unwrap_or("/");
-    let config = WebSocketConfig::default()
-        .read_buffer_size(8 * 1024)
-        .write_buffer_size(0)
-        .max_write_buffer_size(64 * 1024)
-        .max_message_size(Some(2 * 1024 * 1024))
-        .max_frame_size(Some(2 * 1024 * 1024));
+    let config = websocket_config();
     let stream = accept_hdr_async_with_config(
         socket,
         |request: &Request, mut response: Response| {
@@ -223,6 +229,48 @@ mod tests {
             "headers": {"X-Custom": "value"}
         }));
         assert!(parsed.is_err());
+    }
+
+    #[tokio::test]
+    async fn performance_mode_sends_large_payload_without_write_buffer_full() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ModeGuard;
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                crate::mode::set_mode(crate::mode::CoreMode::Balanced);
+            }
+        }
+
+        crate::mode::set_mode(crate::mode::CoreMode::Performance);
+        let _guard = ModeGuard;
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let settings = Settings {
+            path: "/ws".into(),
+            host: String::new(),
+            accept_proxy_protocol: false,
+        };
+
+        let payload_len = 300 * 1024;
+        let server_task = tokio::spawn(async move {
+            let (mut ws, _) = accept(server_io, &settings, &[]).await.unwrap();
+            let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+            ws.write_all(&payload).await.unwrap();
+            ws.flush().await.unwrap();
+            (ws, payload)
+        });
+
+        let (client_stream, _) =
+            tokio_tungstenite::client_async("ws://localhost/ws", client_io)
+                .await
+                .unwrap();
+        let mut client_ws = Ws::new(client_stream);
+        let mut received = vec![0u8; payload_len];
+        client_ws.read_exact(&mut received).await.unwrap();
+
+        let (_server_ws, expected) = server_task.await.unwrap();
+        assert_eq!(received, expected);
     }
 }
 fn io_error(error: Error) -> io::Error {
