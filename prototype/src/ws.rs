@@ -110,7 +110,7 @@ where
     let mut forwarded_ip = None;
     let path = settings.path.split('?').next().unwrap_or("/");
     let config = WebSocketConfig::default()
-        .read_buffer_size(8 * 1024)
+        .read_buffer_size(64 * 1024)
         .write_buffer_size(0)
         .max_write_buffer_size(64 * 1024)
         .max_message_size(Some(2 * 1024 * 1024))

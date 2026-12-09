@@ -31,7 +31,7 @@ use tokio::time::timeout;
 use crate::bdp;
 use crate::xhttp_config::{Config, Place};
 
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 /// A session without a download request is forgotten after this.
 const SESSION_TTL: Duration = Duration::from_secs(30);
@@ -712,7 +712,8 @@ pub fn server_builder() -> h2::server::Builder {
         // Go's default; a client holding one connection puts every flow on it.
         .max_concurrent_streams(250)
         .max_header_list_size(16 * 1024)
-        .max_send_buffer_size(64 * 1024);
+        .max_frame_size(64 * 1024)
+        .max_send_buffer_size(2 * 1024 * 1024);
     builder
 }
 

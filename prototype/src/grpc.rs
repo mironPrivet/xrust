@@ -192,7 +192,8 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
     builder
         .initial_window_size(window)
         .initial_connection_window_size(crate::transport::H2_CONNECTION_WINDOW.max(window))
-        .max_send_buffer_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .max_send_buffer_size(2 * 1024 * 1024)
         .max_header_list_size(16 * 1024);
     builder
 }

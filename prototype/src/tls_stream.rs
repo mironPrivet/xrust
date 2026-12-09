@@ -577,7 +577,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write(cx, src);
         }
-        let size = src.len().min(16_384);
+        let size = src.len().min(4 * 16_384);
         for record in src[..size].chunks(WRITE_RECORD) {
             stream
                 .conn
