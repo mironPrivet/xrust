@@ -2,6 +2,8 @@
 
 Прокси-ядро на Rust, совместимое с Xray-core по JSON-конфигу и CLI. VMess и Trojan не поддерживаются.
 
+**Бенчмарки:** [сравнение производительности xrust v36 и Go Xray](docs/BENCHMARKS.md).
+
 ## Что добавлено сверх Xray-core
 
 ### Отпечатки TLS / REALITY (`fingerprint`)

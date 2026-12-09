@@ -66,7 +66,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
     }
 }
 /// Large enough that one write covers several TLS records now that Nagle is off.
-pub const COPY_BUFFER: usize = 16 * 1024;
+pub const COPY_BUFFER: usize = 32 * 1024;
 /// Bounded per-worker-thread cache of reusable copy buffers (max 128 KiB/thread)
 /// to eliminate hot-path `malloc`/`free` churn while keeping idle flows at 0 B.
 const COPY_POOL_LIMIT: usize = 8;
