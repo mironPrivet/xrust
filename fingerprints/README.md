@@ -2,8 +2,8 @@
 
 `profiles.json` is the single source of truth for all TLS / REALITY ClientHello and QUIC / HTTP/3 browser fingerprints shared by:
 
-- **XRUST** (`/mnt/data/rwvpn/xrust/XRUST`): `prototype/src/egress.rs` + `reality-rs/rustls/src/client/{config.rs,hs.rs}` + `crates/xcommon/src/quic_fingerprint.rs`
-- **CRUST** (`/home/miron/crust/src`): `crates/meow-transport/src/reality_hello.rs` + `crates/xcommon/src/quic_fingerprint.rs`
+- **XRUST**: `prototype/src/egress.rs` + `reality-rs/rustls/src/client/{config.rs,hs.rs}` + `crates/xcommon/src/quic_fingerprint.rs`
+- **CRUST**: `crates/meow-transport/src/reality_hello.rs` + `crates/xcommon/src/quic_fingerprint.rs`
 
 Default names (`chrome`, `firefox`, `safari`, `ios`, `edge`, `random`, `""`) always resolve to the **latest** custom browser captures (all with `X25519MLKEM768`). Older Xray/uTLS fingerprints (including non-ML-KEM profiles) are only selected when explicitly named.
 

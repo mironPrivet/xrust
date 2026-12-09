@@ -20,6 +20,11 @@ carries it. Structural requirements of this constitution are enforced natively
 by `cargo dev repo check` and `cargo dev docs check`; weakening those gates is
 subject to the same rule.
 
+## Disk Space Guardrail (Mandatory)
+
+- Always monitor `df -h` before heavy operations (builds, tests, Docker, worktrees, downloads).
+- Keep **at least 3 GB free** on all mounted disk partitions (e.g. `/` and data partitions). Never fill any partition to 0; if free space drops below 3 GB, stop and clean up temporary/build artifacts first.
+
 ## 1. Scope and authority
 
 This constitution governs all work on the xrust repository: source,

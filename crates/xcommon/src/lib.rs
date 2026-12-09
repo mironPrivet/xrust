@@ -37,7 +37,7 @@
 //! repository) exits non-zero on any difference; it needs both checkouts,
 //! so CI in either repository cannot run it: run it before every build or
 //! rollout of either core. Repository paths default to
-//! `/mnt/data/rwvpn/xrust/XRUST` and `/home/miron/crust/src`; override them
+//! the current repository root and sibling `../crust`; override them
 //! with `--xrust` / `--crust` or `XRUST_DIR` / `CRUST_DIR`.
 
 #![forbid(unsafe_code)]

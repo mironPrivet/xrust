@@ -58,3 +58,7 @@ __pycache__/
 
 # Standalone test builds of the shared crate (it is outside every workspace).
 /crates/xcommon/Cargo.lock
+
+# local todo
+to-do.md
+TODO.md

@@ -20,7 +20,9 @@ use super::noise::{
 use super::stack::build_udp_packet;
 use super::{AllowedIpsTable, DeviceConfig, Inbound, Outbound, parse_key};
 
-const XRAY_BIN: &str = "/mnt/data/rwvpn/xrust/tools/xray-26.11.9/xray";
+fn xray_bin() -> String {
+    std::env::var("XRAY_BIN").unwrap_or_else(|_| "xray".to_string())
+}
 
 fn b64(key: &[u8; 32]) -> String {
     STANDARD.encode(key)
@@ -367,7 +369,7 @@ async fn spawn_xray(config: serde_json::Value) -> (KillChildOnDrop, std::path::P
     tokio::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap())
         .await
         .unwrap();
-    let child = tokio::process::Command::new(XRAY_BIN)
+    let child = tokio::process::Command::new(xray_bin())
         .args(["run", "-c", path.to_str().unwrap()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -378,8 +380,9 @@ async fn spawn_xray(config: serde_json::Value) -> (KillChildOnDrop, std::path::P
 
 #[tokio::test]
 async fn interop_xrust_outbound_to_go_xray_inbound() {
-    if !Path::new(XRAY_BIN).exists() {
-        eprintln!("skipping Go Xray interop test: {XRAY_BIN} not found");
+    let bin = xray_bin();
+    if !Path::new(&bin).exists() {
+        eprintln!("skipping Go Xray interop test: {bin} not found");
         return;
     }
 
@@ -482,8 +485,9 @@ async fn interop_xrust_outbound_to_go_xray_inbound() {
 
 #[tokio::test]
 async fn interop_go_xray_outbound_to_xrust_inbound() {
-    if !Path::new(XRAY_BIN).exists() {
-        eprintln!("skipping Go Xray interop test: {XRAY_BIN} not found");
+    let bin = xray_bin();
+    if !Path::new(&bin).exists() {
+        eprintln!("skipping Go Xray interop test: {bin} not found");
         return;
     }
 

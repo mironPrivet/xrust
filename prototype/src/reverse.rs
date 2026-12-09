@@ -1380,7 +1380,9 @@ mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-    const XRAY_BIN: &str = "/mnt/data/rwvpn/xrust/tools/xray-26.11.9/xray";
+    fn xray_bin() -> String {
+        std::env::var("XRAY_BIN").unwrap_or_else(|_| "xray".to_string())
+    }
 
     fn reserve_tcp_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1791,7 +1793,7 @@ mod tests {
         // Go Xray 26.11.9 still ships `app/reverse` (loaded via protobuf), while its JSON
         // loader rejects top-level `"reverse"`. Convert the base JSON via `xray convert pb`
         // and append `xray.app.reverse.Config` to `xray.core.Config.app` (field 4).
-        let output = tokio::process::Command::new(XRAY_BIN)
+        let output = tokio::process::Command::new(xray_bin())
             .args([
                 "convert",
                 "pb",
@@ -1840,7 +1842,7 @@ mod tests {
         }
 
         std::fs::write(&pb_path, &pb_bytes).unwrap();
-        let child = tokio::process::Command::new(XRAY_BIN)
+        let child = tokio::process::Command::new(xray_bin())
             .args(["run", "-format", "pb", "-c", pb_path.to_str().unwrap()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -1852,8 +1854,9 @@ mod tests {
 
     #[tokio::test]
     async fn interop_xrust_bridge_to_go_xray_portal() {
-        if !std::path::Path::new(XRAY_BIN).exists() {
-            eprintln!("skipping interop test: {XRAY_BIN} not found");
+        let bin = xray_bin();
+        if !std::path::Path::new(&bin).exists() {
+            eprintln!("skipping interop test: {bin} not found");
             return;
         }
 
@@ -2030,8 +2033,9 @@ mod tests {
 
     #[tokio::test]
     async fn interop_go_xray_bridge_to_xrust_portal() {
-        if !std::path::Path::new(XRAY_BIN).exists() {
-            eprintln!("skipping interop test: {XRAY_BIN} not found");
+        let bin = xray_bin();
+        if !std::path::Path::new(&bin).exists() {
+            eprintln!("skipping interop test: {bin} not found");
             return;
         }
 

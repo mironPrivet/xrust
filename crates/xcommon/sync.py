@@ -20,8 +20,8 @@ import pathlib
 import shutil
 import sys
 
-DEFAULT_XRUST = "/mnt/data/rwvpn/xrust/XRUST"
-DEFAULT_CRUST = "/home/miron/crust/src"
+DEFAULT_XRUST = str(pathlib.Path(__file__).resolve().parents[2])
+DEFAULT_CRUST = str(pathlib.Path(__file__).resolve().parents[2].parent / "crust")
 CRATE = pathlib.Path("crates/xcommon")
 IGNORED = {"target", "Cargo.lock", "__pycache__"}
 

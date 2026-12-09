@@ -1690,6 +1690,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.24.0-dev.2"
+source = "git+https://github.com/mironPrivet/reality-rs?rev=2f9e5e2d8a97a8308513428d8a22489255883b79#2f9e5e2d8a97a8308513428d8a22489255883b79"
 dependencies = [
  "rustls-pki-types",
  "rustls-webpki 0.104.0-alpha.8",
@@ -1701,6 +1702,7 @@ dependencies = [
 [[package]]
 name = "rustls-aws-lc-rs"
 version = "0.24.0-dev.2"
+source = "git+https://github.com/mironPrivet/reality-rs?rev=2f9e5e2d8a97a8308513428d8a22489255883b79#2f9e5e2d8a97a8308513428d8a22489255883b79"
 dependencies = [
  "aws-lc-rs",
  "rcgen",

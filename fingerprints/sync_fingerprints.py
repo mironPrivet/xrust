@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Unified Browser Fingerprint Profiles Specification, Generator & Cross-Core Validator
-for XRUST (/mnt/data/rwvpn/xrust/XRUST) and CRUST (/home/miron/crust/src).
+for XRUST and CRUST.
 
 Modes:
   --check                  Verify 100% parity between profiles.json, xrust, and crust.
@@ -13,6 +13,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import re
 import subprocess
@@ -20,8 +21,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-DEFAULT_XRUST_ROOT = Path("/mnt/data/rwvpn/xrust/XRUST")
-DEFAULT_CRUST_ROOT = Path("/home/miron/crust/src")
+DEFAULT_XRUST_ROOT = Path(os.environ.get("XRUST_DIR", Path(__file__).resolve().parents[1]))
+DEFAULT_CRUST_ROOT = Path(os.environ.get("CRUST_DIR", Path(__file__).resolve().parents[1].parent / "crust"))
 
 # Canonical Rust TLS13 CipherSuite name -> hex codepoint
 RUSTLS_CIPHER_HEX: dict[str, str] = {
