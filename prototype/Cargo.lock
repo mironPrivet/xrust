@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "xrust"
-version = "26.11.9"
+version = "26.11.10"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
