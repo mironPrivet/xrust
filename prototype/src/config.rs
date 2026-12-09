@@ -131,7 +131,6 @@ fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option
 }
 
 pub struct Config {
-    pub mode: crate::mode::CoreMode,
     pub inbounds: Vec<Inbound>,
     pub shadowsocks: Vec<crate::shadowsocks::Inbound>,
     pub hysteria: Vec<crate::hysteria::Inbound>,
@@ -312,8 +311,6 @@ impl CompiledPolicy {
 
 #[derive(Deserialize)]
 struct Profile {
-    #[serde(default)]
-    mode: crate::mode::CoreMode,
     #[serde(default)]
     version: Option<VersionConfig>,
     #[serde(default)]
@@ -1262,7 +1259,6 @@ fn refuse_retired(profile: &serde_json::Value) -> Result<()> {
 }
 
 pub(crate) struct ReloadConfig {
-    pub mode: crate::mode::CoreMode,
     pub log: Option<crate::log::LogConfig>,
     pub policy: CompiledPolicy,
     pub inbounds: Vec<Inbound>,
@@ -1417,7 +1413,6 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         "observatory and burstObservatory cannot both be configured"
     );
     Ok(ReloadConfig {
-        mode: profile.mode,
         log: profile.log,
         policy,
         inbounds,
@@ -1886,7 +1881,6 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 .collect(),
         );
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
-        config.mode = profile.mode;
         config.api_tcp = api_tcp;
         config.metrics_listen = metrics_listen;
         if let Some(state) = Arc::get_mut(&mut config.state)
@@ -2433,7 +2427,6 @@ fn assemble(
         state.stats.user_limiter.set_max_per_user(limit);
     }
     Config {
-        mode: crate::mode::CoreMode::Balanced,
         inbounds,
         shadowsocks,
         hysteria: Vec::new(),

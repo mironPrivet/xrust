@@ -15,6 +15,8 @@ mod imp {
     const SMALL: usize = 64 * 1024;
     /// A pipe that has carried this much is worth a large buffer.
     const GROW_AFTER: usize = 4 << 20;
+    /// Large pipes at once: half of the default quota of an unprivileged user.
+    const BIG_PIPES: usize = 32;
     static BIG: AtomicUsize = AtomicUsize::new(0);
     static POOL: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
     static OPEN: AtomicUsize = AtomicUsize::new(0);
@@ -92,7 +94,7 @@ mod imp {
 
         fn grow(&mut self) {
             if self.big.is_none()
-                && let Ok(slot) = PipeSlot::acquire(&BIG, crate::mode::current_profile().big_pipes)
+                && let Ok(slot) = PipeSlot::acquire(&BIG, BIG_PIPES)
                 && self.resize(CHUNK)
             {
                 self.big = Some(slot);

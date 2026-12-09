@@ -882,19 +882,11 @@ const XRUST_TRUSTED_PP_SOURCES_SCHEMA = {
 function patchXraySchema(schema) {
     const defs = schema.definitions || {};
 
-    // 1. Root definition: add `mode`, `version`, `hints`, `reverse`
+    // 1. Root definition: add `version`, `hints`, `reverse`
     if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#/definitions/')) {
         const rootName = schema.$ref.slice('#/definitions/'.length);
         const rootDef = defs[rootName];
         if (rootDef && rootDef.properties) {
-            if (!rootDef.properties.mode) {
-                rootDef.properties.mode = {
-                    type: 'string',
-                    enum: ['efficient', 'balanced', 'performance'],
-                    default: 'balanced',
-                    description: 'XRUST performance/resource profile (efficient, balanced, performance).',
-                };
-            }
             if (!rootDef.properties.version) {
                 rootDef.properties.version = XRUST_VERSION_SCHEMA;
             }
@@ -1451,16 +1443,7 @@ ${PATCH_MARKER_START}
     function validateAndSanitizeXrust(cfg) {
         if (!isPlainObject(cfg)) return null;
 
-        // 1. mode, version, hints, reverse
-        if (cfg.mode !== undefined && cfg.mode !== null) {
-            if (typeof cfg.mode !== 'string' || !['efficient', 'balanced', 'performance'].includes(cfg.mode)) {
-                return 'xrust: invalid mode ' + JSON.stringify(cfg.mode) + ': expected one of "efficient", "balanced", "performance"';
-            }
-            delete cfg.mode;
-        } else if (cfg.mode === null) {
-            delete cfg.mode;
-        }
-
+        // 1. version, hints, reverse
         const verErr = validateVersion(cfg.version);
         if (verErr) return 'xrust: ' + verErr;
         if (cfg.version !== undefined) delete cfg.version;
