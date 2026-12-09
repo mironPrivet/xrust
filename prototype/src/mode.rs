@@ -167,11 +167,11 @@ pub const BALANCED_PROFILE: ModeProfile = ModeProfile {
 
     grpc_initial_window: 1 << 20,
     grpc_initial_conn_window: 4 << 20,
-    grpc_max_send_buffer: 32 * 1024,
+    grpc_max_send_buffer: 16 * 1024,
 
     xhttp_initial_window: 2 << 20,
     xhttp_initial_conn_window: 2 << 20,
-    xhttp_max_send_buffer: 64 * 1024,
+    xhttp_max_send_buffer: 32 * 1024,
 
     ws_max_frame_batch: 64 * 1024,
 
@@ -196,11 +196,11 @@ pub const PERFORMANCE_PROFILE: ModeProfile = ModeProfile {
 
     grpc_initial_window: 2 << 20,
     grpc_initial_conn_window: 8 << 20,
-    grpc_max_send_buffer: 64 * 1024,
+    grpc_max_send_buffer: 16 * 1024,
 
     xhttp_initial_window: 4 << 20,
     xhttp_initial_conn_window: 4 << 20,
-    xhttp_max_send_buffer: 128 * 1024,
+    xhttp_max_send_buffer: 64 * 1024,
 
     ws_max_frame_batch: 128 * 1024,
 
