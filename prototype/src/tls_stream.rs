@@ -22,10 +22,6 @@ const WRITE_RECORD: usize = 8 * 1024;
 
 /// Socket reads start this small and grow while they keep filling it.
 const MIN_READ: usize = 4 * 1024;
-const MAX_READ: usize = 64 * 1024;
-
-const TLS_BUF_POOL_LIMIT: usize = 8;
-const TLS_BUF_MAX_CAP: usize = 96 * 1024;
 
 thread_local! {
     static TLS_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -44,12 +40,13 @@ fn take_tls_buf(min_cap: usize) -> Vec<u8> {
 }
 
 fn release_tls_buf(buf: &mut Vec<u8>) {
+    let profile = crate::mode::current_profile();
     let mut old = std::mem::take(buf);
-    if old.capacity() >= 16 * 1024 && old.capacity() <= TLS_BUF_MAX_CAP {
+    if old.capacity() >= 16 * 1024 && old.capacity() <= profile.tls_buf_max_cap {
         old.clear();
         let _ = TLS_BUF_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.len() < TLS_BUF_POOL_LIMIT {
+            if pool.len() < profile.tls_buf_pool_limit {
                 pool.push(old);
             }
         });
@@ -141,7 +138,7 @@ impl Input {
                 let got = free.filled().len();
                 self.filled += got;
                 if got == room {
-                    self.target = (self.target * 2).min(MAX_READ);
+                    self.target = (self.target * 2).min(crate::mode::current_profile().tls_max_read);
                 } else if got < self.target / 4 {
                     self.target = (self.target / 2).max(MIN_READ);
                 }
@@ -612,7 +609,9 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write(cx, src);
         }
-        let size = src.len().min(4 * 16_384);
+        let size = src
+            .len()
+            .min(crate::mode::current_profile().tls_max_write_batch);
         if stream.outgoing.capacity() == 0 {
             stream.outgoing = take_tls_buf(size + 256);
         }

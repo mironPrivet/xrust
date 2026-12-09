@@ -38,6 +38,7 @@ mod log;
 mod masquerade;
 pub mod metrics;
 mod mimic;
+pub mod mode;
 mod mux;
 mod net_monitor;
 #[cfg(test)]
@@ -465,12 +466,18 @@ pub async fn run_cli() -> Result<()> {
     }
     let mut config = config::load_many(&paths).await?;
     if test_only {
-        println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
+        println!(
+            "XRUST Core {}: Configuration OK (mode: {})",
+            env!("CARGO_PKG_VERSION"),
+            config.mode
+        );
         return Ok(());
     }
+    mode::set_mode(config.mode);
     println!(
-        "XRUST Core {} (Rust native core) started",
-        env!("CARGO_PKG_VERSION")
+        "XRUST Core {} (Rust native core, mode: {}) started",
+        env!("CARGO_PKG_VERSION"),
+        config.mode
     );
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
@@ -2316,7 +2323,7 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
         grpc::HUNK_DATA
     } else {
-        half_close::COPY_BUFFER
+        half_close::copy_buffer_size()
     };
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();

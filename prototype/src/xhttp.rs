@@ -699,17 +699,15 @@ async fn keep_answering<F, R>(
 }
 
 pub fn server_builder() -> h2::server::Builder {
-    // Twice the 1 MiB of Go's HTTP/2 server, which Xray's XHTTP runs on: h2 returns
-    // capacity only in halves of the window.
-    const WINDOW: u32 = 2 << 20;
+    let profile = crate::mode::current_profile();
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_window_size(WINDOW)
-        .initial_connection_window_size(WINDOW)
+        .initial_window_size(profile.xhttp_initial_window)
+        .initial_connection_window_size(profile.xhttp_initial_conn_window)
         // Go's default; a client holding one connection puts every flow on it.
         .max_concurrent_streams(250)
         .max_header_list_size(16 * 1024)
-        .max_send_buffer_size(64 * 1024);
+        .max_send_buffer_size(profile.xhttp_max_send_buffer);
     builder
 }
 

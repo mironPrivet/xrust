@@ -65,13 +65,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
         result
     }
 }
-/// Large enough that one write covers several TLS records now that Nagle is off.
+/// Default balanced copy buffer size; hot paths read [`copy_buffer_size()`].
 pub const COPY_BUFFER: usize = 32 * 1024;
-/// Bounded per-worker-thread cache of reusable copy buffers
-/// to eliminate hot-path `malloc`/`free` churn while keeping idle flows at 0 B.
-const COPY_POOL_LIMIT: usize = 8;
-const LARGE_COPY_POOL_LIMIT: usize = 4;
-const LARGE_COPY_MAX: usize = 64 * 1024;
+
+#[inline]
+pub fn copy_buffer_size() -> usize {
+    crate::mode::current_profile().copy_buffer
+}
 
 thread_local! {
     static COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
@@ -79,41 +79,47 @@ thread_local! {
 }
 
 fn take_copy_buf(cap: usize) -> BytesMut {
-    if cap <= COPY_BUFFER {
+    let profile = crate::mode::current_profile();
+    if cap <= profile.copy_buffer {
         let reused = COPY_BUF_POOL.with(|pool| pool.borrow_mut().pop());
         if let Some(mut buf) = reused {
             buf.clear();
-            return buf;
+            if buf.capacity() >= cap {
+                return buf;
+            }
         }
-        return BytesMut::with_capacity(COPY_BUFFER);
+        return BytesMut::with_capacity(profile.copy_buffer);
     }
-    if cap <= LARGE_COPY_MAX {
+    if cap <= profile.large_copy_max {
         let reused = LARGE_COPY_BUF_POOL.with(|pool| pool.borrow_mut().pop());
         if let Some(mut buf) = reused {
             buf.clear();
-            return buf;
+            if buf.capacity() >= cap {
+                return buf;
+            }
         }
-        return BytesMut::with_capacity(LARGE_COPY_MAX);
+        return BytesMut::with_capacity(profile.large_copy_max);
     }
     BytesMut::with_capacity(cap)
 }
 
 fn release_copy_buf(slot: &mut Option<BytesMut>) {
     if let Some(mut buf) = slot.take() {
+        let profile = crate::mode::current_profile();
         let cap = buf.capacity();
-        if cap == COPY_BUFFER {
+        if cap == profile.copy_buffer {
             buf.clear();
             let _ = COPY_BUF_POOL.try_with(|pool| {
                 let mut pool = pool.borrow_mut();
-                if pool.len() < COPY_POOL_LIMIT {
+                if pool.len() < profile.copy_pool_limit {
                     pool.push(buf);
                 }
             });
-        } else if cap == LARGE_COPY_MAX {
+        } else if cap == profile.large_copy_max {
             buf.clear();
             let _ = LARGE_COPY_BUF_POOL.try_with(|pool| {
                 let mut pool = pool.borrow_mut();
-                if pool.len() < LARGE_COPY_POOL_LIMIT {
+                if pool.len() < profile.large_copy_pool_limit {
                     pool.push(buf);
                 }
             });
@@ -126,7 +132,7 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
-    copy_with_capacity(reader, writer, COPY_BUFFER).await
+    copy_with_capacity(reader, writer, copy_buffer_size()).await
 }
 
 pub async fn copy_with_capacity<R, W>(

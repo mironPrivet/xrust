@@ -292,7 +292,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Ws<S> {
                 return Poll::Pending;
             }
         }
-        let size = bytes.len().min(64 * 1024);
+        let size = bytes.len().min(crate::mode::current_profile().ws_max_frame_batch);
         self.outgoing.extend_from_slice(&bytes[..size]);
         let payload = self.outgoing.split().freeze();
         Pin::new(&mut self.stream)

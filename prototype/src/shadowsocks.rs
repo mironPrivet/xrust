@@ -749,13 +749,14 @@ async fn tcp_session(
     let (source, mut destination) = origin.into_split();
     let mut ss_reader = progress.reader(ss_reader);
     let mut source = progress.reader(source);
+    let batch = batch_bytes();
     let uplink = async {
-        half_close::copy_with_capacity(&mut ss_reader, &mut destination, BATCH).await?;
+        half_close::copy_with_capacity(&mut ss_reader, &mut destination, batch).await?;
         destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        half_close::copy_with_capacity(&mut source, &mut ss_writer, BATCH).await?;
+        half_close::copy_with_capacity(&mut source, &mut ss_writer, batch).await?;
         ss_writer.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -890,7 +891,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for SsChunkReader<R> {
                             this.wire.copy_within(this.wire_pos..this.wire_filled, 0);
                             this.wire_filled -= this.wire_pos;
                             this.wire_pos = 0;
-                            let want = needed.max(BATCH + 4 * (2 + TAG_SIZE) + 4 * TAG_SIZE);
+                            let chunks = crate::mode::current_profile().ss_batch_chunks;
+                            let want = needed
+                                .max(chunks * MAX_CHUNK + chunks * (2 + TAG_SIZE) + chunks * TAG_SIZE);
                             if this.wire.len() < want {
                                 if this.wire_filled == 0 {
                                     this.wire = take_wire_buf(want);
@@ -995,32 +998,45 @@ enum WriterMode<'a> {
     },
 }
 
-const SS_WIRE_POOL_LIMIT: usize = 4;
-const SS_WIRE_BUF_CAP: usize = BATCH + 4 * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64;
+#[inline]
+pub(crate) fn batch_bytes() -> usize {
+    crate::mode::current_profile().ss_batch_chunks * MAX_CHUNK
+}
+
+#[inline]
+fn wire_buf_cap() -> usize {
+    let chunks = crate::mode::current_profile().ss_batch_chunks;
+    chunks * MAX_CHUNK + chunks * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64
+}
 
 thread_local! {
     static SS_WIRE_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn take_wire_buf(min_cap: usize) -> Vec<u8> {
-    if min_cap <= SS_WIRE_BUF_CAP {
+    let cap = wire_buf_cap();
+    if min_cap <= cap {
         let reused = SS_WIRE_POOL.with(|pool| pool.borrow_mut().pop());
         if let Some(mut buf) = reused {
             buf.clear();
-            return buf;
+            if buf.capacity() >= min_cap {
+                return buf;
+            }
         }
-        return Vec::with_capacity(SS_WIRE_BUF_CAP);
+        return Vec::with_capacity(cap);
     }
     Vec::with_capacity(min_cap)
 }
 
 fn release_wire_buf(buf: &mut Vec<u8>) {
+    let profile = crate::mode::current_profile();
+    let cap = wire_buf_cap();
     let mut old = std::mem::take(buf);
-    if old.capacity() >= SS_WIRE_BUF_CAP && old.capacity() <= SS_WIRE_BUF_CAP * 2 {
+    if old.capacity() >= cap && old.capacity() <= cap * 2 {
         old.clear();
         let _ = SS_WIRE_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.len() < SS_WIRE_POOL_LIMIT {
+            if pool.len() < profile.ss_wire_pool_limit {
                 pool.push(old);
             }
         });
@@ -1099,7 +1115,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
         if src.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = src.len().min(BATCH);
+        let take = src.len().min(batch_bytes());
         let input = &src[..take];
         let chunks = take.div_ceil(MAX_CHUNK);
         let needed = take + chunks * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64;

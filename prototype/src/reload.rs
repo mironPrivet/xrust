@@ -357,6 +357,7 @@ impl ConfigReloader {
         }
 
         parsed.policy.apply(&self.state.stats);
+        crate::mode::set_mode(parsed.mode);
         self.state.stats.load_sampler.reconfigure(&parsed.hints);
 
         if let (Backend::Native(router), Some(prouter)) = (self.backend.as_ref(), prepared_router) {

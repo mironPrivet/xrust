@@ -20,7 +20,6 @@ use tokio::time::timeout;
 use crate::bdp;
 
 /// Receive window of a stream until the estimator finds the path needs more.
-const WINDOW: u32 = 1 << 20;
 const CHUNK: usize = 16 * 1024;
 /// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
 /// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
@@ -182,18 +181,21 @@ impl Settings {
 
 #[cfg(test)]
 pub fn server_builder() -> h2::server::Builder {
-    server_builder_with_window(WINDOW)
+    let profile = crate::mode::current_profile();
+    server_builder_with_window(profile.grpc_initial_window, Some(profile.grpc_initial_conn_window))
 }
 
-fn server_builder_with_window(window: u32) -> h2::server::Builder {
+fn server_builder_with_window(window: u32, conn_window: Option<u32>) -> h2::server::Builder {
+    let profile = crate::mode::current_profile();
     // No stream limit, as in grpc-go: a client holds one connection for every flow.
     // The windows start here and follow the bandwidth-delay product (see `bdp`).
+    let conn = conn_window.unwrap_or_else(|| window.saturating_mul(4).min(MAX_HTTP2_WINDOW));
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(window)
         // Wider than one stream, so a stalled flow cannot starve the others.
-        .initial_connection_window_size(window.saturating_mul(4).min(MAX_HTTP2_WINDOW))
-        .max_send_buffer_size(32 * 1024)
+        .initial_connection_window_size(conn)
+        .max_send_buffer_size(profile.grpc_max_send_buffer)
         .max_header_list_size(16 * 1024);
     builder
 }
@@ -231,12 +233,18 @@ where
     F: Fn(Stream, Option<IpAddr>) -> R,
     R: Future<Output = Result<()>> + Send + 'static,
 {
+    let profile = crate::mode::current_profile();
     let initial_window = settings.initial_window_size();
-    let base_window = initial_window.unwrap_or(WINDOW);
+    let base_window = initial_window.unwrap_or(profile.grpc_initial_window);
+    let conn_window = if initial_window.is_none() {
+        Some(profile.grpc_initial_conn_window)
+    } else {
+        None
+    };
     let adaptive = initial_window.is_none();
     let mut connection = timeout(
         crate::CONNECT_TIMEOUT,
-        server_builder_with_window(base_window).handshake(stream),
+        server_builder_with_window(base_window, conn_window).handshake(stream),
     )
     .await??;
     let mut tunnels = JoinSet::new();
