@@ -82,7 +82,10 @@ impl VlessAddons {
                     let (len, n) = read_varint(input)?;
                     input = &input[n..];
                     let len = usize::try_from(len)?;
-                    ensure!(input.len() >= len, "truncated length-delimited protobuf field");
+                    ensure!(
+                        input.len() >= len,
+                        "truncated length-delimited protobuf field"
+                    );
                     input = &input[len..];
                 }
                 (_, 5) => {
@@ -241,7 +244,8 @@ pub fn encode_request_header(out: &mut Vec<u8>, header: &VlessRequestHeader) -> 
     out.push(header.version);
     out.extend_from_slice(header.uuid.as_bytes());
     if header.addons.flow == VISION_FLOW_STR {
-        let mut addons_buf = Vec::with_capacity(2 + header.addons.flow.len() + header.addons.seed.len());
+        let mut addons_buf =
+            Vec::with_capacity(2 + header.addons.flow.len() + header.addons.seed.len());
         header.addons.encode_protobuf(&mut addons_buf);
         let len = u8::try_from(addons_buf.len())?;
         out.push(len);
@@ -262,7 +266,10 @@ pub fn parse_response_header(input: &[u8]) -> Result<(VlessResponseHeader, usize
     let version = input[0];
     ensure!(version == VERSION, "unexpected response version: {version}");
     let addons_len = usize::from(input[1]);
-    ensure!(input.len() >= 2 + addons_len, "truncated VLESS response addons");
+    ensure!(
+        input.len() >= 2 + addons_len,
+        "truncated VLESS response addons"
+    );
     let addons = if addons_len == 0 {
         VlessAddons::default()
     } else {
@@ -275,7 +282,8 @@ pub fn parse_response_header(input: &[u8]) -> Result<(VlessResponseHeader, usize
 pub fn encode_response_header(out: &mut Vec<u8>, header: &VlessResponseHeader) -> Result<()> {
     out.push(header.version);
     if header.addons.flow == VISION_FLOW_STR {
-        let mut addons_buf = Vec::with_capacity(2 + header.addons.flow.len() + header.addons.seed.len());
+        let mut addons_buf =
+            Vec::with_capacity(2 + header.addons.flow.len() + header.addons.seed.len());
         header.addons.encode_protobuf(&mut addons_buf);
         let len = u8::try_from(addons_buf.len())?;
         out.push(len);
