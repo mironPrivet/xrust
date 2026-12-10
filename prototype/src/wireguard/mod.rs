@@ -1067,7 +1067,8 @@ async fn handle_outbound_wire_packet(
 struct RawInboundProfile {
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     settings: serde_json::Value,
     sniffing: Option<Sniffing>,
 }
@@ -1085,7 +1086,8 @@ impl Inbound {
             serde_json::from_value(value).context("invalid WireGuard inbound")?;
         ensure!(profile.port != 0, "WireGuard inbound without a port");
         let config = DeviceConfig::parse(profile.settings, false)?;
-        let listen_ip = profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let listen_ip =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(listen_ip, profile.port),

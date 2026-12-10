@@ -32,7 +32,7 @@ const CHUNK: usize = 32 * 1024;
 const UPSTREAM: Duration = Duration::from_secs(30);
 
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     #[serde(rename = "type")]
     kind: String,

@@ -53,7 +53,8 @@ mod imp {
             let mut inbounds = vec![
                 json!({"tag":"REMNAWAVE_API_INBOUND","listen":format!("@{api_name}"),"protocol":"tunnel"}),
             ];
-            let original = profile["inbounds"].as_array().context("inbounds missing")?;
+            let no_inbounds = Vec::new();
+            let original = profile["inbounds"].as_array().unwrap_or(&no_inbounds);
             for inbound in original
                 .iter()
                 .filter(|inbound| inbound["protocol"] == "vless")

@@ -2,6 +2,18 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [v39] - 2026-12-10
+
+#### Исправлено
+- `decode test config: missing field listen` в `xlogs` Remnanode: любой конфиг без `inbounds` и `reverse` (в том числе `{}`) разбирался как тестовая фикстура, где `listen` обязателен. Теперь как фикстура разбирается только конфиг с её полями, остальное как профиль Xray. Профиль без `outbounds` и без inbound'ов допустим (ядро ждёт конфиг), как в Xray.
+- `listen` у inbound'ов (Hysteria, dokodemo/API, shadowsocks, WireGuard, SOCKS/HTTP): пустое или отсутствующее значение означает 0.0.0.0, `localhost` принимается, как в Xray.
+- `Connection refused (os error 111)` при старте: Remnanode запускает ядро раньше, чем слушает внутренний сокет `@rwint-*`. Ядро ждёт сокет до 5 с (повтор каждые 200 мс) и при неудаче выходит с ошибкой `failed to dial to config socket @<имя>`, чтобы supervisor перезапустил его.
+- `unsupported Hysteria inbound: unknown field ignoreClientBandwidth`: неизвестные поля `hysteriaSettings` и `masquerade` больше не отвергаются (Go-декодер их игнорирует), в лог пишется предупреждение.
+
+#### Добавлено
+- `hysteriaSettings.ignoreClientBandwidth`: Brutal не включается, сервер отдаёт `hysteria-cc-rx: 0`, соединение идёт на BBR. В Xray 26.11.9 поля нет, его присылает панель.
+- ABI-функция `xrust_abi_hysteria_inbound_json` и Go-тест к ней.
+
 ## [v35] - 2026-12-08
 
 #### Исправлено

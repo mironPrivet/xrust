@@ -117,10 +117,9 @@ impl Inbound {
             }
         }
         ensure!(profile.port != 0, "invalid local inbound port");
-        let listen = match profile.listen.as_deref() {
-            None | Some("") => Ipv4Addr::LOCALHOST.into(),
-            Some(text) => text.parse::<IpAddr>().context("invalid local listen IP")?,
-        };
+        let listen =
+            crate::config::listen_ip(profile.listen.as_deref(), Ipv4Addr::LOCALHOST.into())
+                .context("invalid local listen IP")?;
         Ok(Self {
             tag: profile.tag,
             // Xray's default is every address; a client proxy without a password

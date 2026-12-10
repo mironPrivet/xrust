@@ -73,7 +73,8 @@ impl Client {
 pub struct Profile {
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     settings: Settings,
     stream_settings: Stream,
     sniffing: Option<Sniffing>,
@@ -132,14 +133,42 @@ struct Tls {
     _max_version: String,
 }
 
+/// Xray's `HysteriaConfig`. Unknown names are ignored there and here (with a warning,
+/// see `Inbound::parse`).
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 struct HysteriaSettings {
     version: u8,
     auth: String,
     udp_idle_timeout: u64,
     masquerade: crate::masquerade::Settings,
+    /// Not in Xray 26.11.9 (its decoder ignores it), but a panel passes it on from
+    /// Hysteria's own server option: congestion control ignores the bandwidth the
+    /// client declares, so Brutal never starts and BBR carries the connection.
+    ignore_client_bandwidth: bool,
 }
+
+/// The names `HysteriaSettings` reads.
+const HYSTERIA_SETTINGS: &[&str] = &[
+    "version",
+    "auth",
+    "udpIdleTimeout",
+    "masquerade",
+    "ignoreClientBandwidth",
+];
+
+/// The names `masquerade` reads, as Xray's `Masquerade`.
+const MASQUERADE_SETTINGS: &[&str] = &[
+    "type",
+    "dir",
+    "url",
+    "rewriteHost",
+    "xForwarded",
+    "insecure",
+    "content",
+    "headers",
+    "statusCode",
+];
 
 pub struct Inbound {
     pub tag: String,
@@ -152,6 +181,8 @@ pub struct Inbound {
     udp_idle: Duration,
     masquerade: Arc<Masquerade>,
     congestion: Congestion,
+    /// `ignoreClientBandwidth`: Brutal is left out, as when the client names no rate.
+    ignore_client_bandwidth: bool,
     up: u64,
     down: u64,
     quic: Params,
@@ -160,6 +191,17 @@ pub struct Inbound {
 
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
+        let what = format!(
+            "Hysteria inbound {}",
+            value["tag"].as_str().unwrap_or("untagged")
+        );
+        let hysteria = value.pointer("/streamSettings/hysteriaSettings");
+        crate::config::warn_unknown_fields(hysteria, HYSTERIA_SETTINGS, &what);
+        crate::config::warn_unknown_fields(
+            hysteria.and_then(|settings| settings.get("masquerade")),
+            MASQUERADE_SETTINGS,
+            &format!("{what} masquerade"),
+        );
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Hysteria inbound")?;
         let stream = profile.stream_settings;
@@ -202,7 +244,11 @@ impl Inbound {
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(
-                profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                crate::config::listen_ip(
+                    profile.listen.as_deref(),
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                )
+                .context("invalid Hysteria listen address")?,
                 profile.port,
             ),
             users: Arc::new(RwLock::new(users)),
@@ -215,11 +261,32 @@ impl Inbound {
             }),
             masquerade: Arc::new(Masquerade::compile(settings.masquerade)?),
             congestion,
+            ignore_client_bandwidth: settings.ignore_client_bandwidth,
             up,
             down,
             quic,
             udp_mask,
         })
+    }
+
+    pub(crate) fn udp_idle_seconds(&self) -> u64 {
+        self.udp_idle.as_secs()
+    }
+
+    pub(crate) fn ignore_client_bandwidth(&self) -> bool {
+        self.ignore_client_bandwidth
+    }
+
+    /// Brutal's rate in bytes per second for a client that can receive `receive`;
+    /// 0 leaves the connection to BBR (Xray's hub.go).
+    fn brutal_rate(&self, receive: u64) -> u64 {
+        match self.congestion {
+            Congestion::Brutal if self.up != 0 && receive != 0 && !self.ignore_client_bandwidth => {
+                self.up.min(receive)
+            }
+            Congestion::ForceBrutal => self.up,
+            _ => 0,
+        }
     }
 
     fn authenticate(&self, auth: &str) -> Option<(Client, u16)> {
@@ -448,18 +515,15 @@ async fn authenticate(
             .get("hysteria-cc-rx")
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .unwrap_or(0);
-        rate.store(
-            match inbound.congestion {
-                Congestion::Brutal if inbound.up != 0 && receive != 0 => inbound.up.min(receive),
-                Congestion::ForceBrutal => inbound.up,
-                _ => 0,
-            },
-            Relaxed,
-        );
+        rate.store(inbound.brutal_rate(receive), Relaxed);
         let response = http::Response::builder()
             .status(STATUS_AUTH_OK)
             .header("hysteria-udp", "true")
-            .header("hysteria-cc-rx", inbound.down)
+            // 0 tells the client the server takes no declared rate, so it runs BBR too.
+            .header(
+                "hysteria-cc-rx",
+                if inbound.ignore_client_bandwidth { 0 } else { inbound.down },
+            )
             .header("hysteria-padding", padding(256, 2048));
         stream.send_response(response.body(())?).await?;
         stream.finish().await?;
@@ -736,7 +800,8 @@ impl Datagram {
     }
 
     pub fn encode(&self) -> Bytes {
-        let mut out = BytesMut::with_capacity(UDP_HEADER + 2 + self.address.len() + self.data.len());
+        let mut out =
+            BytesMut::with_capacity(UDP_HEADER + 2 + self.address.len() + self.data.len());
         out.put_u32(self.session);
         out.put_u16(self.packet);
         out.put_u8(self.fragment);
@@ -907,6 +972,113 @@ async fn udp_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inbound_json(settings: serde_json::Value, quic: serde_json::Value) -> serde_json::Value {
+        let key = rcgen::generate_simple_self_signed(vec!["hy2.test".into()]).unwrap();
+        let pem = |text: String| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        serde_json::json!({
+            "tag": "hy2", "port": 8443, "protocol": "hysteria",
+            "settings": {"version": 2, "clients": [{"auth": "pw", "email": "a@b"}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [{
+                    "certificate": pem(key.cert.pem()),
+                    "key": pem(key.signing_key.serialize_pem()),
+                    "usage": "encipherment", "buildChain": true}]},
+                "hysteriaSettings": settings,
+                "finalmask": {"quicParams": quic},
+            }
+        })
+    }
+
+    #[test]
+    fn go_only_fields_do_not_reject_the_inbound() {
+        // The names Xray's decoder ignores, as a panel sends them.
+        let inbound = Inbound::parse(inbound_json(
+            serde_json::json!({
+                "version": 2, "auth": "", "udpIdleTimeout": 30,
+                "ignoreClientBandwidth": true, "someFutureOption": 1,
+                "masquerade": {"type": "string", "content": "hi", "statusCode": 200,
+                               "unknownMasq": true}
+            }),
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        assert!(inbound.ignore_client_bandwidth);
+        assert_eq!(inbound.udp_idle, Duration::from_secs(30));
+        assert_eq!(inbound.address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn listen_is_optional_empty_or_localhost() {
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        assert!(value.get("listen").is_none());
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        value["listen"] = serde_json::json!("");
+        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        value["listen"] = serde_json::json!("localhost");
+        assert!(
+            Inbound::parse(value.clone())
+                .unwrap()
+                .address
+                .ip()
+                .is_loopback()
+        );
+        value["listen"] = serde_json::json!("192.0.2.7");
+        assert_eq!(
+            Inbound::parse(value.clone())
+                .unwrap()
+                .address
+                .ip()
+                .to_string(),
+            "192.0.2.7"
+        );
+        value["listen"] = serde_json::json!("not-an-address");
+        assert!(Inbound::parse(value).is_err());
+    }
+
+    #[test]
+    fn validation_xray_has_still_applies() {
+        for (settings, message) in [
+            (serde_json::json!({"version": 1}), "version 2"),
+            (serde_json::json!({"udpIdleTimeout": 1}), "udpIdleTimeout"),
+            (serde_json::json!({"udpIdleTimeout": 601}), "udpIdleTimeout"),
+            (
+                serde_json::json!({"masquerade": {"type": "nonsense"}}),
+                "unknown masquerade type",
+            ),
+        ] {
+            let error = Inbound::parse(inbound_json(settings, serde_json::json!({})))
+                .err()
+                .unwrap_or_else(|| panic!("{message} accepted"));
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn ignore_client_bandwidth_keeps_brutal_off() {
+        let quic = serde_json::json!({"congestion": "brutal", "brutalUp": "100 mbps",
+                                      "brutalDown": "100 mbps"});
+        let honour = Inbound::parse(inbound_json(serde_json::json!({}), quic.clone())).unwrap();
+        let ignore = Inbound::parse(inbound_json(
+            serde_json::json!({"ignoreClientBandwidth": true}),
+            quic,
+        ))
+        .unwrap();
+        let client = 5_000_000;
+        assert_eq!(honour.brutal_rate(client), client);
+        assert_eq!(honour.brutal_rate(0), 0);
+        assert_eq!(ignore.brutal_rate(client), 0);
+        assert_eq!(ignore.brutal_rate(0), 0);
+
+        let forced = Inbound::parse(inbound_json(
+            serde_json::json!({"ignoreClientBandwidth": true}),
+            serde_json::json!({"congestion": "force-brutal", "brutalUp": "100 mbps"}),
+        ))
+        .unwrap();
+        assert_eq!(forced.brutal_rate(0), 12_500_000);
+    }
 
     #[test]
     fn datagrams_split_and_join() {

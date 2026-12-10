@@ -37,6 +37,8 @@ use crate::xhttp_link::{self, Link, Version};
 
 #[derive(Deserialize)]
 pub struct Outbound {
+    /// Optional in Xray; the first outbound is the default whatever it is called.
+    #[serde(default)]
     pub tag: String,
     pub protocol: String,
     #[serde(default)]

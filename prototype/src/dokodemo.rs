@@ -97,12 +97,9 @@ impl Inbound {
             settings.follow_redirect || (target_host.is_some() && settings.port != 0),
             "dokodemo-door requires address+port or followRedirect"
         );
-        let listen = match profile.listen.as_deref() {
-            None | Some("") => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            Some(text) => text
-                .parse::<IpAddr>()
-                .context("invalid dokodemo-door listen IP")?,
-        };
+        let listen =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                .context("invalid dokodemo-door listen IP")?;
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(listen, profile.port),

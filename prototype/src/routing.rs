@@ -1018,11 +1018,12 @@ impl Router {
             "observatory and burstObservatory cannot both be configured"
         );
         let has_portals = !portals.is_empty();
+        // As Xray: with no outbound there is no default handler and traffic is dropped.
         let default = outbounds
             .first()
             .map(|o| o.tag.clone())
             .or_else(|| portals.first().map(|p| p.tag().to_string()))
-            .context("no outbounds")?;
+            .unwrap_or_default();
         let mut handlers = HashMap::new();
         for outbound in outbounds {
             let tag = outbound.tag.clone();

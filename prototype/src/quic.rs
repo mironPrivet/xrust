@@ -282,7 +282,7 @@ pub fn bandwidth(text: &str) -> Result<u64> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Certificate {
     pub certificate: Option<Vec<String>>,
     pub certificate_file: Option<PathBuf>,

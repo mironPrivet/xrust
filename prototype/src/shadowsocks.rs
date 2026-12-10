@@ -232,7 +232,8 @@ struct Profile {
     protocol: String,
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     settings: Settings,
     sniffing: Option<Sniffing>,
 }
@@ -368,7 +369,10 @@ impl Inbound {
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(
-                profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                crate::config::listen_ip(
+                    profile.listen.as_deref(),
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                )?,
                 profile.port,
             ),
             users: Arc::new(RwLock::new(users)),

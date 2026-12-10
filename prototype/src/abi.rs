@@ -162,6 +162,31 @@ pub unsafe extern "C" fn xrust_abi_validate_config_json(json: *const c_char) -> 
     )
 }
 
+/// Block 6: Parse a whole Hysteria inbound profile as the config loader does and report
+/// what it resolved. Unknown fields are ignored (with a warning), as Xray's decoder does.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xrust_abi_hysteria_inbound_json(json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(json) }) else {
+        return abi_error("null or invalid UTF-8 json");
+    };
+    let value: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => return abi_error(e),
+    };
+    match crate::hysteria::Inbound::parse(value) {
+        Ok(inbound) => into_c_string(
+            serde_json::json!({
+                "ok": true,
+                "address": inbound.address.to_string(),
+                "udpIdleSeconds": inbound.udp_idle_seconds(),
+                "ignoreClientBandwidth": inbound.ignore_client_bandwidth(),
+            })
+            .to_string(),
+        ),
+        Err(e) => abi_error(format!("{e:#}")),
+    }
+}
+
 /// Block 2: Build a `DomainTrie<()>` from a JSON array of `full:` / `domain:` rules,
 /// seal it, and match `query` case-insensitively (stripping trailing dots).
 #[unsafe(no_mangle)]
@@ -321,10 +346,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 
 /// Block 3: Parse a VLESS v0 request header from raw bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn xrust_abi_vless_parse_request(
-    data: *const u8,
-    len: usize,
-) -> *mut c_char {
+pub unsafe extern "C" fn xrust_abi_vless_parse_request(data: *const u8, len: usize) -> *mut c_char {
     if data.is_null() && len > 0 {
         return abi_error("null data pointer");
     }

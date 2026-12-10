@@ -104,6 +104,35 @@ pub struct UnixListen {
     pub mode: Option<u32>,
 }
 
+/// Xray's JSON decoder ignores fields it does not know. Doing the same keeps a panel
+/// profile loadable when the panel is newer than this core, but a typo must not pass
+/// unseen, so each ignored name is logged as a warning.
+pub(crate) fn warn_unknown_fields(value: Option<&serde_json::Value>, known: &[&str], what: &str) {
+    let Some(object) = value.and_then(|value| value.as_object()) else {
+        return;
+    };
+    for name in object.keys().filter(|name| !known.contains(&name.as_str())) {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!("{what}: ignoring unknown field {name:?}"),
+        );
+    }
+}
+
+/// An inbound's `listen` as Xray reads it: absent or empty is `default` (every
+/// address), `localhost` is loopback, otherwise an IP literal.
+pub(crate) fn listen_ip(listen: Option<&str>, default: IpAddr) -> Result<IpAddr> {
+    match listen.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(name) if name.eq_ignore_ascii_case("localhost") => {
+            Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        }
+        Some(text) => text
+            .parse()
+            .with_context(|| format!("unsupported listen address {text:?}")),
+    }
+}
+
 fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option<UnixListen>)> {
     let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let listen = listen.unwrap_or_default();
@@ -121,11 +150,7 @@ fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option
         };
         return Ok((SocketAddr::new(any, 0), Some(unix)));
     }
-    let ip = if listen.is_empty() {
-        any
-    } else {
-        listen.parse().context("unsupported listen address")?
-    };
+    let ip = listen_ip(Some(listen), any)?;
     ensure!(port != 0, "inbound without a port");
     Ok((SocketAddr::new(ip, port), None))
 }
@@ -310,6 +335,10 @@ impl CompiledPolicy {
     }
 }
 
+fn no_outbounds() -> serde_json::Value {
+    serde_json::Value::Array(Vec::new())
+}
+
 #[derive(Deserialize)]
 struct Profile {
     #[serde(default)]
@@ -326,6 +355,8 @@ struct Profile {
     fakedns: Option<crate::fakedns::FakeDnsConfig>,
     #[serde(default)]
     inbounds: Vec<serde_json::Value>,
+    /// Optional as in Xray: Remnanode serves `{}` until the panel sends a profile.
+    #[serde(default = "no_outbounds")]
     outbounds: serde_json::Value,
     #[serde(default)]
     routing: serde_json::Value,
@@ -470,6 +501,11 @@ struct InboundTlsCertificate {
     ocsp_stapling: u64,
     #[serde(default)]
     one_time_loading: bool,
+    /// Xray's `usage` and `buildChain`: read, not needed by a server certificate here.
+    #[serde(default, rename = "usage")]
+    _usage: String,
+    #[serde(default, rename = "buildChain")]
+    _build_chain: bool,
 }
 
 impl InboundTlsSettings {
@@ -539,7 +575,12 @@ impl InboundTlsSettings {
             provider,
         };
         let build = move || {
-            build_inbound_tls_config(&source, &alpn, reject_unknown_sni, enable_session_resumption)
+            build_inbound_tls_config(
+                &source,
+                &alpn,
+                reject_unknown_sni,
+                enable_session_resumption,
+            )
         };
         let acceptor = match reload_paths {
             Some((cert_path, key_path)) => {
@@ -1377,10 +1418,61 @@ async fn load_value(mut value: serde_json::Value) -> Result<Config> {
         }
     }
     refuse_retired(&value)?;
-    if value.get("inbounds").is_some() || value.get("reverse").is_some() {
-        from_profile(value).await
+    if is_legacy_fixture(&value) {
+        from_legacy(serde_json::from_value(value).context("decode legacy test fixture config")?)
     } else {
-        from_legacy(serde_json::from_value(value).context("decode test config")?)
+        from_profile(value).await
+    }
+}
+
+/// The isolated REALITY test fixture (`listen`/`targets`/`private_key`...), not an
+/// Xray profile. Anything else is a profile: Xray accepts `{}` (Remnanode serves it
+/// until the panel sends a config) and then idles with no inbounds.
+fn is_legacy_fixture(value: &serde_json::Value) -> bool {
+    value.get("inbounds").is_none()
+        && value.get("reverse").is_none()
+        && [
+            "listen",
+            "targets",
+            "private_key",
+            "short_id",
+            "client_version",
+        ]
+        .iter()
+        .any(|key| value.get(key).is_some())
+}
+
+/// Remnanode starts the core before its internal server listens, and the core is
+/// restarted by the supervisor when it exits. Waiting a few seconds for the socket
+/// avoids a restart loop; the error names the socket as Xray's does.
+async fn connect_config_socket(
+    name: &str,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
+    connect_config_socket_within(name, Duration::from_secs(5)).await
+}
+
+async fn connect_config_socket_within(
+    name: &str,
+    wait: Duration,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match connect_abstract(name).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                let retry = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                });
+                if !retry || Instant::now() >= deadline {
+                    return Err(error)
+                        .with_context(|| format!("failed to dial to config socket @{name}"));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
     }
 }
 
@@ -1394,7 +1486,7 @@ async fn fetch(reference: &str) -> Result<Vec<u8>> {
             && !path.contains(['\r', '\n', ' ']),
         "invalid internal config path"
     );
-    let mut stream = connect_abstract(name).await?;
+    let mut stream = connect_config_socket(name).await?;
     stream
         .write_all(
             format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -1442,6 +1534,55 @@ async fn fetch(reference: &str) -> Result<Vec<u8>> {
         );
     }
     Ok(response.split_off(head + 4))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod config_socket_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dialling_gives_up_after_the_wait_and_names_the_socket() {
+        let name = format!("rwint-gone-{}", uuid::Uuid::new_v4().simple());
+        let started = Instant::now();
+        let error = connect_config_socket_within(&name, Duration::from_millis(500))
+            .await
+            .err()
+            .unwrap();
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("@{name}")), "{text}");
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn dialling_succeeds_once_the_socket_appears() {
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("rwint-late-{}", uuid::Uuid::new_v4().simple());
+        let late = name.clone();
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let address =
+                std::os::unix::net::SocketAddr::from_abstract_name(late.as_bytes()).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(listener);
+        });
+        connect_config_socket_within(&name, Duration::from_secs(3))
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        server.abort();
+    }
+
+    #[test]
+    fn listen_reads_as_xray_does() {
+        let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(listen_ip(None, any).unwrap(), any);
+        assert_eq!(listen_ip(Some(""), any).unwrap(), any);
+        assert_eq!(listen_ip(Some(" "), any).unwrap(), any);
+        assert!(listen_ip(Some("localhost"), any).unwrap().is_loopback());
+        assert!(listen_ip(Some("::1"), any).unwrap().is_loopback());
+        assert!(listen_ip(Some("nonsense"), any).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1646,7 +1787,9 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
             Some("vless") => {
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
-            Some("hysteria" | "hysteria2") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("hysteria" | "hysteria2") => {
+                hysteria.push(crate::hysteria::Inbound::parse(value)?)
+            }
             Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
@@ -1676,17 +1819,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     } else {
         (Vec::new(), Vec::new())
     };
-    ensure!(
-        !inbounds.is_empty()
-            || !shadowsocks.is_empty()
-            || !hysteria.is_empty()
-            || !wireguard.is_empty()
-            || !local.is_empty()
-            || !dokodemo.is_empty()
-            || !tun.is_empty()
-            || !reverse_bridges.is_empty(),
-        "no proxy inbounds"
-    );
+    // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = std::collections::HashSet::new();
     for tag in inbounds
         .iter()
@@ -1924,12 +2057,11 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     .as_str()
                     .is_some_and(|tag| api_inbounds.contains(tag)) =>
             {
-                let listen_ip = value["listen"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("127.0.0.1")
-                    .parse::<IpAddr>()
-                    .context("invalid API inbound listen IP")?;
+                let listen_ip = listen_ip(
+                    value["listen"].as_str(),
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                )
+                .context("invalid API inbound listen IP")?;
                 let port = value["port"]
                     .as_u64()
                     .and_then(|p| u16::try_from(p).ok())
@@ -2062,7 +2194,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     decryption,
                 });
             }
-            Some("hysteria" | "hysteria2") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("hysteria" | "hysteria2") => {
+                hysteria.push(crate::hysteria::Inbound::parse(value)?)
+            }
             Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
@@ -2092,17 +2226,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     } else {
         (Vec::new(), Vec::new())
     };
-    ensure!(
-        !inbounds.is_empty()
-            || !shadowsocks.is_empty()
-            || !hysteria.is_empty()
-            || !wireguard.is_empty()
-            || !local.is_empty()
-            || !dokodemo.is_empty()
-            || !tun.is_empty()
-            || !reverse_bridges.is_empty(),
-        "no proxy inbounds"
-    );
+    // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = std::collections::HashSet::new();
     for tag in inbounds
         .iter()
@@ -2552,9 +2676,7 @@ pub(crate) fn reality_tls(
     );
     let parse_id = |id: &str| -> Result<Vec<u8>> {
         ensure!(
-            id.len() <= 16
-                && id.len() % 2 == 0
-                && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            id.len() <= 16 && id.len() % 2 == 0 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid REALITY short ID"
         );
         (0..id.len())
@@ -2627,7 +2749,10 @@ pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
                 let s = std::str::from_utf8(chunk).unwrap_or("00");
                 padded[i] = u8::from_str_radix(s, 16).unwrap_or(0);
             }
-            padded.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            padded
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         })
         .collect();
     let target_type = match &reality.target {
@@ -2705,11 +2830,7 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
                 lp.downlink_only_secs = v;
             }
             if let Some(bs) = cfg.buffer_size {
-                lp.buffer_size = if bs < 0 {
-                    -1
-                } else {
-                    bs.saturating_mul(1024)
-                };
+                lp.buffer_size = if bs < 0 { -1 } else { bs.saturating_mul(1024) };
             }
             lp.stats_user_uplink = cfg.stats_user_uplink;
             lp.stats_user_downlink = cfg.stats_user_downlink;
