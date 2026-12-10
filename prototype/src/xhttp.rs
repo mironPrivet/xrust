@@ -1465,6 +1465,8 @@ mod log_level_tests {
             "stream error received: not a result of an error",
             "connection closed before message completed",
             "remaining TCP direction was idle for 1 seconds after FIN",
+            "sending stopped by peer: error 0",
+            "deadline has elapsed",
         ] {
             assert_eq!(
                 session_level(&anyhow::anyhow!("{text}")),
