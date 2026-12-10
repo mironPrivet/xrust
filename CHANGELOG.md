@@ -4,6 +4,9 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+#### Исправлено
+- Сообщения о закрытии XHTTP- и Hysteria-сессий и блокировке маршрута пишутся по уровню лога: нормальные события уходят в `debug`, реальные ошибки остаются в `warning`.
+
 #### Добавлено
 - `clientsDefaults` в VLESS-настройках задаёт flow по умолчанию для клиентов без собственного flow.
 

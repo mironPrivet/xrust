@@ -567,7 +567,10 @@ async fn connection(
                     let session = session.clone();
                     streams.spawn(async move {
                         if let Err(error) = tcp_stream(send, receive, &session).await {
-                            eprintln!("Hysteria stream closed: {error:#}");
+                            crate::log::emit(
+                                crate::log::session_level(&error),
+                                &format!("Hysteria stream closed: {error:#}"),
+                            );
                         }
                     });
                 }
@@ -909,7 +912,10 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
             let (connection, session, id) = (connection.clone(), session.clone(), datagram.session);
             relays.spawn(async move {
                 if let Err(error) = udp_session(connection, session, id, input).await {
-                    eprintln!("Hysteria UDP session closed: {error:#}");
+                    crate::log::emit(
+                        crate::log::session_level(&error),
+                        &format!("Hysteria UDP session closed: {error:#}"),
+                    );
                 }
             });
             sessions.insert(datagram.session, (sender, Defragmenter::default()));

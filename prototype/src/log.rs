@@ -502,6 +502,27 @@ pub fn dns_log_enabled() -> bool {
     logger_read().as_ref().is_some_and(|logger| logger.dns_log)
 }
 
+/// Level for a failed request or session.
+///
+/// A peer closing its stream, a routing rule blocking a destination and a reset
+/// connection are normal operation and belong to the debug log. Anything else
+/// stays a warning so real failures are not hidden by the configured level.
+pub fn session_level(error: &anyhow::Error) -> Level {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    const NORMAL: [&str; 5] = [
+        "stream no longer needed",
+        "routing blocked the destination",
+        "broken pipe",
+        "connection reset",
+        "not a result of an error",
+    ];
+    if NORMAL.iter().any(|needle| text.contains(needle)) {
+        Level::Debug
+    } else {
+        Level::Warning
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

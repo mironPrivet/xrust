@@ -31,27 +31,6 @@ use tokio::time::timeout;
 use crate::bdp;
 use crate::xhttp_config::{Config, Place};
 
-/// Level for a failed XHTTP request or session.
-///
-/// A peer closing its stream, a routing rule blocking a destination and a reset
-/// connection are normal operation and belong to the debug log. Anything else
-/// stays a warning so real failures are not hidden by the configured level.
-fn session_level(error: &anyhow::Error) -> crate::log::Level {
-    let text = format!("{error:#}").to_ascii_lowercase();
-    const NORMAL: [&str; 5] = [
-        "stream no longer needed",
-        "routing blocked the destination",
-        "broken pipe",
-        "connection reset",
-        "not a result of an error",
-    ];
-    if NORMAL.iter().any(|needle| text.contains(needle)) {
-        crate::log::Level::Debug
-    } else {
-        crate::log::Level::Warning
-    }
-}
-
 const CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 /// A session without a download request is forgotten after this.
@@ -931,7 +910,7 @@ where
             .await
             {
                 crate::log::emit(
-                    session_level(&error),
+                    crate::log::session_level(&error),
                     &format!("XHTTP request failed: {error:#}"),
                 );
             }
@@ -1003,7 +982,7 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             let send = reply.send_response(response, false)?;
             if let Err(error) = tunnel(Stream::new(source, Sink::H2(send))).await {
                 crate::log::emit(
-                    session_level(&error),
+                    crate::log::session_level(&error),
                     &format!("XHTTP session rejected or closed: {error:#}"),
                 );
             }
@@ -1184,7 +1163,7 @@ where
                 let _held = (slot, forget);
                 if let Err(error) = run.await {
                     crate::log::emit(
-                        session_level(&error),
+                        crate::log::session_level(&error),
                         &format!("XHTTP session rejected or closed: {error:#}"),
                     );
                 }
@@ -1249,7 +1228,7 @@ where
             let served: Result<()> = served.await;
             if let Err(error) = served {
                 crate::log::emit(
-                    session_level(&error),
+                    crate::log::session_level(&error),
                     &format!("XHTTP request failed: {error:#}"),
                 );
             }
@@ -1473,8 +1452,8 @@ mod window_tests {
 
 #[cfg(test)]
 mod log_level_tests {
-    use super::session_level;
     use crate::log::Level;
+    use crate::log::session_level;
 
     #[test]
     fn normal_closures_are_debug() {
