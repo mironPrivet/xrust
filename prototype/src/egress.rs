@@ -321,6 +321,10 @@ impl Egress {
 struct ProxyStream {
     #[serde(default)]
     sockopt: OutboundSockopt,
+    #[serde(default)]
+    security: String,
+    #[serde(default)]
+    network: String,
 }
 
 fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
@@ -330,6 +334,27 @@ fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
     let parsed: ProxyStream = serde_json::from_value(stream)
         .with_context(|| format!("invalid socks/http stream settings for outbound {tag}"))?;
     parsed.sockopt.validate()?;
+    if !matches!(parsed.security.to_ascii_lowercase().as_str(), "" | "none") {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!(
+                "outbound {tag}: streamSettings.security={} is not applied to socks/http outbounds; the proxy connection is plaintext",
+                parsed.security
+            ),
+        );
+    }
+    if !matches!(
+        parsed.network.to_ascii_lowercase().as_str(),
+        "" | "tcp" | "raw"
+    ) {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!(
+                "outbound {tag}: streamSettings.network={} is not applied to socks/http outbounds",
+                parsed.network
+            ),
+        );
+    }
     if parsed.sockopt.domain_strategy.resolves() || !parsed.sockopt.dialer_proxy.is_empty() {
         crate::log::emit(
             crate::log::Level::Warning,
@@ -1421,7 +1446,10 @@ fn hysteria(
             host,
             port: settings.port,
         },
-        name: tls.server_name.unwrap_or(settings.address),
+        name: tls
+            .server_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(settings.address),
         auth: stream.hysteria_settings.auth,
         crypto: crate::quic::client_crypto(
             parse_pins(&tls.pinned_peer_cert_sha256)?,
@@ -2410,7 +2438,10 @@ impl CascadeTls {
 
     fn compile(self, address: &str) -> Result<VlessSecurity> {
         ensure!(!self.allow_insecure, "allowInsecure is not supported");
-        let server_name_str = self.server_name.unwrap_or_else(|| address.to_owned());
+        let server_name_str = self
+            .server_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| address.to_owned());
         let name = ServerName::try_from(server_name_str.clone())?;
         let pins = parse_pins(&self.pinned_peer_cert_sha256)?;
         let profile = parse_client_hello_profile(&self.fingerprint, false)?;

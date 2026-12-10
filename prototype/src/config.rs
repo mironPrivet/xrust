@@ -1246,7 +1246,9 @@ pub struct SocketOptions {
     pub domain_strategy: SockoptDomainStrategy,
     #[serde(default)]
     pub dialer_proxy: String,
-    #[serde(default)]
+    // Go matches JSON keys case-insensitively, and production profiles carry
+    // the all-lowercase spelling too.
+    #[serde(default, alias = "tcpcongestion")]
     pub tcp_congestion: String,
     #[serde(default)]
     pub tcp_window_clamp: i32,

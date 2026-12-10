@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -141,11 +142,18 @@ struct HysteriaSettings {
     version: u8,
     auth: String,
     udp_idle_timeout: u64,
-    masquerade: crate::masquerade::Settings,
-    /// Not in Xray 26.11.9 (its decoder ignores it), but a panel passes it on from
-    /// Hysteria's own server option: congestion control ignores the bandwidth the
-    /// client declares, so Brutal never starts and BBR carries the connection.
     ignore_client_bandwidth: bool,
+    masquerade: crate::masquerade::Settings,
+    // Xray's flat masquerade keys; `masquerade` is this core's own spelling.
+    masq_type: Option<String>,
+    masq_file: Option<PathBuf>,
+    masq_url: Option<String>,
+    masq_url_rewrite_host: Option<bool>,
+    masq_url_x_forwarded: Option<bool>,
+    masq_url_insecure: Option<bool>,
+    masq_string: Option<String>,
+    masq_string_headers: Option<HashMap<String, String>>,
+    masq_string_status_code: Option<i32>,
 }
 
 /// The names `HysteriaSettings` reads.
@@ -155,6 +163,16 @@ const HYSTERIA_SETTINGS: &[&str] = &[
     "udpIdleTimeout",
     "masquerade",
     "ignoreClientBandwidth",
+    // Xray's flat masquerade spelling, mapped in `Inbound::parse`.
+    "masqType",
+    "masqFile",
+    "masqUrl",
+    "masqUrlRewriteHost",
+    "masqUrlXForwarded",
+    "masqUrlInsecure",
+    "masqString",
+    "masqStringHeaders",
+    "masqStringStatusCode",
 ];
 
 /// The names `masquerade` reads, as Xray's `Masquerade`.
@@ -205,7 +223,19 @@ impl Inbound {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Hysteria inbound")?;
         let stream = profile.stream_settings;
-        let settings = stream.hysteria_settings;
+        let mut settings = stream.hysteria_settings;
+        let mut masquerade = std::mem::take(&mut settings.masquerade);
+        masquerade.apply_hysteria_masq(
+            settings.masq_type.as_deref(),
+            settings.masq_file.as_deref(),
+            settings.masq_url.as_deref(),
+            settings.masq_url_rewrite_host,
+            settings.masq_url_x_forwarded,
+            settings.masq_url_insecure,
+            settings.masq_string.as_deref(),
+            settings.masq_string_headers.as_ref(),
+            settings.masq_string_status_code,
+        )?;
         ensure!(
             profile.settings.version == 2 && matches!(settings.version, 0 | 2),
             "only Hysteria version 2 is supported"
@@ -259,7 +289,7 @@ impl Inbound {
                 0 => 60,
                 seconds => seconds,
             }),
-            masquerade: Arc::new(Masquerade::compile(settings.masquerade)?),
+            masquerade: Arc::new(Masquerade::compile(masquerade)?),
             congestion,
             ignore_client_bandwidth: settings.ignore_client_bandwidth,
             up,
@@ -505,7 +535,6 @@ async fn authenticate(
             });
             continue;
         };
-        // What the client can receive caps what Brutal may send.
         let receive: u64 = request
             .headers()
             .get("hysteria-cc-rx")
@@ -1235,6 +1264,51 @@ mod tests {
             data: Bytes::new(),
         };
         assert!(Datagram::parse(no_data.encode()).is_none());
+    }
+
+    #[test]
+    fn xray_masq_fields_and_ignore_bandwidth_are_applied() -> Result<()> {
+        let key = rcgen::generate_simple_self_signed(vec!["hy.test".into()])?;
+        let cert_pem: Vec<String> = key.cert.pem().lines().map(str::to_owned).collect();
+        let key_pem: Vec<String> = key
+            .signing_key
+            .serialize_pem()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let inbound = Inbound::parse(serde_json::json!({
+            "tag": "hy",
+            "listen": "127.0.0.1",
+            "port": 18443,
+            "protocol": "hysteria",
+            "settings": {"version": 2, "clients": [{"auth": "pass", "email": "a@test"}]},
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {"certificates": [{"certificate": cert_pem, "key": key_pem}]},
+                "hysteriaSettings": {
+                    "version": 2,
+                    "ignoreClientBandwidth": true,
+                    "masqType": "string",
+                    "masqString": "hello",
+                    "masqStringStatusCode": 204,
+                    "masqStringHeaders": {"x-test": "1"}
+                }
+            }
+        }))?;
+        assert!(inbound.ignore_client_bandwidth);
+        let Masquerade::Text {
+            content,
+            headers,
+            status,
+        } = inbound.masquerade.as_ref()
+        else {
+            panic!("expected a text masquerade");
+        };
+        assert_eq!(content.as_ref(), b"hello");
+        assert_eq!(headers.get("x-test").map(String::as_str), Some("1"));
+        assert_eq!(*status, 204);
+        Ok(())
     }
 
     #[tokio::test]

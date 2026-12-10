@@ -173,6 +173,27 @@ async fn socks_and_http_outbounds_accept_sockopt() {
 }
 
 #[tokio::test]
+async fn inbound_sockopt_accepts_lowercase_tcp_congestion() {
+    accepts(
+        vless_in(json!({"network": "raw", "security": "none",
+            "sockopt": {"tcpcongestion": "bbr"}})),
+        direct(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_server_name_falls_back_to_the_server_address() {
+    for name in ["", "   "] {
+        accepts(
+            socks_in(),
+            grpc_out(json!({"tlsSettings": {"serverName": name, "alpn": ["h2"]}})),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn grpc_outbound_service_name_is_optional() {
     accepts(socks_in(), grpc_out(json!({}))).await;
     accepts(
