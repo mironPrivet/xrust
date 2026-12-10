@@ -1463,6 +1463,8 @@ mod log_level_tests {
             "Broken pipe (os error 32)",
             "Connection reset by peer (os error 104)",
             "stream error received: not a result of an error",
+            "connection closed before message completed",
+            "remaining TCP direction was idle for 1 seconds after FIN",
         ] {
             assert_eq!(
                 session_level(&anyhow::anyhow!("{text}")),

@@ -509,12 +509,14 @@ pub fn dns_log_enabled() -> bool {
 /// stays a warning so real failures are not hidden by the configured level.
 pub fn session_level(error: &anyhow::Error) -> Level {
     let text = format!("{error:#}").to_ascii_lowercase();
-    const NORMAL: [&str; 5] = [
+    const NORMAL: [&str; 7] = [
         "stream no longer needed",
         "routing blocked the destination",
         "broken pipe",
         "connection reset",
         "not a result of an error",
+        "connection closed before message completed",
+        "remaining tcp direction was idle",
     ];
     if NORMAL.iter().any(|needle| text.contains(needle)) {
         Level::Debug
