@@ -1,3 +1,4 @@
+pub mod abi;
 pub mod address;
 mod api;
 mod backend;
@@ -627,9 +628,9 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
     }
     socket.set_reuse_address(true)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if inbound.socket_options.tcp_fast_open {
+    if inbound.socket_options.tcp_fast_open_enabled() {
         use std::os::fd::AsRawFd;
-        let queue: libc::c_int = 256;
+        let queue: libc::c_int = inbound.socket_options.tcp_fast_open as libc::c_int;
         // The value is a valid pointer for the duration of this setsockopt call.
         let result = unsafe {
             libc::setsockopt(
@@ -1107,8 +1108,8 @@ async fn session(
 ) -> Result<()> {
     inbound_pipeline::apply_tcp_keepalive(
         &socket,
-        inbound.socket_options.tcp_keep_alive_idle,
-        inbound.socket_options.tcp_keep_alive_interval,
+        u64::try_from(inbound.socket_options.tcp_keep_alive_idle).unwrap_or(0),
+        u64::try_from(inbound.socket_options.tcp_keep_alive_interval).unwrap_or(0),
     )?;
     let local_listener = canonical_address(socket.local_addr()?);
     if let Some(mask) = &inbound.fragment {

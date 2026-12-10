@@ -1,5 +1,6 @@
 //! XHTTP inbound settings and the request metadata they describe, as in Xray.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -272,6 +273,15 @@ impl Config {
             "unsupported XHTTP mode"
         );
         let auto = matches!(raw.mode.as_str(), "" | "auto");
+        let mode = if raw.mode.is_empty() {
+            "auto".to_owned()
+        } else {
+            raw.mode.clone()
+        };
+        ensure!(
+            raw.sc_max_each_post_bytes.to == 0 || raw.sc_max_each_post_bytes.from > 0,
+            "scMaxEachPostBytes must be greater than 0"
+        );
         ensure!(
             raw.download_settings.is_none() || raw.mode != "stream-one",
             "downloadSettings cannot be used in stream-one mode"
@@ -342,8 +352,18 @@ impl Config {
             _ => bail!("unsupported XHTTP padding method"),
         };
         let session_table = predefined_table(&raw.session_table);
+        if !session_table.is_empty() {
+            ensure!(
+                raw.session_length.from > 0,
+                "sessionIDLength.from must be greater than 0"
+            );
+            ensure!(
+                session_table.is_ascii(),
+                "sessionIDTable must contain only ASCII characters"
+            );
+        }
         Ok(Self {
-            mode: raw.mode.clone(),
+            mode,
             xmux: raw.xmux.checked()?,
             query,
             headers: raw.headers.into_iter().collect(),
@@ -411,27 +431,27 @@ impl Config {
     }
 
     /// The padding a client sent, looked for where Xray looks.
-    fn request_padding(&self, uri: &http::Uri, headers: &HeaderMap) -> String {
+    fn request_padding<'a>(&self, uri: &'a http::Uri, headers: &'a HeaderMap) -> Cow<'a, str> {
         if !self.padding_obfs {
-            let referer = header_value(headers, "referer");
+            let referer = header_str(headers, "referer");
             if referer.is_empty() {
-                return query_value(uri.query(), "x_padding");
+                return query_value_cow(uri.query(), "x_padding");
             }
-            return query_value(url_query(&referer), "x_padding");
+            return query_value_cow(url_query(referer), "x_padding");
         }
-        let cookie = cookie_value(headers, &self.padding_key);
+        let cookie = cookie_str(headers, &self.padding_key);
         if !cookie.is_empty() {
-            return cookie;
+            return Cow::Borrowed(cookie);
         }
-        let header = header_value(headers, &self.padding_header);
+        let header = header_str(headers, &self.padding_header);
         if !header.is_empty() {
             return if self.padding_place == Place::Header {
-                header
+                Cow::Borrowed(header)
             } else {
-                query_value(url_query(&header), &self.padding_key)
+                query_value_cow(url_query(header), &self.padding_key)
             };
         }
-        query_value(uri.query(), &self.padding_key)
+        query_value_cow(uri.query(), &self.padding_key)
     }
 
     /// Whether the request carries padding of an accepted length.
@@ -584,7 +604,10 @@ fn url_query(url: &str) -> Option<&str> {
         .map(|(_, query)| query.split('#').next().unwrap_or_default())
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return Cow::Borrowed(text);
+    }
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&first, tail)) = rest.split_first() {
@@ -605,28 +628,35 @@ fn percent_decode(text: &str) -> String {
             other => bytes.push(other),
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn query_value(query: Option<&str>, key: &str) -> String {
+fn query_value_cow<'a>(query: Option<&'a str>, key: &str) -> Cow<'a, str> {
     query
         .into_iter()
         .flat_map(|query| query.split('&'))
         .filter_map(|pair| pair.split_once('='))
         .find(|(name, _)| percent_decode(name) == key)
         .map(|(_, value)| percent_decode(value))
-        .unwrap_or_default()
+        .unwrap_or(Cow::Borrowed(""))
 }
 
-fn header_value(headers: &HeaderMap, name: &str) -> String {
+fn query_value(query: Option<&str>, key: &str) -> String {
+    query_value_cow(query, key).into_owned()
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
-        .to_owned()
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> String {
+fn header_value(headers: &HeaderMap, name: &str) -> String {
+    header_str(headers, name).to_owned()
+}
+
+fn cookie_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers
         .get_all(http::header::COOKIE)
         .iter()
@@ -634,8 +664,12 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> String {
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_owned())
+        .map(|(_, value)| value)
         .unwrap_or_default()
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> String {
+    cookie_str(headers, name).to_owned()
 }
 
 #[cfg(test)]

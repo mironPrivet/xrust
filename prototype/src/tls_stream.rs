@@ -95,7 +95,7 @@ impl Input {
 
     fn release(&mut self) {
         if self.filled == self.start {
-            self.bytes = Vec::new();
+            release_tls_buf(&mut self.bytes);
             (self.start, self.record, self.end, self.filled) = (0, 0, 0, 0);
         }
     }
@@ -120,13 +120,21 @@ impl Input {
         needed: usize,
     ) -> Poll<io::Result<usize>> {
         if self.record + needed.max(1) > self.bytes.len() || self.filled == self.bytes.len() {
-            self.bytes.copy_within(self.start..self.filled, 0);
-            self.record -= self.start;
-            self.filled -= self.start;
-            self.start = 0;
-            let size = (self.record + needed).max(self.target);
-            if size > self.bytes.len() {
+            let size = (self.record - self.start + needed).max(self.target);
+            if self.start == self.filled && self.bytes.is_empty() {
+                self.bytes = take_tls_buf(size);
                 self.bytes.resize(size, 0);
+                self.record = 0;
+                self.filled = 0;
+                self.start = 0;
+            } else {
+                self.bytes.copy_within(self.start..self.filled, 0);
+                self.record -= self.start;
+                self.filled -= self.start;
+                self.start = 0;
+                if size > self.bytes.len() {
+                    self.bytes.resize(size, 0);
+                }
             }
         }
         let mut free = ReadBuf::new(&mut self.bytes[self.filled..]);

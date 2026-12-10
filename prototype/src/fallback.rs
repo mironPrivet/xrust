@@ -76,19 +76,22 @@ pub fn select<'a>(
     alpn: &str,
     head: &[u8],
 ) -> Option<&'a Fallback> {
-    let name = name.to_ascii_lowercase();
-    let alpn = alpn.to_ascii_lowercase();
+    let name: std::borrow::Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
     let path = http_path(head);
-    let name = fallbacks
+    let matched_name = fallbacks
         .iter()
         .map(|fallback| fallback.name.as_str())
         .filter(|part| !part.is_empty() && name.contains(part))
-        .max_by_key(|part| (*part == name, part.len()))
+        .max_by_key(|part| (*part == name.as_ref(), part.len()))
         .unwrap_or("");
     fallbacks
         .iter()
-        .filter(|f| f.name.is_empty() || f.name == name)
-        .filter(|f| f.alpn.is_empty() || f.alpn == alpn)
+        .filter(|f| f.name.is_empty() || f.name == matched_name)
+        .filter(|f| f.alpn.is_empty() || f.alpn.eq_ignore_ascii_case(alpn))
         .filter(|f| f.path.is_empty() || path.starts_with(f.path.as_bytes()))
         .max_by_key(|f| (!f.name.is_empty(), !f.alpn.is_empty(), f.path.len()))
 }

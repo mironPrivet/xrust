@@ -4,6 +4,9 @@ version = "26.11.9"
 edition = "2024"
 publish = false
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 # This compatibility prototype is built independently from the production
 # workspace; its patched REALITY/rustls graph intentionally differs.
 [workspace]

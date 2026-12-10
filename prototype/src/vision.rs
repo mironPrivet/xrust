@@ -4,9 +4,9 @@
 
 use uuid::Uuid;
 
-const CONTINUE: u8 = 0;
-const END: u8 = 1;
-const DIRECT: u8 = 2;
+pub const CONTINUE: u8 = 0;
+pub const END: u8 = 1;
+pub const DIRECT: u8 = 2;
 /// Xray's `buf.Size`.
 const BUFFER: usize = 8192;
 /// Largest content of one frame: UUID and command header take 21 bytes.
@@ -65,22 +65,21 @@ impl Encoder {
     /// Bytes of the other direction: they decide whether TLS 1.3 allows direct copy.
     pub fn observe(&mut self, data: &[u8]) {
         if self.packets_to_filter > 0 {
-            self.filter(&data.chunks(BUFFER).collect::<Vec<_>>());
+            self.filter(data);
         }
     }
 
     /// A frame with padding only, so the request header does not travel alone
     /// when the application has not sent anything yet.
     pub fn empty_frame(&mut self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(21 + SEED[1] + SEED[2]);
         self.pad(&mut bytes, &[], CONTINUE, true);
         bytes
     }
 
     pub fn encode(&mut self, data: &[u8]) -> Output {
         if self.packets_to_filter > 0 {
-            let buffers: Vec<&[u8]> = data.chunks(BUFFER).collect();
-            self.filter(&buffers);
+            self.filter(data);
         }
         if !self.padding {
             return Output {
@@ -93,11 +92,10 @@ impl Encoder {
             if self.app_record_remaining > 0 {
                 if data.len() < self.app_record_remaining {
                     self.app_record_remaining -= data.len();
-                    let buffers = reshape(data.chunks(BUFFER).collect());
-                    let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
-                    for buffer in buffers {
+                    let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+                    for_each_reshaped(data, |buffer, _| {
                         self.pad(&mut bytes, buffer, CONTINUE, true);
-                    }
+                    });
                     return Output {
                         bytes,
                         switch_to_direct: false,
@@ -116,11 +114,10 @@ impl Encoder {
                 let rec_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
                 if rec_len > 0 && 5 + rec_len > data.len() {
                     self.app_record_remaining = 5 + rec_len - data.len();
-                    let buffers = reshape(data.chunks(BUFFER).collect());
-                    let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
-                    for buffer in buffers {
+                    let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+                    for_each_reshaped(data, |buffer, _| {
                         self.pad(&mut bytes, buffer, CONTINUE, true);
-                    }
+                    });
                     return Output {
                         bytes,
                         switch_to_direct: false,
@@ -129,27 +126,28 @@ impl Encoder {
                 }
             }
         }
-        let buffers = reshape(data.chunks(BUFFER).collect());
-        let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
+        let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
         let long = self.is_tls;
-        let last = buffers.len().saturating_sub(1);
-        for (index, buffer) in buffers.iter().enumerate() {
+        let mut stopped = false;
+        for_each_reshaped(data, |buffer, is_last| {
+            if stopped {
+                bytes.extend_from_slice(buffer);
+                return;
+            }
             if !self.tls12_or_above && self.packets_to_filter <= 1 {
                 // As Xray: end padding one packet early for older receivers.
                 self.padding = false;
                 self.pad(&mut bytes, buffer, END, long);
-                for rest in &buffers[index + 1..] {
-                    bytes.extend_from_slice(rest);
-                }
-                break;
+                stopped = true;
+                return;
             }
-            let command = match (index == last && !self.padding, self.direct_allowed) {
+            let command = match (is_last && !self.padding, self.direct_allowed) {
                 (false, _) => CONTINUE,
                 (true, false) => END,
                 (true, true) => DIRECT,
             };
             self.pad(&mut bytes, buffer, command, long);
-        }
+        });
         Output {
             bytes,
             switch_to_direct: false,
@@ -158,17 +156,17 @@ impl Encoder {
     }
 
     fn finish_tls_padding(&mut self, data: &[u8], prefix_len: usize) -> Output {
-        let buffers = reshape(data[..prefix_len].chunks(BUFFER).collect());
-        let mut bytes = Vec::with_capacity(data.len() + 2 * BUFFER);
-        let last = buffers.len().saturating_sub(1);
-        for (index, buffer) in buffers.iter().enumerate() {
-            let command = match (index == last, self.direct_allowed) {
+        let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+        let mut first = true;
+        for_each_reshaped(&data[..prefix_len], |buffer, is_last| {
+            let command = match (is_last, self.direct_allowed) {
                 (false, _) => CONTINUE,
                 (true, false) => END,
                 (true, true) => DIRECT,
             };
-            self.pad(&mut bytes, buffer, command, index == 0);
-        }
+            self.pad(&mut bytes, buffer, command, first);
+            first = false;
+        });
         self.padding = false;
         if self.direct_allowed {
             Output {
@@ -186,8 +184,8 @@ impl Encoder {
         }
     }
 
-    fn filter(&mut self, buffers: &[&[u8]]) {
-        for buffer in buffers {
+    fn filter(&mut self, data: &[u8]) {
+        for buffer in data.chunks(BUFFER) {
             self.packets_to_filter -= 1;
             if buffer.len() >= 6 && buffer.starts_with(&[0x16, 0x03]) && buffer[5] == 1 {
                 self.is_tls = true; // ClientHello
@@ -262,23 +260,162 @@ fn complete_record_prefix(data: &[u8]) -> usize {
     pos
 }
 
-/// Splits full buffers so each one leaves room for the frame header.
-fn reshape(buffers: Vec<&[u8]>) -> Vec<&[u8]> {
-    let mut result = Vec::with_capacity(buffers.len() + 1);
-    for buffer in buffers {
-        if buffer.len() < MAX_CONTENT {
-            result.push(buffer);
-            continue;
-        }
-        let index = buffer
-            .windows(APPLICATION_DATA.len())
-            .rposition(|window| window == APPLICATION_DATA)
-            .filter(|index| (21..=MAX_CONTENT).contains(index))
-            .unwrap_or(BUFFER / 2);
-        let (head, tail) = buffer.split_at(index);
-        result.extend([head, tail]);
+fn estimate_padded_cap(data_len: usize) -> usize {
+    if data_len < MAX_CONTENT {
+        data_len + 21 + SEED[1] + SEED[2]
+    } else {
+        data_len + 2 * BUFFER
     }
-    result
+}
+
+/// Iterates over `data` split into chunks of at most `MAX_CONTENT` bytes without heap allocation,
+/// invoking `f(chunk, is_last)` for each chunk. Matches Go `ReshapeMultiBuffer`.
+fn for_each_reshaped<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8], bool)) {
+    if data.is_empty() {
+        return;
+    }
+    if data.len() < MAX_CONTENT {
+        f(data, true);
+        return;
+    }
+    let total_chunks = data.len().div_ceil(BUFFER);
+    for (idx, chunk) in data.chunks(BUFFER).enumerate() {
+        let is_last_outer = idx + 1 == total_chunks;
+        if chunk.len() < MAX_CONTENT {
+            f(chunk, is_last_outer);
+        } else {
+            let split = chunk
+                .windows(APPLICATION_DATA.len())
+                .rposition(|window| window == APPLICATION_DATA)
+                .filter(|index| (21..=MAX_CONTENT).contains(index))
+                .unwrap_or(BUFFER / 2);
+            let (head, tail) = chunk.split_at(split);
+            f(head, false);
+            f(tail, is_last_outer);
+        }
+    }
+}
+
+/// The unpadding side of XTLS Vision, matching Go Xray-core `proxy/proxy.go`
+/// (`XtlsUnpadding` + `VisionReader.ReadMultiBuffer`).
+pub struct Decoder {
+    user: [u8; 16],
+    within_padding_buffers: bool,
+    switch_to_direct_copy: bool,
+    remaining_command: i32,
+    remaining_content: i32,
+    remaining_padding: i32,
+    current_command: u8,
+}
+
+impl Decoder {
+    pub fn new(user: Uuid) -> Self {
+        Self {
+            user: *user.as_bytes(),
+            within_padding_buffers: true,
+            switch_to_direct_copy: false,
+            remaining_command: -1,
+            remaining_content: -1,
+            remaining_padding: -1,
+            current_command: 0,
+        }
+    }
+
+    pub fn within_padding_buffers(&self) -> bool {
+        self.within_padding_buffers
+    }
+
+    pub fn is_direct_copy(&self) -> bool {
+        self.switch_to_direct_copy
+    }
+
+    pub fn current_command(&self) -> u8 {
+        self.current_command
+    }
+
+    /// Unpad `input` and return the unpadded payload bytes.
+    pub fn decode(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len());
+        self.decode_into(input, &mut out);
+        out
+    }
+
+    /// Unpad `input` into `out` without allocating an intermediate buffer.
+    pub fn decode_into(&mut self, mut input: &[u8], out: &mut Vec<u8>) {
+        if input.is_empty() {
+            return;
+        }
+        if self.switch_to_direct_copy || !self.within_padding_buffers {
+            out.extend_from_slice(input);
+            return;
+        }
+        if self.remaining_command == -1
+            && self.remaining_content == -1
+            && self.remaining_padding == -1
+        {
+            if input.len() >= 21 && input[..16] == self.user {
+                input = &input[16..];
+                self.remaining_command = 5;
+            } else {
+                out.extend_from_slice(input);
+                return;
+            }
+        }
+        while !input.is_empty() {
+            if self.remaining_command > 0 {
+                let data = input[0];
+                input = &input[1..];
+                match self.remaining_command {
+                    5 => self.current_command = data,
+                    4 => self.remaining_content = i32::from(data) << 8,
+                    3 => self.remaining_content |= i32::from(data),
+                    2 => self.remaining_padding = i32::from(data) << 8,
+                    1 => self.remaining_padding |= i32::from(data),
+                    _ => {}
+                }
+                self.remaining_command -= 1;
+            } else if self.remaining_content > 0 {
+                let n = (self.remaining_content as usize).min(input.len());
+                out.extend_from_slice(&input[..n]);
+                input = &input[n..];
+                self.remaining_content -= n as i32;
+            } else {
+                let n = (self.remaining_padding as usize).min(input.len());
+                input = &input[n..];
+                self.remaining_padding -= n as i32;
+            }
+
+            if self.remaining_command <= 0
+                && self.remaining_content <= 0
+                && self.remaining_padding <= 0
+            {
+                if self.current_command == CONTINUE {
+                    self.remaining_command = 5;
+                } else {
+                    self.remaining_command = -1;
+                    self.remaining_content = -1;
+                    self.remaining_padding = -1;
+                    if !input.is_empty() {
+                        out.extend_from_slice(input);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if self.remaining_command > 0
+            || self.remaining_content > 0
+            || self.remaining_padding > 0
+            || self.current_command == CONTINUE
+        {
+            self.within_padding_buffers = true;
+        } else if self.current_command == END {
+            self.within_padding_buffers = false;
+        } else if self.current_command == DIRECT {
+            self.within_padding_buffers = false;
+            self.switch_to_direct_copy = true;
+        }
+    }
 }
 
 #[cfg(test)]

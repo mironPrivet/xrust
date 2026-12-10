@@ -426,53 +426,91 @@ impl<T> DomainTrie<T> {
         }
     }
 
-    /// Membership check for a pre-lowercased domain. Zero allocations.
+    /// Case-insensitive membership check that also strips trailing dots (FQDN).
+    /// Zero heap allocations for domains up to 256 bytes (all valid DNS names).
+    #[inline]
+    pub(crate) fn contains_domain(&self, domain: &str) -> bool {
+        let trimmed = domain.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return false;
+        }
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.contains_normalized(trimmed);
+        }
+        if trimmed.len() <= 256 {
+            let mut stack = [0u8; 256];
+            let lower = &mut stack[..trimmed.len()];
+            lower.copy_from_slice(trimmed.as_bytes());
+            lower.make_ascii_lowercase();
+            // ASCII case folding preserves UTF-8 validity.
+            return self.contains_normalized(std::str::from_utf8(lower).unwrap());
+        }
+        self.contains_normalized(&trimmed.to_ascii_lowercase())
+    }
+
+    /// Membership check for a pre-lowercased domain. Zero allocations, single backward pass.
     #[inline]
     pub(crate) fn contains_normalized(&self, lower_domain: &str) -> bool {
         if lower_domain.is_empty() {
             return false;
         }
-        let n = label_count(lower_domain);
         match &self.state {
             TrieState::Empty => false,
             TrieState::Building(b) => {
                 let mut node = 0u32;
-                for (d, label) in lower_domain.rsplit('.').enumerate() {
-                    let Some(child) = b.child(node, label) else {
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let label_str = std::str::from_utf8(label).unwrap();
+                    let Some(child) = b.child(node, label_str) else {
                         return false;
                     };
                     node = child;
                     let slot = &b.nodes[node as usize];
-                    if d + 1 == n {
+                    if is_last {
                         return slot.exact.is_some();
                     } else if slot.dot.is_some() {
                         return true;
                     }
                 }
-                false
             }
             TrieState::Sealed(s) => {
                 let mut node = 0usize;
-                for (d, label) in lower_domain.rsplit('.').enumerate() {
-                    let Some(child) = s.find_child(node, label.as_bytes()) else {
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let Some(child) = s.find_child(node, label) else {
                         return false;
                     };
                     node = child;
                     let mask = s.nodes[node].mask();
-                    if d + 1 == n {
+                    if is_last {
                         return mask & MASK_EXACT != 0;
                     } else if mask & MASK_DOT != 0 {
                         return true;
                     }
                 }
-                false
             }
         }
     }
 
     /// Returns the **minimum** value among all exact/suffix patterns matching
     /// `lower_domain`. Used by policy-wide `DomainIndex` for first-match-wins
-    /// routing dispatch.
+    /// routing dispatch. Single backward pass, zero allocations.
     #[inline]
     pub(crate) fn search_min_normalized(&self, lower_domain: &str) -> Option<T>
     where
@@ -481,36 +519,57 @@ impl<T> DomainTrie<T> {
         if lower_domain.is_empty() {
             return None;
         }
-        let n = label_count(lower_domain);
         let mut best: Option<T> = None;
         match &self.state {
             TrieState::Empty => None,
             TrieState::Building(b) => {
                 let mut node = 0u32;
-                for (d, label) in lower_domain.rsplit('.').enumerate() {
-                    let Some(child) = b.child(node, label) else {
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let label_str = std::str::from_utf8(label).unwrap();
+                    let Some(child) = b.child(node, label_str) else {
                         break;
                     };
                     node = child;
                     let slot = &b.nodes[node as usize];
-                    let cand = if d + 1 == n { slot.exact } else { slot.dot };
+                    let cand = if is_last { slot.exact } else { slot.dot };
                     if let Some(v) = cand {
                         best = Some(match best {
                             Some(cur) => cur.min(v),
                             None => v,
                         });
                     }
+                    if is_last {
+                        break;
+                    }
                 }
                 best
             }
             TrieState::Sealed(s) => {
                 let mut node = 0usize;
-                for (d, label) in lower_domain.rsplit('.').enumerate() {
-                    let Some(child) = s.find_child(node, label.as_bytes()) else {
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let Some(child) = s.find_child(node, label) else {
                         break;
                     };
                     node = child;
-                    let cand = if d + 1 == n {
+                    let cand = if is_last {
                         s.exact(node).copied()
                     } else {
                         s.dot(node).copied()
@@ -520,6 +579,9 @@ impl<T> DomainTrie<T> {
                             Some(cur) => cur.min(v),
                             None => v,
                         });
+                    }
+                    if is_last {
+                        break;
                     }
                 }
                 best
@@ -535,11 +597,6 @@ impl<T> DomainTrie<T> {
             TrieState::Sealed(s) => s.heap_bytes(),
         }
     }
-}
-
-#[inline]
-fn label_count(domain: &str) -> usize {
-    domain.bytes().filter(|&b| b == b'.').count() + 1
 }
 
 #[cfg(test)]

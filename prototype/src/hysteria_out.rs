@@ -150,7 +150,7 @@ impl Outbound {
         let (mut send, receive) = connection.quic.open_bi().await?;
         let address = target.authority();
         let filler = padding(64, 512);
-        let mut request = BytesMut::new();
+        let mut request = BytesMut::with_capacity(6 + address.len() + filler.len());
         put_varint(&mut request, FRAME_TCP_REQUEST);
         put_varint(&mut request, address.len() as u64);
         request.put_slice(address.as_bytes());

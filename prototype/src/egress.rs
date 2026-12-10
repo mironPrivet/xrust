@@ -228,7 +228,7 @@ impl Egress {
         ensure!(
             matches!(
                 outbound.protocol.as_str(),
-                "vless" | "freedom" | "hysteria" | "wireguard"
+                "vless" | "freedom" | "hysteria" | "hysteria2" | "wireguard"
             ) || empty(&stream),
             "unsupported outbound stream settings"
         );
@@ -282,7 +282,7 @@ impl Egress {
                 Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
             }
             "shadowsocks" => Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?),
-            "hysteria" => Self::Hysteria(hysteria(settings, stream)?),
+            "hysteria" | "hysteria2" => Self::Hysteria(hysteria(settings, stream)?),
             "wireguard" => Self::WireGuard(crate::wireguard::Outbound::parse(settings)?),
             _ => bail!("unsupported native outbound {}", outbound.protocol),
         })
@@ -1115,9 +1115,14 @@ impl HttpProxy {
     }
 }
 
+fn default_hysteria_version() -> u8 {
+    2
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HysteriaSettings {
+    #[serde(default = "default_hysteria_version")]
     version: u8,
     address: String,
     port: u16,
@@ -1158,7 +1163,7 @@ fn hysteria(
         "only Hysteria version 2 is supported"
     );
     ensure!(
-        stream.network == "hysteria" && stream.security == "tls",
+        matches!(stream.network.as_str(), "hysteria" | "hysteria2") && stream.security == "tls",
         "Hysteria needs the hysteria transport with TLS"
     );
     stream.sockopt.validate()?;
@@ -1890,7 +1895,7 @@ impl VlessProxy {
         let mut failure = None;
         for address in addresses {
             let attempt = tokio::time::timeout(
-                crate::CONNECT_TIMEOUT,
+                Duration::from_secs(16),
                 crate::quic::connect_with_endpoint(
                     address,
                     &name.to_str(),

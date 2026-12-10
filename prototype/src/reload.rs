@@ -41,7 +41,7 @@ impl VlessBindKey {
             address: inbound.address,
             unix: inbound.unix.as_ref().map(|u| (u.path.clone(), u.mode)),
             is_h3: matches!(inbound.transport, Transport::Http3 { .. }),
-            tfo: inbound.socket_options.tcp_fast_open,
+            tfo: inbound.socket_options.tcp_fast_open_enabled(),
         }
     }
 }

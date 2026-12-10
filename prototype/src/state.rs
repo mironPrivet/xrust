@@ -112,12 +112,39 @@ pub struct State {
     pub started: Instant,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Default per-connection buffer size in bytes, matching Go Xray-core's
+/// `features/policy/policy.go:readDefaultBufferSize()`.
+pub const fn default_buffer_size() -> i32 {
+    #[cfg(any(target_arch = "arm", target_arch = "mips"))]
+    {
+        0
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "mips64"))]
+    {
+        4 * 1024
+    }
+    #[cfg(not(any(
+        target_arch = "arm",
+        target_arch = "mips",
+        target_arch = "aarch64",
+        target_arch = "mips64"
+    )))]
+    {
+        512 * 1024
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelPolicy {
     pub handshake_secs: u64,
     pub conn_idle_secs: u64,
     pub uplink_only_secs: u64,
     pub downlink_only_secs: u64,
+    /// Per-connection buffer size in bytes (`-1` means unlimited).
+    pub buffer_size: i32,
+    pub stats_user_uplink: bool,
+    pub stats_user_downlink: bool,
+    pub stats_user_online: bool,
     pub max_connections_per_user: usize,
     pub speed_limit: crate::shaper::SpeedLimit,
 }
@@ -127,12 +154,24 @@ impl Default for LevelPolicy {
         Self {
             handshake_secs: 60,
             conn_idle_secs: 300,
-            uplink_only_secs: 120,
-            downlink_only_secs: 120,
+            uplink_only_secs: 1,
+            downlink_only_secs: 1,
+            buffer_size: default_buffer_size(),
+            stats_user_uplink: false,
+            stats_user_downlink: false,
+            stats_user_online: false,
             max_connections_per_user: 0,
             speed_limit: crate::shaper::SpeedLimit::UNLIMITED,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemPolicy {
+    pub stats_inbound_uplink: bool,
+    pub stats_inbound_downlink: bool,
+    pub stats_outbound_uplink: bool,
+    pub stats_outbound_downlink: bool,
 }
 
 /// Atomically hot-reloadable runtime policy (timeouts, per-level overrides, limits).
@@ -141,7 +180,10 @@ pub struct RuntimePolicy {
     conn_idle_secs: AtomicU64,
     uplink_only_secs: AtomicU64,
     downlink_only_secs: AtomicU64,
+    has_non_zero_levels: std::sync::atomic::AtomicBool,
+    level0: RwLock<LevelPolicy>,
     levels: RwLock<HashMap<u32, LevelPolicy>>,
+    system: RwLock<SystemPolicy>,
 }
 
 impl Default for RuntimePolicy {
@@ -152,22 +194,40 @@ impl Default for RuntimePolicy {
             conn_idle_secs: AtomicU64::new(def.conn_idle_secs),
             uplink_only_secs: AtomicU64::new(def.uplink_only_secs),
             downlink_only_secs: AtomicU64::new(def.downlink_only_secs),
+            has_non_zero_levels: std::sync::atomic::AtomicBool::new(false),
+            level0: RwLock::new(def),
             levels: RwLock::new(HashMap::new()),
+            system: RwLock::new(SystemPolicy::default()),
         }
     }
 }
 
 impl RuntimePolicy {
+    #[allow(dead_code)]
     pub fn apply(&self, default_level: LevelPolicy, levels: HashMap<u32, LevelPolicy>) {
+        self.apply_with_system(default_level, levels, SystemPolicy::default());
+    }
+
+    pub fn apply_with_system(
+        &self,
+        default_level: LevelPolicy,
+        levels: HashMap<u32, LevelPolicy>,
+        system: SystemPolicy,
+    ) {
         self.handshake_secs
-            .store(default_level.handshake_secs.max(1), Ordering::Release);
+            .store(default_level.handshake_secs, Ordering::Release);
         self.conn_idle_secs
-            .store(default_level.conn_idle_secs.max(1), Ordering::Release);
+            .store(default_level.conn_idle_secs, Ordering::Release);
         self.uplink_only_secs
-            .store(default_level.uplink_only_secs.max(1), Ordering::Release);
+            .store(default_level.uplink_only_secs, Ordering::Release);
         self.downlink_only_secs
-            .store(default_level.downlink_only_secs.max(1), Ordering::Release);
+            .store(default_level.downlink_only_secs, Ordering::Release);
+        let has_non_zero = levels.keys().any(|&k| k != 0);
+        *self.level0.write().unwrap() = default_level;
         *self.levels.write().unwrap() = levels;
+        *self.system.write().unwrap() = system;
+        self.has_non_zero_levels
+            .store(has_non_zero, Ordering::Release);
     }
 
     pub fn handshake_timeout(&self) -> Duration {
@@ -186,20 +246,24 @@ impl RuntimePolicy {
         Duration::from_secs(self.downlink_only_secs.load(Ordering::Acquire))
     }
 
+    pub fn system(&self) -> SystemPolicy {
+        *self.system.read().unwrap()
+    }
+
+    #[inline]
     pub fn level(&self, level: u32) -> LevelPolicy {
+        if level == 0 {
+            return *self.level0.read().unwrap();
+        }
+        if !self.has_non_zero_levels.load(Ordering::Acquire) {
+            return LevelPolicy::default();
+        }
         self.levels
             .read()
             .unwrap()
             .get(&level)
-            .cloned()
-            .unwrap_or(LevelPolicy {
-                handshake_secs: self.handshake_secs.load(Ordering::Acquire),
-                conn_idle_secs: self.conn_idle_secs.load(Ordering::Acquire),
-                uplink_only_secs: self.uplink_only_secs.load(Ordering::Acquire),
-                downlink_only_secs: self.downlink_only_secs.load(Ordering::Acquire),
-                max_connections_per_user: 0,
-                speed_limit: crate::shaper::SpeedLimit::UNLIMITED,
-            })
+            .copied()
+            .unwrap_or_default()
     }
 }
 

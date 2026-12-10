@@ -242,21 +242,21 @@ pub(crate) struct PolicyConfig {
     pub speed_burst: Option<String>,
     #[serde(default)]
     pub levels: HashMap<String, PolicyLevelConfig>,
-    #[serde(default, rename = "system")]
-    pub _system: Option<PolicySystemConfig>,
+    #[serde(default)]
+    pub system: Option<PolicySystemConfig>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PolicySystemConfig {
-    #[serde(default, rename = "statsInboundUplink")]
-    pub _stats_inbound_uplink: bool,
-    #[serde(default, rename = "statsInboundDownlink")]
-    pub _stats_inbound_downlink: bool,
-    #[serde(default, rename = "statsOutboundUplink")]
-    pub _stats_outbound_uplink: bool,
-    #[serde(default, rename = "statsOutboundDownlink")]
-    pub _stats_outbound_downlink: bool,
+    #[serde(default)]
+    pub stats_inbound_uplink: bool,
+    #[serde(default)]
+    pub stats_inbound_downlink: bool,
+    #[serde(default)]
+    pub stats_outbound_uplink: bool,
+    #[serde(default)]
+    pub stats_outbound_downlink: bool,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -280,20 +280,21 @@ pub(crate) struct PolicyLevelConfig {
     pub downlink_speed_limit: Option<String>,
     #[serde(default)]
     pub speed_burst: Option<String>,
-    #[serde(default, rename = "bufferSize")]
-    pub _buffer_size: Option<usize>,
-    #[serde(default, rename = "statsUserUplink")]
-    pub _stats_user_uplink: bool,
-    #[serde(default, rename = "statsUserDownlink")]
-    pub _stats_user_downlink: bool,
-    #[serde(default, rename = "statsUserOnline")]
-    pub _stats_user_online: bool,
+    #[serde(default)]
+    pub buffer_size: Option<i32>,
+    #[serde(default)]
+    pub stats_user_uplink: bool,
+    #[serde(default)]
+    pub stats_user_downlink: bool,
+    #[serde(default)]
+    pub stats_user_online: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPolicy {
     pub default_level: crate::state::LevelPolicy,
     pub levels: HashMap<u32, crate::state::LevelPolicy>,
+    pub system: crate::state::SystemPolicy,
     pub max_connections_per_user: usize,
 }
 
@@ -301,7 +302,7 @@ impl CompiledPolicy {
     pub fn apply(&self, stats: &Traffic) {
         stats
             .policy
-            .apply(self.default_level.clone(), self.levels.clone());
+            .apply_with_system(self.default_level, self.levels.clone(), self.system);
         stats
             .user_limiter
             .set_max_per_user(self.max_connections_per_user);
@@ -423,7 +424,7 @@ struct StreamSettings {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct InboundTlsSettings {
+pub(crate) struct InboundTlsSettings {
     certificates: Vec<InboundTlsCertificate>,
     // Xray accepts serverName on inbound TLS. With a single certificate it
     // does not affect certificate selection; retain strict parsing elsewhere.
@@ -436,7 +437,25 @@ struct InboundTlsSettings {
     #[serde(default)]
     alpn: Vec<String>,
     #[serde(default)]
-    reject_unknown_sni: bool,
+    pub(crate) reject_unknown_sni: bool,
+    #[serde(default)]
+    pub(crate) enable_session_resumption: bool,
+    #[serde(default, rename = "useSystemCA")]
+    pub(crate) _use_system_ca: bool,
+    #[serde(default)]
+    _disable_system_root: bool,
+    #[serde(default)]
+    _cipher_suites: String,
+    #[serde(default)]
+    _fingerprint: String,
+    #[serde(default)]
+    _curve_preferences: Vec<String>,
+    #[serde(default)]
+    _master_key_log: String,
+    #[serde(default)]
+    _ech_server_keys: String,
+    #[serde(default)]
+    pub(crate) allow_insecure: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,6 +511,10 @@ impl InboundTlsSettings {
 
     fn compile(mut self) -> Result<Arc<crate::cert_reload::ReloadableTlsAcceptor>> {
         let _ = &self.server_name;
+        ensure!(
+            !self.allow_insecure,
+            "allowInsecure has been removed; use pinnedPeerCertSha256 and verifyPeerCertByName"
+        );
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         ensure!(
             self.certificates.len() == 1,
@@ -504,6 +527,7 @@ impl InboundTlsSettings {
             self.alpn.into_iter().map(String::into_bytes).collect()
         };
         let reject_unknown_sni = self.reject_unknown_sni;
+        let enable_session_resumption = self.enable_session_resumption;
         let reload_paths = match (&certificate.certificate_file, &certificate.key_file) {
             (Some(cert), Some(key)) if !certificate.one_time_loading => {
                 Some((cert.clone(), key.clone()))
@@ -514,7 +538,9 @@ impl InboundTlsSettings {
             certificate,
             provider,
         };
-        let build = move || build_inbound_tls_config(&source, &alpn, reject_unknown_sni);
+        let build = move || {
+            build_inbound_tls_config(&source, &alpn, reject_unknown_sni, enable_session_resumption)
+        };
         let acceptor = match reload_paths {
             Some((cert_path, key_path)) => {
                 crate::cert_reload::ReloadableTlsAcceptor::from_files(cert_path, key_path, build)?
@@ -529,6 +555,7 @@ fn build_inbound_tls_config(
     source: &CertificateSource,
     alpn: &[Vec<u8>],
     reject_unknown_sni: bool,
+    enable_session_resumption: bool,
 ) -> Result<Arc<ServerConfig>> {
     let loaded = source.load()?;
     let resolver = StaticCertificate {
@@ -540,8 +567,10 @@ fn build_inbound_tls_config(
         .with_server_credential_resolver(Arc::new(resolver))
         .context("invalid inbound TLS credentials")?;
     tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
-    tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
-    tls.session_storage = Arc::new(NoServerSessionStorage {});
+    if !enable_session_resumption {
+        tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
+        tls.session_storage = Arc::new(NoServerSessionStorage {});
+    }
     Ok(Arc::new(tls))
 }
 #[derive(Debug)]
@@ -614,24 +643,306 @@ fn tls_pem(inline: Option<&[String]>, path: Option<&std::path::Path>) -> Result<
         _ => bail!("expected exactly one source for inbound TLS PEM"),
     }
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SockoptDomainStrategy {
+    #[default]
+    AsIs,
+    UseIP,
+    UseIPv4,
+    UseIPv6,
+    UseIPv4v6,
+    UseIPv6v4,
+    ForceIP,
+    ForceIPv4,
+    ForceIPv6,
+    ForceIPv4v6,
+    ForceIPv6v4,
+}
+
+impl SockoptDomainStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AsIs => "AsIs",
+            Self::UseIP => "UseIP",
+            Self::UseIPv4 => "UseIPv4",
+            Self::UseIPv6 => "UseIPv6",
+            Self::UseIPv4v6 => "UseIPv4v6",
+            Self::UseIPv6v4 => "UseIPv6v4",
+            Self::ForceIP => "ForceIP",
+            Self::ForceIPv4 => "ForceIPv4",
+            Self::ForceIPv6 => "ForceIPv6",
+            Self::ForceIPv4v6 => "ForceIPv4v6",
+            Self::ForceIPv6v4 => "ForceIPv6v4",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() || raw.eq_ignore_ascii_case("asis") {
+            Ok(Self::AsIs)
+        } else if raw.eq_ignore_ascii_case("useip") {
+            Ok(Self::UseIP)
+        } else if raw.eq_ignore_ascii_case("useipv4") {
+            Ok(Self::UseIPv4)
+        } else if raw.eq_ignore_ascii_case("useipv6") {
+            Ok(Self::UseIPv6)
+        } else if raw.eq_ignore_ascii_case("useipv4v6") {
+            Ok(Self::UseIPv4v6)
+        } else if raw.eq_ignore_ascii_case("useipv6v4") {
+            Ok(Self::UseIPv6v4)
+        } else if raw.eq_ignore_ascii_case("forceip") {
+            Ok(Self::ForceIP)
+        } else if raw.eq_ignore_ascii_case("forceipv4") {
+            Ok(Self::ForceIPv4)
+        } else if raw.eq_ignore_ascii_case("forceipv6") {
+            Ok(Self::ForceIPv6)
+        } else if raw.eq_ignore_ascii_case("forceipv4v6") {
+            Ok(Self::ForceIPv4v6)
+        } else if raw.eq_ignore_ascii_case("forceipv6v4") {
+            Ok(Self::ForceIPv6v4)
+        } else {
+            bail!("unsupported domain strategy: {raw}")
+        }
+    }
+}
+
+fn de_sockopt_domain_strategy<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<SockoptDomainStrategy, D::Error> {
+    let raw = Option::<std::borrow::Cow<'de, str>>::deserialize(input)?;
+    SockoptDomainStrategy::parse(raw.as_deref().unwrap_or("")).map_err(serde::de::Error::custom)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TProxyMode {
+    #[default]
+    Off,
+    TProxy,
+    Redirect,
+}
+
+impl TProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TProxy => "tproxy",
+            Self::Redirect => "redirect",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("tproxy") {
+            Self::TProxy
+        } else if raw.eq_ignore_ascii_case("redirect") {
+            Self::Redirect
+        } else {
+            Self::Off
+        }
+    }
+}
+
+fn de_tproxy_mode<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<TProxyMode, D::Error> {
+    let raw = Option::<std::borrow::Cow<'de, str>>::deserialize(input)?;
+    Ok(TProxyMode::parse(raw.as_deref().unwrap_or("")))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddressPortStrategy {
+    #[default]
+    None,
+    SrvPortOnly,
+    SrvAddressOnly,
+    SrvPortAndAddress,
+    TxtPortOnly,
+    TxtAddressOnly,
+    TxtPortAndAddress,
+}
+
+impl AddressPortStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SrvPortOnly => "SrvPortOnly",
+            Self::SrvAddressOnly => "SrvAddressOnly",
+            Self::SrvPortAndAddress => "SrvPortAndAddress",
+            Self::TxtPortOnly => "TxtPortOnly",
+            Self::TxtAddressOnly => "TxtAddressOnly",
+            Self::TxtPortAndAddress => "TxtPortAndAddress",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else if raw.eq_ignore_ascii_case("srvportonly") {
+            Ok(Self::SrvPortOnly)
+        } else if raw.eq_ignore_ascii_case("srvaddressonly") {
+            Ok(Self::SrvAddressOnly)
+        } else if raw.eq_ignore_ascii_case("srvportandaddress") {
+            Ok(Self::SrvPortAndAddress)
+        } else if raw.eq_ignore_ascii_case("txtportonly") {
+            Ok(Self::TxtPortOnly)
+        } else if raw.eq_ignore_ascii_case("txtaddressonly") {
+            Ok(Self::TxtAddressOnly)
+        } else if raw.eq_ignore_ascii_case("txtportandaddress") {
+            Ok(Self::TxtPortAndAddress)
+        } else {
+            bail!("unsupported address and port strategy: {raw}")
+        }
+    }
+}
+
+fn de_address_port_strategy<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<AddressPortStrategy, D::Error> {
+    let raw = Option::<std::borrow::Cow<'de, str>>::deserialize(input)?;
+    AddressPortStrategy::parse(raw.as_deref().unwrap_or("")).map_err(serde::de::Error::custom)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HappyEyeballsConfig {
+    #[serde(default, rename = "prioritizeIPv6")]
+    pub prioritize_ipv6: bool,
+    #[serde(default)]
+    pub try_delay_ms: u64,
+    #[serde(default = "default_happy_eyeballs_interleave")]
+    pub interleave: u32,
+    #[serde(default = "default_happy_eyeballs_max_concurrent_try")]
+    pub max_concurrent_try: u32,
+}
+
+const fn default_happy_eyeballs_interleave() -> u32 {
+    1
+}
+
+const fn default_happy_eyeballs_max_concurrent_try() -> u32 {
+    4
+}
+
+impl Default for HappyEyeballsConfig {
+    fn default() -> Self {
+        Self {
+            prioritize_ipv6: false,
+            try_delay_ms: 0,
+            interleave: 1,
+            max_concurrent_try: 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomSockoptConfig {
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub opt: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+}
+
+fn de_tcp_fast_open<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<i32, D::Error> {
+    struct TfoVisitor;
+    impl<'de> serde::de::Visitor<'de> for TfoVisitor {
+        type Value = i32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean, integer, or null for tcpFastOpen")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<i32, E> {
+            Ok(0)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<i32, E> {
+            Ok(0)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<i32, E> {
+            Ok(if v { 256 } else { -1 })
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<i32, E> {
+            Ok(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<i32, E> {
+            Ok(v.min(i32::MAX as u64) as i32)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<i32, E> {
+            Ok(v.min(i32::MAX as f64) as i32)
+        }
+    }
+    input.deserialize_any(TfoVisitor)
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SocketOptions {
+    #[serde(default)]
+    pub mark: i32,
     // Accepted for Xray config compatibility; Nagle is always off, as in Go.
     #[serde(default, rename = "tcpNoDelay")]
     pub _tcp_no_delay: bool,
     #[serde(default)]
-    pub tcp_keep_alive_idle: u64,
+    pub tcp_keep_alive_idle: i32,
     #[serde(default)]
-    pub tcp_keep_alive_interval: u64,
+    pub tcp_keep_alive_interval: i32,
+    #[serde(default, deserialize_with = "de_tcp_fast_open")]
+    pub tcp_fast_open: i32,
+    #[serde(default, deserialize_with = "de_tproxy_mode")]
+    pub tproxy: TProxyMode,
+    #[serde(default, deserialize_with = "de_sockopt_domain_strategy")]
+    pub domain_strategy: SockoptDomainStrategy,
     #[serde(default)]
-    pub tcp_fast_open: bool,
+    pub dialer_proxy: String,
+    #[serde(default)]
+    pub tcp_congestion: String,
+    #[serde(default)]
+    pub tcp_window_clamp: i32,
+    #[serde(default)]
+    pub tcp_max_seg: i32,
+    #[serde(default)]
+    pub penetrate: bool,
+    #[serde(default)]
+    pub tcp_user_timeout: i32,
+    #[serde(default)]
+    pub v6only: bool,
+    #[serde(default)]
+    pub interface: String,
+    #[serde(default)]
+    pub tcp_mptcp: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub custom_sockopt: Vec<CustomSockoptConfig>,
+    #[serde(default, deserialize_with = "de_address_port_strategy")]
+    pub address_port_strategy: AddressPortStrategy,
+    #[serde(default)]
+    pub happy_eyeballs: HappyEyeballsConfig,
     #[serde(default)]
     pub accept_proxy_protocol: bool,
     #[serde(default)]
     pub trusted_proxy_protocol_sources: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub trusted_x_forwarded_for: Vec<String>,
+}
+
+impl SocketOptions {
+    #[inline]
+    pub fn tcp_fast_open_enabled(&self) -> bool {
+        self.tcp_fast_open > 0
+    }
 }
 
 #[derive(Deserialize)]
@@ -1335,7 +1646,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
             Some("vless") => {
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
-            Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("hysteria" | "hysteria2") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
             Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
@@ -1751,7 +2062,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     decryption,
                 });
             }
-            Some("hysteria") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("hysteria" | "hysteria2") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
             Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
@@ -2186,6 +2497,10 @@ fn version(value: &str, default: [u8; 3]) -> Result<[u8; 3]> {
     let mut out = [0u8; 3];
     for (index, part) in value.split('.').enumerate() {
         ensure!(index < 3, "invalid REALITY client version: {value}");
+        ensure!(
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+            "invalid REALITY client version: {value}"
+        );
         out[index] = part
             .parse::<u8>()
             .with_context(|| format!("invalid REALITY client version: {value}"))?;
@@ -2226,9 +2541,20 @@ pub(crate) fn reality_tls(
         !short_ids.is_empty() && !names.is_empty(),
         "REALITY short IDs and server names required"
     );
+    ensure!(
+        !private_key.is_empty()
+            && base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                private_key,
+            )
+            .is_ok_and(|bytes| bytes.len() == 32),
+        "invalid REALITY privateKey"
+    );
     let parse_id = |id: &str| -> Result<Vec<u8>> {
         ensure!(
-            id.len() <= 16 && id.len() % 2 == 0 && id.is_ascii(),
+            id.len() <= 16
+                && id.len() % 2 == 0
+                && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid REALITY short ID"
         );
         (0..id.len())
@@ -2271,6 +2597,55 @@ pub(crate) fn reality_tls(
     Ok((Arc::new(tls), verifier))
 }
 
+/// Validates a REALITY server settings JSON object against the exact same rules
+/// used by inbound compilation (`reality_tls` + `xver` + `target`/`dest`).
+pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
+    let reality: RealitySettings = serde_json::from_str(json)?;
+    ensure!(
+        reality.xver <= 2,
+        "unsupported REALITY proxy protocol version"
+    );
+    let min_ver = version(&reality.min_client_ver, [0; 3])?;
+    let max_ver = version(&reality.max_client_ver, [255; 3])?;
+    let seed = mldsa65_seed(&reality.mldsa65_seed, &reality.private_key)?;
+    let _ = reality_tls(
+        &reality.private_key,
+        &reality.short_ids,
+        reality.server_names.clone(),
+        min_ver,
+        max_ver,
+        Duration::from_millis(reality.max_time_diff),
+        seed,
+        reality.require_mlkem,
+    )?;
+    let normalized_short_ids: Vec<String> = reality
+        .short_ids
+        .iter()
+        .map(|id| {
+            let mut padded = [0u8; 8];
+            for (i, chunk) in id.as_bytes().chunks_exact(2).enumerate() {
+                let s = std::str::from_utf8(chunk).unwrap_or("00");
+                padded[i] = u8::from_str_radix(s, 16).unwrap_or(0);
+            }
+            padded.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        })
+        .collect();
+    let target_type = match &reality.target {
+        RealityTarget::Address(_) | RealityTarget::Domain(_) => "tcp",
+        RealityTarget::Unix(_) => "unix",
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "xver": reality.xver,
+        "targetType": target_type,
+        "serverNames": reality.server_names,
+        "shortIds": normalized_short_ids,
+        "minClientVer": min_ver,
+        "maxClientVer": max_ver,
+        "maxTimeDiff": reality.max_time_diff,
+    }))
+}
+
 fn resolve_metrics_listen(metrics: Option<&MetricsConfig>) -> Result<Option<SocketAddr>> {
     let raw = std::env::var("XRUST_METRICS_LISTEN")
         .ok()
@@ -2293,8 +2668,17 @@ fn resolve_metrics_listen(metrics: Option<&MetricsConfig>) -> Result<Option<Sock
 pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPolicy> {
     let mut levels = HashMap::new();
     let mut default_level = crate::state::LevelPolicy::default();
+    let mut system = crate::state::SystemPolicy::default();
     let mut top_speed_limit = None;
     if let Some(policy) = policy {
+        if let Some(sys) = policy.system {
+            system = crate::state::SystemPolicy {
+                stats_inbound_uplink: sys.stats_inbound_uplink,
+                stats_inbound_downlink: sys.stats_inbound_downlink,
+                stats_outbound_uplink: sys.stats_outbound_uplink,
+                stats_outbound_downlink: sys.stats_outbound_downlink,
+            };
+        }
         top_speed_limit = crate::shaper::resolve_speed_fields(
             policy.speed_limit.as_deref(),
             policy.uplink_speed_limit.as_deref(),
@@ -2302,27 +2686,34 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
             policy.speed_burst.as_deref(),
         )
         .context("invalid top-level policy speed limit")?;
+        levels.reserve(policy.levels.len());
         for (key, cfg) in &policy.levels {
             let level_id: u32 = key
                 .parse()
                 .with_context(|| format!("invalid policy level key {key:?}"))?;
             let mut lp = crate::state::LevelPolicy::default();
             if let Some(v) = cfg.handshake {
-                ensure!(v > 0, "policy.levels.{key}.handshake must be positive");
                 lp.handshake_secs = v;
             }
             if let Some(v) = cfg.conn_idle {
-                ensure!(v > 0, "policy.levels.{key}.connIdle must be positive");
                 lp.conn_idle_secs = v;
             }
             if let Some(v) = cfg.uplink_only {
-                ensure!(v > 0, "policy.levels.{key}.uplinkOnly must be positive");
                 lp.uplink_only_secs = v;
             }
             if let Some(v) = cfg.downlink_only {
-                ensure!(v > 0, "policy.levels.{key}.downlinkOnly must be positive");
                 lp.downlink_only_secs = v;
             }
+            if let Some(bs) = cfg.buffer_size {
+                lp.buffer_size = if bs < 0 {
+                    -1
+                } else {
+                    bs.saturating_mul(1024)
+                };
+            }
+            lp.stats_user_uplink = cfg.stats_user_uplink;
+            lp.stats_user_downlink = cfg.stats_user_downlink;
+            lp.stats_user_online = cfg.stats_user_online;
             lp.max_connections_per_user = cfg.max_connections_per_user;
             if let Some(limit) = crate::shaper::resolve_speed_fields(
                 cfg.speed_limit.as_deref(),
@@ -2335,7 +2726,7 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
                 lp.speed_limit = limit;
             }
             if level_id == 0 {
-                default_level = lp.clone();
+                default_level = lp;
             }
             levels.insert(level_id, lp);
         }
@@ -2350,6 +2741,7 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
     Ok(CompiledPolicy {
         default_level,
         levels,
+        system,
         max_connections_per_user,
     })
 }

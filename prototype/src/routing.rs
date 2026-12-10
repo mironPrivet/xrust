@@ -202,6 +202,7 @@ const KEYWORD_REGEX_THRESHOLD: usize = 8;
 
 #[inline]
 fn normalize_domain<'a>(name: &'a str, stack: &'a mut [u8; 256]) -> Cow<'a, str> {
+    let name = name.trim_end_matches('.');
     if !name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Cow::Borrowed(name);
     }
@@ -1104,14 +1105,20 @@ impl Router {
                 "duplicate balancer tag"
             );
         }
-        ensure!(
-            rules.iter().all(|rule| match &rule.tag {
-                Destination::Outbound(tag) => handlers.contains_key(tag),
-                Destination::Balancer(tag) => balancers.contains_key(tag),
-                Destination::Block => true,
-            }),
-            "rule references an unknown outbound or balancer"
-        );
+        for rule in &mut rules {
+            match &rule.tag {
+                Destination::Outbound(tag) => ensure!(
+                    handlers.contains_key(tag),
+                    "rule references an unknown outbound or balancer"
+                ),
+                Destination::Balancer(tag) => {
+                    if !balancers.contains_key(tag) {
+                        rule.tag = Destination::Block;
+                    }
+                }
+                Destination::Block => {}
+            }
+        }
         for tag in handlers.keys() {
             let mut seen = HashSet::new();
             let mut current = tag.as_str();
@@ -1334,13 +1341,50 @@ impl Router {
     fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> Cow<'a, str> {
         match rule.map(|rule| &rule.tag) {
             Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_str()),
-            Some(Destination::Balancer(tag)) => policy.balancers[tag]
-                .pick(policy.observer.as_deref(), self.active_hints())
-                .map(Cow::Owned)
-                .unwrap_or_else(|| Cow::Borrowed(policy.default.as_str())),
+            Some(Destination::Balancer(tag)) => match policy.balancers.get(tag) {
+                Some(balancer) => balancer
+                    .pick(policy.observer.as_deref(), self.active_hints())
+                    .map(Cow::Owned)
+                    .unwrap_or_else(|| Cow::Borrowed(policy.default.as_str())),
+                None => Cow::Borrowed("block"),
+            },
             Some(Destination::Block) => Cow::Borrowed("block"),
             None => Cow::Borrowed(policy.default.as_str()),
         }
+    }
+
+    /// Synchronous route evaluation helper for C ABI differential tests.
+    pub(crate) fn eval_route_sync(
+        &self,
+        domain: Option<&str>,
+        ip: Option<IpAddr>,
+        dst_port: u16,
+        network: &str,
+        inbound: &str,
+        protocol: Option<&str>,
+    ) -> (String, bool) {
+        let mut stack = [0u8; 256];
+        let domain_lower = domain.map(|d| normalize_domain(d, &mut stack));
+        let query = Query {
+            domain_lower: domain_lower.as_deref(),
+            dst_port,
+            source: None,
+            source_port: 0,
+            local: None,
+            local_port: 0,
+            route: 0,
+            network_bit: network_bit(network),
+            inbound,
+            user: "",
+            protocol: protocol.unwrap_or(""),
+        };
+        let policy = self.policy.read().unwrap();
+        let matched = policy.match_direct(&query, ip);
+        let rule = matched.and_then(|idx| policy.rules.get(idx));
+        let is_blackhole = matches!(rule.map(|r| &r.tag), Some(Destination::Block))
+            || matches!(rule.map(|r| &r.tag), Some(Destination::Balancer(b)) if !policy.balancers.contains_key(b));
+        let tag = self.destination(&policy, rule).into_owned();
+        (tag, is_blackhole)
     }
 
     pub fn balancer_info(&self, tag: &str) -> Result<(Option<String>, Vec<String>)> {
@@ -1418,16 +1462,17 @@ impl Router {
 
         let mut policy = self.policy.write().unwrap();
         let policy = &mut *policy;
-        for (rule, _) in &compiled {
+        for (rule, _) in &mut compiled {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
                     policy.outbounds.contains_key(tag),
                     "rule references unknown outbound {tag:?}"
                 ),
-                Destination::Balancer(tag) => ensure!(
-                    policy.balancers.contains_key(tag),
-                    "rule references unknown balancer {tag:?}"
-                ),
+                Destination::Balancer(tag) => {
+                    if !policy.balancers.contains_key(tag) {
+                        rule.tag = Destination::Block;
+                    }
+                }
                 Destination::Block => {}
             }
         }

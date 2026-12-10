@@ -79,8 +79,13 @@ pub struct Profile {
     sniffing: Option<Sniffing>,
 }
 
+fn default_version() -> u8 {
+    2
+}
+
 #[derive(Deserialize)]
 struct Settings {
+    #[serde(default = "default_version")]
     version: u8,
     #[serde(default)]
     clients: Option<Vec<ProfileClient>>,
@@ -96,7 +101,7 @@ struct ProfileClient {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct Stream {
     network: String,
     #[serde(default)]
@@ -111,7 +116,7 @@ struct Stream {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct Tls {
     certificates: Vec<Certificate>,
     #[serde(default)]
@@ -164,7 +169,7 @@ impl Inbound {
             "only Hysteria version 2 is supported"
         );
         ensure!(
-            stream.network == "hysteria" && stream.security == "tls",
+            matches!(stream.network.as_str(), "hysteria" | "hysteria2") && stream.security == "tls",
             "Hysteria needs the hysteria transport with TLS"
         );
         ensure!(profile.port != 0, "inbound without a port");
@@ -332,10 +337,10 @@ pub(crate) fn padding(min: usize, max: usize) -> String {
     let _ = aws_lc_rs::rand::fill(&mut seed);
     let mut bytes = vec![0; min + usize::from(u16::from_ne_bytes(seed)) % (max - min)];
     let _ = aws_lc_rs::rand::fill(&mut bytes);
-    bytes
-        .iter()
-        .map(|&byte| char::from(ALPHABET[usize::from(byte) % ALPHABET.len()]))
-        .collect()
+    for byte in &mut bytes {
+        *byte = ALPHABET[usize::from(*byte) % ALPHABET.len()];
+    }
+    String::from_utf8(bytes).expect("ASCII padding")
 }
 
 /// An authenticated connection.
@@ -417,8 +422,14 @@ async fn authenticate(
             return Ok(None);
         };
         let (request, mut stream) = timeout(CONNECT_TIMEOUT, resolver.resolve_request()).await??;
+        let is_hysteria_host = request.uri().host() == Some("hysteria")
+            || request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                == Some("hysteria");
         let auth = (request.method() == http::Method::POST
-            && request.uri().host() == Some("hysteria")
+            && is_hysteria_host
             && request.uri().path() == "/auth")
             .then(|| request.headers().get("hysteria-auth")?.to_str().ok())
             .flatten();
@@ -547,6 +558,47 @@ pub(crate) fn put_varint(buffer: &mut impl BufMut, value: u64) {
     }
 }
 
+pub(crate) fn read_varint_slice(data: &[u8], at: usize) -> Option<(u64, usize)> {
+    let first = *data.get(at)?;
+    let length = 1usize << (first >> 6);
+    let bytes = data.get(at..at + length)?;
+    let value = bytes[1..]
+        .iter()
+        .fold(u64::from(first & 0x3f), |acc, &b| acc << 8 | u64::from(b));
+    Some((value, at + length))
+}
+
+/// Encodes a Hysteria 2 TCP request frame: `[0x401, addr_len, addr, pad_len, pad]`.
+pub(crate) fn encode_tcp_request_frame(addr: &str, pad: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(6 + addr.len() + pad.len());
+    put_varint(&mut buf, FRAME_TCP_REQUEST);
+    put_varint(&mut buf, addr.len() as u64);
+    buf.put_slice(addr.as_bytes());
+    put_varint(&mut buf, pad.len() as u64);
+    buf.put_slice(pad);
+    buf.freeze()
+}
+
+/// Decodes a Hysteria 2 TCP request frame, returning `(address, consumed_bytes)`.
+pub(crate) fn decode_tcp_request_frame(data: &[u8]) -> Result<(String, usize)> {
+    let (frame, at) = read_varint_slice(data, 0).context("truncated frame type")?;
+    ensure!(frame == FRAME_TCP_REQUEST, "not a Hysteria TCP request");
+    let (addr_len, at) = read_varint_slice(data, at).context("truncated address length")?;
+    let addr_len = usize::try_from(addr_len).context("address length overflow")?;
+    ensure!(
+        (1..=MAX_ADDRESS).contains(&addr_len),
+        "invalid address length"
+    );
+    let addr_end = at + addr_len;
+    let addr_bytes = data.get(at..addr_end).context("truncated address")?;
+    let addr = std::str::from_utf8(addr_bytes)?.to_owned();
+    let (pad_len, at) = read_varint_slice(data, addr_end).context("truncated padding length")?;
+    ensure!(pad_len <= MAX_PADDING, "invalid padding length");
+    let end = at + pad_len as usize;
+    ensure!(data.len() >= end, "truncated padding");
+    Ok((addr, end))
+}
+
 /// "host:port", with IPv6 addresses in brackets.
 fn parse_target(address: &str) -> Result<Target> {
     if let Ok(address) = address.parse::<SocketAddr>() {
@@ -583,14 +635,19 @@ async fn tcp_stream(
         receive.read_exact(&mut address).await?;
         let padding = read_varint(&mut receive).await?;
         ensure!(padding <= MAX_PADDING, "invalid padding length");
-        let mut skipped = vec![0; padding as usize];
-        receive.read_exact(&mut skipped).await?;
+        let mut rem = padding as usize;
+        let mut scratch = [0u8; 512];
+        while rem > 0 {
+            let chunk = rem.min(scratch.len());
+            receive.read_exact(&mut scratch[..chunk]).await?;
+            rem -= chunk;
+        }
         parse_target(std::str::from_utf8(&address)?)
     })
     .await??;
     // Answered before connecting, as Xray does.
     let filler = padding(128, 1024);
-    let mut response = BytesMut::new();
+    let mut response = BytesMut::with_capacity(4 + filler.len());
     response.put_u8(0);
     put_varint(&mut response, 0);
     put_varint(&mut response, filler.len() as u64);
@@ -679,7 +736,7 @@ impl Datagram {
     }
 
     pub fn encode(&self) -> Bytes {
-        let mut out = BytesMut::new();
+        let mut out = BytesMut::with_capacity(UDP_HEADER + 2 + self.address.len() + self.data.len());
         out.put_u32(self.session);
         out.put_u16(self.packet);
         out.put_u8(self.fragment);
@@ -738,10 +795,15 @@ impl Defragmenter {
             self.parts = vec![None; usize::from(datagram.count)];
         }
         self.parts[usize::from(datagram.fragment)] = Some(datagram.data.clone());
-        let whole: Option<Vec<&Bytes>> = self.parts.iter().map(Option::as_ref).collect();
-        let data = whole?.into_iter().flatten().copied().collect::<Vec<_>>();
-        self.parts.clear();
-        Some(data.into())
+        if self.parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let total: usize = self.parts.iter().map(|p| p.as_ref().unwrap().len()).sum();
+        let mut data = BytesMut::with_capacity(total);
+        for part in self.parts.drain(..) {
+            data.put_slice(&part.unwrap());
+        }
+        Some(data.freeze())
     }
 }
 
@@ -913,5 +975,144 @@ mod tests {
             data: Bytes::new(),
         };
         assert!(Datagram::parse(no_data.encode()).is_none());
+    }
+
+    #[tokio::test]
+    async fn hysteria2_e2e_loopback_tcp_and_udp() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+        use tokio::task::JoinSet;
+
+        // 1. Local TCP echo server.
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_echo_addr = tcp_echo.local_addr()?;
+        let tcp_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Local UDP echo server.
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_echo_addr = udp_echo.local_addr()?;
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        // 3. Self-signed cert & Hysteria 2 inbound with extra Xray tlsSettings fields.
+        let key = rcgen::generate_simple_self_signed(vec!["hy2-e2e.test".into()])?;
+        let cert_pem: Vec<String> = key.cert.pem().lines().map(str::to_owned).collect();
+        let key_pem: Vec<String> = key
+            .signing_key
+            .serialize_pem()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
+        let crypto = quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )?;
+
+        let udp_probe = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let hy_port = udp_probe.local_addr()?.port();
+        drop(udp_probe);
+
+        let inbound = Inbound::parse(serde_json::json!({
+            "tag": "hy2-e2e-in",
+            "listen": "127.0.0.1",
+            "port": hy_port,
+            "protocol": "hysteria2",
+            "settings": {
+                "clients": [{"auth": "e2e-pass-233", "email": "e2e@test", "level": 0}]
+            },
+            "streamSettings": {
+                "network": "hysteria2",
+                "security": "tls",
+                "tlsSettings": {
+                    "certificates": [{
+                        "certificate": cert_pem,
+                        "key": key_pem
+                    }],
+                    "enableSessionResumption": true,
+                    "fingerprint": "chrome"
+                }
+            }
+        }))?;
+
+        let server_outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([
+                {"tag": "direct", "protocol": "freedom"}
+            ]))?;
+        let server_router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            server_outbounds,
+            Some(vec![tcp_echo_addr, udp_echo_addr]),
+            None,
+        )?;
+        let client_outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([
+                {"tag": "direct", "protocol": "freedom"}
+            ]))?;
+        let client_router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            client_outbounds,
+            None,
+            None,
+        )?;
+        let backend = Arc::new(crate::backend::Backend::Native(server_router));
+        let stats = Arc::new(crate::state::Traffic::default());
+        let mut services = JoinSet::new();
+        inbound.start(&mut services, backend, stats)?;
+
+        let outbound = crate::hysteria_out::Outbound::new(crate::hysteria_out::Settings {
+            server: Target::socket(SocketAddr::from(([127, 0, 0, 1], hy_port))),
+            name: "hy2-e2e.test".into(),
+            auth: "e2e-pass-233".into(),
+            crypto,
+            params: Params::default(),
+            fingerprint: None,
+            mask: UdpMask::default(),
+            mark: 0,
+            strategy: crate::address::Strategy::default(),
+        })?;
+
+        // 4. TCP byte-for-byte payload integrity (64 KiB).
+        let payload: Vec<u8> = (0..65536).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let mut stream = outbound
+            .tcp(&client_router, &Target::socket(tcp_echo_addr))
+            .await?;
+        stream.write_all(&payload).await?;
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await?;
+        assert_eq!(echoed, payload, "TCP payload must match byte-for-byte");
+        drop(stream);
+
+        // 5. UDP datagram roundtrip over the same authenticated Hysteria 2 QUIC connection.
+        let (mut udp_sess, mut udp_rx) = outbound.udp(&client_router).await?;
+        let udp_payload = b"hysteria2-udp-e2e-payload-check";
+        udp_sess
+            .send(&Target::socket(udp_echo_addr), udp_payload)
+            .await?;
+        let (_addr, reply) = timeout(Duration::from_secs(3), udp_rx.recv())
+            .await?
+            .context("expected UDP reply")?;
+        assert_eq!(reply.as_slice(), udp_payload);
+
+        services.abort_all();
+        tcp_task.abort();
+        udp_task.abort();
+        Ok(())
     }
 }
