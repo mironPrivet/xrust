@@ -8,6 +8,7 @@ All notable user-facing changes to this project are documented in this file.
 - `streamSettings.sockopt` у socks/http-аутбаундов применяется к сокету (раньше профиль Remnawave с `tcpKeepAliveIdle` на socks отвергался: `unsupported outbound stream settings`).
 - VLESS `clientsDefaults.flow` задаёт flow по умолчанию (приоритет: `client.flow` → `settings.flow` → `clientsDefaults.flow`); раньше поле игнорировалось с предупреждением.
 - Закрытия XHTTP/Hysteria-сессий и ошибки inbound-пайплайна пишутся через логгер и подчиняются `log.loglevel`: нормальные закрытия (пир закрыл поток, блокировка маршрутом, обрыв/сброс соединения) уходят в `debug`, реальные ошибки остаются в `warning`.
+- `xrust version | head -n 1` больше не падает с паникой `failed printing to stdout`, когда читатель закрыл stdout: короткие CLI-команды завершаются по `SIGPIPE`, как Xray, а демон сохраняет игнорирование сигнала.
 - Установщик принимает `remnawave/node:3.4.x` и `latest` и проверяет совместимость по работающему контейнеру (`rw-core` → `xray`, ответ `version`), а не по точному тегу.
 
 ## [v40] - 2026-12-10
