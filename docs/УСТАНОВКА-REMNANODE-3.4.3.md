@@ -1,4 +1,4 @@
-# Установка рядом с действующей RemnaNode 3.4.3
+# Установка рядом с действующей RemnaNode 3.4.x
 
 Если нужен русский пошаговый интерфейс, начните с [интерактивного установщика](ИНТЕРАКТИВНЫЙ-УСТАНОВЩИК.md). Ниже описан ручной способ для оператора, который хочет собрать бинарник и добавить монтирование самостоятельно.
 
@@ -6,15 +6,11 @@
 
 ## 1. Сборка на Linux
 
-Требуются Docker, Git, место для сборки и доступ к исходникам. Исходная зависимость `reality-rs` закреплена на конкретном коммите. Перед сборкой проверьте её патч и лицензии.
+Требуются Docker, Git, место для сборки и доступ к исходникам. Патченный граф REALITY/rustls закреплён git-зависимостью в `prototype/Cargo.toml`, поэтому локальный клон `reality-rs` и патч больше не нужны. Перед сборкой проверьте лицензии зависимостей.
 
 ```sh
 git clone https://github.com/mironPrivet/xrust.git
 cd xrust
-git clone https://github.com/ssrlive/reality-rs.git
-git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
-git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
 docker run --rm --cpus 2 --memory 3g -e CARGO_BUILD_JOBS=2 \
   -v "$PWD:/src" -w /src/prototype rust:bookworm cargo test --locked --release
 docker run --rm --cpus 2 --memory 3g -e CARGO_BUILD_JOBS=2 \
@@ -26,7 +22,7 @@ sha256sum prototype/target/release/xrust
 
 ## 2. Способ А: прямая нода
 
-В каталоге действующего Compose-проекта сохраните копию его файла вне публичного Git. RemnaNode 3.4.3 запускает `/usr/local/bin/rw-core`, который штатно ссылается на `/usr/local/bin/xray`. Сначала проверьте `readlink /usr/local/bin/rw-core` внутри контейнера: если он ссылается на `xray-custom`, в профиле уже задано другое ядро, и этот способ нельзя применять без пересмотра профиля. Скопируйте собранный бинарник в отдельный каталог хоста, доступный Docker только для чтения, и добавьте в `remnanode`:
+В каталоге действующего Compose-проекта сохраните копию его файла вне публичного Git. RemnaNode 3.4.x запускает `/usr/local/bin/rw-core`, который штатно ссылается на `/usr/local/bin/xray`. Сначала проверьте `readlink /usr/local/bin/rw-core` внутри контейнера: если он ссылается на `xray-custom`, в профиле уже задано другое ядро, и этот способ нельзя применять без пересмотра профиля. Скопируйте собранный бинарник в отдельный каталог хоста, доступный Docker только для чтения, и добавьте в `remnanode`:
 
 ```yaml
 services:

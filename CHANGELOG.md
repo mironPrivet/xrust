@@ -2,6 +2,11 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Добавлено
+- `clientsDefaults` в VLESS-настройках задаёт flow по умолчанию для клиентов без собственного flow.
+
 ## [v40] - 2026-12-10
 
 Полный аудит кода (16 блоков, `prototype/src` и `crates/xcommon`) против Xray-core 26.11.9 и исправление подтверждённых находок. Маршрутизация портирована из mihomo, расхождения с Xray в самих правилах не считались ошибкой.
