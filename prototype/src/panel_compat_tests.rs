@@ -90,6 +90,71 @@ fn socks_in() -> Value {
     json!({"tag": "local", "protocol": "socks", "listen": "127.0.0.1", "port": 1, "settings": {}})
 }
 
+fn vless_in_with_settings(stream: Value, settings: Value) -> Value {
+    json!({"tag": "in", "listen": "127.0.0.1", "port": 18443, "protocol": "vless",
+           "settings": settings, "streamSettings": stream})
+}
+
+fn reality_raw() -> Value {
+    json!({"network": "raw", "security": "reality", "realitySettings": {
+        "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"],
+        "dest": "a.test:443"}})
+}
+
+const USER_ID: &str = "00000000-0000-0000-0000-000000000002";
+
+async fn vless_profile(settings: Value) -> anyhow::Result<crate::config::Config> {
+    load(json!({
+        "inbounds": [vless_in_with_settings(reality_raw(), settings)],
+        "outbounds": [direct()]
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn clients_defaults_are_accepted() {
+    vless_profile(json!({"decryption": "none", "clients": [],
+        "clientsDefaults": {"flow": "xtls-rprx-vision"}}))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn clients_defaults_apply_to_clients_without_flow() {
+    let cfg = vless_profile(json!({"decryption": "none",
+        "clients": [{"id": USER_ID, "email": "noflow"}],
+        "clientsDefaults": {"flow": "xtls-rprx-vision"}}))
+    .await
+    .unwrap();
+    let users = cfg.inbounds[0].users.read().unwrap();
+    assert!(
+        users.values().any(|user| user.vision),
+        "clientsDefaults flow was not applied"
+    );
+}
+
+#[tokio::test]
+async fn settings_flow_wins_over_clients_defaults() {
+    let cfg = vless_profile(json!({"decryption": "none", "flow": "xtls-rprx-vision",
+        "clients": [{"id": USER_ID, "email": "noflow"}],
+        "clientsDefaults": {"flow": ""}}))
+    .await
+    .unwrap();
+    let users = cfg.inbounds[0].users.read().unwrap();
+    assert!(
+        users.values().any(|user| user.vision),
+        "settings.flow did not take precedence"
+    );
+}
+
+#[tokio::test]
+async fn unknown_clients_defaults_fields_are_ignored() {
+    vless_profile(json!({"decryption": "none", "clients": [],
+        "clientsDefaults": {"flow": "xtls-rprx-vision", "level": 0}}))
+    .await
+    .unwrap();
+}
+
 fn proxy_out(protocol: &str, stream: Value) -> Value {
     json!({"tag": "proxy", "protocol": protocol,
            "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]},

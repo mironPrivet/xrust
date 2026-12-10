@@ -547,6 +547,9 @@ struct VlessSettings {
     users: Option<Vec<VlessClient>>,
     #[serde(default)]
     clients: Option<Vec<VlessClient>>,
+    /// Remnawave's per-inbound defaults for clients without an explicit flow.
+    #[serde(default, rename = "clientsDefaults")]
+    clients_defaults: Option<VlessClientsDefaults>,
     #[serde(default)]
     fallbacks: Vec<FallbackConfig>,
     /// Vision padding test seed: read by Xray, no effect on a server here.
@@ -554,7 +557,16 @@ struct VlessSettings {
     testseed: serde::de::IgnoredAny,
 }
 
-// Fields Xray reads that this core accepts and does not use.
+/// `clientsDefaults` written by Remnawave. Unknown keys are ignored on purpose:
+/// the panel may add fields before the core learns about them, and they must not
+/// stop the inbound from loading.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VlessClientsDefaults {
+    #[serde(default)]
+    flow: String,
+}
+
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2246,7 +2258,17 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
     let config: VlessInbound =
         serde_json::from_value(value).context("unsupported VLESS inbound")?;
     let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
-    let default_flow = config.settings.flow;
+    // Precedence: client.flow, then settings.flow, then clientsDefaults.flow.
+    let default_flow = if config.settings.flow.is_empty() {
+        config
+            .settings
+            .clients_defaults
+            .as_ref()
+            .map(|defaults| defaults.flow.clone())
+            .unwrap_or_default()
+    } else {
+        config.settings.flow.clone()
+    };
     ensure!(
         matches!(default_flow.as_str(), "" | VISION),
         "unsupported inbound flow"
