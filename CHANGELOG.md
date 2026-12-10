@@ -2,6 +2,14 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Исправлено
+- `streamSettings.sockopt` у socks/http-аутбаундов применяется к сокету (раньше профиль Remnawave с `tcpKeepAliveIdle` на socks отвергался: `unsupported outbound stream settings`).
+- VLESS `clientsDefaults.flow` задаёт flow по умолчанию (приоритет: `client.flow` → `settings.flow` → `clientsDefaults.flow`); раньше поле игнорировалось с предупреждением.
+- Закрытия XHTTP/Hysteria-сессий и ошибки inbound-пайплайна пишутся через логгер и подчиняются `log.loglevel`: нормальные закрытия (пир закрыл поток, блокировка маршрутом, обрыв/сброс соединения) уходят в `debug`, реальные ошибки остаются в `warning`.
+- Установщик принимает `remnawave/node:3.4.x` и `latest` и проверяет совместимость по работающему контейнеру (`rw-core` → `xray`, ответ `version`), а не по точному тегу.
+
 ## [v40] - 2026-12-10
 
 Полный аудит кода (16 блоков, `prototype/src` и `crates/xcommon`) против Xray-core 26.11.9 и исправление подтверждённых находок. Маршрутизация портирована из mihomo, расхождения с Xray в самих правилах не считались ошибкой.
