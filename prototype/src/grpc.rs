@@ -192,7 +192,7 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
     builder
         .initial_window_size(window)
         // Wider than one stream, so a stalled flow cannot starve the others.
-        .initial_connection_window_size(window.saturating_mul(4).min(MAX_HTTP2_WINDOW))
+        .initial_connection_window_size(crate::transport::H2_CONNECTION_WINDOW.max(window))
         .max_frame_size(64 * 1024)
         .max_send_buffer_size(16 * 1024)
         .max_header_list_size(16 * 1024);
