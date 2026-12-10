@@ -905,7 +905,7 @@ mod tests {
             host: Host::Name("example.com".into()),
             port: 443,
         };
-        let (_stream, _bound) = proxy.socks_request(1, &target).await.unwrap();
+        let _stream = proxy.socks_connect(&target).await.unwrap();
         let hs = task.await.unwrap();
         assert_eq!(hs.user, "u1");
         assert_eq!(hs.request, connect("example.com", 443, ""));

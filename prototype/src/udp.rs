@@ -21,7 +21,7 @@ type RouteEntry = (Sender, Meter, Arc<AtomicBool>, tokio::task::AbortHandle);
 use crate::backend::{Backend, Flow, Tunnel, vision_cascade};
 use crate::egress::{Egress, VlessStream, put_socks_target, read_socks_target};
 use crate::go_router::read_response_hint;
-use crate::routing::{Host, Target};
+use crate::routing::Target;
 use crate::sniff::{Detected, QuicProbe, Sniffing};
 use crate::state::{Meter, Traffic};
 use crate::vless::{put_target, read_target, vision_first};
@@ -449,11 +449,7 @@ async fn open(
                         (Sender::Datagram(socket), abort)
                     }
                     Egress::Socks(proxy) => {
-                        let any = Target {
-                            host: Host::Ip(std::net::Ipv4Addr::UNSPECIFIED.into()),
-                            port: 0,
-                        };
-                        let (control, bound) = proxy.socks_request(3, &any).await?;
+                        let (control, bound) = proxy.socks_udp_associate().await?;
                         let addr = *bound
                             .addresses()
                             .await?
@@ -722,7 +718,7 @@ fn try_recv_scratch(socket: &UdpSocket) -> std::io::Result<Option<Vec<u8>>> {
 
 async fn receive_udp(
     socket: Arc<UdpSocket>,
-    mut control: Option<tokio::net::TcpStream>,
+    mut control: Option<Box<dyn crate::backend::Tunnel>>,
     target: Target,
     meter: Meter,
     active: Arc<AtomicBool>,

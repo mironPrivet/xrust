@@ -286,8 +286,9 @@ impl Egress {
             "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
-                let stream = proxy_stream(&outbound.tag, stream)?;
-                Self::Http(only(proxy.servers, "HTTP server")?.with_sockopt(stream.sockopt))
+                let server = only(proxy.servers, "HTTP server")?;
+                let stream = proxy_stream(&outbound.tag, stream, &server.address)?;
+                Self::Http(server.with_stream(stream))
             }
             "socks" => {
                 let server = if settings.get("servers").is_some() {
@@ -298,8 +299,8 @@ impl Egress {
                 } else {
                     serde_json::from_value(settings)?
                 };
-                let stream = proxy_stream(&outbound.tag, stream)?;
-                Self::Socks(SocksProxy::from_config(server)?.with_sockopt(stream.sockopt))
+                let stream = proxy_stream(&outbound.tag, stream, &server.address)?;
+                Self::Socks(SocksProxy::from_config(server)?.with_stream(stream))
             }
             "vless" => {
                 Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
@@ -313,9 +314,9 @@ impl Egress {
 }
 /// `streamSettings` of a socks/http outbound.
 ///
-/// Xray applies `sockopt` to these outbounds and ignores transport fields they
-/// do not use, so only `sockopt` is read here and unknown keys are not treated
-/// as an error.
+/// Xray applies the security layer and `sockopt` to the connection to the
+/// proxy server, so those are read here; transport fields beyond raw TCP are
+/// reported when they cannot be applied.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProxyStream {
@@ -325,24 +326,26 @@ struct ProxyStream {
     security: String,
     #[serde(default)]
     network: String,
+    // Kept as values: Xray ignores them unless `security` asks for them.
+    tls_settings: Option<serde_json::Value>,
+    reality_settings: Option<serde_json::Value>,
 }
 
-fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
+struct ProxyConnection {
+    sockopt: OutboundSockopt,
+    security: VlessSecurity,
+}
+
+fn proxy_stream(tag: &str, stream: serde_json::Value, address: &str) -> Result<ProxyConnection> {
     if stream.is_null() || stream.as_object().is_some_and(|object| object.is_empty()) {
-        return Ok(ProxyStream::default());
+        return Ok(ProxyConnection {
+            sockopt: OutboundSockopt::default(),
+            security: VlessSecurity::Plain,
+        });
     }
     let parsed: ProxyStream = serde_json::from_value(stream)
         .with_context(|| format!("invalid socks/http stream settings for outbound {tag}"))?;
     parsed.sockopt.validate()?;
-    if !matches!(parsed.security.to_ascii_lowercase().as_str(), "" | "none") {
-        crate::log::emit(
-            crate::log::Level::Warning,
-            &format!(
-                "outbound {tag}: streamSettings.security={} is not applied to socks/http outbounds; the proxy connection is plaintext",
-                parsed.security
-            ),
-        );
-    }
     if !matches!(
         parsed.network.to_ascii_lowercase().as_str(),
         "" | "tcp" | "raw"
@@ -355,6 +358,24 @@ fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
             ),
         );
     }
+    let security = match parsed.security.to_ascii_lowercase().as_str() {
+        "" | "none" => VlessSecurity::Plain,
+        "tls" => serde_json::from_value::<CascadeTls>(
+            parsed
+                .tls_settings
+                .context("missing TLS settings for socks/http outbound")?,
+        )
+        .with_context(|| format!("unsupported TLS settings for outbound {tag}"))?
+        .compile(address)?,
+        "reality" => serde_json::from_value::<CascadeReality>(
+            parsed
+                .reality_settings
+                .context("missing REALITY settings for socks/http outbound")?,
+        )
+        .with_context(|| format!("unsupported REALITY settings for outbound {tag}"))?
+        .compile()?,
+        other => bail!("unsupported socks/http outbound security {other}"),
+    };
     if parsed.sockopt.domain_strategy.resolves() || !parsed.sockopt.dialer_proxy.is_empty() {
         crate::log::emit(
             crate::log::Level::Warning,
@@ -363,7 +384,40 @@ fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
             ),
         );
     }
-    Ok(parsed)
+    Ok(ProxyConnection {
+        sockopt: parsed.sockopt,
+        security,
+    })
+}
+
+/// The connection to a proxy server with its configured security layer.
+async fn connect_proxy(
+    host: &str,
+    port: u16,
+    sockopt: &OutboundSockopt,
+    security: &VlessSecurity,
+) -> Result<(Box<dyn Tunnel>, SocketAddr)> {
+    let tcp = connect_sockopt(host, port, sockopt).await?;
+    let peer = tcp.peer_addr()?;
+    let stream: Box<dyn Tunnel> = match security {
+        VlessSecurity::Plain => Box::new(tcp),
+        VlessSecurity::Tls {
+            config,
+            name,
+            ech_resolver,
+            ..
+        } => {
+            let tls_config = match ech_resolver {
+                Some(resolver) => resolver.resolve_config(config).await?,
+                None => config.clone(),
+            };
+            Box::new(
+                crate::tls_stream::TlsStream::connect_masked(tcp, tls_config, name.clone(), None)
+                    .await?,
+            )
+        }
+    };
+    Ok((stream, peer))
 }
 
 /// Connect to a proxy server, honouring the outbound `sockopt` the same way a
@@ -1200,11 +1254,13 @@ pub struct SocksProxy {
     port: u16,
     auth: Option<(String, String)>,
     sockopt: OutboundSockopt,
+    security: VlessSecurity,
 }
 
 impl SocksProxy {
-    fn with_sockopt(mut self, sockopt: OutboundSockopt) -> Self {
-        self.sockopt = sockopt;
+    fn with_stream(mut self, stream: ProxyConnection) -> Self {
+        self.sockopt = stream.sockopt;
+        self.security = stream.security;
         self
     }
 
@@ -1231,11 +1287,14 @@ impl SocksProxy {
             port: config.port,
             auth,
             sockopt: OutboundSockopt::default(),
+            security: VlessSecurity::Plain,
         })
     }
 
-    pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
-        let mut stream = connect_sockopt(&self.address, self.port, &self.sockopt).await?;
+    async fn open(&self, command: u8, target: &Target) -> Result<(Box<dyn Tunnel>, Target)> {
+        let (mut boxed, peer) =
+            connect_proxy(&self.address, self.port, &self.sockopt, &self.security).await?;
+        let stream = &mut *boxed;
         if let Some((user, pass)) = &self.auth {
             stream.write_all(&[5, 2, 0, 2]).await?;
             let mut hello = [0; 2];
@@ -1269,11 +1328,24 @@ impl SocksProxy {
         let mut reply = [0; 3];
         stream.read_exact(&mut reply).await?;
         ensure!(reply == [5, 0, 0], "SOCKS proxy rejected the request");
-        let mut bound = read_socks_target(&mut stream).await?;
+        let mut bound = read_socks_target(stream).await?;
         if matches!(bound.host, Host::Ip(ip) if ip.is_unspecified()) {
-            bound.host = Host::Ip(stream.peer_addr()?.ip());
+            bound.host = Host::Ip(peer.ip());
         }
-        Ok((stream, bound))
+        Ok((boxed, bound))
+    }
+
+    pub async fn socks_connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
+        Ok(self.open(1, target).await?.0)
+    }
+
+    /// The control connection and the relay address for UDP associate.
+    pub async fn socks_udp_associate(&self) -> Result<(Box<dyn Tunnel>, Target)> {
+        let any = Target {
+            host: Host::Ip(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            port: 0,
+        };
+        self.open(3, &any).await
     }
 }
 
@@ -1296,7 +1368,7 @@ pub fn put_socks_target(buf: &mut Vec<u8>, target: &Target) -> Result<()> {
     Ok(())
 }
 
-pub async fn read_socks_target(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
+pub async fn read_socks_target(input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<Target> {
     let host = match input.read_u8().await? {
         1 => Host::Ip(IpAddr::from(input.read_u32().await?.to_be_bytes())),
         4 => Host::Ip(IpAddr::from(input.read_u128().await?.to_be_bytes())),
@@ -1324,6 +1396,8 @@ pub struct HttpProxy {
     users: Vec<HttpUser>,
     #[serde(skip)]
     sockopt: OutboundSockopt,
+    #[serde(skip)]
+    security: VlessSecurity,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1340,17 +1414,20 @@ struct HttpSettings {
 }
 
 impl HttpProxy {
-    fn with_sockopt(mut self, sockopt: OutboundSockopt) -> Self {
-        self.sockopt = sockopt;
+    fn with_stream(mut self, stream: ProxyConnection) -> Self {
+        self.sockopt = stream.sockopt;
+        self.security = stream.security;
         self
     }
 
-    pub async fn connect(&self, target: &Target) -> Result<TcpStream> {
+    pub async fn connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
         if let Host::Name(name) = &target.host {
             validate_domain(name)?;
         }
         let authority = target.authority();
-        let mut stream = connect_sockopt(&self.address, self.port, &self.sockopt).await?;
+        let (mut boxed, _) =
+            connect_proxy(&self.address, self.port, &self.sockopt, &self.security).await?;
+        let stream = &mut *boxed;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = self.users.first() {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
@@ -1367,7 +1444,7 @@ impl HttpProxy {
             .next()
             .and_then(|line| line.split_ascii_whitespace().nth(1));
         ensure!(status == Some("200"), "HTTP proxy rejected CONNECT");
-        Ok(stream)
+        Ok(boxed)
     }
 }
 
@@ -1486,8 +1563,9 @@ pub struct VlessProxy {
     encryption: Option<Arc<crate::vless_enc::ClientInstance>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 enum VlessSecurity {
+    #[default]
     Plain,
     Tls {
         config: Arc<ClientConfig>,
@@ -3173,6 +3251,76 @@ mod send_through_tests {
             .unwrap();
         assert!(stream.nodelay().unwrap());
         assert!(SockRef::from(&stream).keepalive().unwrap());
+    }
+
+    #[tokio::test]
+    async fn socks_outbound_speaks_tls_when_configured() {
+        use rustls::ServerConfig as RustlsServerConfig;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let identity = Arc::new(Identity::from_cert_chain(vec![cert_der.clone()]).unwrap());
+        let server_tls = Arc::new(
+            RustlsServerConfig::builder(provider)
+                .with_no_client_auth()
+                .with_single_cert(identity, key_der)
+                .unwrap(),
+        );
+        let pin: String = digest(&SHA256, cert_der.as_ref())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = TlsStream::accept_masked(socket, server_tls, Vec::new(), None)
+                .await
+                .unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut payload = [0; 4];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "s",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": port},
+            "streamSettings": {"security": "tls",
+                "tlsSettings": {"serverName": "proxy.test", "pinnedPeerCertSha256": pin}}
+        }))
+        .unwrap();
+        let Egress::Socks(proxy) = Egress::compile(outbound).unwrap() else {
+            panic!("expected socks egress");
+        };
+        let target = Target {
+            host: Host::Ip("127.0.0.1".parse().unwrap()),
+            port: 9,
+        };
+        let mut stream = proxy.socks_connect(&target).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        server.await.unwrap();
     }
 
     #[test]
