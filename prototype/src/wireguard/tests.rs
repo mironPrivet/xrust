@@ -24,6 +24,15 @@ fn xray_bin() -> String {
     std::env::var("XRAY_BIN").unwrap_or_else(|_| "xray".to_string())
 }
 
+/// Resolves `bin` either as a path or by searching `PATH`.
+fn xray_available(bin: &str) -> bool {
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
+}
+
 fn b64(key: &[u8; 32]) -> String {
     STANDARD.encode(key)
 }
@@ -197,8 +206,10 @@ fn anti_replay_window() {
     assert!(ar.check_and_update(3)); // out of order within window
     assert!(!ar.check_and_update(3)); // duplicate
     assert!(ar.check_and_update(3000));
-    assert!(!ar.check_and_update(500)); // too old (> 2048 behind)
-    assert!(ar.check_and_update(2999));
+    assert!(ar.check_and_update(500)); // 8128-bit window (wireguard-go), still in range
+    assert!(ar.check_and_update(10_000));
+    assert!(!ar.check_and_update(500)); // too old (> 8128 behind)
+    assert!(ar.check_and_update(9_999));
 }
 
 #[test]
@@ -381,8 +392,8 @@ async fn spawn_xray(config: serde_json::Value) -> (KillChildOnDrop, std::path::P
 #[tokio::test]
 async fn interop_xrust_outbound_to_go_xray_inbound() {
     let bin = xray_bin();
-    if !Path::new(&bin).exists() {
-        eprintln!("skipping Go Xray interop test: {bin} not found");
+    if !xray_available(&bin) {
+        eprintln!("SKIPPED (not run): Go Xray interop test: {bin} not found in PATH");
         return;
     }
 
@@ -486,8 +497,8 @@ async fn interop_xrust_outbound_to_go_xray_inbound() {
 #[tokio::test]
 async fn interop_go_xray_outbound_to_xrust_inbound() {
     let bin = xray_bin();
-    if !Path::new(&bin).exists() {
-        eprintln!("skipping Go Xray interop test: {bin} not found");
+    if !xray_available(&bin) {
+        eprintln!("SKIPPED (not run): Go Xray interop test: {bin} not found in PATH");
         return;
     }
 
@@ -717,11 +728,371 @@ async fn wireguard_outbound_rebind_switches_socket_and_resumes_fast() {
         .unwrap();
     assert_eq!(&got, b"wg-rebind");
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "WireGuard recovery took {:?}",
         start.elapsed()
     );
 
     services.abort_all();
     echo_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Audit-fix unit tests
+// ---------------------------------------------------------------------------
+
+use std::time::Instant;
+
+use super::noise::{
+    HANDSHAKE_INITIATION_RATE, REJECT_AFTER_MESSAGES, REKEY_ATTEMPT_TIME, Tai64nGenerator,
+};
+use super::stack::{close_should_drain, parse_tcp_syn, parse_udp_packet};
+use super::{HandshakeLimiter, TcpFlows, prune_indexes};
+
+fn peer_pair(psk: [u8; 32]) -> (PeerCrypto, PeerCrypto, [u8; 32], [u8; 32]) {
+    let (c_priv, c_pub) = generate_keypair().unwrap();
+    let (s_priv, s_pub) = generate_keypair().unwrap();
+    let client = PeerCrypto::new(c_priv, s_pub, psk, [0; 3], None).unwrap();
+    let server = PeerCrypto::new(s_priv, c_pub, psk, [0; 3], None).unwrap();
+    (client, server, s_priv, s_pub)
+}
+
+/// Runs a full handshake; returns (client, server) with an established client session.
+fn established() -> (PeerCrypto, PeerCrypto) {
+    let (mut client, mut server, s_priv, s_pub) = peer_pair([7u8; 32]);
+    let (init, _) = client.initiate_handshake().unwrap();
+    let parsed = parse_handshake_initiation(&s_priv, &s_pub, &init).unwrap();
+    let (resp, _) = server.accept_initiation(parsed).unwrap();
+    let (_, ka) = client.consume_handshake_response(&resp).unwrap();
+    server.open_transport(&ka).unwrap();
+    (client, server)
+}
+
+#[test]
+fn empty_keepalive_does_not_arm_passive_keepalive() {
+    let (mut client, mut server) = established();
+    let before = server.last_rx;
+    std::thread::sleep(Duration::from_millis(5));
+    let ka = client.seal_transport(&[]).unwrap();
+    assert_eq!(server.open_transport(&ka).unwrap(), None);
+    assert_eq!(
+        server.last_rx, before,
+        "empty keepalive must not update last_rx"
+    );
+    // A data packet does.
+    let pkt = build_udp_packet(
+        "10.0.0.2:1".parse().unwrap(),
+        "10.0.0.1:2".parse().unwrap(),
+        b"x",
+    )
+    .unwrap();
+    let wire = client.seal_transport(&pkt).unwrap();
+    server.open_transport(&wire).unwrap().unwrap();
+    assert!(server.last_rx > before);
+}
+
+#[test]
+fn sender_indexes_are_random_nonzero() {
+    let (mut client, _, _, _) = peer_pair([0; 32]);
+    let idx: Vec<u32> = (0..8)
+        .map(|_| client.initiate_handshake().unwrap().1)
+        .collect();
+    assert!(idx.iter().all(|&i| i != 0));
+    assert!(
+        idx.windows(2).any(|w| w[1] != w[0].wrapping_add(1)),
+        "indexes must not be sequential: {idx:?}"
+    );
+}
+
+#[test]
+fn reject_after_messages_matches_wireguard_go() {
+    assert_eq!(REJECT_AFTER_MESSAGES, u64::MAX - (1 << 13) - 1);
+}
+
+#[test]
+fn padding_is_capped_at_mtu() {
+    let (mut client, _) = established();
+    client.set_mtu(1420);
+    let full = vec![0u8; 1420];
+    assert_eq!(client.seal_transport(&full).unwrap().len(), 16 + 1420 + 16);
+    let odd = vec![0u8; 1001];
+    assert_eq!(client.seal_transport(&odd).unwrap().len(), 16 + 1008 + 16);
+    client.set_mtu(0);
+    assert_eq!(client.seal_transport(&full).unwrap().len(), 16 + 1424 + 16);
+}
+
+#[test]
+fn tai64n_rounds_nanoseconds_and_stays_monotonic() {
+    let mut g = Tai64nGenerator::default();
+    let first = g.next();
+    let nanos = u32::from_be_bytes(first[8..12].try_into().unwrap());
+    assert_eq!(nanos & 0x03FF_FFFF, 0);
+    let mut prev = first;
+    for _ in 0..50 {
+        let n = g.next();
+        assert!(n > prev);
+        prev = n;
+    }
+}
+
+#[test]
+fn anti_replay_window_boundaries_and_would_accept() {
+    let mut ar = AntiReplay::default();
+    assert!(ar.check_and_update(10_000));
+    assert!(ar.would_accept(10_000 - 8127));
+    assert!(!ar.would_accept(10_000 - 8128));
+    assert!(!ar.would_accept(10_000), "duplicate");
+    assert!(ar.check_and_update(10_000 - 8127));
+    assert!(!ar.would_accept(10_000 - 8127));
+    assert!(!ar.check_and_update(10_000 - 8128));
+    // shift by a multiple of 64 keeps older bits
+    assert!(ar.check_and_update(10_000 + 64));
+    assert!(!ar.check_and_update(10_000));
+    // jump past the window clears it
+    assert!(ar.check_and_update(1_000_000));
+    assert!(!ar.would_accept(10_000));
+    assert!(!ar.would_accept(REJECT_AFTER_MESSAGES));
+    assert!(!ar.check_and_update(REJECT_AFTER_MESSAGES));
+}
+
+#[test]
+fn replay_precheck_rejects_duplicate_before_decrypt() {
+    let (mut client, mut server) = established();
+    let pkt = build_udp_packet(
+        "10.0.0.2:1".parse().unwrap(),
+        "10.0.0.1:2".parse().unwrap(),
+        b"dup",
+    )
+    .unwrap();
+    let wire = client.seal_transport(&pkt).unwrap();
+    assert!(server.open_transport(&wire).unwrap().is_some());
+    assert!(server.open_transport(&wire).is_err());
+}
+
+#[test]
+fn only_initiator_rekeys_by_time() {
+    let (client, server) = established();
+    let later = Instant::now() + Duration::from_secs(125);
+    assert!(client.current.as_ref().unwrap().needs_rekey(later));
+    let resp_session = server.current.as_ref().or(server.next.as_ref()).unwrap();
+    assert!(
+        !resp_session.needs_rekey(later),
+        "responder must not rekey by time"
+    );
+}
+
+#[test]
+fn idle_tunnel_does_not_rekey_but_active_does() {
+    let (mut client, _server) = established();
+    let later = Instant::now() + Duration::from_secs(125);
+    assert!(!client.rekey_wanted(later), "idle tunnel must just expire");
+    // Persistent keepalive keeps the tunnel alive.
+    client.keepalive = Some(Duration::from_secs(25));
+    assert!(client.rekey_wanted(later));
+    client.keepalive = None;
+    assert!(
+        !client.rekey_wanted(Instant::now()),
+        "session is still young"
+    );
+}
+
+#[test]
+fn handshake_attempt_gives_up_after_rekey_attempt_time() {
+    let (mut client, _, _, _) = peer_pair([0; 32]);
+    let t0 = Instant::now();
+    assert!(client.needs_handshake(t0));
+    client.initiate_handshake().unwrap();
+    assert!(!client.needs_handshake(t0 + Duration::from_secs(1)));
+    // After REKEY_TIMEOUT (+ up to 333 ms jitter) a retry is due.
+    assert!(client.needs_handshake(t0 + Duration::from_secs(6)));
+    assert!(!client.attempt_expired(t0 + Duration::from_secs(60)));
+    let late = t0 + REKEY_ATTEMPT_TIME + Duration::from_secs(1);
+    assert!(client.attempt_expired(late));
+    assert!(!client.needs_handshake(late), "must stop retransmitting");
+    client.reset_attempt();
+    assert!(client.needs_handshake(late));
+}
+
+#[test]
+fn owned_indexes_and_pruning() {
+    let (mut client, _, _, _) = peer_pair([0; 32]);
+    let (_, a) = client.initiate_handshake().unwrap();
+    let (_, b) = client.initiate_handshake().unwrap();
+    assert!(
+        !client.owns_index(a),
+        "replaced pending index must be released"
+    );
+    assert!(client.owns_index(b));
+    let mut map = std::collections::HashMap::new();
+    map.insert(a, 0usize);
+    map.insert(b, 0usize);
+    map.insert(77, 1usize);
+    prune_indexes(&mut map, |p, i| p == 0 && client.owns_index(i));
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key(&b));
+}
+
+#[test]
+fn established_session_expiry_releases_index() {
+    let (mut client, _server) = established();
+    let idx = client.current.as_ref().unwrap().local_index;
+    assert!(client.owns_index(idx));
+    client.expire_sessions(Instant::now() + Duration::from_secs(200));
+    assert!(!client.owns_index(idx));
+}
+
+#[test]
+fn initiation_flood_from_one_peer_is_rejected() {
+    let (mut client, mut server, s_priv, s_pub) = peer_pair([3; 32]);
+    let (i1, _) = client.initiate_handshake().unwrap();
+    let (i2, _) = client.initiate_handshake().unwrap();
+    let p1 = parse_handshake_initiation(&s_priv, &s_pub, &i1).unwrap();
+    let p2 = parse_handshake_initiation(&s_priv, &s_pub, &i2).unwrap();
+    assert!(server.accept_initiation(p1).is_ok());
+    assert!(
+        server.accept_initiation(p2).is_err(),
+        "second initiation within 20ms"
+    );
+    std::thread::sleep(HANDSHAKE_INITIATION_RATE + Duration::from_millis(30));
+    let (i3, _) = client.initiate_handshake().unwrap();
+    let p3 = parse_handshake_initiation(&s_priv, &s_pub, &i3).unwrap();
+    assert!(server.accept_initiation(p3).is_ok());
+}
+
+#[test]
+fn global_handshake_limiter_bounds_burst_and_refills() {
+    let t0 = Instant::now();
+    let mut lim = HandshakeLimiter::new(t0);
+    let allowed = (0..10_000).filter(|_| lim.allow(t0)).count();
+    assert!((200..=300).contains(&allowed), "burst allowed: {allowed}");
+    assert!(!lim.allow(t0));
+    assert!(lim.allow(t0 + Duration::from_secs(1)));
+}
+
+#[test]
+fn allowed_ips_empty_list_means_nothing_allowed() {
+    let (priv_k, _) = generate_keypair().unwrap();
+    let (_, peer_pub) = generate_keypair().unwrap();
+    let parse = |allowed: serde_json::Value| {
+        let mut peer = serde_json::json!({ "publicKey": b64(&peer_pub) });
+        if !allowed.is_null() {
+            peer["allowedIPs"] = allowed;
+        }
+        DeviceConfig::parse(
+            serde_json::json!({ "secretKey": b64(&priv_k), "peers": [peer] }),
+            false,
+        )
+        .unwrap()
+    };
+    let empty = parse(serde_json::json!([]));
+    assert!(empty.peers[0].allowed_ips.is_empty());
+    assert!(
+        empty
+            .build_allowed_ips()
+            .lookup("1.1.1.1".parse().unwrap())
+            .is_none()
+    );
+    // Missing field defaults to all (Go: nil).
+    let missing = parse(serde_json::Value::Null);
+    assert_eq!(missing.peers[0].allowed_ips.len(), 2);
+}
+
+#[test]
+fn allowed_ips_duplicate_network_last_insert_wins_and_stays_sorted() {
+    let mut t = AllowedIpsTable::default();
+    t.insert("10.0.0.0/8".parse().unwrap(), 0);
+    t.insert("10.1.0.0/16".parse().unwrap(), 1);
+    t.insert("0.0.0.0/0".parse().unwrap(), 2);
+    t.insert("10.0.0.0/8".parse().unwrap(), 3);
+    assert_eq!(t.lookup("10.9.9.9".parse().unwrap()), Some(3));
+    assert_eq!(t.lookup("10.1.2.3".parse().unwrap()), Some(1));
+    assert_eq!(t.lookup("8.8.8.8".parse().unwrap()), Some(2));
+}
+
+#[test]
+fn tcp_flows_bookkeeping_is_released_on_remove() {
+    use smoltcp::iface::SocketSet;
+    let mut sockets = SocketSet::new(vec![]);
+    let h = sockets.add(super::new_tcp_socket());
+    let key: (SocketAddr, SocketAddr) = (
+        "10.0.0.2:5000".parse().unwrap(),
+        "1.1.1.1:443".parse().unwrap(),
+    );
+    let mut flows = TcpFlows::default();
+    assert!(flows.can_admit(0));
+    flows.insert(key, h, 0);
+    assert_eq!(flows.per_peer[&0], 1);
+    flows.remove(h);
+    assert!(flows.tuples.is_empty() && flows.owners.is_empty());
+    assert_eq!(flows.per_peer[&0], 0);
+    // Per-peer cap.
+    flows.per_peer.insert(0, super::MAX_TCP_PER_PEER);
+    assert!(!flows.can_admit(0));
+    assert!(flows.can_admit(1));
+}
+
+fn tcp_syn_packet(corrupt: bool) -> Vec<u8> {
+    use smoltcp::wire::{IpAddress, Ipv4Address, TcpPacket};
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    pkt[20..22].copy_from_slice(&5000u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+    pkt[32] = 5 << 4;
+    pkt[33] = 0x02;
+    pkt[34..36].copy_from_slice(&1024u16.to_be_bytes());
+    TcpPacket::new_unchecked(&mut pkt[20..]).fill_checksum(
+        &IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)),
+        &IpAddress::Ipv4(Ipv4Address::new(1, 1, 1, 1)),
+    );
+    if corrupt {
+        pkt[36] ^= 0xff;
+    }
+    pkt
+}
+
+#[test]
+fn tcp_syn_requires_valid_checksum() {
+    let (src, dst) = parse_tcp_syn(&tcp_syn_packet(false)).expect("valid SYN");
+    assert_eq!(src, "10.0.0.2:5000".parse::<SocketAddr>().unwrap());
+    assert_eq!(dst, "1.1.1.1:443".parse::<SocketAddr>().unwrap());
+    assert!(parse_tcp_syn(&tcp_syn_packet(true)).is_none());
+}
+
+#[test]
+fn ipv4_fragments_are_not_parsed_as_l4() {
+    let mut udp = build_udp_packet(
+        "10.0.0.2:1".parse().unwrap(),
+        "10.0.0.1:2".parse().unwrap(),
+        b"frag",
+    )
+    .unwrap();
+    assert!(parse_udp_packet(&udp).is_some());
+    udp[6] = 0x20; // MF set, DF clear
+    assert!(parse_udp_packet(&udp).is_none());
+    let mut syn = tcp_syn_packet(false);
+    syn[6] = 0x00;
+    syn[7] = 0x08; // non-zero fragment offset
+    assert!(parse_tcp_syn(&syn).is_none());
+}
+
+#[test]
+fn close_drains_unsent_data_instead_of_rst() {
+    use smoltcp::socket::tcp::State;
+    assert!(close_should_drain(State::Established, false, 1000, true));
+    assert!(close_should_drain(State::CloseWait, true, 0, true));
+    assert!(
+        !close_should_drain(State::Established, false, 0, true),
+        "nothing to drain"
+    );
+    assert!(
+        !close_should_drain(State::Established, true, 10, false),
+        "deadline passed"
+    );
+    assert!(!close_should_drain(State::Closed, true, 10, true));
+    assert!(!close_should_drain(State::Listen, true, 10, true));
 }

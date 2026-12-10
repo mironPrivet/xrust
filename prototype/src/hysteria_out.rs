@@ -217,6 +217,24 @@ fn brutal_rate(congestion: Congestion, up: u64, server_receives: u64) -> u64 {
     }
 }
 
+/// Closes the QUIC connection unless disarmed: a failed or cancelled dial
+/// must not leave the connection (and its UDP socket) alive until idle timeout.
+struct CloseOnDrop(Option<quinn::Connection>);
+
+impl CloseOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(quic) = self.0.take() {
+            quic.close(0x101u32.into(), b"");
+        }
+    }
+}
+
 async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<Arc<Connection>> {
     let addresses = router
         .resolve_as(&settings.server, settings.strategy)
@@ -237,6 +255,8 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
         settings.mark,
     )
     .await?;
+    // Close the QUIC connection on any early return, as Go's dialer does.
+    let mut guard = CloseOnDrop(Some(quic.clone()));
 
     let (mut driver, mut http) = h3::client::builder()
         .send_grease(false)
@@ -272,6 +292,7 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
         ),
         Relaxed,
     );
+    guard.disarm();
     let connection = Arc::new(Connection {
         quic,
         endpoint,

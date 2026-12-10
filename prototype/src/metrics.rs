@@ -289,6 +289,8 @@ pub fn resident_memory_bytes() -> u64 {
     }
 }
 
+const MAX_METRICS_CONNECTIONS: usize = 64;
+
 /// Lightweight HTTP/1.1 server answering `GET /metrics` with Prometheus text exposition format.
 pub async fn serve(
     listener: TcpListener,
@@ -299,6 +301,7 @@ pub async fn serve(
         "Prometheus metrics ready on http://{}/metrics",
         listener.local_addr()?
     );
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_METRICS_CONNECTIONS));
     loop {
         let stream = tokio::select! {
             _ = shutdown.changed() => {
@@ -311,12 +314,23 @@ pub async fn serve(
                 match accepted {
                     Ok((stream, _)) => stream,
                     Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
-                    Err(error) => return Err(error.into()),
+                    // EMFILE/ENFILE/ENOMEM must not take the whole core down over a
+                    // side endpoint: back off and keep serving.
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 }
             }
         };
+        // Bounded: a slow client may hold a slot for the read timeout, no more.
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let registry = registry.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_http(stream, &registry).await;
         });
     }
@@ -324,7 +338,19 @@ pub async fn serve(
 
 async fn handle_http(mut stream: tokio::net::TcpStream, registry: &MetricsRegistry) -> Result<()> {
     let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await??;
+    // The request line may arrive split over several segments: read up to its end.
+    let n = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut n = 0;
+        while n < buf.len() && !buf[..n].contains(&b'\n') {
+            let read = stream.read(&mut buf[n..]).await?;
+            if read == 0 {
+                break;
+            }
+            n += read;
+        }
+        Ok::<_, std::io::Error>(n)
+    })
+    .await??;
     if n == 0 {
         return Ok(());
     }
@@ -431,6 +457,30 @@ mod tests {
         assert!(resp.contains("xrust_connections_total{inbound=\"tls-in\",transport=\"tls\"} 1\n"));
         assert!(resp.contains("xrust_bytes_total{direction=\"uplink\"} 42\n"));
         assert!(resp.contains("xrust_reality_handshakes_total{result=\"ok\"} 1\n"));
+
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_request_line_is_still_served() {
+        let reg = Arc::new(MetricsRegistry::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(listener, reg, stop_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        client.write_all(b"GET /met").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client
+            .write_all(b"rics HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
 
         let _ = stop_tx.send(true);
         server.await.unwrap().unwrap();

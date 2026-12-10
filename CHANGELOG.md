@@ -2,6 +2,39 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [v40] - 2026-12-10
+
+Полный аудит кода (16 блоков, `prototype/src` и `crates/xcommon`) против Xray-core 26.11.9 и исправление подтверждённых находок. Маршрутизация портирована из mihomo, расхождения с Xray в самих правилах не считались ошибкой.
+
+#### Исправлено (безопасность и потеря трафика)
+- `routeOnly`: IP-правила (`geoip:private` и т.п.) теперь видят реальный IP, а не пропускают соединение, если клиент прислал SNI.
+- `freedom.finalRules`: пустые `ip`/`port`/`network` матчат всё, как в Xray (раньше блокирующее правило молча не работало); принимаются `delay`, `logLevel`, `blockDelay`, порт числом.
+- `sockopt.dialerProxy` вместе с XHTTP больше не обходит цепочку молча: профиль отвергается с понятной ошибкой.
+- `RemoveUser` не стирает счётчики `user>>>…` (Remnawave вызывает его перед каждым `AddUser`), счётчики учитывают флаги `statsUser*/statsInbound*/statsOutbound*` и уровень пользователя.
+- Горячая перезагрузка больше не удаляет пользователей, добавленных через gRPC `AddUser`, и не останавливается на первой ошибке запуска inbound.
+- Один сброшенный клиент (`set_nodelay` после accept), ошибка `accept` на порту метрик и закрытый stdout больше не роняют inbound или процесс.
+- Shadowsocks (legacy): replay-кэш salt не блокирует весь inbound при ~2 тыс. пакетов/с.
+- Reverse: drain-воркер не крутится на 100% CPU до 24 ч и закрывается при остановке.
+- UDP/XUDP: ICMP-ошибка на connected-сокете не убивает приём ответов, ошибка одного адресата не рвёт весь relay.
+- WireGuard: лимиты handshake, TCP- и UDP-сессий на пира, очистка `index_to_peer`, окно replay 8128, `allowedIPs: []` означает «ничего не разрешено».
+
+#### Исправлено (совместимость с Xray)
+- Конфиг: неизвестные поля VLESS, клиентов, `streamSettings`, `sockopt`, `realitySettings`, `tlsSettings` игнорируются с предупреждением; `network`/`streamSettings`/`outbounds` необязательны; `port` принимается строкой.
+- `-c a -c b` и `-confdir`: слияние как `Config.Override` Xray (замена секций, inbounds/outbounds по tag, правило `tail`), комментарии `//`, `/* */`, `#`.
+- Ошибка запуска печатает `Failed to start: …` и завершается с кодом 23.
+- Hysteria2: единицы bandwidth 1024 и деление на 8 как в `Bandwidth.Bps`, валидация `quicParams`, учёт downlink в idle UDP.
+- `sudoku` (finalmask) строит таблицы Go `math/rand` с сидом из sha256: совместим с Go Xray (проверено векторами).
+- DNS: таймаут 4 с, `queryStrategy` без учёта регистра, hosts `#N`, FakeDNS не отвечает на внутренние резолвы и вытесняет по LRU.
+- WebSocket: `headers`, `heartbeatPeriod`, query пути; XHTTP: 400 вместо обрыва при битом `packet-up`, один `User-Agent`; gRPC: лимит потоков на соединение, а не глобальный.
+- Fallback: выбор по `path` точный; masquerade: лимит 64 upstream-соединений.
+- `extern "C"` ABI обёрнут в `catch_unwind`.
+
+#### Тесты
+- `cargo test --lib`: 601 passed, 0 failed (было 420); Go ABI: все проходят. Тест `TestBlock2MissingBalancerTagRoutesToBlackhole` заменён на `…IsRejected`: Xray отвергает неизвестный `balancerTag`.
+
+#### Не сделано (см. `audit/fix-*.md`)
+- Cookie/MAC2 в WireGuard, GlobalID-handoff XUDP, DoH/DoT через routing, SNI без учёта регистра (нужна правка патченного rustls), `Configuration OK.` с точкой и формат `version` (не проверено, как их разбирает Remnanode).
+
 ## [v39] - 2026-12-10
 
 #### Исправлено

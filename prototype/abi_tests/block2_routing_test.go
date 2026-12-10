@@ -2,6 +2,7 @@ package abi_tests
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -115,9 +116,9 @@ func TestBlock2RoutingRules(t *testing.T) {
 	}
 }
 
-func TestBlock2MissingBalancerTagRoutesToBlackhole(t *testing.T) {
-	// CRITICAL: a rule referencing a non-existent balancerTag MUST NOT fail router
-	// construction or crash, and MUST route matching traffic to blackhole.
+func TestBlock2MissingBalancerTagIsRejected(t *testing.T) {
+	// Xray (app/router/router.go) refuses a rule whose balancerTag is unknown:
+	// `balancer <tag> not found`. xrust follows it instead of silently blackholing.
 	cfg := `{
 		"outbounds": [
 			{"tag": "direct", "protocol": "freedom"}
@@ -135,23 +136,10 @@ func TestBlock2MissingBalancerTagRoutesToBlackhole(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		t.Fatalf("unmarshal failed: %v (raw=%s)", err, raw)
 	}
-	if !resp.OK {
-		t.Fatalf("expected missing balancerTag to succeed without crashing/failing, got error: %s", resp.Error)
+	if resp.OK {
+		t.Fatalf("expected an unknown balancerTag to be rejected like Xray, got ok (outboundTag=%q)", resp.OutboundTag)
 	}
-	if !resp.Blackhole {
-		t.Errorf("expected blackhole=true for missing balancerTag, got blackhole=false (outboundTag=%q)", resp.OutboundTag)
-	}
-	if resp.OutboundTag != "block" {
-		t.Errorf("expected outboundTag=\"block\" for missing balancerTag, got %q", resp.OutboundTag)
-	}
-
-	// Non-matching traffic still routes normally to default outbound.
-	raw2 := RouteEvalJSON(cfg, `{"domain": "normal.example", "port": 443, "network": "tcp"}`)
-	var resp2 routeResp
-	if err := json.Unmarshal([]byte(raw2), &resp2); err != nil {
-		t.Fatalf("unmarshal failed: %v (raw=%s)", err, raw2)
-	}
-	if !resp2.OK || resp2.OutboundTag != "direct" || resp2.Blackhole {
-		t.Errorf("expected normal traffic -> direct (blackhole=false), got %+v", resp2)
+	if !strings.Contains(resp.Error, "not found") {
+		t.Errorf("error should say the balancer is not found, got %q", resp.Error)
 	}
 }

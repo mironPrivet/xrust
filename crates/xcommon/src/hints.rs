@@ -310,7 +310,7 @@ pub fn decode_request_addons(buf: &[u8]) -> Result<RequestAddons<'_>, HintError>
 
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
-        let field_number = (tag >> 3) as u32;
+        let field_number = u32::try_from(tag >> 3).map_err(|_| HintError::InvalidVarint)?;
         let wire_type = (tag & 0x07) as u8;
         match (field_number, wire_type) {
             (PROTO_FIELD_FLOW, 2) => {
@@ -359,7 +359,7 @@ pub fn decode_response_addons(buf: &[u8]) -> Result<Option<NodeHint>, HintError>
     let mut hint = None;
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
-        let field_number = (tag >> 3) as u32;
+        let field_number = u32::try_from(tag >> 3).map_err(|_| HintError::InvalidVarint)?;
         let wire_type = (tag & 0x07) as u8;
         match (field_number, wire_type) {
             (PROTO_FIELD_HINTS_PAYLOAD, 2) => {
@@ -464,8 +464,14 @@ pub fn parse_bandwidth_bps(input: &str) -> Option<u64> {
     if !value.is_finite() || value <= 0.0 {
         return None;
     }
-    let unit = unit_part.trim().to_ascii_lowercase();
+    let unit_raw = unit_part.trim();
+    // `Mb/s` is megabits, `MB/s` megabytes: the case of the final `b`/`B` decides.
+    let bits_per_second = unit_raw.ends_with("b/s");
+    let unit = unit_raw.to_ascii_lowercase();
     let mult: f64 = match unit.as_str() {
+        "kb/s" if bits_per_second => 1_000.0,
+        "mb/s" if bits_per_second => 1_000_000.0,
+        "gb/s" if bits_per_second => 1_000_000_000.0,
         "" | "b" | "bps" | "bit" | "bits" | "bit/s" => 1.0,
         "k" | "kbit" | "kbps" | "kbit/s" => 1_000.0,
         "m" | "mbit" | "mbps" | "mbit/s" => 1_000_000.0,
@@ -759,6 +765,8 @@ mod tests {
         assert_eq!(parse_bandwidth_bps("100Mbps"), Some(100_000_000));
         assert_eq!(parse_bandwidth_bps("2.5Gbps"), Some(2_500_000_000));
         assert_eq!(parse_bandwidth_bps("100MB/s"), Some(800_000_000));
+        assert_eq!(parse_bandwidth_bps("100Mb/s"), Some(100_000_000));
+        assert_eq!(parse_bandwidth_bps("1Gb/s"), Some(1_000_000_000));
         assert_eq!(parse_bandwidth_bps("500Kbit"), Some(500_000));
         assert_eq!(parse_bandwidth_bps(""), None);
         assert_eq!(parse_bandwidth_bps("0Mbit"), None);

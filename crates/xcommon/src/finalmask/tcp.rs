@@ -71,6 +71,8 @@ struct HeaderCustomSettings {
     clients: Vec<Vec<CustomTcpItemRaw>>,
     #[serde(default)]
     servers: Vec<Vec<CustomTcpItemRaw>>,
+    #[serde(default)]
+    errors: Vec<Vec<CustomTcpItemRaw>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -86,6 +88,13 @@ struct CustomTcpItemRaw {
     kind: String,
     #[serde(default)]
     packet: serde_json::Value,
+    /// Xray variable features that this single-round implementation lacks.
+    #[serde(default)]
+    capture: String,
+    #[serde(default)]
+    reuse: String,
+    #[serde(default)]
+    transform: serde_json::Value,
 }
 
 #[derive(Default, Deserialize)]
@@ -220,6 +229,24 @@ impl TcpMask {
             }
             "header-custom" => {
                 let s: HeaderCustomSettings = parse(kind, settings)?;
+                // Xray sends each sequence as its own round (reading the peer
+                // in between) and supports errors/capture/reuse/transform;
+                // this implementation flattens to one round, so anything else
+                // would silently produce a different wire format.
+                ensure!(
+                    s.clients.len() <= 1 && s.servers.len() <= 1,
+                    "header-custom: multi-round sequences are not supported"
+                );
+                ensure!(
+                    s.errors.is_empty(),
+                    "header-custom: errors sequences are not supported"
+                );
+                ensure!(
+                    s.clients.iter().chain(&s.servers).flatten().all(|item| {
+                        item.capture.is_empty() && item.reuse.is_empty() && item.transform.is_null()
+                    }),
+                    "header-custom: capture/reuse/transform are not supported"
+                );
                 let convert = |seqs: Vec<Vec<CustomTcpItemRaw>>| -> Result<Vec<Vec<PreambleItem>>> {
                     seqs.into_iter()
                         .map(|seq| {
@@ -601,6 +628,21 @@ mod tests {
         round_trip(serde_json::json!([
             xmc, realm, sudoku, dns, http, custom, noise
         ]));
+    }
+
+    #[test]
+    fn header_custom_rejects_what_it_cannot_reproduce() {
+        let compile =
+            |settings: serde_json::Value| TcpMask::compile(&CRYPTO, "header-custom", &settings);
+        let item = serde_json::json!({"type": "str", "packet": "C"});
+        assert!(compile(serde_json::json!({"clients": [[item]]})).is_ok());
+        assert!(compile(serde_json::json!({"clients": [[item], [item]]})).is_err());
+        assert!(compile(serde_json::json!({"servers": [[item], [item]]})).is_err());
+        assert!(compile(serde_json::json!({"errors": [[item]]})).is_err());
+        assert!(compile(
+            serde_json::json!({"clients": [[{"type": "str", "packet": "C", "capture": "x"}]]})
+        )
+        .is_err());
     }
 
     #[test]

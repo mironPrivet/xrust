@@ -97,6 +97,15 @@ impl Drop for BudgetedBytes {
     }
 }
 
+/// Per-session cap: what a full reorder window of maximal packets needs, never below
+/// the old fixed cap; the process-wide cap still bounds the sum.
+fn session_buffer_limit(config: &Config) -> usize {
+    config
+        .max_buffered
+        .saturating_mul(config.max_post)
+        .clamp(MAX_SESSION_BUFFERED_BYTES, MAX_BUFFERED_BYTES)
+}
+
 fn try_reserve_budget(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
     if amount == 0 {
         return true;
@@ -621,7 +630,10 @@ async fn receive_packet(
     session: &Session,
     seq: u64,
 ) -> Result<(StatusCode, bool)> {
-    let mut data = config.header_payload(headers)?;
+    // Xray answers 400 to a bad header payload or an unreadable body.
+    let Ok(mut data) = config.header_payload(headers) else {
+        return Ok((StatusCode::BAD_REQUEST, false));
+    };
     let wants_body = matches!(config.data_place, Place::Auto | Place::Body);
     let before = data.len();
     if wants_body {
@@ -637,9 +649,10 @@ async fn receive_packet(
         else {
             return Ok((StatusCode::REQUEST_TIMEOUT, false));
         };
-        match collected? {
-            Some(all) => data = all,
-            None => return Ok((StatusCode::PAYLOAD_TOO_LARGE, false)),
+        match collected {
+            Ok(Some(all)) => data = all,
+            Ok(None) => return Ok((StatusCode::PAYLOAD_TOO_LARGE, false)),
+            Err(_) => return Ok((StatusCode::BAD_REQUEST, false)),
         }
     }
     if data.len() > config.max_post {
@@ -647,12 +660,21 @@ async fn receive_packet(
     }
     let empty_body = data.len() == before;
     let len = data.len();
-    if !try_reserve_budget(&session.buffered_bytes, len, MAX_SESSION_BUFFERED_BYTES) {
-        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
-    }
-    if !try_reserve_budget(&session.global_buffered_bytes, len, MAX_BUFFERED_BYTES) {
-        session.buffered_bytes.fetch_sub(len, Relaxed);
-        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+    // Xray holds up to scMaxBufferedPosts packets per session and blocks the POST
+    // when the queue is full; wait for the tunnel to drain instead of failing it.
+    let session_limit = session_buffer_limit(config);
+    let deadline = tokio::time::Instant::now() + PACKET_READ_TIMEOUT;
+    loop {
+        if try_reserve_budget(&session.buffered_bytes, len, session_limit) {
+            if try_reserve_budget(&session.global_buffered_bytes, len, MAX_BUFFERED_BYTES) {
+                break;
+            }
+            session.buffered_bytes.fetch_sub(len, Relaxed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let packet = BudgetedBytes {
         bytes: data.into(),
@@ -905,8 +927,14 @@ async fn h2_request<R: Future<Output = Result<()>>>(
     let config = &settings.config;
     let status = |status| base_headers(config, &parts, status);
     let mut refuse = |code| {
+        // Xray answers a foreign host or path with a bare 404, before any header.
+        let builder = if code == StatusCode::NOT_FOUND {
+            Response::builder().status(code)
+        } else {
+            status(code)
+        };
         reply
-            .send_response(status(code).body(())?, true)
+            .send_response(builder.body(())?, true)
             .map(drop)
             .map_err(anyhow::Error::from)
     };
@@ -1056,7 +1084,14 @@ where
 {
     let config = &settings.config;
     let status = |status| base_headers(config, &parts, status);
-    let refuse = |code| Ok(status(code).body(Reply::empty())?);
+    let refuse = |code| {
+        let builder = if code == StatusCode::NOT_FOUND {
+            Response::builder().status(code)
+        } else {
+            status(code)
+        };
+        Ok(builder.body(Reply::empty())?)
+    };
     // A response body and the pipe that fills it.
     let streamed = || {
         let (near, far) = tokio::io::duplex(2 * CHUNK);
@@ -1381,5 +1416,24 @@ mod window_tests {
         let read = timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
         assert_eq!(read.unwrap().unwrap(), 0);
         drop(packets);
+    }
+
+    #[test]
+    fn session_budget_covers_a_full_reorder_window() {
+        let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        // Default 30 posts of 1 MB: more than the old fixed 8 MiB, under the global cap.
+        assert_eq!(session_buffer_limit(&config), 30 * 1_000_000);
+        assert!(session_buffer_limit(&config) <= MAX_BUFFERED_BYTES);
+        let counter = AtomicUsize::new(0);
+        assert!(try_reserve_budget(
+            &counter,
+            20_000_000,
+            session_buffer_limit(&config)
+        ));
+        assert!(!try_reserve_budget(
+            &counter,
+            20_000_000,
+            session_buffer_limit(&config)
+        ));
     }
 }

@@ -135,10 +135,17 @@ impl Inbound {
 
     fn authenticate(&self, user: &[u8], pass: &[u8]) -> Option<String> {
         use subtle::ConstantTimeEq;
-        self.accounts.iter().find_map(|account| {
-            bool::from(account.user.as_bytes().ct_eq(user) & account.pass.as_bytes().ct_eq(pass))
-                .then(|| account.user.clone())
-        })
+        // Visit every account (no early exit) so timing does not reveal which one matched.
+        let mut matched = None;
+        for account in &self.accounts {
+            let ok = bool::from(
+                account.user.as_bytes().ct_eq(user) & account.pass.as_bytes().ct_eq(pass),
+            );
+            if ok && matched.is_none() {
+                matched = Some(account.user.clone());
+            }
+        }
+        matched
     }
 }
 
@@ -187,6 +194,8 @@ pub async fn serve_live(
 struct Handshake {
     request: Request,
     user: String,
+    /// UDP ASSOCIATE: the client port announced in the request (non-zero), if any.
+    assoc_port: Option<u16>,
 }
 
 /// What the application asked for.
@@ -209,8 +218,11 @@ async fn session(
 ) -> Result<()> {
     let listener = canonical_address(socket.local_addr()?);
     let mut stream = BufReader::new(socket);
-    let Handshake { request, user } =
-        timeout(CONNECT_TIMEOUT, handshake(&mut stream, inbound)).await??;
+    let Handshake {
+        request,
+        user,
+        assoc_port,
+    } = timeout(CONNECT_TIMEOUT, handshake(&mut stream, inbound)).await??;
     let flow = Flow {
         inbound: &inbound.tag,
         email: &user,
@@ -233,7 +245,7 @@ async fn session(
                 sniffing: &inbound.sniffing,
                 flow,
             };
-            associate(stream, relay, peer.ip(), &ctx).await
+            associate(stream, relay, peer.ip(), assoc_port, &ctx).await
         }
         Request::Connect {
             target,
@@ -343,6 +355,7 @@ where
             pending: Vec::new(),
         },
         user: String::new(),
+        assoc_port: None,
     })
 }
 
@@ -384,6 +397,12 @@ where
     stream.read_exact(&mut header).await?;
     ensure!(header[0] == 5 && header[2] == 0, "invalid SOCKS request");
     let command = header[1];
+    // Unsupported commands are answered at once, without waiting for an address.
+    if !(command == 1 || (command == 3 && inbound.udp)) {
+        stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        stream.flush().await?;
+        bail!("unsupported SOCKS command {command}");
+    }
     let target = read_socks_target(stream).await;
     match command {
         1 => {
@@ -397,12 +416,15 @@ where
                     pending: Vec::new(),
                 },
                 user: authed_user,
+                assoc_port: None,
             })
         }
-        // The address a client announces for UDP is usually 0.0.0.0:0.
+        // The address a client announces for UDP is usually 0.0.0.0:0; a concrete
+        // port pins the source port of the client's datagrams (Xray does the same).
         3 if inbound.udp => Ok(Handshake {
             request: Request::Associate,
             user: authed_user,
+            assoc_port: target.ok().map(|t| t.port).filter(|p| *p != 0),
         }),
         _ => {
             stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -417,7 +439,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use tokio::io::AsyncBufReadExt;
-    let mut lines = Vec::new();
+    let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut size = 0;
     loop {
         let mut line = Vec::new();
@@ -428,14 +450,23 @@ where
             .await?;
         ensure!(line.ends_with(b"\n"), "truncated or oversized HTTP header");
         size += line.len();
-        let line = String::from_utf8(line).context("HTTP header is not text")?;
-        let line = line.trim_end_matches(['\r', '\n']).to_owned();
+        while matches!(line.last(), Some(b'\r' | b'\n')) {
+            line.pop();
+        }
         if line.is_empty() {
             break;
+        }
+        if !lines.is_empty() {
+            // obs-fold and bare CR could hide a hop-by-hop/credential header.
+            ensure!(
+                !matches!(line[0], b' ' | b'\t') && !line.contains(&b'\r'),
+                "malformed HTTP header line"
+            );
         }
         lines.push(line);
     }
     let (request, headers) = lines.split_first().context("empty HTTP request")?;
+    let request = std::str::from_utf8(request).context("HTTP request line is not text")?;
     let mut parts = request.split(' ');
     let (Some(method), Some(uri), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -469,43 +500,88 @@ where
                 pending: Vec::new(),
             },
             user: authed_user,
+            assoc_port: None,
         });
     }
     // A plain request names the whole URL; the server expects only its path.
-    let rest = uri
-        .strip_prefix("http://")
-        .context("not an HTTP proxy request")?;
+    let rest = match uri.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http://") => &uri[7..],
+        _ => bail!("not an HTTP proxy request"),
+    };
     let (host, path) = match rest.find(['/', '?']) {
         Some(index) => rest.split_at(index),
         None => (rest, "/"),
     };
     let target = authority(host, Some(80))?;
     let slash = if path.starts_with('?') { "/" } else { "" };
-    let mut head = format!("{method} {slash}{path} {version}\r\n");
+    let mut head = format!("{method} {slash}{path} {version}\r\n").into_bytes();
+    // Hop-by-hop headers (RFC 9110 7.6.1) plus every token named by `Connection:`.
+    let mut hop: Vec<Vec<u8>> = [
+        "proxy-authorization",
+        "proxy-authenticate",
+        "proxy-connection",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailers",
+        "upgrade",
+    ]
+    .iter()
+    .map(|h| h.as_bytes().to_vec())
+    .collect();
     for line in headers {
-        let name = line.split(':').next().unwrap_or_default();
-        let hop = ["proxy-authorization", "proxy-connection", "connection"];
-        if !hop.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
-            head.push_str(line);
-            head.push_str("\r\n");
+        if let Some(colon) = line.iter().position(|b| *b == b':') {
+            if line[..colon].eq_ignore_ascii_case(b"connection") {
+                for token in line[colon + 1..].split(|b| *b == b',') {
+                    let token = token.trim_ascii();
+                    if !token.is_empty() {
+                        hop.push(token.to_ascii_lowercase());
+                    }
+                }
+            }
         }
     }
+    let mut host_sent = false;
+    for line in headers {
+        let name = line.split(|b| *b == b':').next().unwrap_or_default();
+        if name.eq_ignore_ascii_case(b"host") {
+            if host_sent {
+                continue;
+            }
+            host_sent = true;
+            // The origin is the one named in the URL, not whatever the client claims.
+            head.extend_from_slice(b"Host: ");
+            head.extend_from_slice(host.as_bytes());
+            head.extend_from_slice(b"\r\n");
+        } else if !hop.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
+            head.extend_from_slice(line);
+            head.extend_from_slice(b"\r\n");
+        }
+    }
+    if !host_sent {
+        head.extend_from_slice(b"Host: ");
+        head.extend_from_slice(host.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
     // One request per connection: the next one may name another server.
-    head.push_str("Connection: close\r\n\r\n");
+    head.extend_from_slice(b"Connection: close\r\n\r\n");
     Ok(Handshake {
         request: Request::Connect {
             target,
-            pending: head.into_bytes(),
+            pending: head,
         },
         user: authed_user,
+        assoc_port: None,
     })
 }
 
-fn authorized(line: &str, inbound: &Inbound) -> Option<String> {
-    let (name, value) = line.split_once(':')?;
-    if !name.eq_ignore_ascii_case("proxy-authorization") {
+fn authorized(line: &[u8], inbound: &Inbound) -> Option<String> {
+    let colon = line.iter().position(|b| *b == b':')?;
+    let (name, value) = (&line[..colon], &line[colon + 1..]);
+    if !name.eq_ignore_ascii_case(b"proxy-authorization") {
         return None;
     }
+    let value = std::str::from_utf8(value).ok()?;
     let decoded = value
         .trim()
         .split_once(' ')
@@ -535,11 +611,30 @@ fn authority(text: &str, default_port: Option<u16>) -> Result<Target> {
     Ok(Target { host, port })
 }
 
+/// Whether a datagram from `from` may use the association: same IP as the TCP
+/// control peer; the announced port (if any) for the first datagram, and
+/// afterwards only the latched source address.
+fn udp_source_allowed(
+    from: SocketAddr,
+    client: IpAddr,
+    announced_port: Option<u16>,
+    latched: Option<SocketAddr>,
+) -> bool {
+    if from.ip() != client {
+        return false;
+    }
+    match latched {
+        Some(source) => from == canonical_address(source),
+        None => announced_port.is_none_or(|port| from.port() == port),
+    }
+}
+
 /// Relays SOCKS UDP datagrams for as long as the control connection stays open.
 async fn associate(
     mut control: impl AsyncRead + Unpin,
     socket: UdpSocket,
     client: IpAddr,
+    announced_port: Option<u16>,
     ctx: &ContextInfo<'_>,
 ) -> Result<()> {
     let (packets, packet_rx) = mpsc::channel::<Packet>(32);
@@ -551,8 +646,9 @@ async fn associate(
             tokio::select! {
                 received = socket.recv_from(&mut data) => {
                     let (size, from) = received?;
-                    // Only the application that opened the association may use it.
-                    if canonical_address(from).ip() != client
+                    // Only the application that opened the association may use it, and
+                    // only from one source port: the announced one, else the first seen.
+                    if !udp_source_allowed(canonical_address(from), client, announced_port, source)
                         || size < 4
                         || data[..3] != [0, 0, 0]
                     {
@@ -562,7 +658,12 @@ async fn associate(
                     let Ok(target) = read_socks_target(&mut body).await else {
                         continue;
                     };
-                    source = Some(from);
+                    if body.is_empty() {
+                        continue;
+                    }
+                    if source.is_none() {
+                        source = Some(from);
+                    }
                     let packet = Packet { target, data: body.to_vec() };
                     if packets.send(packet).await.is_err() {
                         break;
@@ -572,7 +673,10 @@ async fn associate(
                     let Some(reply) = reply else { break };
                     let Some(source) = source else { continue };
                     let mut wire = vec![0, 0, 0];
-                    put_socks_target(&mut wire, &reply.target)?;
+                    // A reply that cannot be encoded is dropped, not fatal.
+                    if put_socks_target(&mut wire, &reply.target).is_err() {
+                        continue;
+                    }
                     wire.extend_from_slice(&reply.data);
                     // A datagram the application cannot take is simply lost.
                     let _ = socket.send_to(&wire, source).await;
@@ -855,8 +959,77 @@ mod tests {
         let sent = b"GET http://a.test:8080/x HTTP/1.1\r\n\
             Proxy-Authorization: Basic dTpzZWNyZXQ=\r\n\r\n";
         let (request, _) = run(&proxy, sent).await;
-        let head = "GET /x HTTP/1.1\r\nConnection: close\r\n\r\n";
+        // Go's Request.Write always emits Host (request.Host = URL.Host, port kept).
+        let head = "GET /x HTTP/1.1\r\nHost: a.test:8080\r\nConnection: close\r\n\r\n";
         assert_eq!(request.unwrap(), connect("a.test", 8080, head));
+    }
+
+    #[tokio::test]
+    async fn plain_http_scheme_case_host_and_hop_headers() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent =
+            b"GET HTTP://a.test/x HTTP/1.1\r\nHost: evil.test\r\nConnection: X-Secret, close\r\n\
+            X-Secret: 1\r\nTE: trailers\r\nUpgrade: websocket\r\nAccept: */*\r\n\r\n";
+        let (request, _) = run(&proxy, sent).await;
+        let head = "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+        assert_eq!(request.unwrap(), connect("a.test", 80, head));
+        // Host is added when the client omitted it.
+        let (request, _) = run(&proxy, b"GET http://a.test:81/ HTTP/1.1\r\n\r\n").await;
+        let head = "GET / HTTP/1.1\r\nHost: a.test:81\r\nConnection: close\r\n\r\n";
+        assert_eq!(request.unwrap(), connect("a.test", 81, head));
+    }
+
+    #[tokio::test]
+    async fn http_accepts_non_utf8_header_and_rejects_obs_fold() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent = b"GET http://a.test/ HTTP/1.1\r\nCookie: caf\xe9\r\n\r\n";
+        let (request, _) = run(&proxy, sent).await;
+        match request.unwrap() {
+            Request::Connect { pending, .. } => {
+                assert!(pending.windows(6).any(|w| w == b"caf\xe9\r\n"));
+                assert!(pending.ends_with(b"Connection: close\r\n\r\n"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let folded =
+            b"GET http://a.test/ HTTP/1.1\r\nX: 1\r\n Proxy-Authorization: Basic eDp5\r\n\r\n";
+        assert!(run(&proxy, folded).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn socks_unsupported_command_answers_without_address() {
+        let socks = inbound(serde_json::json!({"protocol": "socks", "port": 1}));
+        // BIND (2) with no address bytes after the header.
+        let (request, answer) = run(&socks, b"\x05\x01\x00\x05\x02\x00").await;
+        assert!(request.is_err());
+        assert_eq!(answer, b"\x05\x00\x05\x07\x00\x01\0\0\0\0\0\0");
+    }
+
+    #[test]
+    fn udp_source_is_latched_and_port_pinned() {
+        let ip: IpAddr = "10.0.0.2".parse().unwrap();
+        let a: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:5001".parse().unwrap();
+        let other: SocketAddr = "10.0.0.3:5000".parse().unwrap();
+        assert!(udp_source_allowed(a, ip, None, None));
+        assert!(!udp_source_allowed(other, ip, None, None));
+        // after the first datagram other ports of the same IP are ignored
+        assert!(udp_source_allowed(a, ip, None, Some(a)));
+        assert!(!udp_source_allowed(b, ip, None, Some(a)));
+        // announced port pins the first datagram too
+        assert!(udp_source_allowed(a, ip, Some(5000), None));
+        assert!(!udp_source_allowed(b, ip, Some(5000), None));
+    }
+
+    #[test]
+    fn authenticate_matches_any_account() {
+        let socks = inbound(
+            serde_json::json!({"protocol": "socks", "port": 1, "settings":
+            {"accounts": [{"user": "a", "pass": "1"}, {"user": "b", "pass": "2"}]}}),
+        );
+        assert_eq!(socks.authenticate(b"b", b"2").as_deref(), Some("b"));
+        assert_eq!(socks.authenticate(b"a", b"1").as_deref(), Some("a"));
+        assert!(socks.authenticate(b"a", b"2").is_none());
     }
 
     #[tokio::test]

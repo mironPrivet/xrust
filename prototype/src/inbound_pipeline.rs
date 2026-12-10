@@ -60,6 +60,31 @@ pub struct TcpAcceptor {
     tag: String,
     protocol: &'static str,
     shutdown: ShutdownToken,
+    limit_log: LimitLog,
+}
+
+/// Rate limiter for the "connection limit reached" warning: one line per
+/// interval with the number of connections dropped since the previous one.
+#[derive(Default)]
+struct LimitLog {
+    last: Option<std::time::Instant>,
+    dropped: u64,
+}
+
+impl LimitLog {
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Records a drop; returns the number of drops to report when a line is due.
+    fn record(&mut self, now: std::time::Instant) -> Option<u64> {
+        self.dropped += 1;
+        match self.last {
+            Some(last) if now.duration_since(last) < Self::INTERVAL => None,
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.dropped))
+            }
+        }
+    }
 }
 
 impl TcpAcceptor {
@@ -98,6 +123,7 @@ impl TcpAcceptor {
             tag,
             protocol,
             shutdown: ShutdownToken::new(shutdown),
+            limit_log: LimitLog::default(),
         }
     }
 
@@ -127,14 +153,18 @@ impl TcpAcceptor {
                 continue;
             }
             let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-                log_inbound_event(
-                    &self.tag,
-                    self.protocol,
-                    Some(peer),
-                    "accept",
-                    Level::Warning,
-                    "connection limit reached, dropping incoming TCP connection",
-                );
+                if let Some(dropped) = self.limit_log.record(std::time::Instant::now()) {
+                    log_inbound_event(
+                        &self.tag,
+                        self.protocol,
+                        Some(peer),
+                        "accept",
+                        Level::Warning,
+                        &format!(
+                            "connection limit reached, dropping incoming TCP connection ({dropped} dropped)"
+                        ),
+                    );
+                }
                 continue;
             };
             let active = self.traffic.metrics.track_connection(&self.counters);
@@ -231,6 +261,17 @@ pub fn log_inbound_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_log_reports_once_per_interval() {
+        let mut log = LimitLog::default();
+        let start = std::time::Instant::now();
+        assert_eq!(log.record(start), Some(1));
+        assert_eq!(log.record(start + Duration::from_secs(1)), None);
+        assert_eq!(log.record(start + Duration::from_secs(2)), None);
+        // Drops at +1s, +2s and +6s have accumulated since the first report.
+        assert_eq!(log.record(start + Duration::from_secs(6)), Some(3));
+    }
 
     #[tokio::test]
     async fn tcp_acceptor_enforces_limit_metrics_and_graceful_shutdown() -> Result<()> {

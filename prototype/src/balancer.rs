@@ -601,6 +601,7 @@ impl LeastLoad {
         count
     }
 
+    #[cfg(test)]
     fn pick<'a>(
         &self,
         tags: &'a [String],
@@ -1087,7 +1088,8 @@ impl BurstObservatory {
                 trimmed.to_ascii_uppercase()
             }
         };
-        let validity = interval.saturating_mul(sampling.saturating_mul(2) as u32);
+        let validity =
+            interval.saturating_mul(u32::try_from(sampling.saturating_mul(2)).unwrap_or(u32::MAX));
         Ok(Self {
             tags: selected(outbounds.iter(), &config.subject_selector),
             destination,

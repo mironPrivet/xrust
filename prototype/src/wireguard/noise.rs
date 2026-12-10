@@ -37,18 +37,32 @@ pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const COOKIE_EXPIRY: Duration = Duration::from_secs(120);
 pub const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
-pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13) - 1;
+/// Give up retransmitting handshake initiations after this long (wireguard-go `RekeyAttemptTime`).
+/// Minimum spacing between accepted initiations from one peer (wireguard-go `HandshakeInitationRate`).
+pub const HANDSHAKE_INITIATION_RATE: Duration = Duration::from_millis(20);
+pub const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 
-static NEXT_INDEX: AtomicU32 = AtomicU32::new(1);
-
+/// Random non-zero 32-bit session index (wireguard-go `device/index.go`).
+/// Sequential indexes would let an off-path attacker predict receiver indexes.
 fn next_sender_index() -> u32 {
     loop {
-        let v = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
-        if v != 0 {
-            return v;
+        if let Ok(b) = random_bytes::<4>() {
+            let v = u32::from_le_bytes(b);
+            if v != 0 {
+                return v;
+            }
+        } else {
+            // CSPRNG failure is practically impossible; fall back to a counter.
+            let v = FALLBACK_INDEX.fetch_add(1, Ordering::Relaxed);
+            if v != 0 {
+                return v;
+            }
         }
     }
 }
+
+static FALLBACK_INDEX: AtomicU32 = AtomicU32::new(1);
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut out = [0u8; N];
@@ -285,7 +299,8 @@ impl Tai64nGenerator {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let mut secs = TAI64_OFFSET.saturating_add(dur.as_secs());
-        let mut nanos = dur.subsec_nanos();
+        // Round nanoseconds like wireguard-go (`&^ 0x3FFFFFF`) so the exact clock is not leaked.
+        let mut nanos = dur.subsec_nanos() & !0x03FF_FFFF;
         let mut ts = [0u8; 12];
         ts[..8].copy_from_slice(&secs.to_be_bytes());
         ts[8..12].copy_from_slice(&nanos.to_be_bytes());
@@ -305,24 +320,43 @@ impl Tai64nGenerator {
     }
 }
 
-/// 2048-bit sliding anti-replay window (RFC 6479).
+/// Sliding anti-replay window of 8128 bits (matches wireguard-go `replay.WindowSize`).
 #[derive(Clone)]
 pub struct AntiReplay {
     last: u64,
-    bitmap: [u64; 32],
+    bitmap: [u64; AntiReplay::WORDS],
 }
 
 impl Default for AntiReplay {
     fn default() -> Self {
         Self {
             last: 0,
-            bitmap: [0; 32],
+            bitmap: [0; AntiReplay::WORDS],
         }
     }
 }
 
 impl AntiReplay {
-    const WINDOW_BITS: u64 = 32 * 64; // 2048 bits
+    const WORDS: usize = 127;
+    pub const WINDOW_BITS: u64 = Self::WORDS as u64 * 64; // 8128 bits
+
+    /// Read-only pre-check (no state change): would `check_and_update(counter)` accept it?
+    pub fn would_accept(&self, counter: u64) -> bool {
+        if counter >= REJECT_AFTER_MESSAGES {
+            return false;
+        }
+        if counter == 0 && self.last == 0 && self.bitmap[0] == 0 {
+            return true;
+        }
+        if counter > self.last {
+            return true;
+        }
+        let diff = self.last - counter;
+        if diff >= Self::WINDOW_BITS {
+            return false;
+        }
+        self.bitmap[(diff / 64) as usize] & (1u64 << (diff % 64)) == 0
+    }
 
     pub fn check_and_update(&mut self, counter: u64) -> bool {
         if counter >= REJECT_AFTER_MESSAGES {
@@ -335,12 +369,12 @@ impl AntiReplay {
         if counter > self.last {
             let shift = counter - self.last;
             if shift >= Self::WINDOW_BITS {
-                self.bitmap = [0; 32];
+                self.bitmap = [0; Self::WORDS];
             } else {
                 let word_shift = (shift / 64) as usize;
                 let bit_shift = (shift % 64) as u32;
                 if word_shift > 0 {
-                    for i in (word_shift..32).rev() {
+                    for i in (word_shift..Self::WORDS).rev() {
                         self.bitmap[i] = self.bitmap[i - word_shift];
                     }
                     for i in 0..word_shift {
@@ -348,7 +382,7 @@ impl AntiReplay {
                     }
                 }
                 if bit_shift > 0 {
-                    for i in (1..32).rev() {
+                    for i in (1..Self::WORDS).rev() {
                         self.bitmap[i] = (self.bitmap[i] << bit_shift)
                             | (self.bitmap[i - 1] >> (64 - bit_shift));
                     }
@@ -375,6 +409,22 @@ impl AntiReplay {
     }
 }
 
+/// Size of a transport payload after WireGuard zero padding (multiple of 16, capped at `mtu`).
+fn padded_size(len: usize, mtu: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut last = len;
+    if mtu > 0 && last > mtu {
+        last %= mtu;
+    }
+    let mut padded = (last + 15) & !15;
+    if mtu > 0 && padded > mtu {
+        padded = mtu;
+    }
+    len + (padded - last)
+}
+
 /// Active transport session with pre-expanded ChaCha20-Poly1305 keys.
 pub struct Session {
     pub local_index: u32,
@@ -385,6 +435,7 @@ pub struct Session {
     replay: AntiReplay,
     pub created_at: Instant,
     pub confirmed: bool,
+    pub is_initiator: bool,
 }
 
 impl Session {
@@ -412,6 +463,7 @@ impl Session {
             replay: AntiReplay::default(),
             created_at: Instant::now(),
             confirmed: is_initiator,
+            is_initiator,
         })
     }
 
@@ -420,25 +472,24 @@ impl Session {
             || self.send_counter >= REJECT_AFTER_MESSAGES
     }
 
+    /// Time-based rekey is the initiator's job only (wireguard-go `isInitiator` check);
+    /// a responder session is replaced by the remote initiator.
     pub fn needs_rekey(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created_at) >= REKEY_AFTER_TIME
+        (self.is_initiator && now.saturating_duration_since(self.created_at) >= REKEY_AFTER_TIME)
             || self.send_counter >= REKEY_AFTER_MESSAGES
     }
 
     /// Encrypts an IP packet (or empty keepalive) into a WireGuard Type 4 message.
     /// `reserved` is written into wire bytes 1..4.
-    pub fn seal(&mut self, ip_packet: &[u8], reserved: [u8; 3]) -> Result<Vec<u8>> {
+    /// `mtu` caps the padded size like wireguard-go `calculatePaddingSize` (0 = no cap).
+    pub fn seal(&mut self, ip_packet: &[u8], reserved: [u8; 3], mtu: usize) -> Result<Vec<u8>> {
         let now = Instant::now();
         ensure!(!self.is_expired(now), "WireGuard session expired");
         let counter = self.send_counter;
         self.send_counter += 1;
 
         // WireGuard pads non-empty IP packets to a multiple of 16 bytes.
-        let padded_len = if ip_packet.is_empty() {
-            0
-        } else {
-            (ip_packet.len() + 15) & !15
-        };
+        let padded_len = padded_size(ip_packet.len(), mtu);
         let mut out = vec![0u8; TRANSPORT_HEADER_LEN + padded_len + AEAD_TAG_LEN];
         out[0] = MSG_TRANSPORT_DATA;
         out[1..4].copy_from_slice(&reserved);
@@ -469,6 +520,11 @@ impl Session {
             "transport packet too short"
         );
         let counter = u64::from_le_bytes(msg[8..16].try_into().unwrap());
+        // Cheap read-only replay pre-check before the (more expensive) AEAD open.
+        ensure!(
+            self.replay.would_accept(counter),
+            "replayed transport packet"
+        );
         let mut buf = msg[TRANSPORT_HEADER_LEN..].to_vec();
         let plain = self
             .recv_key
@@ -506,6 +562,7 @@ struct PendingInitiation {
     chaining_key: [u8; 32],
     hash: [u8; 32],
     sent_at: Instant,
+    retry_after: Duration,
     last_mac1: [u8; 16],
 }
 
@@ -521,11 +578,16 @@ pub struct PeerCrypto {
     last_peer_timestamp: [u8; 12],
     cookie: Option<([u8; 16], Instant)>,
     pending: Option<PendingInitiation>,
+    mtu: usize,
+    attempt_started: Option<Instant>,
+    last_initiation_consumed: Option<Instant>,
     pub current: Option<Session>,
     pub previous: Option<Session>,
     pub next: Option<Session>,
     pub last_tx: Option<Instant>,
     pub last_rx: Option<Instant>,
+    /// Last time a non-empty data packet was sent or received (drives timer rekeys).
+    last_data: Option<Instant>,
     pub keepalive: Option<Duration>,
 }
 
@@ -550,13 +612,50 @@ impl PeerCrypto {
             last_peer_timestamp: [0u8; 12],
             cookie: None,
             pending: None,
+            mtu: 0,
+            attempt_started: None,
+            last_initiation_consumed: None,
             current: None,
             previous: None,
             next: None,
             last_tx: None,
             last_rx: None,
+            last_data: None,
             keepalive,
         })
+    }
+
+    /// Sets the tunnel MTU used to cap transport padding (0 disables the cap).
+    pub fn set_mtu(&mut self, mtu: usize) {
+        self.mtu = mtu;
+    }
+
+    /// True if `idx` is a session/handshake index still owned by this peer.
+    pub fn owns_index(&self, idx: u32) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.sender_index == idx)
+            || [&self.current, &self.previous, &self.next]
+                .into_iter()
+                .any(|s| s.as_ref().is_some_and(|s| s.local_index == idx))
+    }
+
+    /// Drops expired sessions so their indexes can be reclaimed.
+    pub fn expire_sessions(&mut self, now: Instant) {
+        for slot in [&mut self.current, &mut self.previous, &mut self.next] {
+            if slot.as_ref().is_some_and(|s| s.is_expired(now)) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// True once handshake retransmission has been going on for `REKEY_ATTEMPT_TIME`.
+    pub fn attempt_expired(&self, now: Instant) -> bool {
+        self.attempt_started
+            .is_some_and(|t| now.saturating_duration_since(t) >= REKEY_ATTEMPT_TIME)
+    }
+
+    /// Starts a fresh handshake attempt window (new outgoing traffic after giving up).
+    pub fn reset_attempt(&mut self) {
+        self.attempt_started = None;
     }
 
     pub fn has_active_session(&self) -> bool {
@@ -565,15 +664,33 @@ impl PeerCrypto {
     }
 
     pub fn needs_handshake(&self, now: Instant) -> bool {
+        if self.attempt_expired(now) {
+            return false;
+        }
         if let Some(p) = &self.pending {
-            if now.saturating_duration_since(p.sent_at) < REKEY_TIMEOUT {
+            if now.saturating_duration_since(p.sent_at) < p.retry_after {
                 return false;
             }
         }
         match &self.current {
             None => true,
-            Some(s) => s.needs_rekey(now),
+            Some(s) => s.is_expired(now) || s.needs_rekey(now),
         }
+    }
+
+    /// Whether a timer-driven rekey is worthwhile: wireguard-go only rekeys while
+    /// data is flowing (or a persistent keepalive is configured); an idle tunnel just expires.
+    pub fn rekey_wanted(&self, now: Instant) -> bool {
+        let Some(s) = &self.current else {
+            return false;
+        };
+        if !s.needs_rekey(now) {
+            return false;
+        }
+        self.keepalive.is_some()
+            || self.last_data.is_some_and(|t| {
+                now.saturating_duration_since(t) < KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
+            })
     }
 
     /// Creates a Type 1 Handshake Initiation packet (148 bytes, with `reserved` applied).
@@ -631,8 +748,16 @@ impl PeerCrypto {
             chaining_key: ck,
             hash: h,
             sent_at: now,
+            // REKEY_TIMEOUT + jitter 0..333 ms (wireguard-go `RekeyTimeout + rand`).
+            retry_after: REKEY_TIMEOUT
+                + Duration::from_millis(
+                    random_bytes::<2>()
+                        .map(|b| u64::from(u16::from_le_bytes(b)) % 334)
+                        .unwrap_or(0),
+                ),
             last_mac1: mac1,
         });
+        self.attempt_started.get_or_insert(now);
         self.last_tx = Some(now);
         Ok((msg, sender_index))
     }
@@ -689,11 +814,12 @@ impl PeerCrypto {
         let mut session = Session::new(local_index, remote_index, t_send, t_recv, true)?;
 
         // Send empty keepalive immediately to confirm the session with the responder.
-        let keepalive = session.seal(&[], self.reserved)?;
+        let keepalive = session.seal(&[], self.reserved, self.mtu)?;
         let now = Instant::now();
         self.previous = self.current.take();
         self.current = Some(session);
         self.pending = None;
+        self.attempt_started = None;
         self.last_rx = Some(now);
         self.last_tx = Some(now);
         Ok((local_index, keepalive))
@@ -736,7 +862,14 @@ impl PeerCrypto {
             ts > self.last_peer_timestamp,
             "replayed or stale handshake initiation timestamp"
         );
+        let now = Instant::now();
+        ensure!(
+            self.last_initiation_consumed
+                .is_none_or(|t| now.saturating_duration_since(t) > HANDSHAKE_INITIATION_RATE),
+            "handshake initiation flood from peer"
+        );
         self.last_peer_timestamp = ts;
+        self.last_initiation_consumed = Some(now);
 
         let mut h = hash2(&parsed.hash, &parsed.encrypted_timestamp);
         let (e_r_priv, e_r_pub) = generate_keypair()?;
@@ -786,8 +919,12 @@ impl PeerCrypto {
             .current
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("no active WireGuard session"))?;
-        let pkt = session.seal(ip_packet, self.reserved)?;
-        self.last_tx = Some(Instant::now());
+        let pkt = session.seal(ip_packet, self.reserved, self.mtu)?;
+        let now = Instant::now();
+        self.last_tx = Some(now);
+        if !ip_packet.is_empty() {
+            self.last_data = Some(now);
+        }
         Ok(pkt)
     }
 
@@ -831,7 +968,13 @@ impl PeerCrypto {
         } else {
             bail!("unknown WireGuard receiver_index {receiver_index}");
         };
-        self.last_rx = Some(Instant::now());
+        // Only data packets arm the passive keepalive; empty keepalives must not
+        // (otherwise two idle peers ping-pong keepalives forever).
+        if res.is_some() {
+            let now = Instant::now();
+            self.last_rx = Some(now);
+            self.last_data = Some(now);
+        }
         Ok(res)
     }
 

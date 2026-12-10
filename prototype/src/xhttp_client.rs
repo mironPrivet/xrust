@@ -114,10 +114,15 @@ impl Target<'_> {
             url.push('?');
             url.push_str(&query);
         }
-        let mut request = Request::builder()
-            .method(method.clone())
-            .uri(url)
-            .header("user-agent", self.agent);
+        let mut request = Request::builder().method(method.clone()).uri(url);
+        // Xray only fills in the default User-Agent when `headers` has none.
+        if !config
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        {
+            request = request.header("user-agent", self.agent);
+        }
         for (name, value) in config.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())) {
             request = request.header(name, value);
         }
@@ -137,12 +142,7 @@ impl Target<'_> {
         if table.is_empty() || length == 0 {
             return uuid::Uuid::new_v4().to_string();
         }
-        let mut random = vec![0; length];
-        let _ = aws_lc_rs::rand::fill(&mut random);
-        random
-            .iter()
-            .map(|&byte| char::from(table[usize::from(byte) % table.len()]))
-            .collect()
+        pick_session_id(table, length)
     }
 
     fn grpc_header(&self) -> Vec<(String, String)> {
@@ -152,6 +152,30 @@ impl Target<'_> {
             Vec::new()
         }
     }
+}
+
+/// Uniform draw from `table` (rejection sampling, no modulo bias).
+fn pick_session_id(table: &[u8], length: usize) -> String {
+    // A table over 256 bytes cannot be bias-free with one byte; take it modulo.
+    let limit = if table.len() > 256 {
+        256
+    } else {
+        256 - 256 % table.len()
+    };
+    let mut id = String::with_capacity(length);
+    let mut random = [0u8; 64];
+    while id.len() < length {
+        let _ = aws_lc_rs::rand::fill(&mut random);
+        for &byte in &random {
+            if id.len() == length {
+                break;
+            }
+            if usize::from(byte) < limit {
+                id.push(char::from(table[usize::from(byte) % table.len()]));
+            }
+        }
+    }
+    id
 }
 
 /// Reads a response nobody uses, failing on a refusal.
@@ -328,7 +352,7 @@ struct Packets {
 }
 
 /// Requests whose answers may be outstanding at once.
-const IN_FLIGHT: usize = 32;
+const IN_FLIGHT: usize = 24;
 /// Bytes of uploads one tunnel may have outstanding.
 const IN_FLIGHT_BYTES: usize = 8 << 20;
 
@@ -360,7 +384,12 @@ impl Packets {
             let mut answers = JoinSet::new();
             let mut sent: Option<Instant> = None;
             for seq in 0.. {
-                let interval = Duration::from_millis(config.post_interval.random() as u64);
+                // Xray waits only when scMinPostsIntervalMs.from > 0.
+                let interval = if config.post_interval.from == 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(config.post_interval.random() as u64)
+                };
                 let due = sent.map_or_else(Instant::now, |sent| sent + interval);
                 if !gather(&mut input, &mut data, size, due).await? {
                     break;
@@ -473,6 +502,14 @@ mod tests {
         let due = Instant::now() + Duration::from_millis(30);
         assert!(gather(&mut reader, &mut data, 8000, due).await.unwrap());
         assert_eq!(data.len(), 2000);
+    }
+
+    #[test]
+    fn session_ids_use_only_the_table() {
+        let id = pick_session_id(b"abc", 500);
+        assert_eq!(id.len(), 500);
+        assert!(id.bytes().all(|b| b"abc".contains(&b)));
+        assert_eq!(pick_session_id(b"x", 0), "");
     }
 
     #[test]
