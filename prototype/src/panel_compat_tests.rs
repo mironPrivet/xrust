@@ -90,6 +90,23 @@ fn socks_in() -> Value {
     json!({"tag": "local", "protocol": "socks", "listen": "127.0.0.1", "port": 1, "settings": {}})
 }
 
+fn proxy_out(protocol: &str, stream: Value) -> Value {
+    json!({"tag": "proxy", "protocol": protocol,
+           "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]},
+           "streamSettings": stream})
+}
+
+#[tokio::test]
+async fn socks_and_http_outbounds_accept_sockopt() {
+    for protocol in ["socks", "http"] {
+        accepts(
+            socks_in(),
+            proxy_out(protocol, json!({"sockopt": {"tcpKeepAliveIdle": 100}})),
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn grpc_outbound_service_name_is_optional() {
     accepts(socks_in(), grpc_out(json!({}))).await;
