@@ -338,11 +338,6 @@ impl Portal {
         &self.tag
     }
 
-    #[allow(dead_code)]
-    pub fn domain(&self) -> &str {
-        &self.domain
-    }
-
     pub fn is_bridge_target(&self, target: &Target) -> bool {
         is_domain(target, &self.domain)
     }

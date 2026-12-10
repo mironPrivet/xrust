@@ -29,11 +29,6 @@ impl ShutdownToken {
         Self { rx }
     }
 
-    #[allow(dead_code)]
-    pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
-    }
-
     pub async fn cancelled(&mut self) {
         if *self.rx.borrow() {
             return;

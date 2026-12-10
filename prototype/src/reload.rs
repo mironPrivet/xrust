@@ -139,11 +139,6 @@ impl ConfigReloader {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn cert_reloader(&self) -> &Arc<CertReloader> {
-        &self.cert_reloader
-    }
-
     /// Starts all initial inbounds from `config` under the `InboundManager` so
     /// subsequent hot-reloads can diff, live-update, or gracefully drain them.
     pub async fn start_initial(&self, config: &mut Config) -> Result<()> {

@@ -24,13 +24,14 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::bdp;
 use crate::xhttp_config::{Config, Place};
 
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 /// A session without a download request is forgotten after this.
 const SESSION_TTL: Duration = Duration::from_secs(30);
@@ -42,6 +43,7 @@ const MAX_SESSION_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum time allowed to read a single `packet-up` POST body.
 const PACKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const H2_WINDOW: u32 = bdp::H2_BASE_WINDOW;
 
 pub struct Settings {
     config: Config,
@@ -337,7 +339,12 @@ fn download_headers(config: &Config, response: http::response::Builder) -> http:
 
 /// A request body.
 enum Reader {
-    H2(RecvStream),
+    H2(
+        RecvStream,
+        Arc<bdp::Received>,
+        #[expect(dead_code, reason = "counts this stream in the window budget")]
+        Arc<bdp::StreamGuard>,
+    ),
     H1(Incoming),
     H3(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
 }
@@ -345,8 +352,9 @@ enum Reader {
 impl Reader {
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         match self {
-            Self::H2(body) => match ready!(body.poll_data(cx)) {
+            Self::H2(body, received, _) => match ready!(body.poll_data(cx)) {
                 Some(Ok(data)) => {
+                    received.add(data.len());
                     // The caller holds one such chunk at a time.
                     let _ = body.flow_control().release_capacity(data.len());
                     Poll::Ready(Some(Ok(data)))
@@ -699,16 +707,16 @@ async fn keep_answering<F, R>(
 }
 
 pub fn server_builder() -> h2::server::Builder {
-    // Twice the 1 MiB of Go's HTTP/2 server, which Xray's XHTTP runs on: h2 returns
-    // capacity only in halves of the window.
-    const WINDOW: u32 = 2 << 20;
+    // Starts at the small base window (64 KiB) so many unread uploads stay bounded;
+    // `serve_h2` grows it adaptively via BDP within the process-wide window budget.
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_window_size(WINDOW)
-        .initial_connection_window_size(WINDOW)
+        .initial_window_size(H2_WINDOW)
+        .initial_connection_window_size(crate::transport::H2_CONNECTION_WINDOW)
         // Go's default; a client holding one connection puts every flow on it.
         .max_concurrent_streams(250)
         .max_header_list_size(16 * 1024)
+        .max_frame_size(64 * 1024)
         .max_send_buffer_size(32 * 1024);
     builder
 }
@@ -824,17 +832,39 @@ where
     builder.max_header_list_size(header_limit(&settings.config) as u32);
     let mut connection = timeout(crate::CONNECT_TIMEOUT, builder.handshake(stream)).await??;
     let mut requests = JoinSet::new();
+    let received = Arc::new(bdp::Received::default());
+    let (grown, mut window) = watch::channel(H2_WINDOW);
+    let mut estimator = JoinSet::new();
+    if let Some(ping_pong) = connection.ping_pong() {
+        estimator.spawn(bdp::run(
+            ping_pong,
+            received.clone(),
+            H2_WINDOW,
+            bdp::STREAM_WINDOW_LIMIT,
+            grown,
+            None,
+            true,
+        ));
+    }
+    let mut growing = true;
+    let mut unsent = None;
     loop {
-        let request = if requests.is_empty() {
-            match timeout(IDLE, connection.accept()).await {
-                Ok(request) => request,
-                Err(_) => return Ok(()),
+        if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
+            unsent = None;
+        }
+        let request = tokio::select! {
+            request = connection.accept() => request,
+            changed = window.changed(), if growing => {
+                if changed.is_ok() {
+                    unsent = Some(*window.borrow_and_update());
+                } else {
+                    growing = false;
+                }
+                continue;
             }
-        } else {
-            tokio::select! {
-                request = connection.accept() => request,
-                _ = requests.join_next() => continue,
-            }
+            _ = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => continue,
+            _ = requests.join_next(), if !requests.is_empty() => continue,
+            _ = tokio::time::sleep(IDLE), if requests.is_empty() => return Ok(()),
         };
         let Some(request) = request else { break };
         let (request, reply) = request?;
@@ -842,10 +872,21 @@ where
         let forwarded = crate::ws::forwarded_client_ip(&parts.headers, trusted);
         let action = action(settings, &parts);
         let (settings, handle) = (settings.clone(), handle.clone());
+        let received = received.clone();
+        let guard = received.track_stream();
         requests.spawn(async move {
             let tunnel = |stream| handle(stream, forwarded);
             // A peer can cancel a single stream while the HTTP/2 connection stays open.
-            if let Err(error) = h2_request(settings, parts, body, reply, action, tunnel).await {
+            if let Err(error) = h2_request(
+                settings,
+                parts,
+                Reader::H2(body, received, guard),
+                reply,
+                action,
+                tunnel,
+            )
+            .await
+            {
                 eprintln!("XHTTP request failed: {error:#}");
             }
         });
@@ -856,7 +897,7 @@ where
 async fn h2_request<R: Future<Output = Result<()>>>(
     settings: Arc<Settings>,
     parts: Parts,
-    body: RecvStream,
+    body: Reader,
     mut reply: SendResponse<Bytes>,
     action: Action,
     tunnel: impl FnOnce(Stream) -> R,
@@ -877,7 +918,6 @@ async fn h2_request<R: Future<Output = Result<()>>>(
                 .headers
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok()?.parse().ok());
-            let body = Reader::H2(body);
             let (code, uncached) =
                 receive_packet(config, &parts.headers, declared, body, &session, seq).await?;
             let mut response = status(code);
@@ -888,7 +928,7 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             Ok(())
         }
         Action::StreamUp(session, keepalive) => {
-            let Some(finished) = offer_stream(Reader::H2(body), &session).await else {
+            let Some(finished) = offer_stream(body, &session).await else {
                 return refuse(StatusCode::CONFLICT);
             };
             let response = unbuffered(status(StatusCode::OK)).body(())?;
@@ -904,8 +944,7 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             let Ok(_slot) = settings.slots.clone().try_acquire_owned() else {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE);
             };
-            let Some((source, _forget)) = download_source(&settings, Reader::H2(body), session)
-            else {
+            let Some((source, _forget)) = download_source(&settings, body, session) else {
                 return refuse(StatusCode::CONFLICT);
             };
             let response = download_headers(config, status(StatusCode::OK)).body(())?;
@@ -1227,6 +1266,54 @@ mod window_tests {
         limit
     }
 
+    // An upload whose target reads nothing keeps its stream's window; the connection
+    // must have room left for the other streams.
+    #[tokio::test]
+    async fn unread_uploads_do_not_stop_the_others() {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut connection = server_builder()
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            let mut unread = Vec::new();
+            while let Some(request) = connection.accept().await {
+                unread.push(request);
+            }
+        });
+        let (client, connection) = h2::client::Builder::new()
+            .max_send_buffer_size(32 << 20)
+            .handshake::<_, Bytes>(client)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let mut held = Vec::new();
+        // The last of these must still be able to send.
+        for stream in 0..40 {
+            let mut client = client.clone().ready().await.unwrap();
+            let request = http::Request::post("http://example.test/x")
+                .body(())
+                .unwrap();
+            let (response, mut send) = client.send_request(request, false).unwrap();
+            let mut left = H2_WINDOW as usize;
+            while left > 0 {
+                send.reserve_capacity(left);
+                let capacity =
+                    timeout(Duration::from_secs(2), poll_fn(|cx| send.poll_capacity(cx)))
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("stream {stream} stalled behind unread uploads")
+                        });
+                let size = capacity.unwrap().unwrap().min(left);
+                send.send_data(vec![0; size].into(), false).unwrap();
+                left -= size;
+            }
+            held.push((response, send));
+        }
+        driver.abort();
+        server.abort();
+    }
+
     // A client holding one connection (XMUX, gRPC) puts every flow on it.
     #[tokio::test]
     async fn stream_limits_match_the_go_servers() {
@@ -1234,16 +1321,37 @@ mod window_tests {
         assert!(stream_limit(crate::grpc::server_builder()).await >= u32::MAX as usize);
     }
 
-    // Go refreshes a 1 MiB window every 4 KiB consumed; h2 only once half of it is, so
-    // the same figure upload at two thirds of Go's speed over a long path.
+    // Both XHTTP and gRPC servers start with the bounded base window and grow
+    // adaptively via BDP within the process-wide window budget.
     #[tokio::test]
     async fn xhttp_upload_window_covers_h2_refresh_lag() {
-        assert_eq!(upload_credit(server_builder()).await, 2 << 20);
+        assert_eq!(upload_credit(server_builder()).await, H2_WINDOW as usize);
     }
 
     #[tokio::test]
     async fn grpc_upload_window_is_bounded() {
-        assert_eq!(upload_credit(crate::grpc::server_builder()).await, 1 << 20);
+        assert_eq!(
+            upload_credit(crate::grpc::server_builder()).await,
+            bdp::H2_BASE_WINDOW as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn xhttp_server_unread_uploads_stay_within_memory_budget() {
+        let credit = upload_credit(server_builder()).await;
+        assert!(
+            credit <= 128 << 10,
+            "initial XHTTP server stream window is {credit} bytes (expected <= 128 KiB)"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_server_unread_uploads_stay_within_memory_budget() {
+        let credit = upload_credit(crate::grpc::server_builder()).await;
+        assert!(
+            credit <= 128 << 10,
+            "initial gRPC server stream window is {credit} bytes (expected <= 128 KiB)"
+        );
     }
 
     // A packet-up upload has no end of its own: the session ends with its response,

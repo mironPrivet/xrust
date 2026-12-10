@@ -254,11 +254,6 @@ pub const TORRENT_OUTBOUND: &str = "RW_TB_OUTBOUND_BLOCK";
 
 // For UDP, Xray can send the response header after the first packet. Wait on the
 // receive side, independently of the writer.
-#[allow(dead_code)]
-pub async fn read_response(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<()> {
-    let _ = read_response_hint(stream).await?;
-    Ok(())
-}
 
 /// Reads a VLESS v0 response header (`[version=0, addons_len, addons...]`) and
 /// extracts any embedded [`crate::hints::NodeHint`] from Protobuf field 15.

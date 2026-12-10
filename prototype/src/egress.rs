@@ -1946,10 +1946,8 @@ impl VlessProxy {
                             self.quic_link(router).await?
                         } else {
                             let dial = self.dialer(router).await?;
-                            let io = dial().await?;
-                            pool.redial_with(dial);
-                            let (sender, received) = transport::connect_h2(io, keep_alive).await?;
-                            Link::H2(sender, received)
+                            pool.redial_with(dial.clone());
+                            Link::h2(dial, keep_alive).await?
                         })
                     })
                     .await?;

@@ -1,8 +1,7 @@
-# Тест ядер: наш xrust, RAST (vpnsaintp), Xray на Go (2026-12-01)
+# Тест ядер: xrust и Xray на Go (2026-12-01)
 
 ## Что сравнивалось
 - **ours**: ветка `optimize/core`, `1f0cb8a`. Сборка совпадает с рабочей v28 (sha256 `8fb73e65…`).
-- **upstream**: `github.com/vpnsaintp/RAST-xray-for-remnanode`, ветка `fix/remnanode-dynamic-user`, `20ed033` (самая новая).
 - **Go**: Xray 26.11.9. Он же клиент во всех тестах.
 
 Стенд: Ryzen 5 5600, loopback, обе Rust-сборки одним образом (musl, fat LTO).

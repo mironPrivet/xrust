@@ -303,7 +303,7 @@ def protocols() -> None:
 
 def menu(project: Path) -> None:
     while True:
-        print('''\nRAST · RemnaNode 3.4.3
+        print('''\nxrust · RemnaNode 3.4.3
 1. Состояние ноды и ядра
 2. Собрать Rust-ядро из исходников
 3. Установить уже собранный бинарник
