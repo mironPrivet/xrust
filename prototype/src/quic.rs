@@ -588,6 +588,7 @@ pub struct RebindableEndpoint {
     remote: SocketAddr,
     mask: UdpMask,
     mark: u32,
+    device: String,
 }
 
 impl RebindableEndpoint {
@@ -604,8 +605,10 @@ impl RebindableEndpoint {
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
         let mark = self.mark;
+        let device = self.device.clone();
         let open = move || {
             let socket = socket(local)?;
+            crate::address::bind_device(socket2::SockRef::from(&socket), &device)?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if mark != 0 {
                 socket2::SockRef::from(&socket).set_mark(mark)?;
@@ -628,13 +631,16 @@ pub async fn connect_with_endpoint(
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
+    device: &str,
 ) -> Result<(quinn::Connection, RebindableEndpoint)> {
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
+    let pinned = device.to_owned();
     let open = move || {
         let socket = socket(local)?;
+        crate::address::bind_device(socket2::SockRef::from(&socket), &pinned)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if mark != 0 {
             socket2::SockRef::from(&socket).set_mark(mark)?;
@@ -656,6 +662,7 @@ pub async fn connect_with_endpoint(
         remote: address,
         mask: mask.clone(),
         mark,
+        device: device.to_owned(),
     };
     Ok((connection, handle))
 }
@@ -668,8 +675,10 @@ pub async fn connect(
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
+    device: &str,
 ) -> Result<quinn::Connection> {
-    let (connection, _endpoint) = connect_with_endpoint(address, name, config, mask, mark).await?;
+    let (connection, _endpoint) =
+        connect_with_endpoint(address, name, config, mask, mark, device).await?;
     Ok(connection)
 }
 

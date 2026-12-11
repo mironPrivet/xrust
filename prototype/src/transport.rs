@@ -1416,6 +1416,7 @@ mod tests {
                         client_cfg,
                         &UdpMask::default(),
                         0,
+                        "",
                     )
                     .await?;
                     *ep_slot_dial.lock().unwrap() = Some(ep.clone());
