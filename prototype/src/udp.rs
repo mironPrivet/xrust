@@ -958,6 +958,7 @@ async fn read_data(reader: &mut (impl AsyncRead + Unpin), length: usize) -> Resu
 #[cfg(test)]
 mod sender_tests {
     use super::*;
+    use crate::routing::Host;
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::task::{Context, Poll};
