@@ -258,17 +258,27 @@ pub async fn dial(
                     if bridge.read_exact(&mut req).await.is_err() {
                         break;
                     }
-                    if let Ok(Some(resp)) =
-                        crate::dns::handle_dns_packet(&req, &dns_out, resolver.as_ref()).await
+                    // `None` is a deliberate drop (nonIPQuery); a failure closes the
+                    // tunnel instead of leaving the client waiting.
+                    let resp = match crate::dns::handle_dns_packet(
+                        &req,
+                        &dns_out,
+                        resolver.as_ref(),
+                    )
+                    .await
                     {
-                        if let Ok(rlen) = u16::try_from(resp.len()) {
-                            if bridge.write_all(&rlen.to_be_bytes()).await.is_err()
-                                || bridge.write_all(&resp).await.is_err()
-                                || bridge.flush().await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                        Ok(Some(resp)) => resp,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    };
+                    let Ok(rlen) = u16::try_from(resp.len()) else {
+                        break;
+                    };
+                    if bridge.write_all(&rlen.to_be_bytes()).await.is_err()
+                        || bridge.write_all(&resp).await.is_err()
+                        || bridge.flush().await.is_err()
+                    {
+                        break;
                     }
                 }
             });
@@ -518,13 +528,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for RelayTcp<S> {
                                 cache.record(tag, hint);
                             }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            return Poll::Ready(Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!("invalid VLESS response addons: {err}"),
-                            )));
-                        }
+                        // The hint is advisory: a malformed or unsupported addons
+                        // block must not tear the connection down.
+                        Ok(None) | Err(_) => {}
                     }
                     relay.state = RelayHeaderState::Done;
                 }
@@ -549,5 +555,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RelayTcp<S> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod relay_hint_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn malformed_response_addons_do_not_break_the_relay() {
+        let (mut server, client) = tokio::io::duplex(64);
+        // version 0, 2 addon bytes (an unterminated varint), then payload.
+        server.write_all(&[0, 2, 0xff, 0xff]).await.unwrap();
+        server.write_all(b"payload").await.unwrap();
+        drop(server);
+        let mut relay = RelayTcp::new(client);
+        let mut out = Vec::new();
+        relay
+            .read_to_end(&mut out)
+            .await
+            .expect("advisory hint is ignored");
+        assert_eq!(out, b"payload");
     }
 }

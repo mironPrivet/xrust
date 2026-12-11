@@ -19,6 +19,8 @@ const MAX_HELD: usize = 0xffff;
 /// Plaintext per record of a bulk write: Xray's buffer size. Its clients take
 /// these markedly faster than 16 KiB records.
 const WRITE_RECORD: usize = 8 * 1024;
+/// Unsent bytes beyond which reading waits for the socket to drain.
+const MAX_READ_BACKLOG: usize = 256 * 1024;
 
 /// Socket reads start this small and grow while they keep filling it.
 const MIN_READ: usize = 4 * 1024;
@@ -579,7 +581,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
                 self.note_boundary();
                 return Poll::Ready(Ok(()));
             }
-            if self.poll_flush_pending(cx)?.is_pending() {
+            // Reading must not wait for a full write queue (both ends would stall
+            // each other); only a large backlog of protocol replies holds it back.
+            if self.poll_flush_pending(cx)?.is_pending()
+                && self.outgoing.len() - self.write_offset > MAX_READ_BACKLOG
+            {
                 return Poll::Pending;
             }
             match self.poll_record(cx)? {
@@ -651,7 +657,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         let mut non_empty = slices.iter().filter(|s| !s.is_empty());
         if let (Some(first), None) = (non_empty.next(), non_empty.next()) {
             let size = first.len().min(4 * 16_384);
-            for record in first[..size].chunks(16_384) {
+            for record in first[..size].chunks(WRITE_RECORD) {
                 stream
                     .conn
                     .write(record.into(), &mut stream.outgoing)
@@ -669,7 +675,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             let take = slice.len().min(size - stream.joined.len());
             stream.joined.extend_from_slice(&slice[..take]);
         }
-        for record in stream.joined.chunks(16_384) {
+        for record in stream.joined.chunks(WRITE_RECORD) {
             stream
                 .conn
                 .write(record.into(), &mut stream.outgoing)
@@ -860,6 +866,45 @@ mod receive_tests {
             assert_eq!(record[0], 23);
             assert_eq!(u16::from_be_bytes([record[3], record[4]]), 8_192 + 17);
         }
+    }
+
+    #[tokio::test]
+    async fn vectored_writes_leave_as_records_of_xrays_size() {
+        let (mut server, mut client, _) = pair().await;
+        let (head, body) = ([1u8; 9], [2u8; 16_375]);
+        let slices = [io::IoSlice::new(&head), io::IoSlice::new(&body)];
+        assert_eq!(server.write_vectored(&slices).await.unwrap(), 16_384);
+        server.flush().await.unwrap();
+        let mut wire = vec![0; 2 * (5 + 8_192 + 1 + 16)];
+        client.socket.read_exact(&mut wire).await.unwrap();
+        for record in wire.chunks(wire.len() / 2) {
+            assert_eq!(u16::from_be_bytes([record[3], record[4]]), 8_192 + 17);
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_continues_while_the_write_queue_is_full() {
+        let (mut server, mut client, _) = pair().await;
+        let chunk = vec![5u8; 64 * 1024];
+        // The peer never reads, so the socket fills and a write stays queued.
+        while tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            server.write_all(&chunk),
+        )
+        .await
+        .is_ok()
+        {}
+        client.write_all(b"ping").await.unwrap();
+        client.flush().await.unwrap();
+        let mut got = [0; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            server.read_exact(&mut got),
+        )
+        .await
+        .expect("read must not wait for the write queue")
+        .unwrap();
+        assert_eq!(&got, b"ping");
     }
 
     #[tokio::test]

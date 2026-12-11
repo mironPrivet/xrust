@@ -22,6 +22,8 @@ pub struct Settings {
     pub path: String,
     pub host: String,
     pub accept_proxy_protocol: bool,
+    /// Seconds between WebSocket Ping frames sent by the server; 0 disables them.
+    pub heartbeat_period: u32,
 }
 
 #[derive(Deserialize)]
@@ -35,8 +37,7 @@ struct RawSettings {
     headers: HashMap<String, String>,
     #[serde(default)]
     accept_proxy_protocol: bool,
-    // Xray accepts this on an inbound, but heartbeat is emitted by the WS
-    // client. Server-side parsing must not reject otherwise valid profiles.
+    // Xray's server also pings every `heartbeatPeriod` seconds (hub.go).
     #[serde(default)]
     heartbeat_period: u32,
 }
@@ -47,19 +48,21 @@ impl TryFrom<RawSettings> for Settings {
     fn try_from(raw: RawSettings) -> std::result::Result<Self, Self::Error> {
         let mut host = raw.host;
         for (name, value) in raw.headers {
+            // Xray's server ignores every header except Host (they only shape
+            // the client request), so a shared profile must still load.
             if !name.eq_ignore_ascii_case("host") {
-                return Err(format!("unsupported WebSocket request header: {name}"));
+                continue;
             }
             if !host.is_empty() && !host.eq_ignore_ascii_case(&value) {
                 return Err("conflicting WebSocket host settings".into());
             }
             host = value;
         }
-        let _ = raw.heartbeat_period;
         Ok(Self {
             path: raw.path,
             host,
             accept_proxy_protocol: raw.accept_proxy_protocol,
+            heartbeat_period: raw.heartbeat_period,
         })
     }
 }
@@ -69,6 +72,7 @@ impl Default for Settings {
             path: default_path(),
             host: String::new(),
             accept_proxy_protocol: false,
+            heartbeat_period: 0,
         }
     }
 }
@@ -84,6 +88,9 @@ pub struct Ws<S = TcpStream> {
     outgoing: BytesMut,
     eof: bool,
     closing: bool,
+    /// Ping timer (Xray `heartbeatPeriod`); driven from `poll_read`.
+    heartbeat: Option<tokio::time::Interval>,
+    ping_due: bool,
 }
 
 impl<S> Ws<S> {
@@ -94,6 +101,46 @@ impl<S> Ws<S> {
             outgoing: BytesMut::new(),
             eof: false,
             closing: false,
+            heartbeat: None,
+            ping_due: false,
+        }
+    }
+
+    /// Sends a Ping every `seconds` (0 = never). Must be called inside a Tokio runtime.
+    pub fn with_heartbeat(mut self, seconds: u32) -> Self {
+        if seconds > 0 {
+            let period = std::time::Duration::from_secs(u64::from(seconds));
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.heartbeat = Some(interval);
+        }
+        self
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Ws<S> {
+    /// Queues a due Ping; errors surface through the regular read/write paths.
+    fn poll_heartbeat(&mut self, cx: &mut Context<'_>) {
+        let Some(interval) = self.heartbeat.as_mut() else {
+            return;
+        };
+        while interval.poll_tick(cx).is_ready() {
+            self.ping_due = true;
+        }
+        if self.ping_due
+            && matches!(
+                Pin::new(&mut self.stream).poll_ready(cx),
+                Poll::Ready(Ok(()))
+            )
+        {
+            if Pin::new(&mut self.stream)
+                .start_send(Message::Ping(Bytes::new()))
+                .is_ok()
+            {
+                self.ping_due = false;
+            }
+            let _ = Pin::new(&mut self.stream).poll_flush(cx);
         }
     }
 }
@@ -157,16 +204,9 @@ where
         Some(config),
     )
     .await?;
-    Ok((
-        Ws {
-            stream,
-            pending,
-            outgoing: BytesMut::new(),
-            eof: false,
-            closing: false,
-        },
-        forwarded_ip,
-    ))
+    let mut ws = Ws::new(stream).with_heartbeat(settings.heartbeat_period);
+    ws.pending = pending;
+    Ok((ws, forwarded_ip))
 }
 
 pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String]) -> Option<IpAddr> {
@@ -218,11 +258,41 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_ws_header_is_rejected() {
-        let parsed = serde_json::from_value::<Settings>(serde_json::json!({
-            "headers": {"X-Custom": "value"}
-        }));
-        assert!(parsed.is_err());
+    fn non_host_ws_headers_are_ignored_by_the_server() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "headers": {"User-Agent": "x", "X-Custom": "value"},
+            "heartbeatPeriod": 15
+        }))
+        .unwrap();
+        assert!(settings.host.is_empty());
+        assert_eq!(settings.heartbeat_period, 15);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_pings_and_text_frames_are_data() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        let mut ws = Ws::new(server).with_heartbeat(5);
+        client.send(Message::Text("hello".into())).await.unwrap();
+        let mut buf = [0u8; 5];
+        ws.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        // Nothing else arrives, so the read parks and the heartbeat fires.
+        let reader = tokio::spawn(async move {
+            let mut one = [0u8; 1];
+            let _ = ws.read(&mut one).await;
+        });
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(30), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(frame, Message::Ping(_)));
+        reader.abort();
     }
 }
 fn io_error(error: Error) -> io::Error {
@@ -246,6 +316,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Ws<S> {
             self.eof = true;
             return Poll::Ready(Ok(()));
         }
+        self.poll_heartbeat(cx);
         while self.pending.is_empty() {
             match ready!(Pin::new(&mut self.stream).poll_next(cx)) {
                 Some(Ok(Message::Binary(bytes))) => self.pending = bytes,
@@ -259,11 +330,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Ws<S> {
                     self.eof = true;
                     break;
                 }
-                Some(Ok(Message::Text(_))) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "expected a binary VLESS frame",
-                    )));
+                // Xray reads any data frame as a byte stream (connection.go NextReader).
+                Some(Ok(Message::Text(text))) => {
+                    self.pending = Bytes::copy_from_slice(text.as_bytes())
                 }
                 Some(Err(error)) => return Poll::Ready(Err(io_error(error))),
                 Some(Ok(_)) => {}

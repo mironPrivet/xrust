@@ -13,6 +13,8 @@ use ipnet::IpNet;
 use serde::Deserialize;
 
 const DEFAULT_POOL_SIZE: usize = 65_535;
+/// Xray splits 65535 between the two default pools.
+const DEFAULT_DUAL_POOL_SIZE: usize = 32_768;
 const MAX_POOL_SIZE: usize = 65_535;
 
 #[derive(Clone, Deserialize)]
@@ -39,12 +41,62 @@ impl FakeDnsConfig {
     }
 }
 
+const NO_SLOT: usize = usize::MAX;
+
 struct PoolInner {
-    /// Fixed-capacity ring buffer indexed by slot `(offset % capacity)`.
+    /// Slot table indexed by `(ip - base)`; a slot's IP is stable for its lifetime.
     slots: Vec<Option<String>>,
+    /// Intrusive doubly-linked LRU list over slots: `(prev, next)`.
+    links: Vec<(usize, usize)>,
+    /// Least recently used slot (eviction victim).
+    head: usize,
+    /// Most recently used slot.
+    tail: usize,
     /// Reverse lookup: domain -> slot index.
     by_domain: HashMap<String, usize>,
+    /// Where the scan for a never-used/free slot resumes.
     cursor: usize,
+}
+
+impl PoolInner {
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = self.links[slot];
+        if prev == NO_SLOT {
+            self.head = next;
+        } else {
+            self.links[prev].1 = next;
+        }
+        if next == NO_SLOT {
+            self.tail = prev;
+        } else {
+            self.links[next].0 = prev;
+        }
+        self.links[slot] = (NO_SLOT, NO_SLOT);
+    }
+
+    fn push_mru(&mut self, slot: usize) {
+        self.links[slot] = (self.tail, NO_SLOT);
+        if self.tail == NO_SLOT {
+            self.head = slot;
+        } else {
+            self.links[self.tail].1 = slot;
+        }
+        self.tail = slot;
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if self.tail != slot {
+            self.unlink(slot);
+            self.push_mru(slot);
+        }
+    }
+
+    fn ensure_len(&mut self, len: usize) {
+        if self.slots.len() < len {
+            self.slots.resize_with(len, || None);
+            self.links.resize(len, (NO_SLOT, NO_SLOT));
+        }
+    }
 }
 
 struct Pool {
@@ -89,6 +141,9 @@ impl Pool {
             is_v4,
             inner: Mutex::new(PoolInner {
                 slots: Vec::new(),
+                links: Vec::new(),
+                head: NO_SLOT,
+                tail: NO_SLOT,
                 by_domain: HashMap::new(),
                 cursor: 0,
             }),
@@ -105,6 +160,10 @@ impl Pool {
     }
 
     fn ip_to_slot(&self, ip: IpAddr) -> Option<usize> {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            IpAddr::V4(_) => ip,
+        };
         if !self.net.contains(&ip) {
             return None;
         }
@@ -117,30 +176,47 @@ impl Pool {
         (slot < self.capacity).then_some(slot)
     }
 
+    /// Allocates (or refreshes) the fake IP for `domain`. LRU semantics as in Xray:
+    /// a hit moves the domain to the most-recent end; when the pool is full the
+    /// least recently used domain is evicted and its IP is reused.
     fn allocate(&self, domain: &str) -> IpAddr {
         let mut inner = self.inner.lock().unwrap();
         if let Some(&slot) = inner.by_domain.get(domain) {
+            inner.touch(slot);
             return self.slot_to_ip(slot);
         }
-        let slot = inner.cursor;
-        inner.cursor = (inner.cursor + 1) % self.capacity;
-        let owned = domain.to_owned();
-        if slot < inner.slots.len() {
-            if let Some(old_domain) = inner.slots[slot].take() {
+        let slot = if inner.by_domain.len() < self.capacity {
+            let mut s = inner.cursor % self.capacity;
+            for _ in 0..self.capacity {
+                if inner.slots.get(s).is_none_or(Option::is_none) {
+                    break;
+                }
+                s = (s + 1) % self.capacity;
+            }
+            inner.cursor = (s + 1) % self.capacity;
+            inner.ensure_len(s + 1);
+            s
+        } else {
+            let victim = inner.head;
+            inner.unlink(victim);
+            if let Some(old_domain) = inner.slots[victim].take() {
                 inner.by_domain.remove(&old_domain);
             }
-            inner.slots[slot] = Some(owned.clone());
-        } else {
-            inner.slots.push(Some(owned.clone()));
-        }
+            victim
+        };
+        let owned = domain.to_owned();
+        inner.slots[slot] = Some(owned.clone());
         inner.by_domain.insert(owned, slot);
+        inner.push_mru(slot);
         self.slot_to_ip(slot)
     }
 
     fn lookup(&self, ip: IpAddr) -> Option<String> {
         let slot = self.ip_to_slot(ip)?;
-        let inner = self.inner.lock().unwrap();
-        inner.slots.get(slot)?.clone()
+        let mut inner = self.inner.lock().unwrap();
+        let domain = inner.slots.get(slot)?.clone()?;
+        inner.touch(slot);
+        Some(domain)
     }
 
     fn snapshot_mappings(&self) -> Vec<(IpAddr, String)> {
@@ -165,18 +241,14 @@ impl Pool {
         if inner.by_domain.contains_key(domain) {
             return true;
         }
-        if slot >= inner.slots.len() {
-            inner.slots.resize_with(slot + 1, || None);
-        }
+        inner.ensure_len(slot + 1);
         if inner.slots[slot].is_some() {
             return false;
         }
         let owned = domain.to_owned();
         inner.slots[slot] = Some(owned.clone());
         inner.by_domain.insert(owned, slot);
-        if slot >= inner.cursor {
-            inner.cursor = (slot + 1) % self.capacity;
-        }
+        inner.push_mru(slot);
         true
     }
 }
@@ -197,11 +269,12 @@ impl FakeDns {
             vec![
                 PoolConfig {
                     ip_pool: "198.18.0.0/15".into(),
-                    pool_size: DEFAULT_POOL_SIZE,
+                    pool_size: DEFAULT_DUAL_POOL_SIZE,
                 },
                 PoolConfig {
-                    ip_pool: "fc00::/18".into(),
-                    pool_size: DEFAULT_POOL_SIZE,
+                    // Xray default (benchmark prefix, not ULA/private).
+                    ip_pool: "2001:2::/48".into(),
+                    pool_size: DEFAULT_DUAL_POOL_SIZE,
                 },
             ]
         } else {
@@ -303,5 +376,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disjoint.lookup(ip_a), None);
+    }
+
+    #[test]
+    fn fakedns_hit_refreshes_lru_so_hot_domain_survives() {
+        let fdns = FakeDns::compile(vec![PoolConfig {
+            ip_pool: "198.18.0.0/24".into(),
+            pool_size: 2,
+        }])
+        .unwrap();
+        let ip_a = fdns.resolve("a.example", true, false)[0];
+        let _ = fdns.resolve("b.example", true, false)[0];
+        // Refresh a: b becomes the eviction victim.
+        assert_eq!(fdns.resolve("a.example", true, false)[0], ip_a);
+        let _ = fdns.resolve("c.example", true, false)[0];
+        assert_eq!(fdns.lookup(ip_a).as_deref(), Some("a.example"));
+        assert_eq!(fdns.resolve("a.example", true, false)[0], ip_a);
+        // Reverse lookup also refreshes: touch c, then d evicts a.
+        let ip_c = fdns.resolve("c.example", true, false)[0];
+        assert_eq!(fdns.lookup(ip_c).as_deref(), Some("c.example"));
+        let ip_d = fdns.resolve("d.example", true, false)[0];
+        assert_eq!(fdns.lookup(ip_c).as_deref(), Some("c.example"));
+        // The evicted slot's IP is reused by the new domain (as in Go's pool).
+        assert_eq!(ip_d, ip_a);
+        assert_eq!(fdns.lookup(ip_a).as_deref(), Some("d.example"));
+    }
+
+    #[test]
+    fn fakedns_default_v6_pool_is_not_ula_and_handles_v4_mapped() {
+        let fdns = FakeDns::compile(Vec::new()).unwrap();
+        let ips = fdns.resolve("x.example", true, true);
+        assert_eq!(ips.len(), 2);
+        let IpAddr::V6(v6) = ips[1] else {
+            panic!("second default pool must be IPv6")
+        };
+        assert_eq!(v6.segments()[0], 0x2001);
+        assert_eq!(v6.segments()[1], 0x2);
+        let IpAddr::V4(v4) = ips[0] else {
+            panic!("first default pool must be IPv4")
+        };
+        assert_eq!(
+            fdns.lookup(IpAddr::V6(v4.to_ipv6_mapped())).as_deref(),
+            Some("x.example")
+        );
     }
 }

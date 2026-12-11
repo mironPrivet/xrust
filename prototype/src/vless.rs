@@ -6,8 +6,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::routing::{Host, Target, validate_domain};
 
 pub const VERSION: u8 = 0;
-pub const VISION_FLOW_STR: &str = "xtls-rprx-vision";
-pub const VISION_FLOW: &[u8] = b"\x0a\x10xtls-rprx-vision";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -97,19 +95,6 @@ impl VlessAddons {
         }
         Ok(addons)
     }
-
-    pub fn encode_protobuf(&self, out: &mut Vec<u8>) {
-        if !self.flow.is_empty() {
-            out.push(0x0a);
-            write_varint(out, self.flow.len() as u64);
-            out.extend_from_slice(self.flow.as_bytes());
-        }
-        if !self.seed.is_empty() {
-            out.push(0x12);
-            write_varint(out, self.seed.len() as u64);
-            out.extend_from_slice(&self.seed);
-        }
-    }
 }
 
 fn read_varint(input: &[u8]) -> Result<(u64, usize)> {
@@ -125,20 +110,6 @@ fn read_varint(input: &[u8]) -> Result<(u64, usize)> {
     bail!("invalid or truncated protobuf varint")
 }
 
-fn write_varint(out: &mut Vec<u8>, mut val: u64) {
-    loop {
-        let mut byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if val == 0 {
-            break;
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VlessRequestHeader {
     pub version: u8,
@@ -146,12 +117,6 @@ pub struct VlessRequestHeader {
     pub addons: VlessAddons,
     pub command: VlessCommand,
     pub target: Target,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VlessResponseHeader {
-    pub version: u8,
-    pub addons: VlessAddons,
 }
 
 /// Zero-copy slice parser for VLESS port + address (`PortThenAddress`).
@@ -236,62 +201,6 @@ pub fn parse_request_header(input: &[u8]) -> Result<(VlessRequestHeader, usize)>
         },
         pos,
     ))
-}
-
-/// Encode a VLESS v0 request header into `out`.
-/// Matches Go Xray-core `proxy/vless/encoding/encoding.go:EncodeRequestHeader`.
-pub fn encode_request_header(out: &mut Vec<u8>, header: &VlessRequestHeader) -> Result<()> {
-    out.push(header.version);
-    out.extend_from_slice(header.uuid.as_bytes());
-    if header.addons.flow == VISION_FLOW_STR {
-        let mut addons_buf =
-            Vec::with_capacity(2 + header.addons.flow.len() + header.addons.seed.len());
-        header.addons.encode_protobuf(&mut addons_buf);
-        let len = u8::try_from(addons_buf.len())?;
-        out.push(len);
-        out.extend_from_slice(&addons_buf);
-    } else {
-        out.push(0);
-    }
-    out.push(header.command as u8);
-    if header.command != VlessCommand::Mux && header.command != VlessCommand::Rvs {
-        put_target(out, &header.target);
-    }
-    Ok(())
-}
-
-/// Parse a VLESS v0 response header from a byte slice, returning `(header, bytes_consumed)`.
-pub fn parse_response_header(input: &[u8]) -> Result<(VlessResponseHeader, usize)> {
-    ensure!(input.len() >= 2, "truncated VLESS response header");
-    let version = input[0];
-    ensure!(version == VERSION, "unexpected response version: {version}");
-    let addons_len = usize::from(input[1]);
-    ensure!(
-        input.len() >= 2 + addons_len,
-        "truncated VLESS response addons"
-    );
-    let addons = if addons_len == 0 {
-        VlessAddons::default()
-    } else {
-        VlessAddons::decode_protobuf(&input[2..2 + addons_len])?
-    };
-    Ok((VlessResponseHeader { version, addons }, 2 + addons_len))
-}
-
-/// Encode a VLESS v0 response header into `out`.
-pub fn encode_response_header(out: &mut Vec<u8>, header: &VlessResponseHeader) -> Result<()> {
-    out.push(header.version);
-    if header.addons.flow == VISION_FLOW_STR {
-        let mut addons_buf =
-            Vec::with_capacity(2 + header.addons.flow.len() + header.addons.seed.len());
-        header.addons.encode_protobuf(&mut addons_buf);
-        let len = u8::try_from(addons_buf.len())?;
-        out.push(len);
-        out.extend_from_slice(&addons_buf);
-    } else {
-        out.push(0);
-    }
-    Ok(())
 }
 
 pub async fn read_target(reader: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
@@ -418,7 +327,6 @@ mod tests {
 
     #[tokio::test]
     async fn xray_vless_vision_first_frame() {
-        assert_eq!(VISION_FLOW, b"\x0a\x10xtls-rprx-vision");
         let id = uuid::Uuid::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10);
         let payload = b"hello vision";
         let mut wire = Vec::new();

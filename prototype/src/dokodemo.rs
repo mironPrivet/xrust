@@ -32,7 +32,56 @@ pub struct Inbound {
     tcp: bool,
     udp: bool,
     follow_redirect: bool,
+    /// Local port -> (rewrite host, rewrite port), see Xray `portMap`.
+    port_map: HashMap<u16, (Option<Host>, Option<u16>)>,
     sniffing: Sniffing,
+}
+
+/// Xray `NetworkList`: either `"tcp,udp"` or `["tcp", "udp"]`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NetworkList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl NetworkList {
+    fn parts(&self) -> Vec<&str> {
+        match self {
+            Self::One(s) => s.split(',').collect(),
+            Self::Many(v) => v.iter().flat_map(|s| s.split(',')).collect(),
+        }
+    }
+}
+
+fn parse_host(text: &str) -> Result<Host> {
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(Host::Ip(ip));
+    }
+    validate_domain(text)?;
+    Ok(Host::Name(text.to_string()))
+}
+
+/// Parses one `portMap` value (`host:port`, either side may be empty).
+fn parse_port_map_value(value: &str) -> Result<(Option<Host>, Option<u16>)> {
+    let (host, port) = value
+        .rsplit_once(':')
+        .with_context(|| format!("invalid portMap value: {value}"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = if host.is_empty() {
+        None
+    } else {
+        Some(parse_host(host).with_context(|| format!("invalid portMap value: {value}"))?)
+    };
+    let port = if port.is_empty() {
+        None
+    } else {
+        Some(
+            port.parse::<u16>()
+                .with_context(|| format!("invalid portMap value: {value}"))?,
+        )
+    };
+    Ok((host, port))
 }
 
 #[derive(Deserialize)]
@@ -56,7 +105,9 @@ struct Settings {
     #[serde(default, alias = "rewritePort")]
     port: u16,
     #[serde(default, alias = "allowedNetwork")]
-    network: String,
+    network: Option<NetworkList>,
+    #[serde(default)]
+    port_map: HashMap<String, String>,
     #[serde(default)]
     follow_redirect: bool,
     #[serde(default)]
@@ -70,19 +121,25 @@ impl Inbound {
         ensure!(profile.port != 0, "invalid dokodemo-door port");
         let settings = profile.settings.unwrap_or_default();
         let _ = settings.user_level;
-        let network = if settings.network.is_empty() {
-            "tcp"
-        } else {
-            settings.network.as_str()
+        let parts = match settings.network.as_ref() {
+            Some(list) => list.parts(),
+            None => vec!["tcp"],
         };
         let mut tcp = false;
         let mut udp = false;
-        for part in network.split(',') {
+        let mut any = false;
+        for part in parts {
             match part.trim().to_ascii_lowercase().as_str() {
+                "" => continue,
                 "tcp" => tcp = true,
                 "udp" => udp = true,
                 other => bail!("unsupported dokodemo-door network: {other}"),
             }
+            any = true;
+        }
+        if !any {
+            // Empty list: Xray default (tcp).
+            tcp = true;
         }
         ensure!(tcp || udp, "dokodemo-door requires tcp and/or udp network");
         let target_host = if settings.address.is_empty() {
@@ -93,10 +150,15 @@ impl Inbound {
             validate_domain(&settings.address)?;
             Some(Host::Name(settings.address))
         };
-        ensure!(
-            settings.follow_redirect || (target_host.is_some() && settings.port != 0),
-            "dokodemo-door requires address+port or followRedirect"
-        );
+        // Like Xray: without followRedirect an empty address/port means "the local
+        // address/port the connection arrived on" (see `fixed_target`).
+        let mut port_map = HashMap::new();
+        for (key, value) in &settings.port_map {
+            let local: u16 = key
+                .parse()
+                .with_context(|| format!("invalid portMap key: {key}"))?;
+            port_map.insert(local, parse_port_map_value(value)?);
+        }
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .context("invalid dokodemo-door listen IP")?;
@@ -108,6 +170,7 @@ impl Inbound {
             tcp,
             udp,
             follow_redirect: settings.follow_redirect,
+            port_map,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -137,7 +200,14 @@ impl Inbound {
                 shutdown.clone(),
             )));
         }
-        if inbound.udp {
+        if inbound.udp && inbound.follow_redirect && inbound.target_host.is_none() {
+            // UDP has no TPROXY/original-destination support: without a fixed target
+            // the socket would swallow datagrams silently, so do not bind it at all.
+            eprintln!(
+                "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
+                inbound.tag
+            );
+        } else if inbound.udp {
             let std_sock = std::net::UdpSocket::bind(inbound.address)
                 .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
             std_sock.set_nonblocking(true)?;
@@ -149,40 +219,67 @@ impl Inbound {
         Ok(handles)
     }
 
+    /// Target for the non-redirect case (Xray `Process`, `!FollowRedirect` branch):
+    /// rewrite address/port, defaulting to the local address/port of the
+    /// connection, then `portMap` by local port.
+    fn fixed_target(&self, local: SocketAddr) -> Target {
+        let local = canonical_address(local);
+        let mut host = self
+            .target_host
+            .clone()
+            .unwrap_or(Host::Ip(if local.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            }));
+        let mut port = if self.target_port != 0 {
+            self.target_port
+        } else {
+            local.port()
+        };
+        if let Some((h, p)) = self.port_map.get(&local.port()) {
+            if let Some(h) = h {
+                host = h.clone();
+            }
+            if let Some(p) = p {
+                port = *p;
+            }
+        }
+        Target { host, port }
+    }
+
     fn resolve_target(&self, socket: &TcpStream) -> Result<Target> {
         if self.follow_redirect {
+            // Xray replaces `dest` with the original destination entirely;
+            // rewriteAddress/rewritePort do not override it.
             if let Some(orig) = original_dst(socket) {
-                let host = self
-                    .target_host
-                    .clone()
-                    .unwrap_or(Host::Ip(canonical_address(orig).ip()));
-                let port = if self.target_port != 0 {
-                    self.target_port
-                } else {
-                    orig.port()
-                };
-                return Ok(Target { host, port });
+                let orig = canonical_address(orig);
+                return Ok(Target {
+                    host: Host::Ip(orig.ip()),
+                    port: orig.port(),
+                });
             }
             let local = canonical_address(socket.local_addr()?);
             if local != self.address {
-                let host = self.target_host.clone().unwrap_or(Host::Ip(local.ip()));
-                let port = if self.target_port != 0 {
-                    self.target_port
-                } else {
-                    local.port()
-                };
-                return Ok(Target { host, port });
+                return Ok(Target {
+                    host: Host::Ip(local.ip()),
+                    port: local.port(),
+                });
             }
+            let host = self
+                .target_host
+                .clone()
+                .context("dokodemo-door: unable to get destination")?;
+            ensure!(
+                self.target_port != 0,
+                "dokodemo-door: unable to get destination"
+            );
+            return Ok(Target {
+                host,
+                port: self.target_port,
+            });
         }
-        let host = self
-            .target_host
-            .clone()
-            .context("dokodemo-door has no target address")?;
-        ensure!(self.target_port != 0, "dokodemo-door has no target port");
-        Ok(Target {
-            host,
-            port: self.target_port,
-        })
+        Ok(self.fixed_target(socket.local_addr()?))
     }
 }
 
@@ -192,7 +289,8 @@ fn original_dst(socket: &TcpStream) -> Option<SocketAddr> {
     const SO_ORIGINAL_DST: libc::c_int = 80;
     const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
     let fd = socket.as_raw_fd();
-    let local = socket.local_addr().ok()?;
+    // On a dual-stack listener an IPv4 connection reports `::ffff:a.b.c.d`.
+    let local = canonical_address(socket.local_addr().ok()?);
     if local.is_ipv4() {
         let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
@@ -339,16 +437,10 @@ async fn serve_udp(
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let Some(target_host) = inbound.target_host.clone() else {
-        return Ok(());
-    };
-    if inbound.target_port == 0 {
+    if inbound.follow_redirect && inbound.target_host.is_none() {
         return Ok(());
     }
-    let fixed_target = Target {
-        host: target_host,
-        port: inbound.target_port,
-    };
+    let fixed_target = inbound.fixed_target(socket.local_addr()?);
     let listener = canonical_address(socket.local_addr()?);
     let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
     let mut buf = vec![0u8; MAX_DATAGRAM];
@@ -367,7 +459,15 @@ async fn serve_udp(
                 sessions.retain(|_, s| now.duration_since(s.last_active) < UDP_IDLE && !s.task.is_finished());
             }
             recv = socket.recv_from(&mut buf) => {
-                let (len, peer) = recv?;
+                let (len, peer) = match recv {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // Transient recv errors (ICMP-induced resets, EMFILE, ENOBUFS)
+                        // must not kill the listener; back off briefly and keep going.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
                 let peer = canonical_address(peer);
                 if crate::tblocker::registry().is_ip_banned(peer.ip()) {
                     continue;
@@ -467,5 +567,78 @@ mod tests {
         let inbound2 = Inbound::parse(port_fwd).unwrap();
         assert!(!inbound2.tcp && inbound2.udp);
         assert_eq!(inbound2.target_port, 53);
+    }
+
+    fn parse(settings: serde_json::Value) -> Result<Inbound> {
+        Inbound::parse(serde_json::json!({
+            "tag": "t", "port": 1080, "listen": "127.0.0.1", "settings": settings
+        }))
+    }
+
+    #[test]
+    fn network_accepts_array_and_string() {
+        let i =
+            parse(serde_json::json!({"address": "1.1.1.1", "port": 53, "network": ["tcp", "udp"]}))
+                .unwrap();
+        assert!(i.tcp && i.udp);
+        let i = parse(serde_json::json!({"address": "1.1.1.1", "port": 53, "network": ["udp"]}))
+            .unwrap();
+        assert!(!i.tcp && i.udp);
+        assert!(parse(serde_json::json!({"network": ["icmp"]})).is_err());
+    }
+
+    #[test]
+    fn empty_address_and_port_default_to_local() {
+        let i = parse(serde_json::json!({"network": "tcp"})).unwrap();
+        let t = i.fixed_target("127.0.0.1:1080".parse().unwrap());
+        assert_eq!(t.port, 1080);
+        assert!(matches!(t.host, Host::Ip(IpAddr::V4(ip)) if ip == Ipv4Addr::LOCALHOST));
+        // v4-mapped local address of a dual-stack listener stays IPv4.
+        let t = i.fixed_target("[::ffff:127.0.0.1]:1080".parse().unwrap());
+        assert!(matches!(t.host, Host::Ip(IpAddr::V4(_))));
+        let t = i.fixed_target("[::1]:1080".parse().unwrap());
+        assert!(matches!(t.host, Host::Ip(IpAddr::V6(_))));
+    }
+
+    #[test]
+    fn port_map_rewrites_by_local_port() {
+        let i = parse(serde_json::json!({
+            "address": "9.9.9.9", "port": 1,
+            "portMap": {"1080": "2.2.2.2:443", "1081": ":8443", "1082": "example.com:"}
+        }))
+        .unwrap();
+        let t = i.fixed_target("127.0.0.1:1080".parse().unwrap());
+        assert_eq!(t.port, 443);
+        assert!(matches!(t.host, Host::Ip(ip) if ip == "2.2.2.2".parse::<IpAddr>().unwrap()));
+        let t = i.fixed_target("127.0.0.1:1081".parse().unwrap());
+        assert_eq!(t.port, 8443);
+        assert!(matches!(t.host, Host::Ip(ip) if ip == "9.9.9.9".parse::<IpAddr>().unwrap()));
+        let t = i.fixed_target("127.0.0.1:1082".parse().unwrap());
+        assert_eq!(t.port, 1);
+        assert!(matches!(t.host, Host::Name(ref n) if n == "example.com"));
+        let t = i.fixed_target("127.0.0.1:5000".parse().unwrap());
+        assert_eq!(t.port, 1);
+        assert!(parse(serde_json::json!({"portMap": {"1": "nocolon"}})).is_err());
+        assert!(parse(serde_json::json!({"portMap": {"x": "1.1.1.1:1"}})).is_err());
+    }
+
+    #[tokio::test]
+    async fn follow_redirect_ignores_rewrite_address() {
+        // Without a real REDIRECT the original dst is unavailable and the local address
+        // of the socket is used, never the rewrite address when it differs from listener.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut i = parse(serde_json::json!({
+            "address": "9.9.9.9", "port": 99, "followRedirect": true
+        }))
+        .unwrap();
+        // listener address differs from the socket's local address -> local address wins.
+        i.address = "127.0.0.1:1".parse().unwrap();
+        let t = i.resolve_target(&server).unwrap();
+        assert_eq!(t.port, addr.port());
+        assert!(matches!(t.host, Host::Ip(ip) if ip == addr.ip()));
+        drop(client);
     }
 }

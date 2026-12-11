@@ -486,7 +486,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
 
         if !handled {
             if self.queue.is_empty() && encoded.is_none() {
-                return Pin::new(&mut self.inner).poll_write(cx, buf);
+                let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+                if !matches!(written, Poll::Ready(Ok(_))) {
+                    // Nothing was accepted: the retry is the same Go-level Write.
+                    self.write_count -= 1;
+                }
+                return written;
             }
             self.queue.push((wire_buf.to_vec(), 0, Duration::ZERO));
         }
@@ -807,5 +812,63 @@ mod tests {
             server.flush().await.unwrap();
         };
         tokio::join!(c_task, s_task);
+    }
+
+    /// Accepts a write only on its second poll and records each accepted write.
+    struct PendingOnce {
+        ready: bool,
+        writes: Vec<Vec<u8>>,
+    }
+
+    impl AsyncWrite for PendingOnce {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.ready {
+                self.ready = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.ready = false;
+            self.writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for PendingOnce {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_fast_path_write_is_counted_once() {
+        // Only the SECOND Write is fragmented; a Pending first poll must not
+        // advance the counter, otherwise the retry would be "write 2".
+        let pipeline = Arc::new(fragment(serde_json::json!(
+            {"packets": "2", "length": "1-2", "delay": "0"})));
+        let mut masked = pipeline.wrap(
+            PendingOnce {
+                ready: false,
+                writes: Vec::new(),
+            },
+            false,
+        );
+        masked.write_all(b"abcd").await.unwrap();
+        assert_eq!(masked.inner.writes, [b"abcd".to_vec()]);
+        masked.write_all(b"wxyz").await.unwrap();
+        assert!(masked.inner.writes.len() > 2, "{:?}", masked.inner.writes);
     }
 }

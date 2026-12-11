@@ -35,6 +35,9 @@ use crate::vless::put_target;
 use crate::xhttp_client;
 use crate::xhttp_link::{self, Link, Version};
 
+/// How long a shared gRPC connection may take to accept a stream before it is redialled.
+const GRPC_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Deserialize)]
 pub struct Outbound {
     /// Optional in Xray; the first outbound is the default whatever it is called.
@@ -215,6 +218,16 @@ impl Egress {
         if let Some(name) = crate::retired::named(&outbound.protocol) {
             bail!("{}", crate::retired::message(name));
         }
+        // Xray: `proxySettings` was removed in favour of sockopt.dialerProxy.
+        ensure!(
+            outbound._proxy_settings.is_none(),
+            "outbound \"proxySettings\" was removed; use \"streamSettings.sockopt.dialerProxy\""
+        );
+        let target_strategy = match outbound._target_strategy.as_deref() {
+            Some(name) => Strategy::parse(name)
+                .with_context(|| format!("unsupported target domain strategy: {name}"))?,
+            None => Strategy::default(),
+        };
         let settings = outbound.settings;
         let stream = outbound.stream;
         let mux = outbound.mux;
@@ -240,7 +253,13 @@ impl Egress {
         );
         Ok(match outbound.protocol.as_str() {
             "freedom" | "direct" => {
-                Self::Direct(Direct::compile(settings, stream, outbound.send_through)?)
+                let mut direct = Direct::compile(settings, stream, outbound.send_through)?;
+                // Xray migrates outbound.targetStrategy into sockopt.domainStrategy,
+                // where it overrides the freedom setting.
+                if target_strategy.resolves() {
+                    direct.sockopt.domain_strategy = target_strategy;
+                }
+                Self::Direct(direct)
             }
             "blackhole" | "block" => {
                 if empty(&settings) {
@@ -304,6 +323,17 @@ fn nested_vless(mut settings: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"vnext": [{"address": address, "port": port, "users": [user]}]})
 }
 
+fn decode_hex(text: &str) -> Result<Vec<u8>> {
+    ensure!(
+        text.len() % 2 == 0 && text.is_ascii(),
+        "invalid noise hex packet"
+    );
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).context("invalid noise hex packet"))
+        .collect()
+}
+
 fn parse_redirect(text: &str) -> Result<(Option<Host>, u16)> {
     let text = text.trim();
     let (host_str, port_str) = if let Some(rest) = text.strip_prefix('[') {
@@ -360,22 +390,24 @@ pub struct FreedomFragment {
 
 impl FreedomFragment {
     fn compile(cfg: FreedomFragmentConfig) -> Result<Self> {
-        let (tls_hello, from_packet, to_packet) =
-            if cfg.packets.eq_ignore_ascii_case("tlshello") || cfg.packets.is_empty() {
-                (true, 1, 1)
-            } else {
-                let (a, b) = cfg
-                    .packets
-                    .split_once('-')
-                    .unwrap_or((&cfg.packets, &cfg.packets));
-                let from: usize = a.parse().context("invalid freedom fragment packets")?;
-                let to: usize = b.parse().context("invalid freedom fragment packets")?;
-                ensure!(
-                    from >= 1 && from <= to,
-                    "invalid freedom fragment packet range"
-                );
-                (false, from, to)
-            };
+        let (tls_hello, from_packet, to_packet) = if cfg.packets.eq_ignore_ascii_case("tlshello") {
+            (true, 1, 1)
+        } else if cfg.packets.is_empty() {
+            // Xray: empty `packets` is TCP segmentation of every write.
+            (false, 1, usize::MAX)
+        } else {
+            let (a, b) = cfg
+                .packets
+                .split_once('-')
+                .unwrap_or((&cfg.packets, &cfg.packets));
+            let from: usize = a.parse().context("invalid freedom fragment packets")?;
+            let to: usize = b.parse().context("invalid freedom fragment packets")?;
+            ensure!(
+                from >= 1 && from <= to,
+                "invalid freedom fragment packet range"
+            );
+            (false, from, to)
+        };
         ensure!(cfg.length.from > 0, "freedom fragment length cannot be 0");
         Ok(Self {
             tls_hello,
@@ -426,6 +458,7 @@ impl Noise {
                 NoisePayload::Rand(range)
             }
             "str" => NoisePayload::Fixed(cfg.packet.into_bytes()),
+            "hex" => NoisePayload::Fixed(decode_hex(cfg.packet.trim())?),
             "base64" => {
                 let bytes = base64::Engine::decode(
                     &base64::engine::general_purpose::STANDARD,
@@ -444,7 +477,7 @@ impl Noise {
         };
         let apply_to = cfg.apply_to.to_ascii_lowercase();
         ensure!(
-            matches!(apply_to.as_str(), "" | "ip" | "ipv4" | "ipv6"),
+            matches!(apply_to.as_str(), "" | "ip" | "all" | "ipv4" | "ipv6"),
             "unsupported noise applyTo {apply_to:?}"
         );
         Ok(Self {
@@ -456,7 +489,7 @@ impl Noise {
 
     fn matches(&self, addr: SocketAddr) -> bool {
         match self.apply_to.as_str() {
-            "" | "ip" => true,
+            "" | "ip" | "all" => true,
             "ipv4" => addr.is_ipv4(),
             "ipv6" => addr.is_ipv6(),
             _ => false,
@@ -516,12 +549,122 @@ struct DirectStream {
     sockopt: OutboundSockopt,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "FinalRuleConfig")]
 pub struct FinalRule {
+    /// Lower-cased `allow` or `block`.
     pub action: String,
+    /// Empty matches every address, as in Xray.
     pub ip: Vec<ipnet::IpNet>,
+    /// Empty matches every port; otherwise `80,443,1000-2000`.
     pub port: String,
+    /// Empty matches every network; this core's freedom dials only TCP here.
+    pub network: Vec<String>,
+}
+
+/// `finalRules[]` as written; `delay`, `logLevel` and `blockDelay` are accepted
+/// for Xray compatibility and have no effect here.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FinalRuleConfig {
+    action: String,
+    #[serde(default)]
+    network: Option<serde_json::Value>,
+    #[serde(default)]
+    port: Option<serde_json::Value>,
+    #[serde(default)]
+    ip: Option<Vec<String>>,
+    #[serde(default)]
+    delay: Option<serde_json::Value>,
+    #[serde(default)]
+    log_level: Option<String>,
+    #[serde(default)]
+    block_delay: Option<serde_json::Value>,
+}
+
+impl TryFrom<FinalRuleConfig> for FinalRule {
+    type Error = anyhow::Error;
+
+    fn try_from(cfg: FinalRuleConfig) -> Result<Self> {
+        let action = cfg.action.to_ascii_lowercase();
+        ensure!(
+            matches!(action.as_str(), "allow" | "block"),
+            "unknown finalRules action: {}",
+            cfg.action
+        );
+        ensure!(
+            action == "block"
+                || (cfg.delay.is_none()
+                    && cfg.block_delay.is_none()
+                    && cfg.log_level.as_deref().is_none_or(str::is_empty)),
+            "delay and logLevel are only supported for block finalRules"
+        );
+        let network = match cfg.network {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::String(text)) => split_list(&text),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .flat_map(|item| split_list(item.as_str().unwrap_or_default()))
+                .collect(),
+            Some(_) => bail!("invalid finalRules network"),
+        };
+        for name in &network {
+            ensure!(
+                matches!(name.as_str(), "tcp" | "udp" | "unix"),
+                "unknown finalRules network {name:?}"
+            );
+        }
+        let port = match cfg.port {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(text)) => text,
+            Some(serde_json::Value::Number(number)) => number.to_string(),
+            Some(_) => bail!("invalid finalRules port"),
+        };
+        let mut ip = Vec::new();
+        for item in cfg.ip.unwrap_or_default() {
+            let item = item.trim();
+            let net = match item.parse::<ipnet::IpNet>() {
+                Ok(net) => net,
+                Err(_) => item
+                    .parse::<IpAddr>()
+                    .map(ipnet::IpNet::from)
+                    .with_context(|| format!("unsupported finalRules ip {item:?}"))?,
+            };
+            ip.push(net);
+        }
+        Ok(Self {
+            action,
+            ip,
+            port,
+            network,
+        })
+    }
+}
+
+fn split_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+impl FinalRule {
+    /// Xray `FinalRule.Apply` for a TCP connection: empty fields match everything.
+    fn matches_tcp(&self, address: SocketAddr) -> bool {
+        (self.network.is_empty() || self.network.iter().any(|n| n == "tcp"))
+            && (self.port.trim().is_empty()
+                || self.port.split(',').any(|port| {
+                    let port = port.trim();
+                    let (first, last) = port.split_once('-').unwrap_or((port, port));
+                    first
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .zip(last.trim().parse::<u16>().ok())
+                        .is_some_and(|(first, last)| (first..=last).contains(&address.port()))
+                }))
+            && (self.ip.is_empty() || self.ip.iter().any(|net| net.contains(&address.ip())))
+    }
 }
 
 impl Direct {
@@ -608,19 +751,10 @@ impl Direct {
         };
         let mut addresses = router.resolve_as(effective, strategy).await?;
         addresses.retain(|address| {
-            let matched = self.final_rules.iter().find(|rule| {
-                rule.ip
-                    .iter()
-                    .any(|network| network.contains(&address.ip()))
-                    && rule.port.split(',').any(|port| {
-                        let (first, last) = port.split_once('-').unwrap_or((port, port));
-                        first
-                            .parse::<u16>()
-                            .ok()
-                            .zip(last.parse::<u16>().ok())
-                            .is_some_and(|(first, last)| (first..=last).contains(&address.port()))
-                    })
-            });
+            let matched = self
+                .final_rules
+                .iter()
+                .find(|rule| rule.matches_tcp(*address));
             match matched {
                 Some(rule) => rule.action == "allow",
                 None => allow_private || !private_address(address.ip()),
@@ -686,6 +820,8 @@ pub struct FragmentedStream {
     pending_chunks: std::collections::VecDeque<(Vec<u8>, u64)>,
     written: usize,
     sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// Length to report once the queued chunks of the current write are sent.
+    ack: Option<usize>,
 }
 
 impl FragmentedStream {
@@ -697,6 +833,7 @@ impl FragmentedStream {
             pending_chunks: std::collections::VecDeque::new(),
             written: 0,
             sleep: None,
+            ack: None,
         }
     }
 
@@ -725,6 +862,12 @@ impl FragmentedStream {
                 };
                 out.push((record, delay));
                 from = to;
+            }
+            if self.fragment.interval.to == 0 && out.len() > 1 {
+                // Xray sends the records of one hello as a single write when
+                // there is no delay between them.
+                let joined = out.drain(..).flat_map(|(record, _)| record).collect();
+                out.push((joined, 0));
             }
             if end < buf.len() {
                 out.push((buf[end..].to_vec(), 0));
@@ -818,9 +961,16 @@ impl tokio::io::AsyncWrite for FragmentedStream {
         if !self.pending_chunks.is_empty() || self.sleep.is_some() {
             match self.poll_drain(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Err(err)) => {
+                    self.ack = None;
+                    return Poll::Ready(Err(err));
+                }
                 Poll::Ready(Ok(())) => {}
             }
+        }
+        // The caller retries the same buffer until the fragments are on the wire.
+        if let Some(len) = self.ack.take() {
+            return Poll::Ready(Ok(len));
         }
         self.packet_index += 1;
         if self.packet_index >= self.fragment.from_packet
@@ -828,8 +978,15 @@ impl tokio::io::AsyncWrite for FragmentedStream {
             && let Some(chunks) = self.split_payload(buf)
         {
             self.pending_chunks.extend(chunks);
-            let _ = self.poll_drain(cx);
-            return Poll::Ready(Ok(buf.len()));
+            self.ack = Some(buf.len());
+            return match self.poll_drain(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(err)) => {
+                    self.ack = None;
+                    Poll::Ready(Err(err))
+                }
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(self.ack.take().unwrap_or(buf.len()))),
+            };
         }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
@@ -879,6 +1036,19 @@ fn private_address(address: IpAddr) -> bool {
             "203.0.113.0/24",
             "224.0.0.0/3",
             "::/127",
+            "64:ff9b::/96",
+            "64:ff9b:1::/48",
+            "100::/64",
+            "100:0:0:1::/64",
+            "2001::/32",
+            "2001:2::/48",
+            "2001:3::/32",
+            "2001:20::/28",
+            "2001:30::/28",
+            "2001:db8::/32",
+            "2002::/16",
+            "3fff::/20",
+            "5f00::/16",
             "fc00::/7",
             "fe80::/10",
             "ff00::/8",
@@ -1440,6 +1610,11 @@ struct OutboundSockopt {
 
 impl OutboundSockopt {
     fn validate(&self) -> Result<()> {
+        // Binding to a device is not implemented: do not silently use the default route.
+        ensure!(
+            self._interface.is_empty(),
+            "sockopt.interface is not supported"
+        );
         Ok(())
     }
 
@@ -1525,6 +1700,12 @@ impl VlessProxy {
         ensure!(
             !vision || matches!(transport, Transport::Raw),
             "Vision works only over a raw transport"
+        );
+        // XHTTP opens its own connections after the router is out of reach, so a
+        // chained dialer would be silently bypassed: refuse the profile instead.
+        ensure!(
+            stream.sockopt.dialer_proxy.is_empty() || !matches!(transport, Transport::Xhttp { .. }),
+            "sockopt.dialerProxy is not supported with the XHTTP transport"
         );
         let mut plain_http1 = false;
         let mut tls_fingerprint = String::new();
@@ -2087,12 +2268,14 @@ impl VlessProxy {
                     let mut shared = shared.lock().await;
                     let current_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
                     let alive = match shared.as_ref() {
-                        Some((epoch, sender, arrived)) if *epoch == current_gen => sender
-                            .clone()
-                            .ready()
-                            .await
-                            .ok()
-                            .map(|sender| (sender, arrived.clone())),
+                        // A half-open connection must not hold the lock for every tunnel.
+                        Some((epoch, sender, arrived)) if *epoch == current_gen => {
+                            tokio::time::timeout(GRPC_READY_TIMEOUT, sender.clone().ready())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .map(|sender| (sender, arrived.clone()))
+                        }
                         _ => None,
                     };
                     match alive {
@@ -2549,6 +2732,10 @@ async fn query_ech_udp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf)).await??;
     buf.truncate(n);
+    ensure!(
+        buf.len() >= 2 && query.len() >= 2 && buf[..2] == query[..2],
+        "ECH DNS response id mismatch"
+    );
     Ok(buf)
 }
 
@@ -2601,12 +2788,51 @@ async fn query_ech_doh(url: &str, query: &[u8]) -> Result<Vec<u8>> {
     tls.write_all(query).await?;
     tls.flush().await?;
     let mut resp = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut resp)).await??;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        (&mut tls).take(64 * 1024).read_to_end(&mut resp),
+    )
+    .await??;
+    parse_doh_response(&resp)
+}
+
+/// The DNS message of a `Connection: close` DoH reply: 200 only, chunked decoded.
+fn parse_doh_response(resp: &[u8]) -> Result<Vec<u8>> {
     let sep = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .context("malformed DoH HTTP response")?;
-    Ok(resp[sep + 4..].to_vec())
+    let head = String::from_utf8_lossy(&resp[..sep]).to_ascii_lowercase();
+    let status = head.lines().next().unwrap_or_default();
+    ensure!(
+        status.split_whitespace().nth(1) == Some("200"),
+        "DoH server answered {status:?}"
+    );
+    let body = &resp[sep + 4..];
+    if !head.contains("transfer-encoding: chunked") {
+        return Ok(body.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let eol = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .context("malformed chunked DoH body")?;
+        let size = std::str::from_utf8(&rest[..eol])?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let size = usize::from_str_radix(size, 16).context("malformed chunk size")?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        ensure!(rest.len() >= size, "truncated chunked DoH body");
+        out.extend_from_slice(&rest[..size]);
+        rest = rest.get(size + 2..).unwrap_or_default();
+    }
 }
 
 fn parse_pins(text: &str) -> Result<Vec<[u8; 32]>> {
@@ -3469,5 +3695,232 @@ mod send_through_tests {
         let (exts, outer_sni) = parse_client_hello_exts(&wire);
         assert!(exts.contains(&0xfe0d));
         assert_eq!(outer_sni.as_deref(), Some("doh.public.example"));
+    }
+
+    fn freedom_with(settings: serde_json::Value) -> Direct {
+        let outbound: Outbound = serde_json::from_value(
+            json!({"tag": "d", "protocol": "freedom", "settings": settings}),
+        )
+        .unwrap();
+        let Egress::Direct(direct) = Egress::compile(outbound).unwrap() else {
+            panic!("expected freedom");
+        };
+        direct
+    }
+
+    #[test]
+    fn final_rules_empty_fields_match_everything() {
+        let direct = freedom_with(json!({"finalRules": [
+            {"action": "block", "port": "25"},
+            {"action": "block", "ip": ["10.0.0.0/8"]},
+            {"action": "block", "port": 8080, "network": "tcp", "delay": "10-20",
+             "logLevel": "none", "blockDelay": 5},
+            {"action": "allow", "ip": ["192.168.1.1"], "port": "1-1000,8443"},
+        ]}));
+        let hit = |s: &str| {
+            let addr: SocketAddr = s.parse().unwrap();
+            direct
+                .final_rules
+                .iter()
+                .find(|rule| rule.matches_tcp(addr))
+                .map(|rule| rule.action.as_str())
+        };
+        assert_eq!(hit("8.8.8.8:25"), Some("block"));
+        assert_eq!(hit("10.1.1.1:443"), Some("block"));
+        assert_eq!(hit("8.8.8.8:8080"), Some("block"));
+        assert_eq!(hit("8.8.8.8:443"), None);
+        assert_eq!(hit("192.168.1.1:8443"), Some("allow"));
+        // A rule restricted to UDP never matches this TCP dial.
+        let udp = FinalRule::try_from(
+            serde_json::from_value::<FinalRuleConfig>(
+                json!({"action": "block", "network": ["udp"]}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!udp.matches_tcp("1.1.1.1:53".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn final_rules_block_port_only_rule_rejects_destination() {
+        let direct = freedom_with(json!({"finalRules": [{"action": "block", "port": "25"}]}));
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let target = Target {
+            host: Host::Ip("8.8.8.8".parse().unwrap()),
+            port: 25,
+        };
+        assert!(direct.addresses(&router, &target, true).await.is_err());
+        let target = Target {
+            host: Host::Ip("8.8.8.8".parse().unwrap()),
+            port: 443,
+        };
+        assert!(direct.addresses(&router, &target, true).await.is_ok());
+    }
+
+    #[test]
+    fn final_rules_reject_bad_input() {
+        for rule in [
+            json!({"action": "deny"}),
+            json!({"action": "allow", "delay": 5}),
+            json!({"action": "block", "network": "icmp"}),
+            json!({"action": "block", "ip": ["geoip:cn"]}),
+        ] {
+            assert!(
+                serde_json::from_value::<FinalRule>(rule).is_err(),
+                "should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_empty_packets_segments_every_write() {
+        let all = FreedomFragment::compile(FreedomFragmentConfig {
+            length: serde_json::from_value(json!("1-2")).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!all.tls_hello);
+        assert_eq!((all.from_packet, all.to_packet), (1, usize::MAX));
+        let hello = FreedomFragment::compile(FreedomFragmentConfig {
+            packets: "tlsHello".into(),
+            length: serde_json::from_value(json!("1-2")).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(hello.tls_hello);
+    }
+
+    #[tokio::test]
+    async fn fragmented_stream_joins_hello_without_interval_and_acks_after_drain() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let fragment = FreedomFragment::compile(FreedomFragmentConfig {
+            packets: "tlshello".into(),
+            length: serde_json::from_value(json!("3")).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut hello = vec![22, 3, 1, 0, 12];
+        hello.extend_from_slice(&[7; 12]);
+        let chunks =
+            FragmentedStream::new(TcpStream::connect(addr).await.unwrap(), fragment.clone())
+                .split_payload(&hello)
+                .unwrap();
+        // interval 0: one joined write holding four records (5 + 3 bytes each).
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0.len(), 4 * 8);
+        let mut stream = FragmentedStream::new(client, fragment);
+        assert_eq!(stream.write(&hello).await.unwrap(), hello.len());
+        stream.flush().await.unwrap();
+        let mut got = vec![0u8; 32];
+        tokio::io::AsyncReadExt::read_exact(&mut server, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(&got[..5], &[22, 3, 1, 0, 3]);
+    }
+
+    #[test]
+    fn noise_accepts_hex_and_apply_to_all() {
+        let noise = Noise::compile(NoiseConfig {
+            kind: "hex".into(),
+            packet: "dead BEEF".replace(' ', ""),
+            delay: Default::default(),
+            apply_to: "all".into(),
+        })
+        .unwrap();
+        assert_eq!(noise.bytes(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(noise.matches("[::1]:53".parse().unwrap()));
+        assert!(
+            Noise::compile(NoiseConfig {
+                kind: "hex".into(),
+                packet: "xyz".into(),
+                delay: Default::default(),
+                apply_to: String::new(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn proxy_settings_is_removed_and_target_strategy_overrides_freedom() {
+        let removed: Outbound = serde_json::from_value(
+            json!({"tag": "a", "protocol": "freedom", "proxySettings": {"tag": "b"}}),
+        )
+        .unwrap();
+        assert!(Egress::compile(removed).is_err());
+        let bad: Outbound = serde_json::from_value(
+            json!({"tag": "a", "protocol": "freedom", "targetStrategy": "Nope"}),
+        )
+        .unwrap();
+        assert!(Egress::compile(bad).is_err());
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "a", "protocol": "freedom", "targetStrategy": "UseIPv4",
+            "streamSettings": {"sockopt": {"domainStrategy": "UseIPv6"}}
+        }))
+        .unwrap();
+        let Egress::Direct(direct) = Egress::compile(outbound).unwrap() else {
+            panic!("expected freedom");
+        };
+        assert_eq!(
+            direct.sockopt.domain_strategy,
+            Strategy::parse("UseIPv4").unwrap()
+        );
+    }
+
+    #[test]
+    fn dialer_proxy_with_xhttp_fails_closed() {
+        let outbound = |network: &str| -> Outbound {
+            serde_json::from_value(json!({"tag":"x","protocol":"vless",
+                "settings":{"vnext":[{"address":"a.test","port":443,"users":[
+                    {"id":"00000000-0000-0000-0000-000000000001","encryption":"none"}]}]},
+                "streamSettings":{"network":network,"security":"tls",
+                    "tlsSettings":{"serverName":"a.test"},
+                    "sockopt":{"dialerProxy":"hop"}}}))
+            .unwrap()
+        };
+        let err = Egress::compile(outbound("xhttp")).err().unwrap();
+        assert!(format!("{err:#}").contains("dialerProxy"));
+        assert!(Egress::compile(outbound("ws")).is_ok());
+    }
+
+    #[test]
+    fn sockopt_interface_is_rejected() {
+        let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
+            "streamSettings":{"sockopt":{"interface":"wg0"}}}))
+        .unwrap();
+        assert!(Egress::compile(outbound).is_err());
+    }
+
+    #[test]
+    fn private_addresses_include_xray_ipv6_ranges() {
+        for ip in [
+            "64:ff9b::a00:1",
+            "2002::1",
+            "2001::1",
+            "2001:db8::1",
+            "5f00::1",
+        ] {
+            assert!(private_address(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!private_address("2606:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn doh_response_parses_status_and_chunks() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+        assert_eq!(parse_doh_response(plain).unwrap(), b"abc");
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
+        assert_eq!(parse_doh_response(chunked).unwrap(), b"abc");
+        assert!(parse_doh_response(b"HTTP/1.1 502 Bad Gateway\r\n\r\nabc").is_err());
     }
 }

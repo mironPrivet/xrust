@@ -33,7 +33,24 @@ pub enum ChangeKind {
     Address,
     Route,
     Overflow,
+    /// Built only by tests: real manual calls bypass the debouncer.
+    #[cfg(test)]
     Manual,
+}
+
+/// Picks the more informative of two coalesced events (Overflow > Address > Route > Link > Manual).
+fn more_specific(old: ChangeKind, new: ChangeKind) -> ChangeKind {
+    fn rank(kind: ChangeKind) -> u8 {
+        match kind {
+            ChangeKind::Overflow => 4,
+            ChangeKind::Address => 3,
+            ChangeKind::Route => 2,
+            ChangeKind::Link => 1,
+            #[cfg(test)]
+            ChangeKind::Manual => 0,
+        }
+    }
+    if rank(new) >= rank(old) { new } else { old }
 }
 
 /// Spawns the platform network-change monitor as a cancellable Tokio task.
@@ -86,8 +103,11 @@ pub(crate) async fn run_debouncer(
             }
             maybe = events_rx.recv() => {
                 let Some(kind) = maybe else {
-                    if let Some(kind) = pending.take() {
-                        on_change(kind);
+                    // Channel closes on shutdown: do not rebind while stopping.
+                    if !*shutdown.borrow() {
+                        if let Some(kind) = pending.take() {
+                            on_change(kind);
+                        }
                     }
                     return;
                 };
@@ -99,7 +119,7 @@ pub(crate) async fn run_debouncer(
                 if pending.is_none() {
                     first_pending = Some(now);
                 }
-                pending = Some(kind);
+                pending = Some(pending.map_or(kind, |old| more_specific(old, kind)));
                 let max_deadline = first_pending.unwrap_or(now) + max_wait.max(debounce);
                 let next_deadline = (now + debounce).min(max_deadline);
                 timer.as_mut().reset(next_deadline);
@@ -293,9 +313,13 @@ mod platform {
                     Some(libc::ENOBUFS) => {
                         let _ = tx.try_send(ChangeKind::Overflow);
                     }
-                    _ => break,
+                    _ => {
+                        eprintln!("net_monitor: recv failed, Fast Rebind stopped: {err}");
+                        break;
+                    }
                 }
             } else {
+                eprintln!("net_monitor: socket closed, Fast Rebind stopped");
                 break;
             }
         }
@@ -624,9 +648,13 @@ mod platform {
                     Some(libc::ENOBUFS) => {
                         let _ = tx.try_send(ChangeKind::Overflow);
                     }
-                    _ => break,
+                    _ => {
+                        eprintln!("net_monitor: recv failed, Fast Rebind stopped: {err}");
+                        break;
+                    }
                 }
             } else {
+                eprintln!("net_monitor: socket closed, Fast Rebind stopped");
                 break;
             }
         }
@@ -735,6 +763,48 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn coalesced_events_keep_most_specific_kind() {
+        assert_eq!(
+            more_specific(ChangeKind::Address, ChangeKind::Route),
+            ChangeKind::Address
+        );
+        assert_eq!(
+            more_specific(ChangeKind::Link, ChangeKind::Route),
+            ChangeKind::Route
+        );
+        assert_eq!(
+            more_specific(ChangeKind::Route, ChangeKind::Overflow),
+            ChangeKind::Overflow
+        );
+    }
+
+    #[tokio::test]
+    async fn debouncer_reports_most_specific_kind_and_skips_pending_on_shutdown() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let task = tokio::spawn(run_debouncer(
+            rx,
+            Duration::from_millis(40),
+            Duration::from_millis(100),
+            shutdown_rx,
+            Arc::new(move |kind| seen_cb.lock().unwrap().push(kind)),
+        ));
+        tx.send(ChangeKind::Address).await.unwrap();
+        tx.send(ChangeKind::Route).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(*seen.lock().unwrap(), vec![ChangeKind::Address]);
+        // Pending event + shutdown + closed channel: no callback.
+        tx.send(ChangeKind::Link).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = shutdown_tx.send(true);
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

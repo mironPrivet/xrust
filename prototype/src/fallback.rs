@@ -59,11 +59,14 @@ fn http_path(head: &[u8]) -> &[u8] {
         return b"";
     };
     let rest = &head[space + 1..];
+    // Like Xray, a line ending right after the path is no path at all.
     match rest
         .iter()
         .position(|&byte| matches!(byte, b' ' | b'?' | b'\r' | b'\n'))
     {
-        Some(end) if rest.first() == Some(&b'/') => &rest[..end],
+        Some(end) if rest.first() == Some(&b'/') && !matches!(rest[end], b'\r' | b'\n') => {
+            &rest[..end]
+        }
         _ => b"",
     }
 }
@@ -92,7 +95,7 @@ pub fn select<'a>(
         .iter()
         .filter(|f| f.name.is_empty() || f.name == matched_name)
         .filter(|f| f.alpn.is_empty() || f.alpn.eq_ignore_ascii_case(alpn))
-        .filter(|f| f.path.is_empty() || path.starts_with(f.path.as_bytes()))
+        .filter(|f| f.path.is_empty() || path == f.path.as_bytes())
         .max_by_key(|f| (!f.name.is_empty(), !f.alpn.is_empty(), f.path.len()))
 }
 
@@ -106,6 +109,20 @@ mod tests {
             .into_iter()
             .map(|c| Fallback::compile(c).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn path_matches_exactly_like_xray() {
+        let all = list(serde_json::json!([{"dest": 1}, {"dest": 3, "path": "/ws"}]));
+        let port = |head: &str| match &select(&all, "a.test", "", head.as_bytes()).unwrap().target {
+            RealityTarget::Address(address) => address.port(),
+            _ => 0,
+        };
+        assert_eq!(port("GET /ws HTTP/1.1\r\n"), 3);
+        assert_eq!(port("GET /ws?x=1 HTTP/1.1\r\n"), 3);
+        assert_eq!(port("GET /ws/chat HTTP/1.1\r\n"), 1);
+        assert_eq!(port("GET /wsx HTTP/1.1\r\n"), 1);
+        assert_eq!(port("GET /ws\r\nHost: a\r\n"), 1);
     }
 
     #[test]

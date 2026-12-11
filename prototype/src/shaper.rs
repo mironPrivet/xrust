@@ -320,8 +320,11 @@ impl AtomicBucket {
             return Duration::ZERO;
         }
         let burst = self.burst_bytes.load(Ordering::Acquire).max(1);
-        let increment_ns = ((bytes as u128) * 1_000_000_000u128).div_ceil(rate as u128) as u64;
-        let burst_ns = ((burst as u128) * 1_000_000_000u128 / (rate as u128)) as u64;
+        let increment_ns =
+            u64::try_from(((bytes as u128) * 1_000_000_000u128).div_ceil(rate as u128))
+                .unwrap_or(u64::MAX);
+        let burst_ns =
+            u64::try_from((burst as u128) * 1_000_000_000u128 / (rate as u128)).unwrap_or(u64::MAX);
 
         let now = now_ns();
         self.last_active_ns.store(now, Ordering::Relaxed);
@@ -576,6 +579,17 @@ impl UserShaper {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn reserve_saturates_instead_of_truncating_huge_burst_over_tiny_rate() {
+        // burst * 1e9 / rate does not fit u64: it must saturate, not wrap to a small value.
+        let bucket = AtomicBucket::new(1, u64::MAX / 2);
+        let wait = bucket.reserve(1);
+        assert!(
+            wait <= Duration::from_secs(2),
+            "first byte within burst: {wait:?}"
+        );
+    }
 
     /// `configure_user` on an existing bucket must not still hold the bucket
     /// map when it recomputes: a writer queued in between deadlocks both.

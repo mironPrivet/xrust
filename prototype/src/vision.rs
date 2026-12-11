@@ -333,13 +333,6 @@ impl Decoder {
         self.current_command
     }
 
-    /// Unpad `input` and return the unpadded payload bytes.
-    pub fn decode(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
-        self.decode_into(input, &mut out);
-        out
-    }
-
     /// Unpad `input` into `out` without allocating an intermediate buffer.
     pub fn decode_into(&mut self, mut input: &[u8], out: &mut Vec<u8>) {
         if input.is_empty() {
