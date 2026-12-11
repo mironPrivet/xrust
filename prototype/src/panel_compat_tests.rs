@@ -131,6 +131,16 @@ async fn empty_server_name_falls_back_to_the_server_address() {
 }
 
 #[tokio::test]
+async fn unknown_xhttp_settings_are_ignored() {
+    accepts(
+        vless_in(json!({"network": "xhttp", "security": "none",
+            "xhttpSettings": {"path": "/x", "futureOption": 1}})),
+        direct(),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn grpc_outbound_service_name_is_optional() {
     accepts(socks_in(), grpc_out(json!({}))).await;
     accepts(

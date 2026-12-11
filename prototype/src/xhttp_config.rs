@@ -55,8 +55,10 @@ impl<'de> Deserialize<'de> for Range {
     }
 }
 
+/// Xray's JSON decoder ignores names it does not know; a panel may add a
+/// setting before this core learns it, and it must not reject the profile.
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Raw {
     host: String,
     path: String,
@@ -758,5 +760,11 @@ mod tests {
                 assert!(length.abs_diff(target) <= 2, "{target}: {length}");
             }
         }
+    }
+
+    #[test]
+    fn unknown_settings_are_ignored_like_xray() {
+        let config = Config::parse(json!({"path": "/p", "futureOption": 1})).unwrap();
+        assert_eq!(config.path, "/p/");
     }
 }
