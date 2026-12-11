@@ -97,6 +97,14 @@ impl Api {
                 let account = user
                     .account
                     .ok_or_else(|| Status::invalid_argument("account missing"))?;
+                // Xray: only the multi-user 2022 inbound is a UserManager; the
+                // 2022-blake3-chacha20-poly1305 server never has a user list.
+                // (Single-key aes servers need `Modern::many`, private to shadowsocks.rs.)
+                if modern.is_some_and(|method| method.is_chacha()) {
+                    return Err(Status::unimplemented(
+                        "Shadowsocks 2022 single-user inbound does not support AddUser",
+                    ));
+                }
                 let expected = match modern {
                     Some(_) => crate::ss2022::ACCOUNT_TYPE,
                     None => crate::shadowsocks::ACCOUNT_TYPE,
@@ -118,6 +126,8 @@ impl Api {
                     ),
                 }
                 .map_err(|_| Status::invalid_argument("invalid Shadowsocks account"))?;
+                let mut client = client;
+                client.user = client.user.with_dynamic();
                 if users
                     .values()
                     .any(|old| old.user.email == client.user.email && old.same_key(&client))
@@ -135,9 +145,10 @@ impl Api {
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&operation.value)?.email;
+                // Xray validator.go: emails are matched case-insensitively.
                 let id = users
                     .values()
-                    .find(|client| client.user.email == email)
+                    .find(|client| client.user.email.eq_ignore_ascii_case(&email))
                     .map(|client| client.id());
                 if let Some(id) = id {
                     if let Some(client) = users.remove(&id) {
@@ -190,6 +201,8 @@ impl Api {
                 }
                 let client = Client::new(decode::<Account>(&typed.value)?.auth, user.email)
                     .map_err(|_| Status::invalid_argument("invalid account"))?;
+                let mut client = client;
+                client.user = client.user.with_dynamic();
                 let key = Client::key(&client.auth);
                 let mut users = users.write().unwrap();
                 if users.get(&key).is_some_and(|old| {
@@ -365,15 +378,20 @@ pub async fn serve_with_reloader(
     // Remnanode and the core run under the same UID. Abstract sockets have no
     // filesystem permissions, so reject other UIDs before starting gRPC.
     let uid = unsafe { libc::geteuid() };
-    let incoming =
-        UnixListenerStream::new(UnixListener::from_std(listener)?).filter_map(move |accepted| {
-            match accepted {
-                Ok(stream) if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) => {
-                    Some(Ok(stream))
-                }
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
+    let incoming = UnixListenerStream::new(UnixListener::from_std(listener)?)
+        .then(|accepted| async move {
+            // tonic retries a failed accept at once; EMFILE would spin a core.
+            if accepted.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
+            accepted
+        })
+        .filter_map(move |accepted| match accepted {
+            Ok(stream) if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) => {
+                Some(Ok(stream))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
         });
     build_server(api).serve_with_incoming(incoming).await?;
     Ok(())
@@ -577,6 +595,9 @@ struct PbRoutingRule {
 struct PbRouterConfig {
     #[prost(repeated, message, tag = "2")]
     rule: Vec<PbRoutingRule>,
+    // Read only to reject: balancers cannot be added at runtime.
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    balancing_rule: Vec<Vec<u8>>,
 }
 
 fn pb_ports_to_json(list: Option<PbPortList>) -> serde_json::Value {
@@ -737,6 +758,11 @@ fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Sta
     }
     let pb_cfg = PbRouterConfig::decode(typed.value.as_slice())
         .map_err(|_| Status::invalid_argument("invalid protobuf router config"))?;
+    if !pb_cfg.balancing_rule.is_empty() {
+        return Err(Status::unimplemented(
+            "balancing rules are not supported in AddRule",
+        ));
+    }
     let mut rules = Vec::with_capacity(pb_cfg.rule.len());
     for r in pb_cfg.rule {
         if !r.attributes.is_empty() || !r.process.is_empty() || !r.local_os.is_empty() {
@@ -1022,10 +1048,12 @@ impl RoutingService for Api {
     ) -> Result<Response<routing::RemoveRuleResponse>, Status> {
         let rule_tag = request.into_inner().rule_tag;
         if let Backend::Native(router) = self.backend.as_ref() {
-            if router.remove_rule(&rule_tag) {
-                return Ok(Response::new(routing::RemoveRuleResponse {}));
+            // Xray: only an empty tag is an error; removing an unknown one is OK.
+            if rule_tag.is_empty() {
+                return Err(Status::invalid_argument("empty tag name!"));
             }
-            return Err(Status::not_found("rule not found"));
+            let _ = router.remove_rule(&rule_tag);
+            return Ok(Response::new(routing::RemoveRuleResponse {}));
         }
         let router = self.backend.go().expect("Go backend");
         routing::routing_service_client::RoutingServiceClient::new(router.channel.clone())
@@ -1468,10 +1496,9 @@ impl HandlerService for Api {
                 router.disable_torrent();
                 return Ok(Response::new(RemoveOutboundResponse {}));
             }
-            if router.remove_outbound(&request.tag) {
-                return Ok(Response::new(RemoveOutboundResponse {}));
-            }
-            return Err(Status::not_found("unknown outbound"));
+            // Xray's RemoveHandler drops an unknown tag silently.
+            let _ = router.remove_outbound(&request.tag);
+            return Ok(Response::new(RemoveOutboundResponse {}));
         }
         let router = self.backend.go().expect("Go backend");
         if request.tag == TORRENT_OUTBOUND {
@@ -1596,7 +1623,8 @@ impl HandlerService for Api {
                     .map_err(|_| Status::invalid_argument("invalid UUID"))?;
                 let client = Client::new(user.email.clone(), &account.flow)
                     .map_err(|_| Status::invalid_argument("invalid account"))?
-                    .with_id(id);
+                    .with_id(id)
+                    .with_dynamic();
                 let key = user_key(id);
                 {
                     let users = users.read().unwrap();
@@ -2053,10 +2081,15 @@ impl StatsService for Api {
                 .await;
             }
         }
-        let counters = self.state.stats.counters.lock().unwrap();
+        let counters = self
+            .state
+            .stats
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let value = counters
             .get(&request.name)
-            .ok_or_else(|| Status::not_found("counter missing"))?;
+            .ok_or_else(|| Status::not_found(format!("{} not found.", request.name)))?;
         Ok(make_stat(request.name, read_counter(value, request.reset)))
     }
 
@@ -2066,7 +2099,12 @@ impl StatsService for Api {
     ) -> Result<Response<QueryStatsResponse>, Status> {
         let request = request.into_inner();
         let mut stat: Vec<_> = {
-            let counters = self.state.stats.counters.lock().unwrap();
+            let counters = self
+                .state
+                .stats
+                .counters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             counters
                 .iter()
                 .filter(|(name, _)| name.contains(&request.pattern))
@@ -2164,7 +2202,12 @@ impl StatsService for Api {
             );
         }
         if request.include_traffic {
-            let counters = self.state.stats.counters.lock().unwrap();
+            let counters = self
+                .state
+                .stats
+                .counters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (name, value) in counters.iter() {
                 let Some((email, direction)) = name
                     .strip_prefix("user>>>")
@@ -2398,6 +2441,64 @@ mod tests {
                 .encode_to_vec(),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_remove_user_ignores_case_and_chacha2022_refuses_add_user() {
+        let api = test_api(HashMap::new());
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let account = crate::shadowsocks::Client::modern(
+            crate::ss2022::Method::parse("2022-blake3-aes-256-gcm").unwrap(),
+            "Alice@Test".to_owned(),
+            key.to_owned(),
+        )
+        .unwrap();
+        let id = account.id();
+        let users: Arc<crate::shadowsocks::Users> =
+            Arc::new(RwLock::new(HashMap::from([(id, account)])));
+        api.state
+            .shadowsocks
+            .write()
+            .unwrap()
+            .insert("ss-in".to_owned(), users.clone());
+        api.alter_inbound(Request::new(remove_user_req("ss-in", "alice@test")))
+            .await
+            .unwrap();
+        assert!(users.read().unwrap().is_empty());
+
+        // chacha20 2022 has no user list: AddUser is unimplemented, as in Xray.
+        api.state.shadowsocks.write().unwrap().insert(
+            "ss-chacha".to_owned(),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+        api.state.ss2022.write().unwrap().insert(
+            "ss-chacha".to_owned(),
+            crate::ss2022::Method::parse("2022-blake3-chacha20-poly1305").unwrap(),
+        );
+        let op = AddUserOperation {
+            user: Some(User {
+                level: 0,
+                email: "bob@test".to_owned(),
+                account: Some(TypedMessage {
+                    r#type: crate::ss2022::ACCOUNT_TYPE.into(),
+                    value: crate::shadowsocks::ModernAccount {
+                        key: key.to_owned(),
+                    }
+                    .encode_to_vec(),
+                }),
+            }),
+        };
+        let status = api
+            .alter_inbound(Request::new(AlterInboundRequest {
+                tag: "ss-chacha".to_owned(),
+                operation: Some(TypedMessage {
+                    r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                    value: op.encode_to_vec(),
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 
     #[tokio::test]
@@ -2643,16 +2744,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            h_client
-                .remove_outbound(RemoveOutboundRequest {
-                    tag: "DYN_BLOCK".into(),
-                })
-                .await
-                .unwrap_err()
-                .code(),
-            tonic::Code::NotFound
-        );
+        // Xray answers OK for an unknown outbound tag.
+        h_client
+            .remove_outbound(RemoveOutboundRequest {
+                tag: "DYN_BLOCK".into(),
+            })
+            .await
+            .unwrap();
 
         // 4. RoutingService: GetBalancerInfo, OverrideBalancerTarget, AddRule, ListRule,
         //    TestRoute, SubscribeRoutingStats, RemoveRule
@@ -2703,6 +2801,7 @@ mod tests {
                 ],
                 ..Default::default()
             }],
+            ..Default::default()
         };
         r_client
             .add_rule(routing::AddRuleRequest {
@@ -3090,5 +3189,26 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(router.routing_subscriber_count(), 0);
+    }
+
+    #[test]
+    fn balancing_rules_in_add_rule_are_rejected_not_dropped() {
+        let cfg = PbRouterConfig {
+            balancing_rule: vec![vec![1, 2, 3]],
+            ..Default::default()
+        };
+        let Err(err) = decode_add_rules(routing::TypedMessage {
+            r#type: "xray.app.router.Config".into(),
+            value: cfg.encode_to_vec(),
+        }) else {
+            panic!("balancing rules must be rejected");
+        };
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    #[test]
+    fn user_added_through_the_api_is_dynamic() {
+        let user = Client::new("d@test".into(), "").unwrap().with_dynamic();
+        assert!(user.is_dynamic());
     }
 }

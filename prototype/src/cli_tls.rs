@@ -117,6 +117,7 @@ pub async fn execute_tls(args: &[String]) -> Result<String> {
         "certChainHash" | "certchainhash" => cmd_hash(rest, true),
         "inspect" => cmd_inspect(rest),
         "ping" => cmd_ping(rest).await,
+        "ech" => cmd_ech(rest),
         other => bail!("unknown tls subcommand: {other}\nRun 'xrust help tls' for usage."),
     }
 }
@@ -161,10 +162,12 @@ fn take_str_flag(key: &str, val: Option<&str>, args: &[String], idx: &mut usize)
 pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64> {
     let s = raw.trim();
     ensure!(!s.is_empty(), "empty duration");
-    if let Ok(hours) = s.parse::<u64>() {
-        // Plain integer treated as seconds only if explicitly requested; Go uses unit suffix.
-        return Ok(hours);
-    }
+    // Go `flag.Duration` rejects bare numbers ("missing unit"); only "0" is accepted there
+    // and it is rejected below as a non-positive validity.
+    ensure!(
+        !s.bytes().all(|b| b.is_ascii_digit()),
+        "invalid duration {s:?}: missing unit (e.g. 24h)"
+    );
     let bytes = s.as_bytes();
     let mut pos = 0usize;
     let mut total: u64 = 0;
@@ -300,7 +303,11 @@ fn cmd_cert(args: &[String]) -> Result<String> {
     let now = OffsetDateTime::now_utc();
     // Match Go Xray: NotBefore slightly in the past (-1h) to tolerate clock skew.
     params.not_before = now - TimeDuration::hours(1);
-    params.not_after = now + TimeDuration::seconds(expire_secs as i64);
+    let expire_i64 = i64::try_from(expire_secs).context("--expire is too large")?;
+    params.not_after = now
+        .checked_add(TimeDuration::seconds(expire_i64))
+        .filter(|t| t.year() <= 9999)
+        .context("--expire is too large")?;
 
     if is_ca {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -341,7 +348,7 @@ fn cmd_cert(args: &[String]) -> Result<String> {
         let key_path = format!("{prefix}.key");
         std::fs::write(&cert_path, &cert_pem)
             .with_context(|| format!("failed to write {cert_path}"))?;
-        std::fs::write(&key_path, &key_pem)
+        write_private_file(&key_path, key_pem.as_bytes())
             .with_context(|| format!("failed to write {key_path}"))?;
     }
 
@@ -360,8 +367,147 @@ fn cmd_cert(args: &[String]) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// tls ech (Xray main/commands/all/tls/ech.go)
+// ---------------------------------------------------------------------------
+
+/// Serialises an ECHConfig (draft-ietf-tls-esni, version 0xfe0d) with the same cipher-suite
+/// list as Xray: KDF {SHA256,SHA384,SHA512} x AEAD {AES128GCM,AES256GCM,ChaCha20Poly1305}.
+fn ech_config_bytes(config_id: u8, public_name: &[u8], public_key: &[u8]) -> Result<Vec<u8>> {
+    ensure!(public_name.len() <= 255, "serverName is too long");
+    let mut contents = Vec::new();
+    contents.push(config_id);
+    contents.extend_from_slice(&0x0020u16.to_be_bytes()); // DHKEM(X25519, HKDF-SHA256)
+    contents.extend_from_slice(&(public_key.len() as u16).to_be_bytes());
+    contents.extend_from_slice(public_key);
+    let mut suites = Vec::new();
+    for kdf in [1u16, 2, 3] {
+        for aead in [1u16, 2, 3] {
+            suites.extend_from_slice(&kdf.to_be_bytes());
+            suites.extend_from_slice(&aead.to_be_bytes());
+        }
+    }
+    contents.extend_from_slice(&(suites.len() as u16).to_be_bytes());
+    contents.extend_from_slice(&suites);
+    contents.push(0); // maximum_name_length
+    contents.push(public_name.len() as u8);
+    contents.extend_from_slice(public_name);
+    contents.extend_from_slice(&0u16.to_be_bytes()); // no extensions
+    let mut out = Vec::with_capacity(contents.len() + 4);
+    out.extend_from_slice(&0xfe0du16.to_be_bytes());
+    out.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    out.extend_from_slice(&contents);
+    Ok(out)
+}
+
+/// Splits an `ECHServerKeys` blob (`[u16 len][priv][u16 len][config]`...) into ECHConfigs and
+/// returns the ECHConfigList body (each config prefixed by a u16 length).
+fn ech_configs_from_keys(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut s = data;
+    while !s.is_empty() {
+        ensure!(s.len() >= 2, "invalid length");
+        let key_len = u16::from_be_bytes([s[0], s[1]]) as usize;
+        ensure!(s.len() >= key_len + 4, "invalid length");
+        let cfg_len = u16::from_be_bytes([s[key_len + 2], s[key_len + 3]]) as usize;
+        ensure!(s.len() >= 4 + key_len + cfg_len, "invalid length");
+        let cfg = &s[key_len + 4..key_len + 4 + cfg_len];
+        out.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+        out.extend_from_slice(cfg);
+        s = &s[4 + key_len + cfg_len..];
+    }
+    Ok(out)
+}
+
+fn cmd_ech(args: &[String]) -> Result<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    let mut server_name = "cloudflare-ech.com".to_owned();
+    let mut pem_out = false;
+    let mut input = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some((k, v)) = split_flag(&args[i]) {
+            match k {
+                "serverName" | "servername" => server_name = take_str_flag(k, v, args, &mut i)?,
+                "pem" => pem_out = parse_bool_flag(v)?,
+                "i" => input = take_str_flag(k, v, args, &mut i)?,
+                _ => bail!("unknown flag for tls ech: {}", args[i]),
+            }
+        } else {
+            bail!("unexpected argument for tls ech: {}", args[i]);
+        }
+        i += 1;
+    }
+
+    let (config_buf, key_buf) = if input.is_empty() {
+        let mut private = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut private).map_err(|_| anyhow!("CSPRNG failed"))?;
+        // X25519 clamping is applied inside the scalar multiplication, public key from raw bytes.
+        let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            &private,
+        )
+        .map_err(|_| anyhow!("invalid X25519 private key"))?;
+        let public = key
+            .compute_public_key()
+            .map_err(|_| anyhow!("X25519 public key derivation failed"))?;
+        let cfg = ech_config_bytes(0, server_name.as_bytes(), public.as_ref())?;
+        let mut config_list = Vec::new();
+        config_list.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+        config_list.extend_from_slice(&cfg);
+        let mut keys = Vec::new();
+        keys.extend_from_slice(&(private.len() as u16).to_be_bytes());
+        keys.extend_from_slice(&private);
+        keys.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+        keys.extend_from_slice(&cfg);
+        (config_list, keys)
+    } else {
+        let decoded = match STANDARD.decode(&input) {
+            Ok(d) => d,
+            Err(e) => return Ok(format!("Failed to decode ECHServerKeys: {e}")),
+        };
+        match ech_configs_from_keys(&decoded) {
+            Ok(list) => (list, decoded),
+            Err(e) => return Ok(format!("Failed to decode ECHServerKeys: {e}")),
+        }
+    };
+
+    if pem_out {
+        let enc = pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF);
+        let cfg_pem = pem::encode_config(&pem::Pem::new("ECH CONFIGS", config_buf), enc);
+        let key_pem = pem::encode_config(&pem::Pem::new("ECH KEYS", key_buf), enc);
+        Ok(format!("{}{}", cfg_pem.trim_end(), "\n") + key_pem.trim_end())
+    } else {
+        Ok(format!(
+            "ECH config list: \n{}\nECH server keys: \n{}",
+            STANDARD.encode(&config_buf),
+            STANDARD.encode(&key_buf)
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Certificate parsing helpers (hash / inspect / ping)
 // ---------------------------------------------------------------------------
+
+/// Writes a private key file with mode 0600 on Unix (not world-readable).
+fn write_private_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(data)
+}
 
 fn read_input_bytes(path: &str) -> Result<Vec<u8>> {
     if path == "-" || path == "stdin:" {
@@ -517,7 +663,8 @@ fn cmd_hash(args: &[String], include_chain: bool) -> Result<String> {
         }
         i += 1;
     }
-    let path = cert_path.context("certificate path is required (--cert <cert.pem>)")?;
+    // Go tls hash defaults to fullchain.pem.
+    let path = cert_path.unwrap_or_else(|| "fullchain.pem".to_owned());
     let raw = read_input_bytes(&path)?;
     let ders = load_cert_ders(&raw)?;
 
@@ -1225,11 +1372,64 @@ mod tests {
     }
 
     #[test]
+    fn tls_ech_generates_and_restores_config_list() {
+        use base64::Engine as _;
+        let out = cmd_ech(&sv(&["--serverName=ech.example.com"])).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "ECH config list: ");
+        assert_eq!(lines[2], "ECH server keys: ");
+        let list = base64::engine::general_purpose::STANDARD
+            .decode(lines[1])
+            .unwrap();
+        // u16 list-length prefix covers one config starting with version 0xfe0d.
+        assert_eq!(
+            u16::from_be_bytes([list[0], list[1]]) as usize,
+            list.len() - 2
+        );
+        assert_eq!(&list[2..4], &[0xfe, 0x0d]);
+        assert!(list.windows(15).any(|w| w == b"ech.example.com"));
+        // Restore from keys reproduces the same config list.
+        let restored = cmd_ech(&sv(&["-i", lines[3]])).unwrap();
+        assert_eq!(restored.lines().nth(1).unwrap(), lines[1]);
+        let pem = cmd_ech(&sv(&["--pem"])).unwrap();
+        assert!(pem.contains("-----BEGIN ECH CONFIGS-----"));
+        assert!(pem.contains("-----BEGIN ECH KEYS-----"));
+        assert!(
+            cmd_ech(&sv(&["-i", "!!!"]))
+                .unwrap()
+                .starts_with("Failed to decode")
+        );
+    }
+
+    #[test]
     fn duration_parser_handles_go_units() {
         assert_eq!(parse_duration_secs("24h").unwrap(), 86400);
         assert_eq!(parse_duration_secs("1h30m15s").unwrap(), 5415);
         assert_eq!(parse_duration_secs("90d").unwrap(), 90 * 86400);
         assert!(parse_duration_secs("0h").is_err());
         assert!(parse_duration_secs("12w").is_err());
+        // bare numbers have no unit (Go flag.Duration rejects them)
+        assert!(parse_duration_secs("90").is_err());
+        assert!(parse_duration_secs("0").is_err());
+    }
+
+    #[test]
+    fn cert_rejects_overflowing_expire_and_key_is_private() {
+        assert!(cmd_cert(&sv(&["--expire=99999999999h"])).is_err());
+        assert!(cmd_cert(&sv(&["--expire=0"])).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = std::env::temp_dir().join(format!("xrust-key-perm-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let prefix = tmp.join("k");
+            cmd_cert(&sv(&[&format!("--file={}", prefix.display())])).unwrap();
+            let mode = std::fs::metadata(tmp.join("k.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

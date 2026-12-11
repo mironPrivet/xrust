@@ -69,7 +69,7 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(String, Vec
     loop {
         if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
             let rest = data.split_off(end + 4);
-            return Ok((String::from_utf8(data).context("header is not text")?, rest));
+            return Ok((String::from_utf8_lossy(&data).into_owned(), rest));
         }
         ensure!(data.len() < HEADER_LIMIT, "oversized HTTPUpgrade header");
         ensure!(

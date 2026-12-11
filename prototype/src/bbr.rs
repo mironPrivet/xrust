@@ -300,7 +300,13 @@ impl Packets {
         let Some(index) = number.checked_sub(self.first) else {
             return;
         };
-        let index = index as usize;
+        let mut index = index as usize;
+        // A huge gap (ack-only packets use numbers too) would allocate a slot for each.
+        if index > 4 * MAX_WINDOW_PACKETS as usize {
+            self.slots.clear();
+            self.first = number;
+            index = 0;
+        }
         if index >= self.slots.len() {
             self.slots.resize(index + 1, None);
         }
@@ -847,7 +853,7 @@ impl Bbr {
             return;
         }
         if self.pacing_rate == 0
-            && let Some(min) = self.transport_min_rtt
+            && let Some(min) = self.transport_min_rtt.filter(|min| !min.is_zero())
         {
             self.pacing_rate = rate(self.initial(), min);
             return;
@@ -883,16 +889,18 @@ impl Bbr {
         if self.mode == Mode::ProbeRtt {
             return;
         }
-        let mut target = self.target_window(self.window_gain) + self.headroom();
+        let mut target = self
+            .target_window(self.window_gain)
+            .saturating_add(self.headroom());
         if self.full_bandwidth {
-            target += self.sampler.height.filter.best().extra;
+            target = target.saturating_add(self.sampler.height.filter.best().extra);
         } else if self.config.startup_aggregation {
-            target += extra_acked;
+            target = target.saturating_add(extra_acked);
         }
         if self.full_bandwidth {
-            self.window = target.min(self.window + bytes_acked);
+            self.window = target.min(self.window.saturating_add(bytes_acked));
         } else if self.window < target || self.sampler.total_acked < self.initial() {
-            self.window += bytes_acked;
+            self.window = self.window.saturating_add(bytes_acked);
         }
         self.window = self.window.max(self.min_window()).min(self.max_window());
     }
@@ -1088,6 +1096,32 @@ impl ControllerFactory for BbrConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_packet_number_gap_does_not_allocate_every_slot() {
+        let now = Instant::now();
+        let packet = Packet {
+            sent: now,
+            size: 1200,
+            total_sent_at_last_acked: 0,
+            last_acked_sent: None,
+            last_acked_at: now,
+            state: SendState {
+                app_limited: false,
+                total_sent: 0,
+                total_acked: 0,
+                in_flight: 0,
+            },
+        };
+        let mut packets = Packets::default();
+        packets.insert(0, packet);
+        packets.insert(5_000_000, packet);
+        assert!(packets.slots.len() <= 1);
+        assert!(packets.get(5_000_000).is_some());
+        assert!(packets.get(0).is_none());
+        packets.insert(5_000_010, packet);
+        assert!(packets.get(5_000_010).is_some());
+    }
 
     /// A bottleneck of `rate` bytes per second behind `rtt`, dropping every
     /// `drop`th packet, driven the way quinn drives a controller.

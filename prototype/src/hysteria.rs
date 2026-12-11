@@ -489,12 +489,8 @@ async fn authenticate(
             return Ok(None);
         };
         let (request, mut stream) = timeout(CONNECT_TIMEOUT, resolver.resolve_request()).await??;
-        let is_hysteria_host = request.uri().host() == Some("hysteria")
-            || request
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-                == Some("hysteria");
+        // Go checks only r.Host (the :authority), never a separate Host header.
+        let is_hysteria_host = request.uri().host() == Some("hysteria");
         let auth = (request.method() == http::Method::POST
             && is_hysteria_host
             && request.uri().path() == "/auth")
@@ -613,6 +609,15 @@ async fn read_varint(input: &mut (impl AsyncRead + Unpin)) -> Result<u64> {
     Ok(value)
 }
 
+pub(crate) fn varint_len(value: u64) -> usize {
+    match value {
+        0..64 => 1,
+        64..16_384 => 2,
+        16_384..1_073_741_824 => 4,
+        _ => 8,
+    }
+}
+
 pub(crate) fn put_varint(buffer: &mut impl BufMut, value: u64) {
     match value {
         0..64 => buffer.put_u8(value as u8),
@@ -690,11 +695,10 @@ async fn tcp_stream(
             read_varint(&mut receive).await? == FRAME_TCP_REQUEST,
             "not a Hysteria TCP request"
         );
-        let length = read_varint(&mut receive).await? as usize;
-        ensure!(
-            (1..=MAX_ADDRESS).contains(&length),
-            "invalid address length"
-        );
+        let length = usize::try_from(read_varint(&mut receive).await?)
+            .ok()
+            .filter(|length| (1..=MAX_ADDRESS).contains(length))
+            .context("invalid address length")?;
         let mut address = vec![0; length];
         receive.read_exact(&mut address).await?;
         let padding = read_varint(&mut receive).await?;
@@ -812,9 +816,14 @@ impl Datagram {
         out.freeze()
     }
 
+    /// Exact encoded header length (varint length of the address is 1/2/4/8 bytes).
+    fn header_size(&self) -> usize {
+        UDP_HEADER + varint_len(self.address.len() as u64) + self.address.len()
+    }
+
     /// Splits a packet into datagrams of at most `limit` bytes.
     pub fn fragments(self, limit: usize, id: u16) -> Vec<Self> {
-        let header = UDP_HEADER + 2 + self.address.len();
+        let header = self.header_size();
         if header + self.data.len() <= limit {
             return vec![self];
         }
@@ -919,6 +928,31 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
     }
 }
 
+/// Last-activity clock of one UDP session, shared by the uplink and downlink halves.
+struct Activity {
+    start: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn deadline(&self, idle: Duration) -> tokio::time::Instant {
+        let last = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
+        self.start + Duration::from_millis(last) + idle
+    }
+}
+
 async fn udp_session(
     connection: quinn::Connection,
     session: Arc<Session>,
@@ -933,10 +967,25 @@ async fn udp_session(
         sniffing: &session.inbound.sniffing,
         flow: session.flow(),
     };
+    let activity = Activity::new();
+    let idle = session.inbound.udp_idle;
     let send = async {
-        while let Ok(Some(packet)) = timeout(session.inbound.udp_idle, input.recv()).await {
-            if packets.send(packet).await.is_err() {
-                break;
+        // Idle time counts traffic in both directions, as Go's InterConn does.
+        loop {
+            let deadline = activity.deadline(idle);
+            tokio::select! {
+                packet = input.recv() => {
+                    let Some(packet) = packet else { break };
+                    activity.touch();
+                    if packets.send(packet).await.is_err() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    if activity.deadline(idle) <= tokio::time::Instant::now() {
+                        break;
+                    }
+                }
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -944,6 +993,7 @@ async fn udp_session(
     let receive = async {
         let mut next: u16 = 0;
         while let Some(reply) = replies.recv().await {
+            activity.touch();
             let Some(limit) = connection.max_datagram_size() else {
                 continue;
             };
@@ -1077,7 +1127,8 @@ mod tests {
             serde_json::json!({"congestion": "force-brutal", "brutalUp": "100 mbps"}),
         ))
         .unwrap();
-        assert_eq!(forced.brutal_rate(0), 12_500_000);
+        // 100 mbps = 100 * 2^20 / 8 (Go Bandwidth.Bps uses binary multiples).
+        assert_eq!(forced.brutal_rate(0), 13_107_200);
     }
 
     #[test]
@@ -1103,6 +1154,37 @@ mod tests {
             whole.unwrap(),
             (0..3000).map(|i| i as u8).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn fragment_header_size_is_exact() {
+        let address = "192.0.2.1:53".to_string();
+        let mut datagram = Datagram {
+            session: 1,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address,
+            data: Bytes::new(),
+        };
+        assert_eq!(datagram.header_size(), UDP_HEADER + 1 + 12);
+        // Exactly fits the limit: no fragmentation.
+        datagram.data = vec![7u8; 1200 - datagram.header_size()].into();
+        assert_eq!(datagram.fragments(1200, 3).len(), 1);
+        assert_eq!(varint_len(63), 1);
+        assert_eq!(varint_len(64), 2);
+        assert_eq!(varint_len(16_384), 4);
+        assert_eq!(varint_len(1 << 30), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_deadline_moves_with_traffic() {
+        let activity = Activity::new();
+        let idle = Duration::from_secs(60);
+        let first = activity.deadline(idle);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        activity.touch();
+        assert_eq!(activity.deadline(idle) - first, Duration::from_secs(30));
     }
 
     #[test]

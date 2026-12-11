@@ -379,7 +379,7 @@ impl ClientInstance {
         self: &Arc<Self>,
         mut conn: S,
     ) -> Result<EncryptedStream<S>> {
-        let use_aes = true;
+        let use_aes = has_aes_hardware();
         let iv_and_relays_len = 16 + self.relays_length;
         let pfs_kex_len = 18 + 1184 + 32 + 16;
         let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
@@ -639,6 +639,40 @@ enum ServerRelayKey {
 const MAX_SERVER_SESSIONS: usize = 65_536;
 const MAX_SEEN_NFS_KEYS_PER_SESSION: usize = 16_384;
 
+/// Go `protocol.HasAESGCMHardwareSupport`: the client picks AES-GCM only with
+/// hardware AES, otherwise ChaCha20-Poly1305 (the server accepts both).
+fn has_aes_hardware() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        true
+    }
+}
+
+/// Tell the client its ticket is unusable: noise that never parses as a
+/// record header, so it starts a fresh 1-RTT handshake.
+async fn send_ticket_noise<S: AsyncWrite + Unpin>(conn: &mut S) {
+    let noise_len = rand_between(1279, 2279) as usize;
+    let mut noise = vec![0u8; noise_len];
+    loop {
+        let _ = rand::fill(&mut noise);
+        let hdr = [noise[0], noise[1], noise[2], noise[3], noise[4]];
+        if decode_header(&hdr).is_err() {
+            break;
+        }
+    }
+    let _ = conn.write_all(&noise).await;
+    let _ = conn.flush().await;
+}
+
 struct ServerSession {
     pfs_key: Vec<u8>,
     expire: Instant,
@@ -891,23 +925,19 @@ impl ServerInstance {
                 map.get(&ticket).filter(|s| s.is_resumable(now)).cloned()
             };
             let Some(session) = session else {
-                let noise_len = rand_between(1279, 2279) as usize;
-                let mut noise = vec![0u8; noise_len];
-                loop {
-                    let _ = rand::fill(&mut noise);
-                    let hdr = [noise[0], noise[1], noise[2], noise[3], noise[4]];
-                    if decode_header(&hdr).is_err() {
-                        break;
-                    }
-                }
-                let _ = conn.write_all(&noise).await;
-                let _ = conn.flush().await;
+                send_ticket_noise(&mut conn).await;
                 bail!("expired VLESS encryption ticket");
             };
             {
                 let mut nfs_arr = [0u8; 32];
                 nfs_arr.copy_from_slice(&nfs_key[..32]);
-                session.record_nfs_key(nfs_arr)?;
+                if let Err(err) = session.record_nfs_key(nfs_arr) {
+                    // Lost the race for the last slot: same as a full session.
+                    if err.to_string().contains("limit exceeded") {
+                        send_ticket_noise(&mut conn).await;
+                    }
+                    return Err(err);
+                }
             }
 
             let mut united_key = Vec::with_capacity(session.pfs_key.len() + nfs_key.len());
@@ -1444,6 +1474,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ticket_noise_never_parses_as_a_record_header() {
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        send_ticket_noise(&mut server).await;
+        drop(server);
+        let mut noise = Vec::new();
+        client.read_to_end(&mut noise).await.unwrap();
+        assert!((1279..2279).contains(&noise.len()));
+        assert!(decode_header(&[noise[0], noise[1], noise[2], noise[3], noise[4]]).is_err());
+    }
+
+    #[test]
+    fn aes_hardware_detection_does_not_panic() {
+        let _ = has_aes_hardware();
     }
 
     #[test]

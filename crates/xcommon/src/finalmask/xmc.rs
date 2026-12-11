@@ -302,6 +302,9 @@ pub struct XmcTcpState {
     handshake_read_done: bool,
     enc_cipher: Option<Aes128Cfb8>,
     dec_cipher: Option<Aes128Cfb8>,
+    /// Random per-connection IV of our sending direction, sent in the handshake
+    /// (Login Start for the client, Login Success for the server).
+    local_iv: [u8; 16],
     selected_profile: XmcProfile,
     read_raw_buf: Vec<u8>,
     dec_frame_buf: Vec<u8>,
@@ -315,9 +318,15 @@ impl XmcTcpState {
             .cloned()
             .ok_or_else(|| Error::new("xmc: missing profile"))?;
         let key = config.derive_session_key(&selected_profile.uuid);
-        let enc_cipher = Some(Aes128Cfb8::new_encrypt(config.crypto, &key, &key));
-        let dec_cipher = Some(Aes128Cfb8::new_decrypt(config.crypto, &key, &key));
+        // Each direction gets its own random IV, so identical plaintext never
+        // produces identical wire bytes across connections.
+        let mut local_iv = [0u8; 16];
+        config.crypto.fill(&mut local_iv);
+        let enc_cipher = Some(Aes128Cfb8::new_encrypt(config.crypto, &key, &local_iv));
+        // Replaced once the peer's IV has been read.
+        let dec_cipher = None;
         Ok(Self {
+            local_iv,
             config,
             is_server,
             preamble_sent: false,
@@ -354,6 +363,7 @@ impl XmcTcpState {
             let mut ls = Vec::new();
             write_mc_string(&mut ls, &self.selected_profile.username);
             ls.extend_from_slice(&self.selected_profile.uuid);
+            ls.extend_from_slice(&self.local_iv);
             write_mc_packet(&mut out, 0x00, &ls);
         } else {
             // Login Success (0x02): uuid, username, properties[1] = ("textures", value, true, sig)
@@ -365,6 +375,7 @@ impl XmcTcpState {
             write_mc_string(&mut body, &self.selected_profile.textures_value);
             body.push(1); // signed = true
             write_mc_string(&mut body, &self.selected_profile.textures_signature);
+            body.extend_from_slice(&self.local_iv);
             write_mc_packet(&mut out, 0x02, &body);
         }
         Some(out)
@@ -400,7 +411,10 @@ impl XmcTcpState {
                 };
                 ensure!(ls_pkt.packet_id == 0x00, "xmc: bad login start packet id");
                 let (username, u_len) = read_mc_string(&ls_pkt.data)?;
-                ensure!(ls_pkt.data.len() >= u_len + 16, "xmc: truncated login uuid");
+                ensure!(
+                    ls_pkt.data.len() >= u_len + 32,
+                    "xmc: truncated login uuid/iv"
+                );
                 let uuid: [u8; 16] = ls_pkt.data[u_len..u_len + 16].try_into().unwrap();
                 let matched = self
                     .config
@@ -408,11 +422,12 @@ impl XmcTcpState {
                     .iter()
                     .find(|p| p.username == username && p.uuid == uuid)
                     .ok_or_else(|| Error::new("xmc: unknown minecraft profile"))?;
+                let peer_iv: [u8; 16] = ls_pkt.data[u_len + 16..u_len + 32].try_into().unwrap();
                 let key = self.config.derive_session_key(&matched.uuid);
                 let c = self.config.crypto;
                 self.selected_profile = matched.clone();
-                self.dec_cipher = Some(Aes128Cfb8::new_decrypt(c, &key, &key));
-                self.enc_cipher = Some(Aes128Cfb8::new_encrypt(c, &key, &key));
+                self.dec_cipher = Some(Aes128Cfb8::new_decrypt(c, &key, &peer_iv));
+                self.enc_cipher = Some(Aes128Cfb8::new_encrypt(c, &key, &self.local_iv));
                 let consumed = hs_len + ls_len;
                 let rest = self.read_raw_buf.split_off(consumed);
                 self.read_raw_buf.clear();
@@ -426,11 +441,14 @@ impl XmcTcpState {
                     return Ok(());
                 };
                 ensure!(pkt.packet_id == 0x02, "xmc: bad login success packet id");
-                ensure!(pkt.data.len() >= 16, "xmc: truncated login success");
+                ensure!(pkt.data.len() >= 32, "xmc: truncated login success");
                 ensure!(
                     pkt.data[..16] == self.selected_profile.uuid,
                     "xmc: login profile uuid mismatch"
                 );
+                let peer_iv: [u8; 16] = pkt.data[pkt.data.len() - 16..].try_into().unwrap();
+                let key = self.config.derive_session_key(&self.selected_profile.uuid);
+                self.dec_cipher = Some(Aes128Cfb8::new_decrypt(self.config.crypto, &key, &peer_iv));
                 let rest = self.read_raw_buf.split_off(consumed);
                 self.read_raw_buf.clear();
                 self.handshake_read_done = true;
@@ -448,10 +466,10 @@ impl XmcTcpState {
             return Ok(());
         }
         let mut decrypted = wire.to_vec();
-        self.dec_cipher
-            .as_mut()
-            .expect("xmc dec_cipher")
-            .apply(&mut decrypted);
+        let Some(cipher) = self.dec_cipher.as_mut() else {
+            return Err(Error::new("xmc: data before handshake"));
+        };
+        cipher.apply(&mut decrypted);
         self.dec_frame_buf.extend_from_slice(&decrypted);
         while let Some((pkt, consumed)) = try_read_mc_packet(&self.dec_frame_buf)? {
             self.dec_frame_buf.drain(..consumed);
@@ -460,5 +478,47 @@ impl XmcTcpState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_crypto::CRYPTO;
+    use super::*;
+
+    fn config() -> XmcConfig {
+        XmcConfig::from_value(
+            &CRYPTO,
+            &serde_json::json!({"password": "pw", "profiles": [{
+                "username": "Steve_01", "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                "texturesValue": "dg==", "texturesSignature": "cw=="}]}),
+            true,
+        )
+        .unwrap()
+    }
+
+    /// Runs one connection and returns the client's first data bytes on the wire.
+    fn connection(plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (mut client, mut server) = (
+            XmcTcpState::new(config(), false).unwrap(),
+            XmcTcpState::new(config(), true).unwrap(),
+        );
+        let wire = client.encode_write(plain);
+        let mut got = Vec::new();
+        server.decode_read(&wire, &mut got).unwrap();
+        assert_eq!(got, plain);
+        let reply = server.encode_write(b"pong");
+        let mut back = Vec::new();
+        client.decode_read(&reply, &mut back).unwrap();
+        assert_eq!(back, b"pong");
+        (wire, reply)
+    }
+
+    #[test]
+    fn identical_plaintext_differs_across_connections() {
+        let (a, ra) = connection(b"GET / HTTP/1.1 same first record");
+        let (b, rb) = connection(b"GET / HTTP/1.1 same first record");
+        assert_ne!(a, b);
+        assert_ne!(ra, rb);
     }
 }

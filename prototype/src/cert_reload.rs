@@ -5,13 +5,16 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use rustls::ServerConfig;
 
+/// Modification time and size: a replacement that keeps the mtime still shows.
+type FileStamp = (Option<SystemTime>, Option<u64>);
+
 type ConfigBuilder = Arc<dyn Fn() -> Result<Arc<ServerConfig>> + Send + Sync>;
 
 struct FileReloader {
     cert_path: PathBuf,
     key_path: PathBuf,
     builder: ConfigBuilder,
-    last_mtimes: Mutex<(Option<SystemTime>, Option<SystemTime>)>,
+    last_mtimes: Mutex<(FileStamp, FileStamp)>,
 }
 
 /// Shared, hot-reloadable TLS server configuration holder.
@@ -75,6 +78,9 @@ impl ReloadableTlsAcceptor {
                 Ok(())
             }
             Err(error) => {
+                // Remember the files that failed, so the periodic check does not
+                // repeat the warning until they change again.
+                *reloader.last_mtimes.lock().unwrap() = mtimes;
                 eprintln!(
                     "WARNING: TLS certificate reload failed for {} (keeping last known good cert): {error:#}",
                     reloader.cert_path.display()
@@ -102,8 +108,11 @@ impl ReloadableTlsAcceptor {
     }
 }
 
-fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
+fn file_mtime(path: &std::path::Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.modified().ok(), Some(meta.len())),
+        Err(_) => (None, None),
+    }
 }
 
 /// Registry of all file-backed TLS acceptors in the process, driven by `SIGHUP`
@@ -235,6 +244,44 @@ mod tests {
             server_name,
         )
         .await
+    }
+
+    #[test]
+    fn periodic_check_sees_size_change_and_does_not_retry_a_bad_pair() {
+        let dir = std::env::temp_dir().join(format!("xrust-cert-stamp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_path, key_path) = (dir.join("s.crt"), dir.join("s.key"));
+        let (cert_pem, key_pem, _) = make_self_signed("a.example.test");
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+        let (cp, kp) = (cert_path.clone(), key_path.clone());
+        let acceptor = ReloadableTlsAcceptor::from_files(cert_path.clone(), key_path, move || {
+            build_server_config(&cp, &kp)
+        })
+        .unwrap();
+        assert!(!acceptor.check_mtime_and_reload());
+        // A broken file is reported once; the next tick finds nothing new.
+        std::fs::write(&cert_path, b"broken").unwrap();
+        assert!(!acceptor.check_mtime_and_reload());
+        let stamp = *acceptor
+            .reloader
+            .as_ref()
+            .unwrap()
+            .last_mtimes
+            .lock()
+            .unwrap();
+        assert_eq!(stamp.0.1, Some(6));
+        assert!(!acceptor.check_mtime_and_reload());
+        // The same mtime with another size still counts as a change.
+        let mtime = std::fs::metadata(&cert_path).unwrap().modified().unwrap();
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cert_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(acceptor.check_mtime_and_reload());
     }
 
     #[tokio::test]

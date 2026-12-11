@@ -16,26 +16,36 @@ async fn handshake_with_openssl(profile: ClientHelloProfile, groups: &str) {
     let (cert, key) = (directory.join("cert.pem"), directory.join("key.pem"));
     std::fs::write(&cert, certified.cert.pem()).unwrap();
     std::fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
-    // Reserve a port, then hand it to s_server.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut server = Command::new("openssl")
-        .args([
-            "s_server", "-tls1_3", "-naccept", "1", "-www", "-groups", groups,
-        ])
-        .args(["-accept", &port.to_string(), "-cert"])
-        .arg(&cert)
-        .arg("-key")
-        .arg(&key)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("openssl is required");
-    let mut lines = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
-    assert!(lines.any(|line| line.unwrap().starts_with("ACCEPT")));
+    // Reserve a port, then hand it to s_server. The port is free again for a
+    // moment in between, so another test can take it; retry with a new one.
+    let mut spawned = None;
+    for _ in 0..10 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = Command::new("openssl")
+            .args([
+                "s_server", "-tls1_3", "-naccept", "1", "-www", "-groups", groups,
+            ])
+            .args(["-accept", &port.to_string(), "-cert"])
+            .arg(&cert)
+            .arg("-key")
+            .arg(&key)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("openssl is required");
+        let mut lines = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+        if lines.any(|line| line.unwrap().starts_with("ACCEPT")) {
+            spawned = Some((port, server, lines));
+            break;
+        }
+        let _ = server.kill();
+        let _ = server.wait();
+    }
+    let (port, mut server, lines) = spawned.expect("openssl s_server did not start listening");
     std::thread::spawn(move || lines.for_each(drop));
 
     let mut roots = rustls::RootCertStore::empty();

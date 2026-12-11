@@ -168,7 +168,7 @@ pub(crate) struct RuleConfig {
     #[serde(default)]
     pub(crate) enabled: Option<bool>,
     #[serde(default)]
-    _attrs: Option<serde_json::Value>,
+    attrs: Option<serde_json::Value>,
     #[serde(default)]
     _remarks: String,
     #[serde(default)]
@@ -416,7 +416,8 @@ impl UsersMatcher {
     fn compile(items: Vec<String>) -> Result<Self> {
         let mut exact = HashSet::new();
         let mut patterns = Vec::new();
-        for item in items {
+        // Xray never matches an anonymous (empty) user.
+        for item in items.into_iter().filter(|item| !item.is_empty()) {
             if let Some(pat) = item.strip_prefix("regexp:") {
                 patterns.push(pat.to_owned());
             } else {
@@ -439,13 +440,13 @@ impl UsersMatcher {
 }
 
 #[derive(Default)]
-struct IpGroups {
+pub(crate) struct IpGroups {
     pos: IpRangeSet,
     neg: IpRangeSet,
 }
 
 impl IpGroups {
-    fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
+    pub(crate) fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
         let mut pos = IpRangeSetBuilder::default();
         let mut neg = IpRangeSetBuilder::default();
         let mut tmp = Vec::new();
@@ -480,8 +481,8 @@ impl IpGroups {
     }
 
     #[inline]
-    fn matches(&self, ip: IpAddr) -> bool {
-        match ip {
+    pub(crate) fn matches(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
             IpAddr::V4(v4) => {
                 (self.pos.has_v4() && self.pos.contains_v4(v4))
                     || (self.neg.has_v4() && !self.neg.contains_v4(v4))
@@ -583,6 +584,11 @@ const NET_TCP: u8 = 1 << 0;
 const NET_UDP: u8 = 1 << 1;
 
 #[inline]
+/// Xray ignores `routeOnly` for fake-IP destinations and `fakedns` protocols.
+fn route_only_applies(route_only: bool, has_fake: bool, protocol: &str) -> bool {
+    route_only && !has_fake && !matches!(protocol, "fakedns" | "fakedns+others")
+}
+
 fn network_bit(network: &str) -> u8 {
     match network {
         "tcp" => NET_TCP,
@@ -630,6 +636,16 @@ impl Rule {
             matches!(config.kind.as_str(), "" | "field"),
             "unsupported routing rule type"
         );
+        // `attrs` (HTTP header / :method matching) is not implemented: fail closed
+        // instead of silently widening the rule.
+        ensure!(
+            config.attrs.as_ref().is_none_or(|v| match v {
+                serde_json::Value::Null => true,
+                serde_json::Value::Object(map) => map.is_empty(),
+                _ => false,
+            }),
+            "routing rule attrs is not supported"
+        );
         let ips = IpGroups::compile(config.ip.into(), geodata)?;
         let sources = IpGroups::compile(config.source.into(), geodata)?;
         let locals = IpGroups::compile(config.local_ip.into(), geodata)?;
@@ -658,6 +674,7 @@ impl Rule {
             .collect();
         let protocols: Box<[Box<str>]> = Vec::from(config.protocol)
             .into_iter()
+            .filter(|p| !p.is_empty())
             .map(Box::<str>::from)
             .collect();
         let users = UsersMatcher::compile(config.user.into())?;
@@ -980,6 +997,7 @@ impl Router {
         self.policy.read().unwrap().has_portals
     }
 
+    #[cfg(test)]
     pub fn insert_local(&self, tag: String) {
         self.policy.write().unwrap().local.insert(tag);
     }
@@ -1106,16 +1124,14 @@ impl Router {
                 "duplicate balancer tag"
             );
         }
-        for rule in &mut rules {
+        for rule in &rules {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
                     handlers.contains_key(tag),
                     "rule references an unknown outbound or balancer"
                 ),
                 Destination::Balancer(tag) => {
-                    if !balancers.contains_key(tag) {
-                        rule.tag = Destination::Block;
-                    }
+                    ensure!(balancers.contains_key(tag), "balancer {tag:?} not found")
                 }
                 Destination::Block => {}
             }
@@ -1135,12 +1151,13 @@ impl Router {
                 current = next;
             }
         }
-        let (resolve_before, resolve_on_miss) = match config.domain_strategy.as_str() {
-            "" | "AsIs" => (false, false),
-            "IPIfNonMatch" => (false, true),
-            "IPOnDemand" => (true, false),
-            _ => bail!("unsupported domain strategy"),
-        };
+        // As Xray (infra/conf/router.go): case-insensitive, unknown means AsIs.
+        let (resolve_before, resolve_on_miss) =
+            match config.domain_strategy.to_ascii_lowercase().as_str() {
+                "ipifnonmatch" => (false, true),
+                "ipondemand" => (true, false),
+                _ => (false, false),
+            };
         let observer_tags: Vec<String> = handlers.keys().cloned().collect();
         let observer = if let Some(obs) = observatory {
             Some(Arc::new(Observer::Observatory(Observatory::new(
@@ -1253,6 +1270,7 @@ impl Router {
         policy.fakedns = Some(fakedns);
     }
 
+    #[cfg(test)]
     pub fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
         self.policy.read().unwrap().fakedns.clone()
     }
@@ -1463,18 +1481,37 @@ impl Router {
 
         let mut policy = self.policy.write().unwrap();
         let policy = &mut *policy;
-        for (rule, _) in &mut compiled {
+        for (rule, _) in &compiled {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
                     policy.outbounds.contains_key(tag),
                     "rule references unknown outbound {tag:?}"
                 ),
-                Destination::Balancer(tag) => {
-                    if !policy.balancers.contains_key(tag) {
-                        rule.tag = Destination::Block;
-                    }
-                }
+                Destination::Balancer(tag) => ensure!(
+                    policy.balancers.contains_key(tag),
+                    "balancer {tag:?} not found"
+                ),
                 Destination::Block => {}
+            }
+        }
+        // Xray: "duplicate ruleTag" against live rules (when appending) and
+        // within the batch itself.
+        {
+            let mut seen = std::collections::HashSet::new();
+            for (rule, _) in &compiled {
+                if rule.rule_tag.is_empty() {
+                    continue;
+                }
+                ensure!(
+                    seen.insert(rule.rule_tag.as_str())
+                        && !(should_append
+                            && policy
+                                .rules
+                                .iter()
+                                .any(|r| !r.removed && r.rule_tag == rule.rule_tag)),
+                    "duplicate ruleTag {:?}",
+                    rule.rule_tag
+                );
             }
         }
         let base = if should_append { policy.rules.len() } else { 0 };
@@ -1652,6 +1689,7 @@ impl Router {
         self.policy.read().unwrap().observer.clone()
     }
 
+    #[cfg(test)]
     pub fn hints(&self) -> &Arc<crate::hints::HintCache> {
         &self.hints
     }
@@ -1788,22 +1826,29 @@ impl Router {
         } else {
             None
         };
+        let has_fake = faked.is_some();
         let sniffed = sniffing
-            .routing_domain(detected)
+            .routing_domain(
+                detected,
+                match target.host {
+                    Host::Ip(ip) => Some(ip),
+                    Host::Name(_) => None,
+                },
+            )
             .map(|name| Target {
                 host: Host::Name(name.into()),
                 port: target.port,
             })
             .or(faked);
         let route_target = sniffed.as_ref().unwrap_or(target);
-        let connect_target = if sniffing.route_only {
-            target
-        } else {
-            route_target
-        };
-        let initial_ip = match route_target.host {
-            Host::Ip(ip) => Some(ip),
-            Host::Name(_) => None,
+        // As Xray (dispatcher/default.go): routeOnly never applies to fake-IP targets.
+        let route_only = route_only_applies(sniffing.route_only, has_fake, detected.protocol);
+        let connect_target = if route_only { target } else { route_target };
+        // With routeOnly the real destination IP stays visible to `ip` rules.
+        let initial_ip = match (&target.host, &route_target.host) {
+            (Host::Ip(ip), _) if route_only => Some(*ip),
+            (_, Host::Ip(ip)) => Some(*ip),
+            _ => None,
         };
         let mut domain_stack = [0u8; 256];
         let domain_lower = match &route_target.host {
@@ -2089,6 +2134,105 @@ mod tests {
             peer: peer.parse().unwrap(),
             listener: listener.parse().unwrap(),
         }
+    }
+
+    #[test]
+    fn domain_strategy_is_case_insensitive_and_unknown_is_as_is() {
+        for strategy in ["ipifnonmatch", "IpIfNonMatch", "IPONDEMAND", "bogus"] {
+            test_router(json!({"domainStrategy": strategy, "rules": []}));
+        }
+    }
+
+    #[test]
+    fn unknown_balancer_tag_is_a_config_error() {
+        let outbounds = vec![
+            serde_json::from_value(json!({
+                "tag": "DEFAULT", "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{"type": "field", "network": "tcp", "balancerTag": "missing"}]
+        }))
+        .unwrap();
+        assert!(Router::new(routing, outbounds, None, None).is_err());
+    }
+
+    #[test]
+    fn rule_attrs_fail_closed_and_empty_entries_are_ignored() {
+        let outbounds = || {
+            vec![
+                serde_json::from_value(json!({
+                    "tag": "DEFAULT", "protocol": "socks",
+                    "settings": {"address": "127.0.0.1", "port": 1}
+                }))
+                .unwrap(),
+            ]
+        };
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{"type": "field", "attrs": {":method": "GET"}, "outboundTag": "DEFAULT"}]
+        }))
+        .unwrap();
+        assert!(Router::new(routing, outbounds(), None, None).is_err());
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{"type": "field", "protocol": ["http", ""], "outboundTag": "DEFAULT"}]
+        }))
+        .unwrap();
+        assert!(Router::new(routing, outbounds(), None, None).is_ok());
+    }
+
+    #[test]
+    fn empty_protocol_and_user_entries_never_match() {
+        let users = UsersMatcher::compile(vec![String::new()]).unwrap();
+        assert!(users.is_empty());
+        assert!(!users.matches(""));
+    }
+
+    #[test]
+    fn ip_groups_match_ipv4_mapped_ipv6() {
+        let mut geodata = Geodata::default();
+        let groups = IpGroups::compile(vec!["10.0.0.0/8".into()], &mut geodata).unwrap();
+        assert!(groups.matches("::ffff:10.1.2.3".parse().unwrap()));
+        assert!(!groups.matches("::ffff:11.1.2.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn route_only_ignored_for_fake_ip_targets() {
+        assert!(route_only_applies(true, false, "tls"));
+        assert!(!route_only_applies(true, true, "tls"));
+        assert!(!route_only_applies(true, false, "fakedns"));
+        assert!(!route_only_applies(false, false, "tls"));
+    }
+
+    #[tokio::test]
+    async fn route_only_keeps_real_ip_for_ip_rules() {
+        let router = test_router(json!({
+            "rules": [{"type": "field", "ip": ["10.0.0.0/8"], "outboundTag": "EXIT"}]
+        }));
+        let sniffing: Sniffing = serde_json::from_value(json!({
+            "enabled": true, "destOverride": ["tls"], "routeOnly": true
+        }))
+        .unwrap();
+        let detected = Detected {
+            protocol: "tls",
+            domain: Some("example.com".into()),
+        };
+        let t = Target {
+            host: Host::Ip("10.1.2.3".parse().unwrap()),
+            port: 443,
+        };
+        let route = router
+            .route(
+                &t,
+                "tcp",
+                flow("127.0.0.1:1", "127.0.0.1:2", ""),
+                &sniffing,
+                &detected,
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.tag, "EXIT");
     }
 
     #[tokio::test]
@@ -3007,6 +3151,39 @@ mod tests {
         run_bench("IPv6 CIDR hit (2k v6)", &|_| {
             policy.match_direct(black_box(&q_ip), Some(black_box(v6_hit)))
         });
+    }
+
+    #[test]
+    fn add_rules_rejects_duplicate_rule_tag_and_unknown_balancer() {
+        let outbounds: Vec<Outbound> =
+            serde_json::from_value(json!([{ "tag": "direct", "protocol": "freedom" }])).unwrap();
+        let router = Router::new(RoutingConfig::default(), outbounds, None, None).unwrap();
+        let rule = |tag: &str| -> Vec<RuleConfig> {
+            serde_json::from_value(json!([{
+                "type": "field", "domain": ["domain:a.example"],
+                "outboundTag": "direct", "ruleTag": tag
+            }]))
+            .unwrap()
+        };
+        router.add_rules(rule("t1"), true).unwrap();
+        let err = router.add_rules(rule("t1"), true).unwrap_err().to_string();
+        assert!(err.contains("duplicate ruleTag"), "{err}");
+        // A removed rule frees its tag.
+        assert!(router.remove_rule("t1"));
+        router.add_rules(rule("t1"), true).unwrap();
+        // Duplicates within one batch are refused too.
+        let batch: Vec<RuleConfig> = serde_json::from_value(json!([
+            {"type": "field", "domain": ["domain:a.example"], "outboundTag": "direct", "ruleTag": "x"},
+            {"type": "field", "domain": ["domain:b.example"], "outboundTag": "direct", "ruleTag": "x"}
+        ]))
+        .unwrap();
+        assert!(router.add_rules(batch, true).is_err());
+        let unknown: Vec<RuleConfig> = serde_json::from_value(json!([
+            {"type": "field", "domain": ["domain:a.example"], "balancerTag": "nope"}
+        ]))
+        .unwrap();
+        let err = router.add_rules(unknown, true).unwrap_err().to_string();
+        assert!(err.contains("not found"), "{err}");
     }
 
     #[test]

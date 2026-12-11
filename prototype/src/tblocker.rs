@@ -16,6 +16,8 @@ use crate::state::State;
 const DEFAULT_BAN_DURATION: Duration = Duration::from_secs(30 * 60);
 const MAX_BAN_ENTRIES: usize = 65_536;
 const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest ban accepted; keeps `Instant + Duration` far from overflow.
+pub const MAX_BAN: Duration = Duration::from_secs(10 * 365 * 86_400);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleAction {
@@ -106,7 +108,10 @@ pub fn parse_ban_duration(text: &str) -> Result<Duration> {
             .context("ban duration overflow")?;
         rest = &after_digits[unit_end..];
     }
-    ensure!(total_secs > 0, "ban duration must be positive");
+    ensure!(
+        total_secs > 0 && total_secs <= MAX_BAN.as_secs(),
+        "ban duration must be between 1s and 10 years"
+    );
     Ok(Duration::from_secs(total_secs))
 }
 
@@ -126,6 +131,10 @@ impl BanTable {
         {
             return;
         }
+        self.sweep(now);
+    }
+
+    fn sweep(&mut self, now: Instant) {
         self.ips.retain(|_, until| *until > now);
         self.emails.retain(|_, until| *until > now);
         self.ids.retain(|_, until| *until > now);
@@ -151,7 +160,28 @@ impl BanRegistry {
     }
 
     pub fn attach_state(&self, state: &Arc<State>) {
-        *self.state.write().unwrap() = Arc::downgrade(state);
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(state);
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, BanTable> {
+        self.table.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BanTable> {
+        self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drops expired bans and resets the fast-path flags once a table is empty.
+    /// Called when a table fills up and may be called from a timer.
+    pub fn sweep_expired(&self) {
+        let mut table = self.write();
+        table.sweep(Instant::now());
+        self.has_ip_bans
+            .store(!table.ips.is_empty(), Ordering::Release);
+        self.has_user_bans.store(
+            !table.emails.is_empty() || !table.ids.is_empty(),
+            Ordering::Release,
+        );
     }
 
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
@@ -159,12 +189,7 @@ impl BanRegistry {
             return false;
         }
         let now = Instant::now();
-        self.table
-            .read()
-            .unwrap()
-            .ips
-            .get(&ip)
-            .is_some_and(|until| *until > now)
+        self.read().ips.get(&ip).is_some_and(|until| *until > now)
     }
 
     pub fn is_user_banned(&self, email: &str, id: Uuid) -> bool {
@@ -172,7 +197,7 @@ impl BanRegistry {
             return false;
         }
         let now = Instant::now();
-        let table = self.table.read().unwrap();
+        let table = self.read();
         if !email.is_empty() && table.emails.get(email).is_some_and(|until| *until > now) {
             return true;
         }
@@ -181,32 +206,56 @@ impl BanRegistry {
 
     pub fn ban_ip(&self, ip: IpAddr, duration: Duration) {
         let now = Instant::now();
-        let until = now + duration;
-        let mut table = self.table.write().unwrap();
+        let until = now.checked_add(duration).unwrap_or(now + MAX_BAN);
+        let mut table = self.write();
+        table.maybe_sweep(now);
         if table.ips.len() >= MAX_BAN_ENTRIES && !table.ips.contains_key(&ip) {
-            table.maybe_sweep(now);
+            // Full table: expired entries go now, not at the next 5 s window.
+            table.sweep(now);
             if table.ips.len() >= MAX_BAN_ENTRIES {
+                drop(table);
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    "tblocker: ban table full, IP ban dropped",
+                );
                 return;
             }
         }
-        let entry = table.ips.entry(ip).or_insert(until);
-        if until > *entry {
-            *entry = until;
+        let mut changed = false;
+        match table.ips.entry(ip) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(until);
+                changed = true;
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if until > *slot.get() {
+                    slot.insert(until);
+                    changed = true;
+                }
+            }
         }
         self.has_ip_bans.store(true, Ordering::Release);
-        crate::log::emit(
-            crate::log::Level::Warning,
-            &format!("tblocker: banned IP {ip} for {}s", duration.as_secs()),
-        );
+        // Never log while holding the table lock, and only when the ban changed:
+        // parallel flows of one IP must not flood the log.
+        drop(table);
+        if changed {
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!("tblocker: banned IP {ip} for {}s", duration.as_secs()),
+            );
+        }
     }
 
     pub fn ban_user(&self, email: &str, id: Uuid, duration: Duration) {
+        if email.is_empty() && id.is_nil() {
+            return;
+        }
         let now = Instant::now();
-        let until = now + duration;
+        let until = now.checked_add(duration).unwrap_or(now + MAX_BAN);
         {
-            let mut table = self.table.write().unwrap();
+            let mut table = self.write();
             if table.emails.len() >= MAX_BAN_ENTRIES || table.ids.len() >= MAX_BAN_ENTRIES {
-                table.maybe_sweep(now);
+                table.sweep(now);
             }
             if !email.is_empty()
                 && (table.emails.len() < MAX_BAN_ENTRIES || table.emails.contains_key(email))
@@ -227,7 +276,12 @@ impl BanRegistry {
             }
         }
         // Immediately terminate active sessions belonging to the banned user.
-        if let Some(state) = self.state.read().unwrap().upgrade() {
+        if let Some(state) = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        {
             cancel_user_sessions(&state, email, id);
         }
         let label = if email.is_empty() {
@@ -243,7 +297,7 @@ impl BanRegistry {
 
     #[cfg(test)]
     pub fn clear(&self) {
-        let mut table = self.table.write().unwrap();
+        let mut table = self.write();
         table.ips.clear();
         table.emails.clear();
         table.ids.clear();
@@ -278,6 +332,22 @@ fn cancel_user_sessions(state: &State, email: &str, id: Uuid) {
             }
         }
     }
+    for dynamic in state.dynamic_inbounds.read().unwrap().values() {
+        if let Some(users) = &dynamic.users {
+            for (uid, user) in users.read().unwrap().iter() {
+                if (!email.is_empty() && user.email == email) || key.is_some_and(|k| k == *uid) {
+                    user.kick();
+                }
+            }
+        }
+        if let Some(users) = &dynamic.ss_users {
+            for client in users.read().unwrap().values() {
+                if !email.is_empty() && client.user.email == email {
+                    client.user.kick();
+                }
+            }
+        }
+    }
 }
 
 static GLOBAL: LazyLock<BanRegistry> = LazyLock::new(BanRegistry::new);
@@ -303,7 +373,16 @@ mod tests {
             parse_ban_duration("1d2h30m10s").unwrap(),
             Duration::from_secs(86_400 + 7200 + 1800 + 10)
         );
-        for bad in ["", "0s", "10", "10w", "-5s", "abc"] {
+        for bad in [
+            "",
+            "0s",
+            "10",
+            "10w",
+            "-5s",
+            "abc",
+            "200000000000000d",
+            "11y",
+        ] {
             assert!(parse_ban_duration(bad).is_err(), "{bad}");
         }
     }
@@ -338,5 +417,49 @@ mod tests {
         assert!(reg.is_ip_banned(ip));
         assert!(reg.is_user_banned("alice@example.com", Uuid::nil()));
         assert!(reg.is_user_banned("", id));
+    }
+
+    #[test]
+    fn oversized_ban_durations_are_rejected_and_never_panic() {
+        assert!(parse_ban_duration("99999999999999999s").is_err());
+        assert!(parse_ban_duration("3651d").is_err());
+        assert!(parse_ban_duration("3650d").is_ok());
+        let reg = BanRegistry::new();
+        let ip: IpAddr = "198.51.100.8".parse().unwrap();
+        // Bypasses the parser: must clamp instead of panicking on Instant overflow.
+        reg.ban_ip(ip, Duration::from_secs(u64::MAX / 2));
+        reg.ban_user("a@test", Uuid::nil(), Duration::from_secs(u64::MAX / 2));
+        assert!(reg.is_ip_banned(ip));
+        assert!(reg.is_user_banned("a@test", Uuid::nil()));
+    }
+
+    #[test]
+    fn empty_user_ban_is_ignored() {
+        let reg = BanRegistry::new();
+        reg.ban_user("", Uuid::nil(), Duration::from_secs(60));
+        assert!(!reg.has_user_bans.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn full_table_is_swept_at_once_and_flags_reset() {
+        let reg = BanRegistry::new();
+        let past = Instant::now();
+        {
+            let mut table = reg.write();
+            for n in 0..MAX_BAN_ENTRIES as u32 {
+                table.ips.insert(IpAddr::from(n.to_be_bytes()), past);
+            }
+            table.last_sweep = Some(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        reg.ban_ip(ip, Duration::from_secs(60));
+        assert!(reg.is_ip_banned(ip), "expired entries must make room");
+        assert_eq!(reg.read().ips.len(), 1);
+        reg.clear();
+        reg.ban_ip(ip, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        reg.sweep_expired();
+        assert!(!reg.has_ip_bans.load(Ordering::Acquire));
     }
 }

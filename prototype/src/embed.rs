@@ -53,7 +53,9 @@ pub fn on_network_changed() -> usize {
 /// Returns the number of active XRUST instances notified (0 if none running).
 #[unsafe(no_mangle)]
 pub extern "C" fn xrust_on_network_changed() -> i32 {
-    on_network_changed().min(i32::MAX as usize) as i32
+    // A panic must not unwind into the host: report no instance notified.
+    std::panic::catch_unwind(on_network_changed)
+        .map_or(0, |count| count.min(i32::MAX as usize) as i32)
 }
 
 /// Starts an embedded XRUST instance from a UTF-8 JSON config string (C-ABI).
@@ -69,10 +71,14 @@ pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> 
     let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_ptr) }.to_str() else {
         return std::ptr::null_mut();
     };
-    match Instance::start_json(json) {
-        Ok(inst) => Box::into_raw(Box::new(inst)),
-        Err(err) => {
+    match std::panic::catch_unwind(|| Instance::start_json(json)) {
+        Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
+        Ok(Err(err)) => {
             eprintln!("xrust_start_json failed: {err:#}");
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            eprintln!("xrust_start_json panicked");
             std::ptr::null_mut()
         }
     }
@@ -96,10 +102,14 @@ pub unsafe extern "C" fn xrust_start_with_tun_fd(
     let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_ptr) }.to_str() else {
         return std::ptr::null_mut();
     };
-    match Instance::start_json_with_tun_fd(json, tun_fd) {
-        Ok(inst) => Box::into_raw(Box::new(inst)),
-        Err(err) => {
+    match std::panic::catch_unwind(|| Instance::start_json_with_tun_fd(json, tun_fd)) {
+        Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
+        Ok(Err(err)) => {
             eprintln!("xrust_start_with_tun_fd failed: {err:#}");
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            eprintln!("xrust_start_with_tun_fd panicked");
             std::ptr::null_mut()
         }
     }
@@ -123,10 +133,14 @@ pub unsafe extern "C" fn xrust_reload_json(
         return -1;
     };
     let inst = unsafe { &*handle };
-    match inst.reload_json(json) {
-        Ok(()) => 0,
-        Err(err) => {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inst.reload_json(json))) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
             eprintln!("xrust_reload_json failed: {err:#}");
+            -1
+        }
+        Err(_) => {
+            eprintln!("xrust_reload_json panicked");
             -1
         }
     }
@@ -141,7 +155,10 @@ pub unsafe extern "C" fn xrust_is_running(handle: *const Instance) -> i32 {
     if handle.is_null() {
         return 0;
     }
-    i32::from(unsafe { &*handle }.is_running())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        i32::from(unsafe { &*handle }.is_running())
+    }))
+    .unwrap_or(0)
 }
 
 /// Stops and frees an embedded XRUST instance created by `xrust_start_*` (C-ABI).
@@ -152,7 +169,7 @@ pub unsafe extern "C" fn xrust_is_running(handle: *const Instance) -> i32 {
 pub unsafe extern "C" fn xrust_stop(handle: *mut Instance) {
     if !handle.is_null() {
         let inst = unsafe { Box::from_raw(handle) };
-        inst.stop();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inst.stop()));
     }
 }
 
@@ -204,6 +221,10 @@ impl Instance {
         let obj = value
             .as_object_mut()
             .context("embedded config JSON must be an object")?;
+        // Go reads `"inbounds": null` as an empty list.
+        if obj.get("inbounds").is_some_and(serde_json::Value::is_null) {
+            obj.remove("inbounds");
+        }
         let inbounds = obj
             .entry("inbounds")
             .or_insert_with(|| serde_json::Value::Array(Vec::new()))
@@ -412,6 +433,12 @@ impl Instance {
     /// Atomically hot-reloads this embedded instance with a new JSON configuration
     /// without dropping active connections.
     pub fn reload_json(&self, json: &str) -> Result<()> {
+        // `Handle::block_on` panics when called from inside a Tokio context (a host
+        // callback running on a runtime worker); say so instead of aborting the host.
+        anyhow::ensure!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "reload_json must not be called from inside a Tokio runtime"
+        );
         let reloader = self.reloader.clone();
         let json = json.to_owned();
         self.handle
@@ -495,6 +522,14 @@ mod tests {
 
     static PROTECTED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+    /// `NETWORK_HOOKS` is process-wide, so the tests that start an instance must not
+    /// overlap: `embedded_instance_starts_serves_and_stops` expects none left after `stop()`.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     extern "C" fn test_protector(fd: i32) -> bool {
         if fd >= 0 {
             PROTECTED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -506,6 +541,7 @@ mod tests {
 
     #[test]
     fn embedded_instance_starts_serves_and_stops() -> Result<()> {
+        let _serial = serial();
         let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = probe.local_addr()?.port();
         drop(probe);
@@ -550,6 +586,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn embedded_start_with_tun_fd_and_c_abi_lifecycle() -> Result<()> {
+        let _serial = serial();
         let mut fds = [0i32; 2];
         let rc = unsafe {
             libc::socketpair(
@@ -571,6 +608,39 @@ mod tests {
         assert!(!handle.is_null(), "xrust_start_with_tun_fd should succeed");
         assert_eq!(unsafe { xrust_is_running(handle) }, 1);
         unsafe { xrust_stop(handle) };
+        unsafe { libc::close(fds[0]) };
+        Ok(())
+    }
+
+    #[test]
+    fn reload_json_inside_a_tokio_context_is_an_error_not_a_panic() -> Result<()> {
+        let _serial = serial();
+        let inst =
+            Instance::start_json(r#"{"outbounds": [{"tag": "direct", "protocol": "freedom"}]}"#)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let result = runtime.block_on(async { inst.reload_json("{}") });
+        assert!(result.is_err());
+        inst.stop();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tun_fd_start_accepts_null_inbounds() -> Result<()> {
+        let _serial = serial();
+        let mut fds = [0i32; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let cfg = r#"{"inbounds": null, "outbounds": [{"tag": "direct", "protocol": "freedom"}]}"#;
+        let inst = Instance::start_json_with_tun_fd(cfg, fds[1])?;
+        inst.stop();
         unsafe { libc::close(fds[0]) };
         Ok(())
     }

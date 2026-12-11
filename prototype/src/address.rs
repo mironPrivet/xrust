@@ -310,6 +310,30 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
     socket.connect(address).await
 }
 
+/// Upper bound for one connection attempt (Xray `system_dialer.go`: 16 s).
+const DIAL_TIMEOUT: Duration = Duration::from_secs(16);
+
+async fn dial_bounded(address: SocketAddr, options: Options) -> std::io::Result<TcpStream> {
+    dial_within(DIAL_TIMEOUT, address, options).await
+}
+
+async fn dial_within(
+    limit: Duration,
+    address: SocketAddr,
+    options: Options,
+) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(limit, dial(address, options))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+/// Share of the remaining dial budget for the next of `remaining` addresses
+/// (Go `net.Dialer`: each address gets `left / remaining`, so a silent first
+/// address cannot eat the whole budget).
+fn attempt_budget(left: Duration, remaining: usize) -> Duration {
+    left / u32::try_from(remaining.max(1)).unwrap_or(u32::MAX)
+}
+
 /// A TCP connection to one of `addresses`, raced where `happy` asks for it and
 /// tried in turn otherwise.
 pub async fn connect(
@@ -319,8 +343,11 @@ pub async fn connect(
 ) -> Result<TcpStream> {
     let Some(happy) = happy.filter(|happy| happy.races() && addresses.len() > 1) else {
         let mut failure = None;
-        for &address in addresses {
-            match dial(address, options.clone()).await {
+        let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+        for (index, &address) in addresses.iter().enumerate() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let share = attempt_budget(left, addresses.len() - index);
+            match dial_within(share, address, options.clone()).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => failure = Some(error),
             }
@@ -337,7 +364,7 @@ pub async fn connect(
     loop {
         if tries.len() < happy.max_concurrent_try as usize {
             if let Some(address) = left.next() {
-                tries.spawn(dial(address, options.clone()));
+                tries.spawn(dial_bounded(address, options.clone()));
             }
         }
         let more = left.len() != 0 && tries.len() < happy.max_concurrent_try as usize;
@@ -441,5 +468,21 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(raced.peer_addr().unwrap(), live);
+    }
+
+    #[test]
+    fn each_address_gets_a_share_of_the_dial_budget() {
+        assert_eq!(
+            attempt_budget(Duration::from_secs(16), 4),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            attempt_budget(Duration::from_secs(16), 1),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            attempt_budget(Duration::from_secs(16), 0),
+            Duration::from_secs(16)
+        );
     }
 }

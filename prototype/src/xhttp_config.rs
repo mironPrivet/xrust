@@ -361,6 +361,22 @@ impl Config {
                 session_table.is_ascii(),
                 "sessionIDTable must contain only ASCII characters"
             );
+            ensure!(
+                raw.session_length.to <= 4096,
+                "sessionIDLength.to must not exceed 4096"
+            );
+            // Xray's roomSize check: at least 2<<30 distinct ids.
+            let mut room: u128 = 0;
+            for length in raw.session_length.from..=raw.session_length.to {
+                room = room.saturating_add((session_table.len() as u128).saturating_pow(length));
+                if room >= 2 << 30 {
+                    break;
+                }
+            }
+            ensure!(
+                room >= 2 << 30,
+                "sessionIDTable or sessionIDLength is too small"
+            );
         }
         Ok(Self {
             mode,
@@ -686,6 +702,16 @@ mod tests {
         assert_eq!((config.path.as_str(), config.host.as_str()), ("/p/", "h"));
         assert!(config.no_sse_header && config.stream_up && !config.packet_up);
         assert_eq!(config.max_buffered, 30);
+    }
+
+    #[test]
+    fn a_weak_session_id_table_is_rejected() {
+        let weak = json!({"sessionIDTable": "ab", "sessionIDLength": 1});
+        assert!(Config::parse(weak).is_err());
+        let ok = json!({"sessionIDTable": "hex", "sessionIDLength": "8-12"});
+        assert!(Config::parse(ok).is_ok());
+        let huge = json!({"sessionIDTable": "hex", "sessionIDLength": "8-4000000000"});
+        assert!(Config::parse(huge).is_err());
     }
 
     #[test]

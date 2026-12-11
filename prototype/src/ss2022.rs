@@ -722,6 +722,10 @@ impl Window {
     const SIZE: u64 = (Self::WORDS as u64 - 1) * 64;
 
     pub fn fresh(&self, packet: u64) -> bool {
+        // `next` cannot go past this number, so it could never be marked as seen.
+        if packet == u64::MAX {
+            return false;
+        }
         if packet >= self.next {
             return true;
         }
@@ -817,6 +821,16 @@ mod tests {
         assert!(window.fresh(5000 - Window::SIZE + 1));
         window.take(1 << 40).unwrap();
         assert!(window.fresh((1 << 40) - 1));
+    }
+
+    #[test]
+    fn the_window_never_accepts_the_last_number_twice() {
+        let mut window = Window::default();
+        assert!(window.take(u64::MAX).is_err());
+        window.take(u64::MAX - 1).unwrap();
+        assert!(!window.fresh(u64::MAX));
+        assert!(window.take(u64::MAX).is_err());
+        assert!(window.take(u64::MAX - 1).is_err());
     }
 
     #[test]

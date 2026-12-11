@@ -40,6 +40,11 @@ impl Progress {
     pub fn spliced(&self) {
         self.0.spliced.store(true, Ordering::Relaxed);
     }
+    /// Clears the spliced mark when splice fell back to buffered copying, so
+    /// [`until_idle`] enforces the regular idle limit again.
+    pub fn unspliced(&self) {
+        self.0.spliced.store(false, Ordering::Relaxed);
+    }
     fn load(&self) -> u64 {
         self.0.bytes.load(Ordering::Relaxed)
     }
@@ -393,6 +398,19 @@ mod tests {
             .await
             .expect_err("even a spliced relay ends");
         assert_eq!(started.elapsed(), SPLICED_IDLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unspliced_restores_the_regular_idle_limit() {
+        let limit = Duration::from_secs(300);
+        let progress = Progress::default();
+        progress.spliced();
+        progress.unspliced();
+        let started = Instant::now();
+        until_idle::<io::Error, _>(std::future::pending(), progress, limit)
+            .await
+            .expect_err("buffered relay ends at the idle limit");
+        assert_eq!(started.elapsed(), limit);
     }
 
     #[tokio::test(start_paused = true)]

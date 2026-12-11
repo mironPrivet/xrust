@@ -48,6 +48,7 @@ macro_rules! ensure {
     };
 }
 
+mod go_rand;
 pub mod realm;
 pub mod sudoku;
 pub mod tcp;

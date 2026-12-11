@@ -36,6 +36,7 @@ const DEFAULT_MAX_UDP_SESSIONS: usize = 4096;
 const MAX_READ_BATCH: usize = 64;
 const MAX_PENDING_TX: usize = 1024;
 const PACKET_POOL_LIMIT: usize = 256;
+const PENDING_SYN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Inbound {
     pub tag: String,
@@ -69,10 +70,24 @@ struct Settings {
     mtu: u16,
     #[serde(default)]
     tun_fd: Option<i32>,
-    #[serde(default)]
+    // Xray (`gateway`) names the interface addresses; xrust used `address` first.
+    #[serde(default, alias = "gateway")]
     address: StringList,
     #[serde(default)]
     auto_route: bool,
+    // Xray TUN fields xrust does not implement; accepted only to be reported loudly.
+    #[serde(default)]
+    dns: StringList,
+    #[serde(default)]
+    auto_system_routing_table: StringList,
+    #[serde(default)]
+    auto_system_dns_to_gateway: bool,
+    #[serde(default)]
+    auto_system_wfp_block_leak: StringList,
+    #[serde(default)]
+    auto_outbounds_interface: Option<String>,
+    #[serde(default)]
+    desc: Option<String>,
     #[serde(default)]
     packet_info: Option<bool>,
     #[serde(default)]
@@ -99,6 +114,24 @@ impl Inbound {
                 "tun inbound autoRoute is ignored; configure routes externally",
             );
         }
+
+        // Xray refuses to start a TUN whose system DNS would bypass it; do the same
+        // rather than bring up an interface that silently leaks DNS.
+        ensure!(
+            !settings.auto_system_dns_to_gateway,
+            "tun autoSystemDnsToGateway is not supported by xrust"
+        );
+        if !settings.auto_system_routing_table.0.is_empty()
+            || !settings.dns.0.is_empty()
+            || !settings.auto_system_wfp_block_leak.0.is_empty()
+            || settings.auto_outbounds_interface.is_some()
+        {
+            crate::log::emit(
+                crate::log::Level::Warning,
+                "tun inbound dns/autoSystemRoutingTable/autoOutboundsInterface/autoSystemWfpBlockLeak are ignored; configure routes and DNS externally",
+            );
+        }
+        let _ = settings.desc;
 
         let name = if settings.name.trim().is_empty() {
             DEFAULT_TUN_NAME.to_owned()
@@ -133,6 +166,17 @@ impl Inbound {
 
         let default_pi = cfg!(any(target_os = "macos", target_os = "ios")) && tun_fd.is_some();
         let packet_info = settings.packet_info.unwrap_or(default_pi);
+        // Without `tunFd` the device is created by xrust with IFF_NO_PI, so a 4-byte
+        // packet-info header would corrupt every packet.
+        ensure!(
+            !packet_info || tun_fd.is_some(),
+            "tun packetInfo requires tunFd (the device xrust creates has no packet-info header)"
+        );
+        // SIOCSIFADDR keeps only one IPv4 address; refuse instead of silently dropping.
+        ensure!(
+            tun_fd.is_some() || addresses.iter().filter(|a| a.addr().is_ipv4()).count() <= 1,
+            "tun supports at most one IPv4 address when xrust creates the device"
+        );
 
         let udp_timeout = Duration::from_secs(if settings.udp_timeout == 0 {
             DEFAULT_UDP_IDLE_SECS
@@ -164,8 +208,20 @@ impl Inbound {
         })
     }
 
+    /// Reload identity. The tuple type is fixed by `reload.rs`, so every setting that
+    /// needs a restart is folded into the first component (equality is all that matters).
     pub(crate) fn bind_key(&self) -> (String, u16, Option<i32>) {
-        (self.name.clone(), self.mtu, self.tun_fd)
+        let addresses: Vec<String> = self.addresses.iter().map(ToString::to_string).collect();
+        let fingerprint = format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.name,
+            addresses.join(","),
+            self.packet_info,
+            self.udp_timeout.as_secs(),
+            self.max_tcp_sessions,
+            self.max_udp_sessions,
+        );
+        (fingerprint, self.mtu, self.tun_fd)
     }
 
     pub fn start_handle(
@@ -370,6 +426,8 @@ mod unix {
         let mut tcp_bridges: Vec<((SocketAddr, SocketAddr), TcpBridge)> = Vec::new();
         let mut active_tcp_tuples: HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle> =
             HashMap::new();
+        let mut pending_streams: HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)> =
+            HashMap::new();
         let wake = Arc::new(Notify::new());
 
         let mut udp_sessions: HashMap<SocketAddr, TunUdpSession> = HashMap::new();
@@ -403,10 +461,21 @@ mod unix {
                     let (tuple, removed) = tcp_bridges.swap_remove(idx);
                     sockets.remove(removed.handle);
                     active_tcp_tuples.remove(&tuple);
+                    pending_streams.remove(&tuple);
                 } else {
                     idx += 1;
                 }
             }
+            spawn_established(
+                &mut pending_streams,
+                &active_tcp_tuples,
+                &mut sockets,
+                listener_addr,
+                &inbound,
+                &backend,
+                &traffic,
+                &counters,
+            );
 
             // 2. Poll smoltcp and move generated IP packets into pending_tx.
             iface.poll(
@@ -483,8 +552,10 @@ mod unix {
                         let mut pkt = pool.take();
                         match read_packet_nonblock(raw_fd, &mut pkt, max_frame) {
                             Ok(0) => {
-                                // EOF on fd (e.g. closed socketpair/TUN fd) -> exit cleanly.
-                                return Ok(());
+                                // An empty datagram (socketpair/SOCK_DGRAM fds) is not EOF;
+                                // a real TUN device never returns 0. Ignore it.
+                                pool.recycle(pkt);
+                                continue;
                             }
                             Ok(_) => {
                                 got_any = true;
@@ -504,6 +575,7 @@ mod unix {
                                     &mut sockets,
                                     &mut tcp_bridges,
                                     &mut active_tcp_tuples,
+                                    &mut pending_streams,
                                     &wake,
                                     &mut udp_sessions,
                                     &udp_reply_tx,
@@ -544,6 +616,90 @@ mod unix {
         }
     }
 
+    /// Starts the upstream dial for every parked connection whose handshake completed,
+    /// and aborts SYNs that never progressed past `Listen` (e.g. bad checksum).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_established(
+        pending: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+        tuples: &HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle>,
+        sockets: &mut SocketSet<'static>,
+        listener_addr: SocketAddr,
+        inbound: &Arc<Inbound>,
+        backend: &Arc<Backend>,
+        traffic: &Arc<Traffic>,
+        counters: &Arc<crate::metrics::InboundCounters>,
+    ) {
+        use smoltcp::socket::tcp::{Socket, State};
+        if pending.is_empty() {
+            return;
+        }
+        let keys: Vec<_> = pending.keys().copied().collect();
+        for key in keys {
+            let Some(handle) = tuples.get(&key).copied() else {
+                pending.remove(&key);
+                continue;
+            };
+            let sock = sockets.get_mut::<Socket>(handle);
+            match sock.state() {
+                State::Established | State::CloseWait => {
+                    let Some((stream, _)) = pending.remove(&key) else {
+                        continue;
+                    };
+                    let (src, dst) = key;
+                    let (inbound, backend, traffic, counters) = (
+                        inbound.clone(),
+                        backend.clone(),
+                        traffic.clone(),
+                        counters.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let _active = traffic.metrics.track_connection(&counters);
+                        if let Err(err) = serve_tun_tcp(
+                            stream,
+                            src,
+                            dst,
+                            listener_addr,
+                            inbound.clone(),
+                            backend,
+                            traffic,
+                        )
+                        .await
+                        {
+                            crate::inbound_pipeline::log_inbound_event(
+                                &inbound.tag,
+                                "tun",
+                                Some(src),
+                                "tcp",
+                                crate::log::Level::Debug,
+                                &format!("dst={dst} closed: {err:#}"),
+                            );
+                        }
+                    });
+                }
+                State::Listen => {
+                    // The SYN was never accepted by smoltcp: free the slot.
+                    if pending
+                        .get(&key)
+                        .is_some_and(|(_, since)| since.elapsed() > PENDING_SYN_TIMEOUT)
+                    {
+                        sock.abort();
+                        pending.remove(&key);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// IPv4 with MF set or a non-zero fragment offset, or an IPv6 Fragment header.
+    pub(super) fn is_ip_fragment(pkt: &[u8]) -> bool {
+        match pkt.first().map(|b| b >> 4) {
+            Some(4) => pkt.len() >= 8 && (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0,
+            Some(6) => pkt.len() >= 7 && pkt[6] == 44,
+            _ => false,
+        }
+    }
+
     fn enqueue_udp_reply(
         reply: TunUdpReply,
         packet_info: bool,
@@ -576,12 +732,19 @@ mod unix {
         sockets: &mut SocketSet<'static>,
         tcp_bridges: &mut Vec<((SocketAddr, SocketAddr), TcpBridge)>,
         active_tcp_tuples: &mut HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle>,
+        pending_streams: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
         wake: &Arc<Notify>,
         udp_sessions: &mut HashMap<SocketAddr, TunUdpSession>,
         udp_reply_tx: &mpsc::Sender<TunUdpReply>,
         pool: &mut PacketPool,
         epoch: std::time::Instant,
     ) {
+        // IP fragments carry no L4 header (except the first) and are not reassembled:
+        // never let them be parsed as UDP/SYN.
+        if is_ip_fragment(&pkt) {
+            pool.recycle(pkt);
+            return;
+        }
         // 1. UDP datagram -> dispatch into xrust native UDP relay (supports FakeDNS & QUIC sniffing).
         if let Some((src, dst, payload)) = parse_udp_packet(&pkt) {
             pool.recycle(pkt);
@@ -668,34 +831,10 @@ mod unix {
                     active_tcp_tuples.insert((src, dst), handle);
                     let (stream, to_app, from_app) = WgTcpStream::pair(wake.clone());
                     tcp_bridges.push(((src, dst), TcpBridge::new(handle, to_app, from_app, None)));
-
-                    let inbound = inbound.clone();
-                    let backend = backend.clone();
-                    let traffic = traffic.clone();
-                    let counters = counters.clone();
-                    tokio::spawn(async move {
-                        let _active = traffic.metrics.track_connection(&counters);
-                        if let Err(err) = serve_tun_tcp(
-                            stream,
-                            src,
-                            dst,
-                            listener_addr,
-                            inbound.clone(),
-                            backend,
-                            traffic,
-                        )
-                        .await
-                        {
-                            crate::inbound_pipeline::log_inbound_event(
-                                &inbound.tag,
-                                "tun",
-                                Some(src),
-                                "tcp",
-                                crate::log::Level::Debug,
-                                &format!("dst={dst} closed: {err:#}"),
-                            );
-                        }
-                    });
+                    // The upstream dial starts only once the 3-way handshake completed
+                    // (see `spawn_established`), like Xray; until then the stream is parked
+                    // here, which also keeps the bridge's channels alive.
+                    pending_streams.insert((src, dst), (stream, Instant::now()));
                 }
             }
             device.push_rx(pkt);
@@ -1495,5 +1634,83 @@ mod tests {
             }))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn tun_parse_gateway_alias_and_rejected_settings() {
+        let p = Inbound::parse(serde_json::json!({
+            "tag": "t", "settings": {"gateway": ["198.18.0.1/16"], "dns": ["1.1.1.1"]}
+        }))
+        .unwrap();
+        assert_eq!(p.addresses.len(), 1);
+        // Xray refuses to start rather than leave system DNS bypassing the TUN.
+        assert!(
+            Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {"autoSystemDnsToGateway": true}
+            }))
+            .is_err()
+        );
+        // packetInfo only makes sense for an externally supplied fd.
+        assert!(
+            Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
+                .is_err()
+        );
+        assert!(
+            Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {"packetInfo": true, "tunFd": 5}
+            }))
+            .is_ok()
+        );
+        // Several IPv4 addresses cannot be applied by SIOCSIFADDR.
+        assert!(
+            Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {"address": ["10.0.0.1/24", "10.0.1.1/24"]}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn tun_bind_key_changes_with_restart_relevant_settings() {
+        let key = |settings: serde_json::Value| {
+            Inbound::parse(serde_json::json!({"tag": "t", "settings": settings}))
+                .unwrap()
+                .bind_key()
+        };
+        let base = key(serde_json::json!({"address": ["198.18.0.1/16"]}));
+        assert_eq!(base, key(serde_json::json!({"address": ["198.18.0.1/16"]})));
+        assert_ne!(base, key(serde_json::json!({"address": ["198.18.0.2/16"]})));
+        assert_ne!(
+            base,
+            key(serde_json::json!({"address": ["198.18.0.1/16"], "maxTcpSessions": 7}))
+        );
+        assert_ne!(
+            base,
+            key(serde_json::json!({"address": ["198.18.0.1/16"], "udpTimeout": 9}))
+        );
+        assert_ne!(
+            base,
+            key(serde_json::json!({"address": ["198.18.0.1/16"], "maxUdpSessions": 7}))
+        );
+    }
+
+    #[test]
+    fn ip_fragments_are_detected() {
+        let mut v4 = vec![0u8; 28];
+        v4[0] = 0x45;
+        assert!(!unix::is_ip_fragment(&v4));
+        v4[6] = 0x20; // MF
+        assert!(unix::is_ip_fragment(&v4));
+        v4[6] = 0x40; // DF only
+        assert!(!unix::is_ip_fragment(&v4));
+        v4[6] = 0x00;
+        v4[7] = 0x08; // offset != 0
+        assert!(unix::is_ip_fragment(&v4));
+        let mut v6 = vec![0u8; 48];
+        v6[0] = 0x60;
+        v6[6] = 17;
+        assert!(!unix::is_ip_fragment(&v6));
+        v6[6] = 44;
+        assert!(unix::is_ip_fragment(&v6));
     }
 }

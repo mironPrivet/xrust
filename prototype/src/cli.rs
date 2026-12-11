@@ -1017,6 +1017,12 @@ pub fn strip_jsonc(input: &str) -> String {
             in_string = true;
             no_comments.push(b);
             i += 1;
+        } else if b == b'#' {
+            // Xray's json reader also treats `#` outside strings as a line comment.
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -1294,7 +1300,7 @@ fn load_and_merge_jsonc_files(paths: &[String], stdin_str: Option<&str>) -> Resu
         let value: Value = serde_json::from_str(&stripped)
             .with_context(|| format!("invalid JSON/JSONC in {path}"))?;
         if let Some(base) = merged.as_mut() {
-            merge_json(base, value);
+            merge_json_named(base, value, path);
         } else {
             merged = Some(value);
         }
@@ -1451,7 +1457,7 @@ pub fn run_convert(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Collects sorted `.json` files from a `-confdir` directory.
+/// Collects sorted `.json`/`.jsonc` files from a `-confdir` directory.
 pub fn confdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)
@@ -1463,7 +1469,7 @@ pub fn confdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
             && path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                .is_some_and(|ext| ext == "json" || ext == "jsonc")
         {
             files.push(path);
         }
@@ -1471,31 +1477,73 @@ pub fn confdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     files.sort();
     ensure!(
         !files.is_empty(),
-        "no .json files found in confdir {}",
+        "no .json/.jsonc files found in confdir {}",
         dir.display()
     );
     Ok(files)
 }
 
-/// Merges two Xray JSON config objects: nested objects merge recursively, arrays concatenate,
-/// scalars overwrite (matching Xray-core's multi-file config merge semantics).
-pub fn merge_json(base: &mut serde_json::Value, overlay: serde_json::Value) {
-    match (base, overlay) {
-        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
-            for (k, v) in b {
-                match a.get_mut(&k) {
-                    Some(existing) => merge_json(existing, v),
-                    None => {
-                        a.insert(k, v);
+fn tag_of(v: &serde_json::Value) -> &str {
+    v.get("tag").and_then(|t| t.as_str()).unwrap_or("")
+}
+
+/// Xray-core `Config.Override(o, fn)`: top-level sections present (non-null) in the override
+/// replace the base ones wholesale; `env` merges by key; inbounds/outbounds merge by tag
+/// (same tag replaced in place, new inbound appended, new outbound prepended unless `file_name`
+/// contains "tail").
+pub fn merge_json_named(base: &mut serde_json::Value, overlay: serde_json::Value, file_name: &str) {
+    use serde_json::Value;
+    let (Value::Object(a), Value::Object(b)) = (&mut *base, overlay) else {
+        // Not objects: nothing sensible to merge, the override wins.
+        return;
+    };
+    let tail = file_name.to_ascii_lowercase().contains("tail");
+    for (k, v) in b {
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "env" => match (a.get_mut("env"), v) {
+                (Some(Value::Object(be)), Value::Object(oe)) => {
+                    for (ek, ev) in oe {
+                        be.insert(ek, ev);
                     }
                 }
+                (_, v) => {
+                    a.insert(k, v);
+                }
+            },
+            "inbounds" | "outbounds" => {
+                let Value::Array(items) = v else {
+                    a.insert(k, v);
+                    continue;
+                };
+                let is_out = k == "outbounds";
+                let slot = a
+                    .entry(k.clone())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !slot.is_array() {
+                    *slot = Value::Array(Vec::new());
+                }
+                let list = slot.as_array_mut().expect("array");
+                let mut prepends = Vec::new();
+                for item in items {
+                    if let Some(idx) = list.iter().position(|e| tag_of(e) == tag_of(&item)) {
+                        list[idx] = item;
+                    } else if is_out && !tail {
+                        prepends.push(item);
+                    } else {
+                        list.push(item);
+                    }
+                }
+                if !prepends.is_empty() {
+                    prepends.append(list);
+                    *list = prepends;
+                }
             }
-        }
-        (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
-            a.extend(b);
-        }
-        (slot, value) => {
-            *slot = value;
+            _ => {
+                a.insert(k, v);
+            }
         }
     }
 }
@@ -1696,20 +1744,72 @@ mod tests {
     }
 
     #[test]
-    fn merge_json_combines_objects_and_arrays() {
+    fn merge_json_follows_xray_override_semantics() {
         let mut a = serde_json::json!({
-            "inbounds": [{"tag": "a"}],
+            "inbounds": [{"tag": "a", "port": 1}],
+            "outbounds": [{"tag": "direct"}],
+            "env": {"X": "1", "Y": "2"},
+            "log": {"loglevel": "info"},
             "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field"}]}
         });
         let b = serde_json::json!({
-            "inbounds": [{"tag": "b"}],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "inbounds": [{"tag": "b"}, {"tag": "a", "port": 2}],
+            "outbounds": [{"tag": "proxy"}, {"tag": "direct", "x": 1}],
+            "env": {"Y": "3"},
+            "log": null,
             "routing": {"rules": [{"type": "field", "outboundTag": "direct"}]}
         });
-        merge_json(&mut a, b);
-        assert_eq!(a["inbounds"].as_array().unwrap().len(), 2);
-        assert_eq!(a["outbounds"].as_array().unwrap().len(), 1);
-        assert_eq!(a["routing"]["rules"].as_array().unwrap().len(), 2);
-        assert_eq!(a["routing"]["domainStrategy"], "AsIs");
+        merge_json_named(&mut a, b, "10_extra.json");
+        let ins = a["inbounds"].as_array().unwrap();
+        assert_eq!(ins.len(), 2);
+        assert_eq!(ins[0]["port"], 2);
+        assert_eq!(ins[1]["tag"], "b");
+        let outs = a["outbounds"].as_array().unwrap();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0]["tag"], "proxy");
+        assert_eq!(outs[1]["x"], 1);
+        assert_eq!(a["env"]["X"], "1");
+        assert_eq!(a["env"]["Y"], "3");
+        assert_eq!(a["log"]["loglevel"], "info");
+        assert_eq!(a["routing"]["rules"].as_array().unwrap().len(), 1);
+        assert!(a["routing"].get("domainStrategy").is_none());
+    }
+
+    #[test]
+    fn confdir_files_takes_json_and_jsonc_only() {
+        let tmp = std::env::temp_dir().join(format!("xrust-confdir-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for n in ["b.jsonc", "a.json", "c.toml", "D.JSON"] {
+            std::fs::write(tmp.join(n), "{}").unwrap();
+        }
+        let names: Vec<String> = confdir_files(&tmp)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(names, vec!["a.json", "b.jsonc"]);
+    }
+
+    #[test]
+    fn strip_jsonc_removes_hash_comments_outside_strings() {
+        let out = strip_jsonc("{\"a\": \"x#y\", # note\n \"b\": 1}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["a"], "x#y");
+        assert_eq!(v["b"], 1);
+    }
+
+    #[test]
+    fn merge_json_tail_appends_outbounds() {
+        let mut a = serde_json::json!({"outbounds": [{"tag": "direct"}]});
+        merge_json_named(
+            &mut a,
+            serde_json::json!({"outbounds": [{"tag": "z"}]}),
+            "99_TAIL.json",
+        );
+        assert_eq!(a["outbounds"][1]["tag"], "z");
+        let mut c = serde_json::json!({"outbounds": [{"tag": "direct"}]});
+        merge_json_named(&mut c, serde_json::json!({"outbounds": [{"tag": "z"}]}), "");
+        assert_eq!(c["outbounds"][0]["tag"], "z");
     }
 }

@@ -30,6 +30,17 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 const MAX_DATAGRAM: usize = 65_507;
 const MAX_DESTINATIONS: usize = 32;
 
+tokio::task_local! {
+    /// Policy level of the session's user. Scoped by an inbound around
+    /// [`relay`]/[`relay_packets`] (the routes are opened inside that task);
+    /// unset means level 0.
+    pub(crate) static USER_LEVEL: u32;
+}
+
+fn user_level() -> u32 {
+    USER_LEVEL.try_with(|level| *level).unwrap_or(0)
+}
+
 pub struct ContextInfo<'a> {
     pub backend: &'a Backend,
     pub traffic: Arc<Traffic>,
@@ -130,10 +141,26 @@ pub async fn relay(
     let udp_idle = ctx.traffic.policy.conn_idle_timeout().min(UDP_IDLE);
     let (sender, mut replies) = mpsc::channel::<Packet>(32);
     let (input, packets) = mpsc::channel::<Packet>(16);
+    // Downlink traffic keeps the session alive too (Go ActivityTimer).
+    let downlink = Arc::new(AtomicBool::new(false));
+    let uplink_downlink = downlink.clone();
     let read = async move {
-        while let Some(packet) =
-            timeout(udp_idle, read_packet(&mut reader, xudp, &mut target)).await??
-        {
+        loop {
+            let packet = {
+                let next = read_packet(&mut reader, xudp, &mut target);
+                tokio::pin!(next);
+                loop {
+                    match timeout(udp_idle, next.as_mut()).await {
+                        Ok(result) => break result?,
+                        Err(elapsed) => {
+                            if !uplink_downlink.swap(false, Relaxed) {
+                                return Err(elapsed.into());
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(packet) = packet else { break };
             if input.send(packet).await.is_err() {
                 break;
             }
@@ -143,6 +170,7 @@ pub async fn relay(
     let receive = async {
         let mut first = vision;
         while let Some(packet) = replies.recv().await {
+            downlink.store(true, Relaxed);
             let mut frame = Vec::new();
             if xudp {
                 let mut metadata = vec![0, 0, 2, 1, 2];
@@ -169,6 +197,19 @@ pub async fn relay(
 
 pub(crate) async fn relay_packets(
     mut packets: mpsc::Receiver<Packet>,
+    sender: mpsc::Sender<Packet>,
+    ctx: &ContextInfo<'_>,
+) -> Result<()> {
+    let result = relay_packets_inner(&mut packets, sender, ctx).await;
+    // Close explicitly so a caller holding the matching `Sender` sees
+    // `is_closed()` as soon as the relay ends, even on error or idle exit.
+    packets.close();
+    drop(packets);
+    result
+}
+
+async fn relay_packets_inner(
+    packets: &mut mpsc::Receiver<Packet>,
     sender: mpsc::Sender<Packet>,
     ctx: &ContextInfo<'_>,
 ) -> Result<()> {
@@ -225,7 +266,15 @@ pub(crate) async fn relay_packets(
             }
             packet = packets.recv() => match packet {
                 Some(packet) => {
-                    classify(packet, ctx, &mut sockets, &mut pending, route_count).await?
+                    classify(
+                        packet,
+                        ctx,
+                        &mut sockets,
+                        &mut torrent_sockets,
+                        &mut pending,
+                        route_count,
+                    )
+                    .await?
                 }
                 None => return Ok(()),
             }
@@ -239,23 +288,39 @@ pub(crate) async fn relay_packets(
             &mut sockets
         };
         if !routes.contains_key(&target) {
-            ensure!(
-                route_count + pending.len() < MAX_DESTINATIONS,
-                "too many UDP destinations"
-            );
-            let route = timeout(
+            // A refused destination or a full table drops this packet only;
+            // the other destinations of the session keep working.
+            if route_count + pending.len() >= MAX_DESTINATIONS {
+                continue;
+            }
+            let route = match timeout(
                 Duration::from_secs(5),
                 open(ctx, &target, &detected, &mut receivers, sender.clone()),
             )
-            .await??;
+            .await
+            {
+                Ok(Ok(route)) => route,
+                Ok(Err(_)) | Err(_) => continue,
+            };
             routes.insert(target.clone(), route);
         }
         let (socket, meter, active, _) = routes.get_mut(&target).expect("UDP route exists");
         active.store(true, Relaxed);
+        let mut failed = false;
         for data in frames {
-            let sent = socket.send(&data).await?;
-            meter.add(sent, true);
-            meter.shape(sent, true).await;
+            match socket.send(&data).await {
+                Ok(sent) => {
+                    meter.add(sent, true);
+                    meter.shape(sent, true).await;
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed && let Some((_, _, _, abort)) = routes.remove(&target) {
+            abort.abort();
         }
     }
 }
@@ -264,13 +329,22 @@ async fn classify(
     packet: Packet,
     ctx: &ContextInfo<'_>,
     sockets: &mut HashMap<Target, RouteEntry>,
+    torrent_sockets: &mut HashMap<Target, RouteEntry>,
     pending: &mut HashMap<Target, PendingQuic>,
     route_count: usize,
 ) -> Result<(Target, Vec<Vec<u8>>, Detected)> {
     let Packet { target, data } = packet;
     let native = matches!(ctx.backend, Backend::Native(_));
-    // A prior datagram may have created a route without a protocol match.
-    if native && ctx.sniffing.udp_bittorrent(&data) {
+    // A target that already has a socket keeps it: a second outbound socket
+    // would break a µTP stream whose first packets were not classified.
+    let routes = if sockets.contains_key(&target) {
+        Some(&mut *sockets)
+    } else if torrent_sockets.contains_key(&target) {
+        Some(&mut *torrent_sockets)
+    } else {
+        None
+    };
+    if routes.is_none() && native && ctx.sniffing.udp_bittorrent(&data) {
         return Ok((
             target,
             vec![data],
@@ -280,11 +354,21 @@ async fn classify(
             },
         ));
     }
-    if let Some((socket, meter, active, _)) = sockets.get_mut(&target) {
-        active.store(true, Relaxed);
-        let sent = socket.send(&data).await?;
-        meter.add(sent, true);
-        meter.shape(sent, true).await;
+    if let Some(routes) = routes {
+        if let Some((socket, meter, active, _)) = routes.get_mut(&target) {
+            active.store(true, Relaxed);
+            match socket.send(&data).await {
+                Ok(sent) => {
+                    meter.add(sent, true);
+                    meter.shape(sent, true).await;
+                }
+                Err(_) => {
+                    if let Some((_, _, _, abort)) = routes.remove(&target) {
+                        abort.abort();
+                    }
+                }
+            }
+        }
         return Ok((target, Vec::new(), Detected::default()));
     }
     if let Some(entry) = pending.get_mut(&target) {
@@ -308,10 +392,9 @@ async fn classify(
         (Detected::default(), None)
     };
     if let Some(probe) = probe {
-        ensure!(
-            route_count + pending.len() < MAX_DESTINATIONS,
-            "too many UDP destinations"
-        );
+        if route_count + pending.len() >= MAX_DESTINATIONS {
+            return Ok((target, Vec::new(), detected));
+        }
         pending.insert(
             target.clone(),
             PendingQuic {
@@ -347,7 +430,8 @@ async fn open(
                 flow.email,
                 flow.id,
                 flow.peer.ip(),
-            );
+            )
+            .with_level(user_level());
             let dial_started = tokio::time::Instant::now();
             let opened: Result<(Sender, tokio::task::AbortHandle)> = async {
                 Ok(match route.egress.as_ref() {
@@ -581,7 +665,8 @@ async fn open(
                 flow.email,
                 flow.id,
                 flow.peer.ip(),
-            );
+            )
+            .with_level(user_level());
             let abort = tasks.spawn(receive_stream(
                 reader,
                 true,
@@ -606,6 +691,19 @@ async fn udp_socket(address: std::net::SocketAddr) -> Result<Arc<UdpSocket>> {
     let socket = crate::address::bind_udp(bind).await?;
     socket.connect(address).await?;
     Ok(Arc::new(socket))
+}
+
+/// ICMP errors on a connected UDP socket surface as one-shot recv errors;
+/// they must not end the downlink of the route.
+fn transient_recv_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+    )
 }
 
 fn try_recv_scratch(socket: &UdpSocket) -> std::io::Result<Option<Vec<u8>>> {
@@ -645,6 +743,7 @@ async fn receive_udp(
         let bytes = match try_recv_scratch(&socket) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
+            Err(err) if transient_recv_error(&err) => continue,
             Err(_) => break,
         };
         let data = if control.is_some() {
@@ -712,6 +811,7 @@ async fn receive_shadowsocks(
         let mut bytes = match try_recv_scratch(&socket) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
+            Err(err) if transient_recv_error(&err) => continue,
             Err(_) => break,
         };
         // A datagram that does not authenticate is noise, not the end.
@@ -781,6 +881,9 @@ async fn read_packet(
         };
         if !xudp {
             let data = read_data(reader, length).await?;
+            if data.is_empty() {
+                continue;
+            }
             return Ok(Some(Packet {
                 target: default.clone().context("missing UDP destination")?,
                 data,
@@ -795,8 +898,8 @@ async fn read_packet(
             "only XUDP session ID 0 is supported"
         );
         let status = meta.read_u8().await?;
-        let options = meta.read_u8().await?;
-        ensure!(options <= 3, "invalid XUDP options");
+        // Go ignores option bits other than Data/End.
+        let options = meta.read_u8().await? & 3;
         let target = match status {
             1 => {
                 ensure!(default.is_none(), "duplicate XUDP start");
@@ -811,10 +914,13 @@ async fn read_packet(
                 if meta.is_empty() {
                     default.clone()
                 } else {
-                    ensure!(meta.read_u8().await? == 2, "invalid XUDP network");
-                    let address = read_target(&mut meta).await?;
-                    ensure!(meta.is_empty(), "unexpected XUDP metadata");
-                    Some(address)
+                    // Go: a tail not starting with network 2 is padding.
+                    if meta[0] == 2 {
+                        meta = &meta[1..];
+                        Some(read_target(&mut meta).await?)
+                    } else {
+                        default.clone()
+                    }
                 }
             }
             3 | 4 => None,
@@ -822,7 +928,7 @@ async fn read_packet(
         };
         let data = if options & 1 != 0 {
             let length = usize::from(reader.read_u16().await?);
-            Some(read_data(reader, length).await?)
+            Some(read_data(reader, length).await?).filter(|data| !data.is_empty())
         } else {
             None
         };
@@ -877,6 +983,64 @@ mod sender_tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn user_level_defaults_to_zero_and_follows_the_scope() {
+        assert_eq!(user_level(), 0);
+        assert_eq!(USER_LEVEL.scope(3, async { user_level() }).await, 3);
+    }
+
+    #[test]
+    fn icmp_style_recv_errors_are_transient() {
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset] {
+            assert!(transient_recv_error(&std::io::Error::from(kind)));
+        }
+        assert!(!transient_recv_error(&std::io::Error::from(
+            ErrorKind::BrokenPipe
+        )));
+    }
+
+    fn example_target() -> Target {
+        Target {
+            host: Host::Ip(std::net::Ipv4Addr::new(1, 2, 3, 4).into()),
+            port: 53,
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_udp_skips_empty_datagrams() {
+        let mut wire: &[u8] = b"\x00\x00\x00\x02hi";
+        let mut default = Some(example_target());
+        let packet = read_packet(&mut wire, false, &mut default)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.data, b"hi");
+    }
+
+    #[tokio::test]
+    async fn xudp_keep_tail_without_network_byte_is_padding() {
+        // Keep, Data, tail "\x09" (not network 2) -> padding, default target.
+        let mut wire: &[u8] = b"\x00\x05\x00\x00\x02\x01\x09\x00\x02hi";
+        let mut default = Some(example_target());
+        let packet = read_packet(&mut wire, true, &mut default)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.data, b"hi");
+        assert_eq!(packet.target, example_target());
+    }
+
+    #[tokio::test]
+    async fn xudp_ignores_unknown_option_bits() {
+        let mut wire: &[u8] = b"\x00\x04\x00\x00\x02\x05\x00\x02hi";
+        let mut default = Some(example_target());
+        let packet = read_packet(&mut wire, true, &mut default)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.data, b"hi");
     }
 
     // One datagram, one write: no lone length-prefix packets.

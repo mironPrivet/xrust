@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::server::RealityRecordShape;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::OnceCell;
 
 /// Upstream's buffer for one target flight.
@@ -148,11 +148,11 @@ pub fn alpn_class(first_alpn: Option<&[u8]>) -> u8 {
 }
 
 /// Sizes of the records a target sends once the handshake is complete, learned
-/// once per (server name, ALPN class), plus `MaxUselessRecords` (CCS probe).
+/// once per (server name, ALPN class). The CCS tolerance is fixed (32) in the
+/// REALITY rustls patch, so it is not probed.
 #[derive(Default)]
 pub struct PostHandshake {
     cells: std::sync::Mutex<HashMap<(String, u8), Arc<OnceCell<Vec<usize>>>>>,
-    max_useless: std::sync::Mutex<HashMap<(String, u8), Arc<OnceCell<usize>>>>,
 }
 
 const MAX_POST_HANDSHAKE_ENTRIES: usize = 1024;
@@ -177,61 +177,6 @@ impl PostHandshake {
         };
         cell.get_or_init(|| probe).await.clone()
     }
-
-    /// Cached `MaxUselessRecords` (CCS limit) probe result for `(name, class)`.
-    pub async fn max_useless_records<F>(&self, name: &str, class: u8, probe: F) -> usize
-    where
-        F: Future<Output = usize>,
-    {
-        let key = (name.to_ascii_lowercase(), class);
-        let cell = {
-            let mut cells = self.max_useless.lock().unwrap();
-            if let Some(cell) = cells.get(&key) {
-                cell.clone()
-            } else {
-                if cells.len() >= MAX_POST_HANDSHAKE_ENTRIES {
-                    cells.clear();
-                }
-                cells.entry(key).or_default().clone()
-            }
-        };
-        *cell.get_or_init(|| probe).await
-    }
-}
-
-/// TLS ChangeCipherSpec record sent by Xray's `CCSDetectConn` probe (`record_detect.go`).
-pub const CCS_RECORD: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
-/// Per-stage wait in Xray's `CCSDetectConn` (`record_detect.go`).
-pub const CCS_PROBE_WAIT: Duration = Duration::from_secs(1);
-
-/// Probes a target connection's `MaxUselessRecords` (CCS message tolerance),
-/// matching XTLS/REALITY `record_detect.go`:
-/// - Sends 2 CCS records; if the peer sends a TLS alert (`0x15`) or closes -> returns `1`.
-/// - Sends 15 more CCS records (17 total); if alert/close -> returns `16`.
-/// - Sends 16 more CCS records (33 total); if alert/close -> returns `32`.
-/// - Otherwise returns `usize::MAX`.
-pub async fn probe_max_useless_records(
-    target: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
-    wait: Duration,
-) -> usize {
-    let stages: [(usize, usize); 3] = [(2, 1), (15, 16), (16, 32)];
-    let mut buf = [0u8; 512];
-    for (count, limit) in stages {
-        let payload = CCS_RECORD.repeat(count);
-        if target.write_all(&payload).await.is_err() || target.flush().await.is_err() {
-            return limit;
-        }
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            match tokio::time::timeout_at(deadline, target.read(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) => return limit,
-                Ok(Ok(_)) if buf[0] == 0x15 => return limit,
-                Ok(Ok(_)) => continue,
-                Err(_) => break,
-            }
-        }
-    }
-    usize::MAX
 }
 
 /// Upstream bounds a probe at ten seconds and reads for five after its Finished.
@@ -358,57 +303,5 @@ mod tests {
         assert_eq!(cache.lengths("a.test", 0, async { vec![3] }).await, [3]);
         assert_eq!(alpn_class(Some(b"h2")), 2);
         assert_eq!(alpn_class(Some(b"http/1.1")), 1);
-    }
-
-    #[tokio::test]
-    async fn max_useless_records_ccs_probe_detects_all_thresholds_and_caches() {
-        // Test each threshold: alert after >1, >16, >32 CCS records, and unlimited.
-        for (reject_after, expected) in [
-            (Some(1usize), 1usize),
-            (Some(16), 16),
-            (Some(32), 32),
-            (None, usize::MAX),
-        ] {
-            let (mut client, mut server) = tokio::io::duplex(4096);
-            let server_task = tokio::spawn(async move {
-                let mut seen_bytes = 0usize;
-                let mut buf = [0u8; 256];
-                while let Ok(n) = server.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    seen_bytes += n;
-                    if let Some(limit) = reject_after {
-                        if seen_bytes / CCS_RECORD.len() > limit {
-                            // Send TLS Alert (0x15, 0x03, 0x03, 0x00, 0x02, fatal, unexpected_message)
-                            let _ = server
-                                .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 2, 10])
-                                .await;
-                            let _ = server.flush().await;
-                            break;
-                        }
-                    }
-                }
-            });
-            let got = probe_max_useless_records(&mut client, Duration::from_millis(20)).await;
-            assert_eq!(got, expected, "reject_after={reject_after:?}");
-            drop(client);
-            let _ = server_task.await;
-        }
-
-        // Verify PostHandshake caches max_useless_records per (name, class).
-        let cache = PostHandshake::default();
-        assert_eq!(
-            cache.max_useless_records("b.test", 2, async { 16 }).await,
-            16
-        );
-        assert_eq!(
-            cache.max_useless_records("B.test", 2, async { 1 }).await,
-            16
-        );
-        assert_eq!(
-            cache.max_useless_records("b.test", 1, async { 32 }).await,
-            32
-        );
     }
 }

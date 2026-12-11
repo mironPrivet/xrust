@@ -37,6 +37,9 @@ pub struct User {
     pub speed_limit: Option<crate::shaper::SpeedLimit>,
     /// Generation counter: `u64::MAX` means permanently revoked, incrementing kicks active sessions.
     generation: watch::Sender<u64>,
+    /// Added at runtime through the API (not from the config file); a reload
+    /// must keep such accounts, as Xray does.
+    dynamic: bool,
 }
 
 impl User {
@@ -50,7 +53,20 @@ impl User {
             level: 0,
             speed_limit: None,
             generation: watch::channel(0).0,
+            dynamic: false,
         })
+    }
+
+    /// Marks the account as added through the API at runtime.
+    pub fn with_dynamic(mut self) -> Self {
+        self.dynamic = true;
+        self
+    }
+
+    /// True for accounts added through the API rather than the config file.
+    #[cfg(test)]
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
     }
 
     pub fn with_id(mut self, id: Uuid) -> Self {
@@ -184,6 +200,8 @@ pub struct RuntimePolicy {
     level0: RwLock<LevelPolicy>,
     levels: RwLock<HashMap<u32, LevelPolicy>>,
     system: RwLock<SystemPolicy>,
+    /// Set once a configured policy is applied; until then every counter is kept.
+    enforce_stats: std::sync::atomic::AtomicBool,
 }
 
 impl Default for RuntimePolicy {
@@ -198,6 +216,7 @@ impl Default for RuntimePolicy {
             level0: RwLock::new(def),
             levels: RwLock::new(HashMap::new()),
             system: RwLock::new(SystemPolicy::default()),
+            enforce_stats: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -226,6 +245,7 @@ impl RuntimePolicy {
         *self.level0.write().unwrap() = default_level;
         *self.levels.write().unwrap() = levels;
         *self.system.write().unwrap() = system;
+        self.enforce_stats.store(true, Ordering::Release);
         self.has_non_zero_levels
             .store(has_non_zero, Ordering::Release);
     }
@@ -244,6 +264,11 @@ impl RuntimePolicy {
 
     pub fn downlink_only_timeout(&self) -> Duration {
         Duration::from_secs(self.downlink_only_secs.load(Ordering::Acquire))
+    }
+
+    /// Whether `statsUser*`/`statsInbound*`/`statsOutbound*` gate the counters.
+    pub fn stats_flags_enforced(&self) -> bool {
+        self.enforce_stats.load(Ordering::Acquire)
     }
 
     pub fn system(&self) -> SystemPolicy {
@@ -363,6 +388,7 @@ impl Drop for ConnGuard {
 }
 
 impl UserConnLimiter {
+    #[cfg(test)]
     pub fn new(max_per_user: usize) -> Self {
         Self {
             max_per_user: AtomicUsize::new(max_per_user),
@@ -386,7 +412,7 @@ impl UserConnLimiter {
             return Some(ConnGuard { counter: None });
         }
         let counter = {
-            let mut map = self.counts.lock().unwrap();
+            let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
             map.entry(user_key.to_owned())
                 .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
                 .clone()
@@ -412,24 +438,32 @@ impl UserConnLimiter {
         }
     }
 
+    #[cfg(test)]
     pub fn active_for(&self, user_key: &str) -> usize {
         self.counts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(user_key)
             .map_or(0, |c| c.load(Ordering::Acquire))
     }
 
-    /// Removes a user's counter entry when the account is removed.
+    /// Removes a user's counter entry when the account is removed, unless live
+    /// connections still hold it (the limit must not reset on remove+add).
     pub fn remove_user(&self, user_key: &str) {
-        self.counts.lock().unwrap().remove(user_key);
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(user_key)
+            .is_some_and(|c| Arc::strong_count(c) <= 1 && c.load(Ordering::Acquire) == 0)
+        {
+            map.remove(user_key);
+        }
     }
 
     /// Drops idle entries that have no active connections or live guards.
     pub fn prune_idle(&self) {
         self.counts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, c| Arc::strong_count(c) > 1 || c.load(Ordering::Acquire) > 0);
     }
 }
@@ -443,7 +477,7 @@ fn now() -> i64 {
 
 impl Traffic {
     pub fn total_bytes(&self) -> i64 {
-        let guard = self.counters.lock().unwrap();
+        let guard = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().map(|c| read_counter(c, false)).sum()
     }
 
@@ -462,6 +496,7 @@ impl Traffic {
                 };
                 stats.shaper.prune_idle(Duration::from_secs(300));
                 stats.user_limiter.prune_idle();
+                stats.prune_user_counters();
             }
         });
     }
@@ -497,17 +532,28 @@ impl Traffic {
         })
     }
 
-    /// Drops a removed account's counters and shaper. Its sessions are cancelled
-    /// separately and leave the online map as they end.
+    /// Forgets a UUID-less removed account's shaper and limiter. Its traffic
+    /// counters stay, as in Xray (nothing unregisters them): the panel removes a
+    /// user before every re-add and still has to read and reset the bytes.
+    /// Its sessions are cancelled separately and leave the online map as they end.
     pub fn remove_user(&self, email: &str) {
         if !email.is_empty() {
-            let mut counters = self.counters.lock().unwrap();
-            counters.remove(&format!("user>>>{email}>>>traffic>>>uplink"));
-            counters.remove(&format!("user>>>{email}>>>traffic>>>downlink"));
-            drop(counters);
             self.shaper.remove_user(email);
             self.user_limiter.remove_user(email);
         }
+    }
+
+    /// Drops user counters that are zero and held by no live session; they are
+    /// re-created on the next byte. Counters with unread traffic are kept.
+    pub fn prune_user_counters(&self) {
+        self.counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name, counter| {
+                !name.starts_with("user>>>")
+                    || Arc::strong_count(counter) > 1
+                    || read_counter(counter, false) != 0
+            });
     }
 
     /// The addresses of one user, `None` when it has no live session.
@@ -555,6 +601,7 @@ struct MeterInner {
     down: OnceLock<Vec<Arc<Counter>>>,
     bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
     shard: usize,
+    level: u32,
 }
 
 const SHARDS: usize = 8;
@@ -643,7 +690,17 @@ impl Meter {
             down: OnceLock::new(),
             bucket: OnceLock::new(),
             shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
+            level: 0,
         }))
+    }
+
+    /// Sets the policy level of the session's user, which picks the
+    /// `statsUser*` flags. Call right after construction, before any clone.
+    pub fn with_level(mut self, level: u32) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.level = level;
+        }
+        self
     }
 
     pub fn policy(&self) -> &Arc<RuntimePolicy> {
@@ -698,7 +755,31 @@ impl Meter {
             (&inner.down, "downlink")
         };
         let handles = handles.get_or_init(|| {
-            let mut registry = inner.stats.counters.lock().unwrap();
+            let policy = &inner.stats.policy;
+            let (user_on, inbound_on, outbound_on) = if policy.stats_flags_enforced() {
+                let level = policy.level(inner.level);
+                let system = policy.system();
+                if uplink {
+                    (
+                        level.stats_user_uplink,
+                        system.stats_inbound_uplink,
+                        system.stats_outbound_uplink,
+                    )
+                } else {
+                    (
+                        level.stats_user_downlink,
+                        system.stats_inbound_downlink,
+                        system.stats_outbound_downlink,
+                    )
+                }
+            } else {
+                (true, true, true)
+            };
+            let mut registry = inner
+                .stats
+                .counters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut handles = Vec::with_capacity(3);
             let mut register = |kind, tag| {
                 let name = format!("{kind}>>>{tag}>>>traffic>>>{direction}");
@@ -709,11 +790,13 @@ impl Meter {
                         .clone(),
                 );
             };
-            register("inbound", inner.inbound.as_str());
-            if let Some(tag) = inner.outbound.as_deref() {
+            if inbound_on {
+                register("inbound", inner.inbound.as_str());
+            }
+            if outbound_on && let Some(tag) = inner.outbound.as_deref() {
                 register("outbound", tag);
             }
-            if !inner.email.is_empty() {
+            if user_on && !inner.email.is_empty() {
                 register("user", inner.email.as_str());
             }
             handles
@@ -985,20 +1068,28 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_account_loses_its_counters_but_live_sessions_stay_honest() {
+    fn a_removed_account_keeps_its_counters_and_live_sessions_stay_honest() {
         let stats = Arc::new(Traffic::default());
         let old = session(&stats, "user@test", "198.51.100.1");
         old.add(512, true);
         old.add(1024, false);
         stats.remove_user("user@test");
-        assert!(
-            stats
-                .counters
-                .lock()
-                .unwrap()
-                .keys()
-                .all(|name| !name.starts_with("user>>>"))
+        {
+            let counters = stats.counters.lock().unwrap();
+            let up = &counters["user>>>user@test>>>traffic>>>uplink"];
+            assert_eq!(read_counter(up, false), 512);
+        }
+        // The new session shares the same counter, so nothing is lost.
+        let new_meter = session(&stats, "user@test", "198.51.100.2");
+        new_meter.add(100, true);
+        assert_eq!(
+            read_counter(
+                &stats.counters.lock().unwrap()["user>>>user@test>>>traffic>>>uplink"],
+                false
+            ),
+            612
         );
+        drop(new_meter);
         // Re-added at once, as the panel does on an account update.
         let new = session(&stats, "user@test", "198.51.100.1");
         drop(old);
@@ -1085,5 +1176,85 @@ mod tests {
         drop(g_active);
         stats.user_limiter.prune_idle();
         assert!(stats.user_limiter.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_user_counters_keeps_unread_and_live_counters() {
+        let stats = Arc::new(Traffic::default());
+        let live = session(&stats, "live@test", "198.51.100.1");
+        live.add(1, true);
+        let gone = session(&stats, "gone@test", "198.51.100.2");
+        gone.add(5, true);
+        drop(gone);
+        stats.prune_user_counters();
+        {
+            let counters = stats.counters.lock().unwrap();
+            assert!(counters.contains_key("user>>>live@test>>>traffic>>>uplink"));
+            // Unread bytes survive the prune.
+            assert!(counters.contains_key("user>>>gone@test>>>traffic>>>uplink"));
+        }
+        let name = "user>>>gone@test>>>traffic>>>uplink";
+        let counter = stats.counters.lock().unwrap()[name].clone();
+        assert_eq!(read_counter(&counter, true), 5);
+        drop(counter);
+        stats.prune_user_counters();
+        assert!(!stats.counters.lock().unwrap().contains_key(name));
+        assert!(
+            stats
+                .counters
+                .lock()
+                .unwrap()
+                .contains_key("user>>>live@test>>>traffic>>>uplink")
+        );
+    }
+
+    #[test]
+    fn stats_policy_flags_gate_counters_once_a_policy_is_applied() {
+        let stats = Arc::new(Traffic::default());
+        let mut level = LevelPolicy::default();
+        level.stats_user_uplink = true;
+        let system = SystemPolicy {
+            stats_inbound_downlink: true,
+            ..SystemPolicy::default()
+        };
+        stats
+            .policy
+            .apply_with_system(level, HashMap::new(), system);
+        let meter = session(&stats, "u@test", "198.51.100.1");
+        meter.add(10, true);
+        meter.add(20, false);
+        let names: HashSet<String> = stats.counters.lock().unwrap().keys().cloned().collect();
+        assert_eq!(
+            names,
+            HashSet::from([
+                "user>>>u@test>>>traffic>>>uplink".to_owned(),
+                "inbound>>>in>>>traffic>>>downlink".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn stats_flags_do_not_gate_before_a_policy_is_applied() {
+        let stats = Arc::new(Traffic::default());
+        let meter = session(&stats, "u@test", "198.51.100.1");
+        meter.add(10, true);
+        assert_eq!(stats.counters.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn user_limit_survives_remove_while_connections_are_live() {
+        let stats = Traffic::default();
+        stats.user_limiter.set_max_per_user(1);
+        let guard = stats.user_limiter.acquire("a@test").unwrap();
+        stats.remove_user("a@test");
+        assert!(stats.user_limiter.acquire("a@test").is_none());
+        drop(guard);
+    }
+
+    #[test]
+    fn dynamic_flag_is_opt_in() {
+        let user = User::new("d@test".into(), "").unwrap();
+        assert!(!user.is_dynamic());
+        assert!(user.with_dynamic().is_dynamic());
     }
 }

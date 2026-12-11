@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use h2::client::SendRequest;
 use http::Request;
@@ -42,7 +42,9 @@ pub struct WsSettings {
     #[serde(default)]
     headers: std::collections::HashMap<String, String>,
     #[serde(default, rename = "heartbeatPeriod")]
-    _heartbeat_period: u32,
+    heartbeat_period: u32,
+    #[serde(default, rename = "acceptProxyProtocol")]
+    _accept_proxy_protocol: bool,
     #[serde(default, rename = "maxEarlyData")]
     _max_early_data: u32,
     #[serde(default, rename = "earlyDataHeaderName")]
@@ -395,6 +397,13 @@ impl Transport {
                 let settings = ws.unwrap_or_default();
                 let mut host = settings.host;
                 let mut extra_headers = Vec::new();
+                if settings.heartbeat_period > 0 {
+                    // Carried to `websocket`, which strips it before sending.
+                    extra_headers.push((
+                        WS_HEARTBEAT_HEADER.to_owned(),
+                        settings.heartbeat_period.to_string(),
+                    ));
+                }
                 for (name, value) in settings.headers {
                     if name.eq_ignore_ascii_case("host") {
                         if host.is_empty() {
@@ -404,10 +413,8 @@ impl Transport {
                         extra_headers.push((name, value));
                     }
                 }
-                // "?ed=" asks for early data, which is not sent.
-                let path = settings.path.split('?').next().unwrap_or_default();
                 Self::WebSocket {
-                    path: format!("/{}", path.trim_start_matches('/')),
+                    path: ws_normalized_path(&settings.path),
                     host: or_default(host),
                     headers: extra_headers,
                 }
@@ -457,6 +464,30 @@ impl Transport {
     }
 }
 
+/// Internal marker header: `heartbeatPeriod` travels in `Transport::WebSocket::headers`
+/// and is removed again by [`websocket`]; it is never sent.
+const WS_HEARTBEAT_HEADER: &str = "x-xrust-ws-heartbeat";
+
+/// Like Xray's `GetNormalizedPath`: a leading `/` is added when missing and only the
+/// `ed` query parameter (early data, not sent) is dropped; other parameters stay.
+fn ws_normalized_path(path: &str) -> String {
+    let (base, query) = path.split_once('?').unwrap_or((path, ""));
+    let mut normalized = if base.starts_with('/') {
+        base.to_owned()
+    } else {
+        format!("/{base}")
+    };
+    let query: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && *pair != "ed" && !pair.starts_with("ed="))
+        .collect();
+    if !query.is_empty() {
+        normalized.push('?');
+        normalized.push_str(&query.join("&"));
+    }
+    normalized
+}
+
 pub async fn websocket<S>(
     io: S,
     path: &str,
@@ -472,7 +503,12 @@ where
     let mut request = format!("{scheme}://localhost{path}").into_client_request()?;
     request.headers_mut().insert(HOST, host.parse()?);
     request.headers_mut().insert(USER_AGENT, BROWSER.parse()?);
+    let mut heartbeat = 0u32;
     for (name, value) in headers {
+        if name == WS_HEARTBEAT_HEADER {
+            heartbeat = value.parse().unwrap_or(0);
+            continue;
+        }
         let header_name = http::header::HeaderName::from_bytes(name.as_bytes())?;
         let header_val = http::header::HeaderValue::from_str(value)?;
         request.headers_mut().insert(header_name, header_val);
@@ -483,9 +519,14 @@ where
         .max_write_buffer_size(64 * 1024)
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));
-    let (stream, _) =
-        tokio_tungstenite::client_async_with_config(request, io, Some(config)).await?;
-    Ok(ws::Ws::new(stream))
+    // Xray's dialer gives the handshake 8 seconds.
+    let (stream, _) = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
+    )
+    .await
+    .context("WebSocket handshake timed out")??;
+    Ok(ws::Ws::new(stream).with_heartbeat(heartbeat))
 }
 
 /// Runs the HTTP/2 handshake of an XHTTP connection and drives it. Pings every
@@ -656,6 +697,37 @@ pub fn xhttp_builder() -> h2::client::Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_path_keeps_query_and_leading_slashes() {
+        assert_eq!(ws_normalized_path("w?ed=2048"), "/w");
+        assert_eq!(
+            ws_normalized_path("/ws?token=abc&ed=1&x=2"),
+            "/ws?token=abc&x=2"
+        );
+        assert_eq!(ws_normalized_path("//ws"), "//ws");
+        assert_eq!(ws_normalized_path(""), "/");
+    }
+
+    #[test]
+    fn ws_heartbeat_travels_as_internal_header() {
+        let ws = Transport::compile(
+            "ws",
+            "server.test",
+            Some(
+                serde_json::from_value(serde_json::json!({
+                    "heartbeatPeriod": 20, "acceptProxyProtocol": false
+                }))
+                .unwrap(),
+            ),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(ws, Transport::WebSocket { headers, .. }
+            if headers == [(WS_HEARTBEAT_HEADER.to_owned(), "20".to_owned())]));
+    }
 
     #[test]
     fn paths_and_hosts_take_xray_forms() {
