@@ -322,8 +322,17 @@ impl Domains {
                             .push(Box::<str>::from(text.to_ascii_lowercase()));
                     }
                     Some(("regexp", text)) => acc.patterns.push(text.to_owned()),
-                    Some(_) => bail!("unsupported domain matcher"),
-                    None => acc.add_keyword(&item),
+                    // Xray-core 26.11.9 (common/geodata/rule_parser.go,
+                    // parseCustomDomainRule): any string without a known
+                    // prefix (`regexp:`, `domain:`, `full:`, `keyword:`,
+                    // `dotless:`, `geosite:`/`ext*:`) falls into `default:`
+                    // and becomes a substring (keyword) rule over the WHOLE
+                    // string, prefix included. So `geoip:instagram` inside
+                    // `domain` is not an error: it is the keyword
+                    // "geoip:instagram", which can never match a hostname
+                    // (no ':' in names) and just stays inert. Same for
+                    // plain words and unknown `foo:bar` forms.
+                    Some(_) | None => acc.add_keyword(&item),
                 }
             }
         }
@@ -2251,6 +2260,38 @@ mod tests {
             ("intranet-local", "EXIT"),
             ("intranet.local", "DEFAULT"),
             ("CDN-42.test", "EXIT"),
+        ] {
+            let t = Target {
+                host: Host::Name(domain.into()),
+                port: 443,
+            };
+            let route = router
+                .route(&t, "tcp", f, &Default::default(), &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(route.tag, expected, "domain {domain}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_prefix_in_domain_is_inert_keyword_like_xray() {
+        // Issue #12 p.3: Xray treats an unknown prefix (e.g. `geoip:`) as a
+        // keyword over the whole string instead of rejecting the config.
+        let router = test_router(json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "domain": ["geoip:instagram", "domain:example.com", "foo:bar"],
+                    "outboundTag": "DIRECT"
+                }
+            ]
+        }));
+        let f = flow("127.0.0.1:100", "127.0.0.1:1080", "");
+        for (domain, expected) in [
+            ("www.example.com", "DIRECT"),
+            ("instagram.com", "DEFAULT"),
+            ("geoip", "DEFAULT"),
+            ("bar.org", "DEFAULT"),
         ] {
             let t = Target {
                 host: Host::Name(domain.into()),
