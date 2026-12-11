@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU64;
@@ -286,7 +287,7 @@ impl Egress {
             "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
-                let server = only(proxy.servers, "HTTP server")?;
+                let server = proxy.into_server()?;
                 let stream = proxy_stream(&outbound.tag, stream, &server.address)?;
                 Self::Http(server.with_stream(stream))
             }
@@ -1393,6 +1394,8 @@ pub struct HttpProxy {
     port: u16,
     #[serde(default)]
     users: Vec<HttpUser>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
     #[serde(skip)]
     sockopt: OutboundSockopt,
     #[serde(skip)]
@@ -1406,10 +1409,58 @@ struct HttpUser {
     pass: String,
 }
 
+/// Xray writes one server flat into `settings`; older profiles nest `servers`.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HttpSettings {
+    #[serde(default)]
     servers: Vec<HttpProxy>,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    pass: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default, rename = "level")]
+    _level: u32,
+    #[serde(default, rename = "email")]
+    _email: String,
+}
+
+impl HttpSettings {
+    fn into_server(self) -> Result<HttpProxy> {
+        if !self.servers.is_empty() {
+            let mut server = only(self.servers, "HTTP server")?;
+            if !self.headers.is_empty() {
+                server.headers = self.headers;
+            }
+            return Ok(server);
+        }
+        ensure!(
+            !self.address.is_empty() && self.port != 0,
+            "HTTP server missing"
+        );
+        let users = if self.user.is_empty() && self.pass.is_empty() {
+            Vec::new()
+        } else {
+            vec![HttpUser {
+                user: self.user,
+                pass: self.pass,
+            }]
+        };
+        Ok(HttpProxy {
+            address: self.address,
+            port: self.port,
+            users,
+            headers: self.headers,
+            sockopt: OutboundSockopt::default(),
+            security: VlessSecurity::Plain,
+        })
+    }
 }
 
 impl HttpProxy {
@@ -1431,6 +1482,13 @@ impl HttpProxy {
         if let Some(user) = self.users.first() {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
             request.push_str(&format!("Proxy-Authorization: Basic {credentials}\r\n"));
+        }
+        for (name, value) in &self.headers {
+            ensure!(
+                !name.contains(['\r', '\n']) && !value.contains(['\r', '\n']),
+                "HTTP proxy header contains a line break"
+            );
+            request.push_str(&format!("{name}: {value}\r\n"));
         }
         stream.write_all((request + "\r\n").as_bytes()).await?;
         let mut headers = Vec::new();
@@ -3319,6 +3377,41 @@ mod send_through_tests {
         let mut echoed = [0; 4];
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"ping");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_outbound_takes_flat_settings_and_sends_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let text = String::from_utf8(request).unwrap();
+            assert!(text.starts_with("CONNECT "), "{text}");
+            assert!(text.contains("x-test: 1"), "{text}");
+            assert!(text.contains("Proxy-Authorization: Basic "), "{text}");
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "h",
+            "protocol": "http",
+            "settings": {"address": "127.0.0.1", "port": port,
+                "user": "u", "pass": "p", "headers": {"x-test": "1"}}
+        }))
+        .unwrap();
+        let Egress::Http(proxy) = Egress::compile(outbound).unwrap() else {
+            panic!("expected http egress");
+        };
+        let target = Target {
+            host: Host::Ip("127.0.0.1".parse().unwrap()),
+            port: 9,
+        };
+        let _stream = proxy.connect(&target).await.unwrap();
         server.await.unwrap();
     }
 
