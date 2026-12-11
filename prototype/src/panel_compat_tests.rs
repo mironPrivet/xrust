@@ -702,3 +702,64 @@ fn reality_target_accepts_domain_with_underscore() {
     assert!(crate::config::RealityTarget::parse("a.test:0").is_err());
     assert!(crate::config::RealityTarget::parse("a.test").is_err());
 }
+
+async fn vless_with_settings(settings: Value) -> anyhow::Result<crate::config::Config> {
+    let mut inbound = vless_in(reality_stream(json!({})));
+    inbound["settings"] = settings;
+    load(json!({"inbounds": [inbound], "outbounds": [direct()]})).await
+}
+
+fn any_vision(config: &crate::config::Config) -> bool {
+    config.inbounds[0]
+        .users
+        .read()
+        .unwrap()
+        .values()
+        .any(|user| user.vision)
+}
+
+#[tokio::test]
+async fn clients_defaults_flow_applies_to_clients_without_flow() {
+    let config = vless_with_settings(json!({"decryption": "none",
+        "clients": [{"id": UUID_A, "email": "noflow"}],
+        "clientsDefaults": {"flow": "xtls-rprx-vision"}}))
+    .await
+    .unwrap();
+    assert!(any_vision(&config), "clientsDefaults.flow was not applied");
+}
+
+#[tokio::test]
+async fn settings_flow_wins_over_clients_defaults() {
+    let config = vless_with_settings(json!({"decryption": "none", "flow": "xtls-rprx-vision",
+        "clients": [{"id": UUID_A, "email": "noflow"}],
+        "clientsDefaults": {"flow": ""}}))
+    .await
+    .unwrap();
+    assert!(any_vision(&config), "settings.flow lost to clientsDefaults");
+}
+
+#[tokio::test]
+async fn empty_client_flow_falls_back_to_clients_defaults() {
+    let config = vless_with_settings(json!({"decryption": "none",
+        "clients": [{"id": UUID_A, "email": "plain", "flow": ""}],
+        "clientsDefaults": {"flow": "xtls-rprx-vision"}}))
+    .await
+    .unwrap();
+    // An empty client flow is "not set", so the default applies; this pins the
+    // Xray-compatible behaviour that only a non-empty client flow overrides it.
+    assert!(any_vision(&config));
+}
+
+#[tokio::test]
+async fn clients_defaults_ignore_unknown_fields_and_bad_flow_is_rejected() {
+    vless_with_settings(json!({"decryption": "none", "clients": [],
+        "clientsDefaults": {"flow": "xtls-rprx-vision", "level": 0}}))
+    .await
+    .unwrap();
+    assert!(
+        vless_with_settings(json!({"decryption": "none", "clients": [],
+            "clientsDefaults": {"flow": "bogus"}}))
+        .await
+        .is_err()
+    );
+}
