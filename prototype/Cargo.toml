@@ -45,7 +45,7 @@ rustls-aws-lc-rs = { git = "https://github.com/mironPrivet/reality-rs", rev = "2
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "fs"] }

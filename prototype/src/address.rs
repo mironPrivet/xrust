@@ -116,6 +116,69 @@ pub async fn bind_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// Longest interface name Linux accepts (`IFNAMSIZ` is 16 including the NUL).
+pub const MAX_DEVICE_NAME: usize = 15;
+
+/// Checks `sockopt.interface` when the config is compiled. Where the device
+/// cannot be bound the outbound is refused rather than sent over the default
+/// route, which would silently change the exit address.
+pub fn check_device(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        ensure!(
+            name.len() <= MAX_DEVICE_NAME
+                && !name.bytes().any(|byte| byte == 0 || byte == b'/')
+                && !name.chars().any(char::is_whitespace),
+            "invalid sockopt.interface {name:?}"
+        );
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    bail!("sockopt.interface is only supported on Linux and Android")
+}
+
+/// Pins a socket to a network device (`SO_BINDTODEVICE`); empty means no pin.
+/// Failure is an error: the traffic must not leave through another interface.
+pub fn bind_device(socket: SockRef<'_>, name: &str) -> std::io::Result<()> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        socket.bind_device(Some(name.as_bytes())).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("bind to interface {name}: {error}"))
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = socket;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "sockopt.interface is only supported on Linux and Android",
+        ))
+    }
+}
+
+/// Binds an outbound UDP socket pinned to `device` (empty: none).
+pub async fn bind_udp_device(bind: SocketAddr, device: &str) -> std::io::Result<UdpSocket> {
+    if device.is_empty() {
+        return bind_udp(bind).await;
+    }
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        protect_raw_fd(socket.as_raw_fd())?;
+    }
+    bind_device(SockRef::from(&socket), device)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&bind.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Family {
     V4,
@@ -264,6 +327,8 @@ pub struct Options {
     pub user_timeout_ms: u64,
     pub congestion: String,
     pub bind: Option<std::net::IpAddr>,
+    /// `sockopt.interface`: `SO_BINDTODEVICE` before the socket connects.
+    pub device: String,
 }
 
 impl Options {
@@ -272,6 +337,7 @@ impl Options {
             && self.user_timeout_ms == 0
             && self.congestion.is_empty()
             && self.bind.is_none()
+            && self.device.is_empty()
     }
 }
 
@@ -289,6 +355,8 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
         use std::os::fd::AsRawFd;
         protect_raw_fd(socket.as_raw_fd())?;
     }
+    // Before `bind`/`connect`, so the route lookup already sees the device.
+    bind_device(SockRef::from(&socket), &options.device)?;
     if let Some(source) = options.bind {
         socket.bind(SocketAddr::new(source, 0))?;
     }

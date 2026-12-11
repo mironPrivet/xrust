@@ -845,7 +845,9 @@ impl Direct {
             None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
             None => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
-        let socket = crate::address::bind_udp(SocketAddr::new(source, 0)).await?;
+        let socket =
+            crate::address::bind_udp_device(SocketAddr::new(source, 0), &self.sockopt.interface)
+                .await?;
         socket.connect(address).await?;
         for noise in &self.compiled_noises {
             if noise.matches(address) {
@@ -1432,6 +1434,7 @@ fn hysteria(
         fingerprint: quic_profile,
         mask: crate::udpmask::UdpMask::compile(&finalmask.udp, true)?,
         mark: stream.sockopt.mark,
+        device: stream.sockopt.interface,
         strategy: stream.sockopt.domain_strategy,
     })
 }
@@ -1657,8 +1660,9 @@ struct OutboundSockopt {
     penetrate: bool,
     #[serde(default, rename = "tproxy")]
     _tproxy: String,
-    #[serde(default, rename = "interface")]
-    _interface: String,
+    /// Pins the outbound sockets to a device (`SO_BINDTODEVICE`), e.g. a WARP tunnel.
+    #[serde(default)]
+    interface: String,
     #[serde(default, rename = "v6only")]
     _v6only: bool,
     #[serde(default, rename = "tcpMptcp")]
@@ -1669,12 +1673,9 @@ struct OutboundSockopt {
 
 impl OutboundSockopt {
     fn validate(&self) -> Result<()> {
-        // Binding to a device is not implemented: do not silently use the default route.
-        ensure!(
-            self._interface.is_empty(),
-            "sockopt.interface is not supported"
-        );
-        Ok(())
+        // The device is bound when sockets are made, not here: a tunnel that is
+        // down at start-up fails its own connections, not the whole config.
+        address::check_device(&self.interface)
     }
 
     fn connect_options(&self) -> address::Options {
@@ -1683,6 +1684,7 @@ impl OutboundSockopt {
             user_timeout_ms: self.tcp_user_timeout,
             congestion: self.tcp_congestion.clone(),
             bind: None,
+            device: self.interface.clone(),
         }
     }
 
@@ -2134,6 +2136,7 @@ impl VlessProxy {
             .resolve_as(&self.endpoint.target(), self.sockopt.domain_strategy)
             .await?;
         let mark = self.sockopt.mark;
+        let device = self.sockopt.interface.as_str();
         let mut failure = None;
         for address in addresses {
             let attempt = tokio::time::timeout(
@@ -2144,6 +2147,7 @@ impl VlessProxy {
                     quic.clone(),
                     &self.udp_mask,
                     mark,
+                    device,
                 ),
             )
             .await;
@@ -3328,6 +3332,63 @@ mod send_through_tests {
         );
     }
 
+    fn direct_on(device: &str) -> Direct {
+        Direct::compile(
+            serde_json::Value::Null,
+            json!({"sockopt": {"interface": device, "tcpFastOpen": true}}),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn sockopt_interface_pins_tcp_and_udp_to_the_device() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outbound = direct_on("lo");
+        let stream = outbound
+            .connect(&[listener.local_addr().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(
+            SockRef::from(&stream).device().unwrap().as_deref(),
+            Some(&b"lo"[..])
+        );
+
+        let udp_listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = outbound
+            .udp_socket(udp_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            SockRef::from(&socket).device().unwrap().as_deref(),
+            Some(&b"lo"[..])
+        );
+        socket.send(b"test").await.unwrap();
+        let mut bytes = [0; 4];
+        udp_listener.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"test");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn sockopt_interface_never_falls_back_to_the_default_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outbound = direct_on("nosuchdev0");
+        assert!(
+            outbound
+                .connect(&[listener.local_addr().unwrap()])
+                .await
+                .is_err()
+        );
+        assert!(
+            outbound
+                .udp_socket(listener.local_addr().unwrap())
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn tcp_never_falls_back_to_other_address_family() {
         let listener = TcpListener::bind("[::1]:0").await.unwrap();
@@ -3977,11 +4038,19 @@ mod send_through_tests {
     }
 
     #[test]
-    fn sockopt_interface_is_rejected() {
-        let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
-            "streamSettings":{"sockopt":{"interface":"wg0"}}}))
-        .unwrap();
-        assert!(Egress::compile(outbound).is_err());
+    fn sockopt_interface_is_accepted_and_checked() {
+        let compile = |name: &str| {
+            let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
+                "streamSettings":{"sockopt":{"interface":name}}}))
+            .unwrap();
+            Egress::compile(outbound)
+        };
+        assert!(compile("warp").is_ok());
+        // A device that does not exist yet is not a config error.
+        assert!(compile("nosuchdev0").is_ok());
+        assert!(compile("a-name-over-15-bytes").is_err());
+        assert!(compile("bad name").is_err());
+        assert!(compile("a/b").is_err());
     }
 
     #[test]

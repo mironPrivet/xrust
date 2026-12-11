@@ -2,6 +2,12 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Добавлено
+- `streamSettings.sockopt.interface` (привязка к устройству, `SO_BINDTODEVICE`) для freedom, VLESS, Hysteria2, socks/http, включая UDP freedom и QUIC/HTTP/3 (в т.ч. при rebind сокета). Узлы с выходом через WARP/WireGuard-интерфейс (Remnawave: `"interface": "warp"`) снова запускаются. Раньше профиль отвергался целиком: `sockopt.interface is not supported` (issue #18).
+- Привязка не отступает на маршрут по умолчанию: если устройства нет или оно не поднято, ошибкой заканчивается только соединение через этот outbound, а не запуск конфига; выходной IP/страна не меняются молча. Длинное (более 15 байт) имя или имя с пробелом, `/` отвергается при разборе конфига. На не-Linux/Android `interface` по-прежнему отвергается.
+
 ## [v41] - 2026-12-11
 
 Исправления по issue #12 и PR #13 (совместимость с RemnaNode 3.4.x).
