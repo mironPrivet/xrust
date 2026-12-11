@@ -1821,7 +1821,7 @@ struct OutboundSockopt {
     #[serde(default, rename = "tproxy")]
     _tproxy: String,
     #[serde(default, rename = "interface")]
-    _interface: String,
+    interface: String,
     #[serde(default, rename = "v6only")]
     _v6only: bool,
     #[serde(default, rename = "tcpMptcp")]
@@ -1832,10 +1832,10 @@ struct OutboundSockopt {
 
 impl OutboundSockopt {
     fn validate(&self) -> Result<()> {
-        // Binding to a device is not implemented: do not silently use the default route.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         ensure!(
-            self._interface.is_empty(),
-            "sockopt.interface is not supported"
+            self.interface.is_empty(),
+            "sockopt.interface is not supported on this platform"
         );
         Ok(())
     }
@@ -1846,6 +1846,7 @@ impl OutboundSockopt {
             user_timeout_ms: self.tcp_user_timeout,
             congestion: self.tcp_congestion.clone(),
             bind: None,
+            interface: self.interface.clone(),
         }
     }
 
@@ -4248,11 +4249,14 @@ mod send_through_tests {
     }
 
     #[test]
-    fn sockopt_interface_is_rejected() {
+    fn sockopt_interface_reaches_the_dialer() {
         let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
             "streamSettings":{"sockopt":{"interface":"wg0"}}}))
         .unwrap();
-        assert!(Egress::compile(outbound).is_err());
+        let Egress::Direct(direct) = Egress::compile(outbound).unwrap() else {
+            panic!("expected freedom egress");
+        };
+        assert_eq!(direct.sockopt.interface, "wg0");
     }
 
     #[test]

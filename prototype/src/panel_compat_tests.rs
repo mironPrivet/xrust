@@ -141,6 +141,14 @@ async fn unknown_xhttp_settings_are_ignored() {
 }
 
 #[tokio::test]
+async fn unknown_dns_server_fields_are_ignored() {
+    load(json!({"inbounds": [socks_in()], "outbounds": [direct()],
+        "dns": {"servers": [{"address": "8.8.8.8", "future": 1}]}}))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn grpc_outbound_service_name_is_optional() {
     accepts(socks_in(), grpc_out(json!({}))).await;
     accepts(

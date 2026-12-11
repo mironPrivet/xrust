@@ -264,6 +264,7 @@ pub struct Options {
     pub user_timeout_ms: u64,
     pub congestion: String,
     pub bind: Option<std::net::IpAddr>,
+    pub interface: String,
 }
 
 impl Options {
@@ -272,6 +273,7 @@ impl Options {
             && self.user_timeout_ms == 0
             && self.congestion.is_empty()
             && self.bind.is_none()
+            && self.interface.is_empty()
     }
 }
 
@@ -288,6 +290,31 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
     if has_fd_protector() {
         use std::os::fd::AsRawFd;
         protect_raw_fd(socket.as_raw_fd())?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !options.interface.is_empty() {
+        use std::os::fd::AsRawFd;
+        let interface = options.interface.as_bytes();
+        // The name is a valid buffer for the duration of the call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                interface.as_ptr().cast(),
+                interface.len() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    if !options.interface.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "sockopt.interface requires Linux",
+        ));
     }
     if let Some(source) = options.bind {
         socket.bind(SocketAddr::new(source, 0))?;

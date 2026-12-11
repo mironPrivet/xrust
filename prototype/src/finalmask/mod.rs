@@ -54,7 +54,7 @@ struct FragmentSettings {
     packets: String,
     #[serde(default)]
     length: Range,
-    #[serde(default)]
+    #[serde(default, alias = "interval")]
     delay: Range,
     #[serde(default)]
     lengths: Vec<Range>,
@@ -870,5 +870,16 @@ mod tests {
         assert_eq!(masked.inner.writes, [b"abcd".to_vec()]);
         masked.write_all(b"wxyz").await.unwrap();
         assert!(masked.inner.writes.len() > 2, "{:?}", masked.inner.writes);
+    }
+
+    #[test]
+    fn fragment_interval_is_read_as_delay() {
+        let settings: FragmentSettings = serde_json::from_value(serde_json::json!(
+            {"packets": "tlshello", "length": "100-200", "interval": "10-20"}))
+        .unwrap();
+        assert_eq!(
+            settings.delay,
+            crate::xhttp_config::Range { from: 10, to: 20 }
+        );
     }
 }

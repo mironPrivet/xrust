@@ -123,7 +123,7 @@ enum ServerConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ServerObject {
     address: String,
     port: Option<u16>,
