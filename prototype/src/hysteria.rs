@@ -1411,7 +1411,7 @@ mod tests {
             fingerprint: None,
             mask: UdpMask::default(),
             mark: 0,
-            interface: String::new(),
+            device: String::new(),
             strategy: crate::address::Strategy::default(),
         })?;
 

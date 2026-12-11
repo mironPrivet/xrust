@@ -105,13 +105,14 @@ pub async fn bind_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
     bind_udp_with(bind, 0, "").await
 }
 
-/// Binds an outbound UDP socket with the same `sockopt` as a TCP dial.
+/// Binds an outbound UDP socket with `sockopt.mark` and `sockopt.interface`
+/// applied before `bind`, where the kernel still lets them pick the route.
 pub async fn bind_udp_with(
     bind: SocketAddr,
     mark: u32,
-    interface: &str,
+    device: &str,
 ) -> std::io::Result<UdpSocket> {
-    if mark == 0 && interface.is_empty() && !has_fd_protector() {
+    if mark == 0 && device.is_empty() && !has_fd_protector() {
         return UdpSocket::bind(bind).await;
     }
     let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
@@ -121,96 +122,81 @@ pub async fn bind_udp_with(
         if has_fd_protector() {
             protect_raw_fd(socket.as_raw_fd())?;
         }
-        apply_fd_sockopt(socket.as_raw_fd(), mark, interface)?;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = mark;
-        if !interface.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "sockopt.interface requires Linux",
-            ));
-        }
+    bind_device(SockRef::from(&socket), device)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mark != 0 {
+        SockRef::from(&socket).set_mark(mark)?;
     }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = mark;
     socket.set_nonblocking(true)?;
     socket.bind(&bind.into())?;
     UdpSocket::from_std(socket.into())
 }
 
-/// Applies `mark` and the bound interface to an already opened UDP socket.
-pub fn apply_socket_options(
-    socket: &std::net::UdpSocket,
-    mark: u32,
-    interface: &str,
-) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        apply_fd_sockopt(socket.as_raw_fd(), mark, interface)
+/// Longest interface name Linux accepts (`IFNAMSIZ` is 16 including the NUL).
+pub const MAX_DEVICE_NAME: usize = 15;
+
+/// Checks `sockopt.interface` when the config is compiled. Where the device
+/// cannot be bound the outbound is refused rather than sent over the default
+/// route, which would silently change the exit address.
+pub fn check_device(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Ok(());
     }
-    #[cfg(not(unix))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let _ = (socket, mark);
-        if interface.is_empty() {
-            Ok(())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "sockopt.interface requires Linux",
-            ))
-        }
+        ensure!(
+            name.len() <= MAX_DEVICE_NAME
+                && !name.bytes().any(|byte| byte == 0 || byte == b'/')
+                && !name.chars().any(char::is_whitespace),
+            "invalid sockopt.interface {name:?}"
+        );
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    bail!("sockopt.interface is only supported on Linux and Android")
+}
+
+/// Pins a socket to a network device (`SO_BINDTODEVICE`); empty means no pin.
+/// Failure is an error: the traffic must not leave through another interface.
+pub fn bind_device(socket: SockRef<'_>, name: &str) -> std::io::Result<()> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        socket.bind_device(Some(name.as_bytes())).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("bind to interface {name}: {error}"))
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = socket;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "sockopt.interface is only supported on Linux and Android",
+        ))
     }
 }
 
-#[cfg(unix)]
-fn apply_fd_sockopt(
-    fd: std::os::unix::io::RawFd,
+/// Binds an outbound UDP socket pinned to `device` (empty: none).
+pub async fn bind_udp_device(bind: SocketAddr, device: &str) -> std::io::Result<UdpSocket> {
+    bind_udp_with(bind, 0, device).await
+}
+
+/// Applies `mark` and the bound interface to an already opened UDP socket,
+/// such as a QUIC listener before the endpoint starts.
+pub fn apply_socket_options(
+    socket: &std::net::UdpSocket,
     mark: u32,
-    interface: &str,
+    device: &str,
 ) -> std::io::Result<()> {
-    if !interface.is_empty() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let name = interface.as_bytes();
-            // The name is a valid buffer for the duration of the call.
-            let result = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_BINDTODEVICE,
-                    name.as_ptr().cast(),
-                    name.len() as libc::socklen_t,
-                )
-            };
-            if result != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let _ = fd;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "sockopt.interface requires Linux",
-            ));
-        }
-    }
+    bind_device(SockRef::from(socket), device)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if mark != 0 {
-        // The value is a valid buffer for the duration of the call.
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                (&mark as *const u32).cast(),
-                std::mem::size_of::<u32>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        SockRef::from(socket).set_mark(mark)?;
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = mark;
@@ -365,7 +351,8 @@ pub struct Options {
     pub user_timeout_ms: u64,
     pub congestion: String,
     pub bind: Option<std::net::IpAddr>,
-    pub interface: String,
+    /// `sockopt.interface`: `SO_BINDTODEVICE` before the socket connects.
+    pub device: String,
 }
 
 impl Options {
@@ -374,7 +361,7 @@ impl Options {
             && self.user_timeout_ms == 0
             && self.congestion.is_empty()
             && self.bind.is_none()
-            && self.interface.is_empty()
+            && self.device.is_empty()
     }
 }
 
@@ -392,18 +379,8 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
         use std::os::fd::AsRawFd;
         protect_raw_fd(socket.as_raw_fd())?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        apply_fd_sockopt(socket.as_raw_fd(), 0, &options.interface)?;
-    }
-    #[cfg(not(unix))]
-    if !options.interface.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "sockopt.interface requires Linux",
-        ));
-    }
+    // Before `bind`/`connect`, so the route lookup already sees the device.
+    bind_device(SockRef::from(&socket), &options.device)?;
     if let Some(source) = options.bind {
         socket.bind(SocketAddr::new(source, 0))?;
     }
