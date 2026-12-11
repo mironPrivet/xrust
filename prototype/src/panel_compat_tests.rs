@@ -334,6 +334,31 @@ async fn shadowsocks_outbound_may_name_its_networks() {
 }
 
 #[tokio::test]
+async fn shadowsocks_inbound_accepts_users_and_clients_wins() {
+    accepts(
+        json!({"tag": "ss", "port": 18444, "protocol": "shadowsocks",
+            "settings": {"method": "chacha20-ietf-poly1305",
+                "users": [{"method": "chacha20-ietf-poly1305", "password": "p", "email": "legacy"}],
+                "network": "tcp"}}),
+        direct(),
+    )
+    .await;
+    let cfg = load(json!({
+        "inbounds": [{"tag": "ss", "port": 18444, "protocol": "shadowsocks",
+            "settings": {"method": "chacha20-ietf-poly1305",
+                "clients": [{"method": "chacha20-ietf-poly1305", "password": "p", "email": "new"}],
+                "users": [{"method": "chacha20-ietf-poly1305", "password": "q", "email": "old"}],
+                "network": "tcp"}}],
+        "outbounds": [direct()]
+    }))
+    .await
+    .unwrap();
+    let users = cfg.shadowsocks[0].users.read().unwrap();
+    assert_eq!(users.len(), 1);
+    assert!(users.values().any(|user| user.user.email == "new"));
+}
+
+#[tokio::test]
 async fn cleartext_vless_over_tcp_is_an_inbound() {
     accepts(
         vless_in(json!({"network": "raw", "security": "none"})),

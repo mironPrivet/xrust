@@ -247,6 +247,8 @@ struct Settings {
     #[serde(default = "tcp_only")]
     network: Network,
     clients: Option<Vec<ProfileClient>>,
+    /// Legacy Xray spelling; `clients` wins when both are present.
+    users: Option<Vec<ProfileClient>>,
     #[serde(default)]
     method: String,
     #[serde(default)]
@@ -309,17 +311,17 @@ impl Inbound {
         );
         let mut users = HashMap::<Uuid, Client>::new();
         let method = Method::parse(&settings.method);
+        // Xray: `clients` takes the place of `users` when both are present.
+        let mut configured = settings.clients.take().or(settings.users.take());
         // As Xray: chacha20 2022 has no user list; an empty one means the server's key.
-        if method.is_some_and(Method::is_chacha)
-            && settings.clients.as_ref().is_some_and(Vec::is_empty)
-        {
-            settings.clients = None;
+        if method.is_some_and(Method::is_chacha) && configured.as_ref().is_some_and(Vec::is_empty) {
+            configured = None;
         }
-        let many = settings.clients.is_some();
+        let many = configured.is_some();
         let mut modern = match method {
             Some(method) => {
                 ensure!(
-                    !method.is_chacha() || settings.clients.is_none(),
+                    !method.is_chacha() || configured.is_none(),
                     "2022-blake3-chacha20-poly1305 does not support multi-user mode"
                 );
                 Some(Modern {
@@ -334,7 +336,7 @@ impl Inbound {
             None => None,
         };
         // As Xray: a client list, even an empty one, replaces the account here.
-        let clients = match settings.clients {
+        let clients = match configured {
             Some(clients) => {
                 ensure!(
                     method.is_some()
