@@ -16,6 +16,25 @@ use prost::Message;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+/// Restore the default `SIGPIPE` disposition for short-lived CLI output.
+///
+/// Rust ignores `SIGPIPE` by default, so `println!` panics when the reader
+/// closes the pipe (`xrust version | head -n 1`). Xray (Go) exits with
+/// `SIGPIPE` instead, and RemnaNode's `init-env.sh` reads only the first line
+/// of `xrust version`. The long-running daemon keeps the ignored disposition:
+/// a lost log consumer must not tear down established tunnels.
+#[cfg(unix)]
+pub fn allow_sigpipe() {
+    // SAFETY: setting a disposition to the default handler before any worker
+    // threads exist; no handler state is installed or shared.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn allow_sigpipe() {}
+
 pub fn print_help_for(topic: Option<&str>) {
     match topic {
         None | Some("") => {

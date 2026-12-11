@@ -502,9 +502,69 @@ pub fn dns_log_enabled() -> bool {
     logger_read().as_ref().is_some_and(|logger| logger.dns_log)
 }
 
+/// Level for a failed request or session.
+///
+/// A peer closing its stream, a routing rule blocking a destination and a reset
+/// connection are normal operation and belong to the debug log. Anything else
+/// stays a warning so real failures are not hidden by the configured level.
+pub fn session_level(error: &anyhow::Error) -> Level {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    const NORMAL: [&str; 9] = [
+        "stream no longer needed",
+        "routing blocked the destination",
+        "broken pipe",
+        "connection reset",
+        "not a result of an error",
+        "connection closed before message completed",
+        "remaining tcp direction was idle",
+        "stopped by peer",
+        "deadline has elapsed",
+    ];
+    if NORMAL.iter().any(|needle| text.contains(needle)) {
+        Level::Debug
+    } else {
+        Level::Warning
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_session_closures_are_debug() {
+        for text in [
+            "stream error received: stream no longer needed",
+            "routing blocked the destination",
+            "Broken pipe (os error 32)",
+            "Connection reset by peer (os error 104)",
+            "stream error received: not a result of an error",
+            "connection closed before message completed",
+            "remaining TCP direction was idle for 1 seconds after FIN",
+            "sending stopped by peer: error 0",
+            "deadline has elapsed",
+        ] {
+            assert_eq!(
+                session_level(&anyhow::anyhow!("{text}")),
+                Level::Debug,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_session_failures_stay_warnings() {
+        for text in [
+            "oversized HTTP CONNECT response",
+            "failed to send the response",
+        ] {
+            assert_eq!(
+                session_level(&anyhow::anyhow!("{text}")),
+                Level::Warning,
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn masks_like_xray() {

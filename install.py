@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Русское меню для установки Rust-ядра на существующую RemnaNode 3.4.3."""
+"""Русское меню для установки Rust-ядра на существующую RemnaNode 3.4.x."""
 
 from __future__ import annotations
 
@@ -92,8 +92,10 @@ def preflight(project: Path) -> dict:
     if not isinstance(service, dict):
         raise InstallError('Сервис remnanode не найден в итоговом Compose.')
     image = service.get('image', '')
-    if not re.search(r'(?:^|/)node:3\.4\.3$', image):
-        raise InstallError(f'Ожидается образ RemnaNode 3.4.3; найден: {image or "без image"}')
+    if not re.search(r'(?:^|/)remnawave/node:(?:3\.4\.\d+|latest)$', image):
+        raise InstallError(
+            f'Ожидается образ remnawave/node:3.4.x (или latest); найден: {image or "без image"}'
+        )
     if (project / OVERRIDE).exists():
         raise InstallError(f'{OVERRIDE} уже существует; не перезаписываю чужой файл.')
     container = run(['docker', 'compose', 'ps', '-q', 'remnanode'], cwd=project, timeout=20)
@@ -102,7 +104,11 @@ def preflight(project: Path) -> dict:
     link = run(['docker', 'exec', container, 'readlink', '/usr/local/bin/rw-core'], timeout=15)
     if link != '/usr/local/bin/xray':
         raise InstallError(f'Нода уже использует отдельное ядро ({link}); автоматическая подмена отменена.')
-    return {'files': files, 'image': image, 'container': container}
+    version = run(['docker', 'exec', container, '/usr/local/bin/rw-core', 'version'], timeout=15)
+    first_line = version.splitlines()[0] if version else ''
+    if 'Xray' not in first_line and 'XRUST' not in first_line:
+        raise InstallError(f'Штатное ядро не распознано: {version[:120] or "пустой ответ"}')
+    return {'files': files, 'image': image, 'container': container, 'core': first_line}
 
 
 def render_override(binary: Path) -> str:

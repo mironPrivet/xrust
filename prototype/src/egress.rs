@@ -243,7 +243,7 @@ impl Egress {
         ensure!(
             matches!(
                 outbound.protocol.as_str(),
-                "vless" | "freedom" | "hysteria" | "hysteria2" | "wireguard"
+                "vless" | "freedom" | "hysteria" | "hysteria2" | "wireguard" | "socks" | "http"
             ) || empty(&stream),
             "unsupported outbound stream settings"
         );
@@ -286,7 +286,8 @@ impl Egress {
             "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
-                Self::Http(only(proxy.servers, "HTTP server")?)
+                let stream = proxy_stream(&outbound.tag, stream)?;
+                Self::Http(only(proxy.servers, "HTTP server")?.with_sockopt(stream.sockopt))
             }
             "socks" => {
                 let server = if settings.get("servers").is_some() {
@@ -297,7 +298,8 @@ impl Egress {
                 } else {
                     serde_json::from_value(settings)?
                 };
-                Self::Socks(SocksProxy::from_config(server)?)
+                let stream = proxy_stream(&outbound.tag, stream)?;
+                Self::Socks(SocksProxy::from_config(server)?.with_sockopt(stream.sockopt))
             }
             "vless" => {
                 Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
@@ -309,6 +311,53 @@ impl Egress {
         })
     }
 }
+/// `streamSettings` of a socks/http outbound.
+///
+/// Xray applies `sockopt` to these outbounds and ignores transport fields they
+/// do not use, so only `sockopt` is read here and unknown keys are not treated
+/// as an error.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyStream {
+    #[serde(default)]
+    sockopt: OutboundSockopt,
+}
+
+fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
+    if stream.is_null() || stream.as_object().is_some_and(|object| object.is_empty()) {
+        return Ok(ProxyStream::default());
+    }
+    let parsed: ProxyStream = serde_json::from_value(stream)
+        .with_context(|| format!("invalid socks/http stream settings for outbound {tag}"))?;
+    parsed.sockopt.validate()?;
+    if parsed.sockopt.domain_strategy.resolves() || !parsed.sockopt.dialer_proxy.is_empty() {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!(
+                "outbound {tag}: streamSettings.sockopt domainStrategy/dialerProxy are not applied to socks/http outbounds"
+            ),
+        );
+    }
+    Ok(parsed)
+}
+
+/// Connect to a proxy server, honouring the outbound `sockopt` the same way a
+/// freedom outbound does: connect options first, then socket options.
+async fn connect_sockopt(host: &str, port: u16, sockopt: &OutboundSockopt) -> Result<TcpStream> {
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve {host}:{port}"))?
+        .collect();
+    let stream = crate::address::connect(
+        &addresses,
+        sockopt.happy_eyeballs,
+        &sockopt.connect_options(),
+    )
+    .await?;
+    sockopt.apply_tcp(&stream)?;
+    Ok(stream)
+}
+
 /// Xray also takes one server written directly into `settings`.
 fn nested_vless(mut settings: serde_json::Value) -> serde_json::Value {
     let Some(flat) = settings
@@ -1125,9 +1174,15 @@ pub struct SocksProxy {
     address: String,
     port: u16,
     auth: Option<(String, String)>,
+    sockopt: OutboundSockopt,
 }
 
 impl SocksProxy {
+    fn with_sockopt(mut self, sockopt: OutboundSockopt) -> Self {
+        self.sockopt = sockopt;
+        self
+    }
+
     fn from_config(config: SocksServerConfig) -> Result<Self> {
         let _ = (config.level, config.email);
         ensure!(config.port != 0, "invalid SOCKS server port");
@@ -1150,13 +1205,12 @@ impl SocksProxy {
             address: config.address,
             port: config.port,
             auth,
+            sockopt: OutboundSockopt::default(),
         })
     }
 
     pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
-        let mut stream = crate::nodelay(
-            crate::address::connect_tcp_host(self.address.as_str(), self.port).await?,
-        )?;
+        let mut stream = connect_sockopt(&self.address, self.port, &self.sockopt).await?;
         if let Some((user, pass)) = &self.auth {
             stream.write_all(&[5, 2, 0, 2]).await?;
             let mut hello = [0; 2];
@@ -1243,6 +1297,8 @@ pub struct HttpProxy {
     port: u16,
     #[serde(default)]
     users: Vec<HttpUser>,
+    #[serde(skip)]
+    sockopt: OutboundSockopt,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1259,14 +1315,17 @@ struct HttpSettings {
 }
 
 impl HttpProxy {
+    fn with_sockopt(mut self, sockopt: OutboundSockopt) -> Self {
+        self.sockopt = sockopt;
+        self
+    }
+
     pub async fn connect(&self, target: &Target) -> Result<TcpStream> {
         if let Host::Name(name) = &target.host {
             validate_domain(name)?;
         }
         let authority = target.authority();
-        let mut stream = crate::nodelay(
-            crate::address::connect_tcp_host(self.address.as_str(), self.port).await?,
-        )?;
+        let mut stream = connect_sockopt(&self.address, self.port, &self.sockopt).await?;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = self.users.first() {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
@@ -3058,6 +3117,31 @@ mod send_through_tests {
             .await
             .unwrap();
         assert!(stream.nodelay().unwrap());
+    }
+
+    #[test]
+    fn socks_outbound_accepts_stream_sockopt() {
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "s",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": 1080},
+            "streamSettings": {"sockopt": {"tcpKeepAliveIdle": 100}}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(outbound), Ok(Egress::Socks(_))));
+    }
+
+    #[tokio::test]
+    async fn socks_outbound_applies_sockopt_to_the_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sockopt: OutboundSockopt =
+            serde_json::from_value(json!({"tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 10}))
+                .unwrap();
+        let stream = connect_sockopt("127.0.0.1", listener.local_addr().unwrap().port(), &sockopt)
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+        assert!(SockRef::from(&stream).keepalive().unwrap());
     }
 
     #[test]
