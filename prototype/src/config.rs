@@ -1247,8 +1247,11 @@ pub struct SocketOptions {
     pub domain_strategy: SockoptDomainStrategy,
     #[serde(default)]
     pub dialer_proxy: String,
-    #[serde(default, alias = "tcpcongestion")]
+    // Go matches JSON keys case-insensitively; both spellings occur in profiles.
+    #[serde(default, rename = "tcpCongestion")]
     pub tcp_congestion: String,
+    #[serde(default, rename = "tcpcongestion")]
+    tcp_congestion_lower: String,
     #[serde(default)]
     pub tcp_window_clamp: i32,
     #[serde(default)]
@@ -1279,6 +1282,15 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// The congestion control name, whichever spelling the profile used.
+    pub fn tcp_congestion(&self) -> &str {
+        if self.tcp_congestion_lower.is_empty() {
+            &self.tcp_congestion
+        } else {
+            &self.tcp_congestion_lower
+        }
+    }
+
     #[inline]
     pub fn tcp_fast_open_enabled(&self) -> bool {
         self.tcp_fast_open > 0

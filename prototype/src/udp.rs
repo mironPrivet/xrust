@@ -21,7 +21,7 @@ type RouteEntry = (Sender, Meter, Arc<AtomicBool>, tokio::task::AbortHandle);
 use crate::backend::{Backend, Flow, Tunnel, vision_cascade};
 use crate::egress::{Egress, VlessStream, put_socks_target, read_socks_target};
 use crate::go_router::read_response_hint;
-use crate::routing::{Host, Target};
+use crate::routing::Target;
 use crate::sniff::{Detected, QuicProbe, Sniffing};
 use crate::state::{Meter, Traffic};
 use crate::vless::{put_target, read_target, vision_first};
@@ -455,7 +455,7 @@ async fn open(
                             .await?
                             .first()
                             .context("no SOCKS UDP relay")?;
-                        let socket = udp_socket(addr).await?;
+                        let socket = proxy.udp_socket(addr).await?;
                         let abort = tasks.spawn(receive_udp(
                             socket.clone(),
                             Some(control),
@@ -676,17 +676,6 @@ async fn open(
             Ok((Sender::Stream(Box::new(writer), None), meter, active, abort))
         }
     }
-}
-
-async fn udp_socket(address: std::net::SocketAddr) -> Result<Arc<UdpSocket>> {
-    let bind: std::net::SocketAddr = if address.is_ipv4() {
-        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = crate::address::bind_udp(bind).await?;
-    socket.connect(address).await?;
-    Ok(Arc::new(socket))
 }
 
 /// ICMP errors on a connected UDP socket surface as one-shot recv errors;
@@ -958,6 +947,7 @@ async fn read_data(reader: &mut (impl AsyncRead + Unpin), length: usize) -> Resu
 #[cfg(test)]
 mod sender_tests {
     use super::*;
+    use crate::routing::Host;
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::task::{Context, Poll};

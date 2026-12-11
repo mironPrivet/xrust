@@ -102,18 +102,119 @@ pub async fn connect_tcp_host(host: &str, port: u16) -> std::io::Result<TcpStrea
 
 /// Binds an outbound UDP socket, invoking the FD protector if registered.
 pub async fn bind_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
-    if !has_fd_protector() {
+    bind_udp_with(bind, 0, "").await
+}
+
+/// Binds an outbound UDP socket with the same `sockopt` as a TCP dial.
+pub async fn bind_udp_with(
+    bind: SocketAddr,
+    mark: u32,
+    interface: &str,
+) -> std::io::Result<UdpSocket> {
+    if mark == 0 && interface.is_empty() && !has_fd_protector() {
         return UdpSocket::bind(bind).await;
     }
     let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        protect_raw_fd(socket.as_raw_fd())?;
+        if has_fd_protector() {
+            protect_raw_fd(socket.as_raw_fd())?;
+        }
+        apply_fd_sockopt(socket.as_raw_fd(), mark, interface)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mark;
+        if !interface.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "sockopt.interface requires Linux",
+            ));
+        }
     }
     socket.set_nonblocking(true)?;
     socket.bind(&bind.into())?;
     UdpSocket::from_std(socket.into())
+}
+
+/// Applies `mark` and the bound interface to an already opened UDP socket.
+pub fn apply_socket_options(
+    socket: &std::net::UdpSocket,
+    mark: u32,
+    interface: &str,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        apply_fd_sockopt(socket.as_raw_fd(), mark, interface)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, mark);
+        if interface.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "sockopt.interface requires Linux",
+            ))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn apply_fd_sockopt(
+    fd: std::os::unix::io::RawFd,
+    mark: u32,
+    interface: &str,
+) -> std::io::Result<()> {
+    if !interface.is_empty() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let name = interface.as_bytes();
+            // The name is a valid buffer for the duration of the call.
+            let result = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    name.as_ptr().cast(),
+                    name.len() as libc::socklen_t,
+                )
+            };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = fd;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "sockopt.interface requires Linux",
+            ));
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mark != 0 {
+        // The value is a valid buffer for the duration of the call.
+        let result = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const u32).cast(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = mark;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,25 +392,12 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
         use std::os::fd::AsRawFd;
         protect_raw_fd(socket.as_raw_fd())?;
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if !options.interface.is_empty() {
+    #[cfg(unix)]
+    {
         use std::os::fd::AsRawFd;
-        let interface = options.interface.as_bytes();
-        // The name is a valid buffer for the duration of the call.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                interface.as_ptr().cast(),
-                interface.len() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        apply_fd_sockopt(socket.as_raw_fd(), 0, &options.interface)?;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(unix))]
     if !options.interface.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

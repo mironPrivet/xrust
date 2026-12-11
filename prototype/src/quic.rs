@@ -566,12 +566,16 @@ pub fn socket(mut address: SocketAddr) -> Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
-pub fn listen(
+pub fn listen_with(
     address: SocketAddr,
     config: quinn::ServerConfig,
     mask: &UdpMask,
+    mark: u32,
+    interface: &str,
 ) -> Result<quinn::Endpoint> {
-    let socket = mask.wrap(socket(address)?, None, || bail!("a listener does not hop"))?;
+    let socket = socket(address)?;
+    crate::address::apply_socket_options(&socket, mark, interface)?;
+    let socket = mask.wrap(socket, None, || bail!("a listener does not hop"))?;
     Ok(quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(config),
@@ -588,6 +592,7 @@ pub struct RebindableEndpoint {
     remote: SocketAddr,
     mask: UdpMask,
     mark: u32,
+    interface: String,
 }
 
 impl RebindableEndpoint {
@@ -596,22 +601,19 @@ impl RebindableEndpoint {
         self.endpoint.local_addr()
     }
 
-    /// Binds a fresh UDP socket (preserving `SO_MARK`, `fd_protector`, and any
-    /// configured `UdpMask`) and switches the QUIC endpoint onto it.
+    /// Binds a fresh UDP socket (preserving `SO_MARK`, the bound interface,
+    /// `fd_protector`, and any configured `UdpMask`) and switches the QUIC
+    /// endpoint onto it.
     pub fn rebind(&self) -> Result<()> {
         let local = match self.remote {
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
         let mark = self.mark;
+        let interface = self.interface.clone();
         let open = move || {
             let socket = socket(local)?;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if mark != 0 {
-                socket2::SockRef::from(&socket).set_mark(mark)?;
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let _ = mark;
+            crate::address::apply_socket_options(&socket, mark, &interface)?;
             Ok(socket)
         };
         let wrapped = self.mask.wrap(open()?, Some(self.remote), open)?;
@@ -628,19 +630,17 @@ pub async fn connect_with_endpoint(
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
+    interface: &str,
 ) -> Result<(quinn::Connection, RebindableEndpoint)> {
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
+    let bound_interface = interface.to_owned();
+    let open_interface = bound_interface.clone();
     let open = move || {
         let socket = socket(local)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if mark != 0 {
-            socket2::SockRef::from(&socket).set_mark(mark)?;
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = mark;
+        crate::address::apply_socket_options(&socket, mark, &open_interface)?;
         Ok(socket)
     };
     let socket = mask.wrap(open()?, Some(address), open)?;
@@ -656,6 +656,7 @@ pub async fn connect_with_endpoint(
         remote: address,
         mask: mask.clone(),
         mark,
+        interface: bound_interface,
     };
     Ok((connection, handle))
 }
@@ -669,7 +670,8 @@ pub async fn connect(
     mask: &UdpMask,
     mark: u32,
 ) -> Result<quinn::Connection> {
-    let (connection, _endpoint) = connect_with_endpoint(address, name, config, mask, mark).await?;
+    let (connection, _endpoint) =
+        connect_with_endpoint(address, name, config, mask, mark, "").await?;
     Ok(connection)
 }
 

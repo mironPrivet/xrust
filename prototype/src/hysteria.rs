@@ -112,8 +112,8 @@ struct Stream {
     hysteria_settings: HysteriaSettings,
     #[serde(default)]
     finalmask: Option<crate::finalmask::FinalMask>,
-    #[serde(default, rename = "sockopt")]
-    _sockopt: Option<serde_json::Value>,
+    #[serde(default)]
+    sockopt: crate::config::SocketOptions,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +193,7 @@ const MASQUERADE_SETTINGS: &[&str] = &[
 pub struct Inbound {
     pub tag: String,
     pub address: SocketAddr,
+    pub socket_options: crate::config::SocketOptions,
     pub users: Arc<Users>,
     /// One password for everybody, used while there are no accounts.
     auth: String,
@@ -225,6 +226,7 @@ impl Inbound {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Hysteria inbound")?;
         let stream = profile.stream_settings;
+        let socket_options = stream.sockopt;
         let mut settings = stream.hysteria_settings;
         let mut masquerade = std::mem::take(&mut settings.masquerade);
         masquerade.apply_hysteria_masq(
@@ -283,6 +285,7 @@ impl Inbound {
                 .context("invalid Hysteria listen address")?,
                 profile.port,
             ),
+            socket_options,
             users: Arc::new(RwLock::new(users)),
             auth: settings.auth,
             sniffing: profile.sniffing.unwrap_or_default(),
@@ -373,10 +376,12 @@ impl Inbound {
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let endpoint = quic::listen(
+        let endpoint = quic::listen_with(
             self.address,
             self.server_config(Arc::default())?,
             &self.udp_mask,
+            self.socket_options.mark as u32,
+            &self.socket_options.interface,
         )?;
         let inbound = Arc::new(self);
         Ok(tokio::spawn(async move {
@@ -1406,6 +1411,7 @@ mod tests {
             fingerprint: None,
             mask: UdpMask::default(),
             mark: 0,
+            interface: String::new(),
             strategy: crate::address::Strategy::default(),
         })?;
 

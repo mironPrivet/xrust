@@ -646,11 +646,13 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
-    if address.is_ipv6() {
-        socket.set_only_v6(inbound.socket_options.v6only)?;
+    if address.is_ipv6()
+        && let Err(error) = socket.set_only_v6(inbound.socket_options.v6only)
+    {
+        warn_sockopt(error, "v6only");
     }
     socket.set_reuse_address(true)?;
-    apply_listen_sockopt(&socket, &inbound.socket_options)?;
+    apply_listen_sockopt(&socket, &inbound.socket_options);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if inbound.socket_options.tcp_fast_open_enabled() {
         use std::os::fd::AsRawFd;
@@ -676,25 +678,36 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
 }
 
 /// Listener socket options Xray applies through `sockopt` before binding.
+/// Failures are logged and the listener keeps going, as `getControlFunc` does.
 #[cfg(target_os = "linux")]
-fn apply_listen_sockopt(socket: &Socket, options: &SocketOptions) -> Result<()> {
+fn apply_listen_sockopt(socket: &Socket, options: &SocketOptions) {
     let raw = SockRef::from(socket);
-    if options.mark != 0 {
-        raw.set_mark(options.mark as u32)?;
+    if options.mark != 0
+        && let Err(error) = raw.set_mark(options.mark as u32)
+    {
+        warn_sockopt(error, "mark");
     }
-    if !options.interface.is_empty() {
-        socket.bind_device(Some(options.interface.as_bytes()))?;
+    if !options.interface.is_empty()
+        && let Err(error) = socket.bind_device(Some(options.interface.as_bytes()))
+    {
+        warn_sockopt(error, "interface");
     }
-    if !options.tcp_congestion.is_empty() {
-        raw.set_tcp_congestion(options.tcp_congestion.as_bytes())?;
+    if !options.tcp_congestion().is_empty()
+        && let Err(error) = raw.set_tcp_congestion(options.tcp_congestion().as_bytes())
+    {
+        warn_sockopt(error, "tcpCongestion");
     }
-    Ok(())
+}
+
+fn warn_sockopt(error: std::io::Error, what: &str) {
+    crate::log::emit(
+        crate::log::Level::Warning,
+        &format!("inbound sockopt: {what} failed: {error}"),
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_listen_sockopt(_socket: &Socket, _options: &SocketOptions) -> Result<()> {
-    Ok(())
-}
+fn apply_listen_sockopt(_socket: &Socket, _options: &SocketOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {

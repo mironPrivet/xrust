@@ -116,7 +116,19 @@ async fn inbound_sockopt_accepts_lowercase_tcp_congestion() {
     }))
     .await
     .unwrap();
-    assert_eq!(cfg.inbounds[0].socket_options.tcp_congestion, "bbr");
+    assert_eq!(cfg.inbounds[0].socket_options.tcp_congestion(), "bbr");
+}
+
+#[tokio::test]
+async fn both_tcp_congestion_spellings_load() {
+    let cfg = load(json!({
+        "inbounds": [vless_in(json!({"network": "raw", "security": "none",
+            "sockopt": {"tcpCongestion": "bbr", "tcpcongestion": "cubic"}}))],
+        "outbounds": [direct()]
+    }))
+    .await
+    .unwrap();
+    assert_eq!(cfg.inbounds[0].socket_options.tcp_congestion(), "cubic");
 }
 
 #[tokio::test]

@@ -714,7 +714,13 @@ impl ConfigReloader {
         } else if let Transport::Http3 { server, mask, .. } = &inbound.transport {
             let endpoint = match prebound {
                 Some(PreboundVless::Http3(ep)) => ep,
-                _ => quic::listen(inbound.address, server.clone(), mask)?,
+                _ => quic::listen_with(
+                    inbound.address,
+                    server.clone(),
+                    mask,
+                    inbound.socket_options.mark as u32,
+                    &inbound.socket_options.interface,
+                )?,
             };
             let live: LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
             http3_endpoint = Some(endpoint.clone());
@@ -1121,10 +1127,12 @@ fn prebind_vless(inbound: &Inbound) -> Result<PreboundVless> {
         );
     }
     if let Transport::Http3 { server, mask, .. } = &inbound.transport {
-        return Ok(PreboundVless::Http3(quic::listen(
+        return Ok(PreboundVless::Http3(quic::listen_with(
             inbound.address,
             server.clone(),
             mask,
+            inbound.socket_options.mark as u32,
+            &inbound.socket_options.interface,
         )?));
     }
     Ok(PreboundVless::Tcp(crate::bind(inbound)?))
