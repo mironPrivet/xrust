@@ -32,7 +32,9 @@ const IDLE: Duration = Duration::from_secs(120);
 const DEFAULT_HEALTH_CHECK_TIMEOUT_SECS: u64 = 20;
 const MIN_INITIAL_WINDOW: u32 = 65_535;
 const MAX_HTTP2_WINDOW: u32 = i32::MAX as u32;
-static STREAM_SLOTS: Semaphore = Semaphore::const_new(1024);
+/// Tunnels one connection may hold at once; the limit is per connection so that one
+/// peer (or scanner) cannot starve the others.
+const STREAM_SLOTS: usize = 1024;
 
 /// Formats a host/authority string for HTTP/2 URI construction (bracketing bare IPv6 literals).
 pub fn format_authority(authority: &str) -> String {
@@ -67,13 +69,20 @@ fn authority_matches(expected: &str, request: &Request<RecvStream>) -> bool {
     })
 }
 
+/// grpc-go accepts `application/grpc` followed by nothing, `+subtype` or `;params`.
+fn is_grpc_content_type(value: &str) -> bool {
+    value
+        .strip_prefix("application/grpc")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('+') || rest.starts_with(';'))
+}
+
 /// The two method paths of a service name, as Xray derives them.
 pub fn paths(service_name: &str) -> (String, String) {
     // Go's url.PathEscape.
     let escape = |text: &str| {
         let mut out = String::new();
         for byte in text.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~$&+,;=:@".contains(&byte) {
+            if byte.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&byte) {
                 out.push(char::from(byte));
             } else {
                 out.push_str(&format!("%{byte:02X}"));
@@ -241,6 +250,7 @@ where
     )
     .await??;
     let mut tunnels = JoinSet::new();
+    let slots = Arc::new(Semaphore::new(STREAM_SLOTS));
     let received = Arc::new(bdp::Received::default());
     let (grown, mut window) = watch::channel(base_window);
     // Aborted with the connection: it is dropped when this function returns.
@@ -294,9 +304,7 @@ where
             .headers()
             .get("content-type")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value == "application/grpc" || value.starts_with("application/grpc+")
-            });
+            .is_some_and(is_grpc_content_type);
         if request.method() != Method::POST || !valid_type {
             let _ = response.send_response(Response::builder().status(415).body(())?, true);
             continue;
@@ -313,7 +321,7 @@ where
             continue;
         }
         let stream_multi = settings.multi_mode && path == multi;
-        let Ok(slot) = STREAM_SLOTS.try_acquire() else {
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
             let _ = response.send_response(
                 Response::builder()
                     .header("content-type", "application/grpc")
@@ -1177,6 +1185,36 @@ mod frame_tests {
 
 #[cfg(test)]
 mod path_tests {
+    use super::*;
+
+    #[test]
+    fn path_escape_matches_go_for_comma_and_semicolon() {
+        // Go's url.PathEscape escapes ',' and ';' in a segment.
+        assert_eq!(paths("a,b;c").0, "/a%2Cb%3Bc/Tun");
+        assert_eq!(paths("a$&+=:@b").0, "/a$&+=:@b/Tun");
+    }
+
+    #[test]
+    fn content_type_accepts_grpc_subtypes_and_params() {
+        assert!(is_grpc_content_type("application/grpc"));
+        assert!(is_grpc_content_type("application/grpc+proto"));
+        assert!(is_grpc_content_type("application/grpc;charset=utf-8"));
+        assert!(!is_grpc_content_type("application/grpcx"));
+        assert!(!is_grpc_content_type("application/json"));
+    }
+
+    #[test]
+    fn stream_slots_are_per_connection() {
+        let first = Arc::new(Semaphore::new(STREAM_SLOTS));
+        let second = Arc::new(Semaphore::new(STREAM_SLOTS));
+        let held: Vec<_> = (0..STREAM_SLOTS)
+            .map(|_| first.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert!(first.clone().try_acquire_owned().is_err());
+        assert!(second.clone().try_acquire_owned().is_ok());
+        drop(held);
+    }
+
     #[test]
     fn service_names_map_to_xray_paths() {
         let paths = super::paths;

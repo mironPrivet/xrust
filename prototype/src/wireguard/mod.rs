@@ -7,7 +7,7 @@ pub mod noise;
 pub mod stack;
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,53 @@ const DEFAULT_MTU: usize = 1420;
 const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUEUED_PACKETS_PER_PEER: usize = 256;
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(120);
+/// Upper bounds on per-peer / total userspace flows an inbound peer can create.
+const MAX_TCP_PER_PEER: usize = 1024;
+const MAX_TCP_TOTAL: usize = 4096;
+const MAX_UDP_PER_PEER: usize = 1024;
+const MAX_UDP_TOTAL: usize = 4096;
+/// A parked inbound TCP flow must complete the in-tunnel handshake within this time.
+const PENDING_SYN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Global handshake-initiation budget (token bucket) so unauthenticated floods cannot
+/// monopolise the actor thread with X25519 work.
+const HANDSHAKE_RATE_PER_SEC: f64 = 250.0;
+const HANDSHAKE_BURST: f64 = 250.0;
+
+/// Token bucket limiting how many handshake initiations are processed per second.
+pub(crate) struct HandshakeLimiter {
+    tokens: f64,
+    last: Instant,
+}
+
+impl HandshakeLimiter {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            tokens: HANDSHAKE_BURST,
+            last: now,
+        }
+    }
+
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + dt * HANDSHAKE_RATE_PER_SEC).min(HANDSHAKE_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Removes `index_to_peer` entries whose index is no longer owned by the peer's crypto state
+/// (replaced pending handshakes, dropped/expired sessions).
+pub(crate) fn prune_indexes(
+    index_to_peer: &mut HashMap<u32, usize>,
+    owns: impl Fn(usize, u32) -> bool,
+) {
+    index_to_peer.retain(|idx, peer| owns(*peer, *idx));
+}
 
 /// Parses a WireGuard 32-byte key in base64 (standard or URL-safe, with or without `=`)
 /// or 64-char hex, matching Xray-core's `infra/conf/wireguard.go:ParseWireGuardKey`.
@@ -111,18 +158,24 @@ pub struct AllowedIpsTable {
 
 impl AllowedIpsTable {
     pub fn insert(&mut self, net: IpNet, peer_idx: usize) {
+        // Kept sorted by descending prefix length (first match = longest prefix).
+        // Inserting an existing network replaces its owner (last insert wins, like wireguard-go).
+        fn put<N: Copy + PartialEq>(
+            list: &mut Vec<(N, usize)>,
+            net: N,
+            prefix: impl Fn(&N) -> u8,
+            peer_idx: usize,
+        ) {
+            if let Some(entry) = list.iter_mut().find(|(n, _)| *n == net) {
+                entry.1 = peer_idx;
+                return;
+            }
+            let at = list.partition_point(|(n, _)| prefix(n) >= prefix(&net));
+            list.insert(at, (net, peer_idx));
+        }
         match net {
-            IpNet::V4(v4) => {
-                self.v4.push((v4.trunc(), peer_idx));
-                // Sort descending by prefix length so first match is longest prefix.
-                self.v4
-                    .sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
-            }
-            IpNet::V6(v6) => {
-                self.v6.push((v6.trunc(), peer_idx));
-                self.v6
-                    .sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
-            }
+            IpNet::V4(v4) => put(&mut self.v4, v4.trunc(), |n| n.prefix_len(), peer_idx),
+            IpNet::V6(v6) => put(&mut self.v6, v6.trunc(), |n| n.prefix_len(), peer_idx),
         }
     }
 
@@ -277,12 +330,14 @@ impl DeviceConfig {
             } else {
                 Some(p.endpoint.trim().to_owned())
             };
+            // Go: only a missing (null) `allowedIPs` defaults to all; `[]` stays empty
+            // (the peer is allowed to route nothing).
             let allowed_ips = match p.allowed_ips {
-                Some(list) if !list.is_empty() => list
+                Some(list) => list
                     .iter()
                     .map(|s| parse_allowed_ip(s))
                     .collect::<Result<Vec<_>>>()?,
-                _ => vec![
+                None => vec![
                     "0.0.0.0/0".parse::<IpNet>().unwrap(),
                     "::/0".parse::<IpNet>().unwrap(),
                 ],
@@ -362,7 +417,10 @@ enum OutboundCmd {
 struct OutboundHandle {
     cmd_tx: mpsc::Sender<OutboundCmd>,
     wake: Arc<Notify>,
+    /// Read by tests only (see `local_addr` / `rebind_count` below).
+    #[allow(dead_code)]
     local_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    #[allow(dead_code)]
     rebind_count: Arc<std::sync::atomic::AtomicU64>,
     _abort: AbortOnDrop,
 }
@@ -481,7 +539,8 @@ impl Outbound {
     async fn ensure_started(&self, router: &Router) -> Result<&OutboundHandle> {
         self.runtime
             .get_or_try_init(|| async {
-                let mut resolved_endpoints = Vec::with_capacity(self.config.peers.len());
+                let mut resolved_endpoints: Vec<SocketAddr> =
+                    Vec::with_capacity(self.config.peers.len());
                 for peer in &self.config.peers {
                     let ep = peer
                         .endpoint
@@ -493,6 +552,19 @@ impl Outbound {
 
                 // Bind dual-stack or matching family UDP socket.
                 let any_v6 = resolved_endpoints.iter().any(|a| a.is_ipv6());
+                if any_v6 {
+                    // A dual-stack `[::]` socket must address IPv4 peers as v4-mapped.
+                    for a in &mut resolved_endpoints {
+                        if let SocketAddr::V4(v4) = *a {
+                            *a = SocketAddr::V6(SocketAddrV6::new(
+                                v4.ip().to_ipv6_mapped(),
+                                v4.port(),
+                                0,
+                                0,
+                            ));
+                        }
+                    }
+                }
                 let bind_addr = if any_v6 {
                     SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
                 } else {
@@ -641,13 +713,14 @@ async fn run_outbound_actor(
     let mut peers: Vec<OutboundPeer> = Vec::with_capacity(config.peers.len());
     let mut index_to_peer: HashMap<u32, usize> = HashMap::new();
     for (p, ep) in config.peers.iter().zip(endpoints.into_iter()) {
-        let crypto = PeerCrypto::new(
+        let mut crypto = PeerCrypto::new(
             config.secret_key,
             p.public_key,
             p.preshared_key,
             config.reserved,
             p.keepalive,
         )?;
+        crypto.set_mtu(config.mtu);
         peers.push(OutboundPeer {
             crypto,
             endpoint: ep,
@@ -659,15 +732,15 @@ async fn run_outbound_actor(
     let mut next_keepalive_check = Instant::now() + Duration::from_secs(1);
 
     // Helper closure to allocate a free ephemeral port.
-    let alloc_port = |next: &mut u16, udp_ports: &HashMap<u16, _>| -> u16 {
-        for _ in 0..20_000 {
+    let alloc_port = |next: &mut u16, udp_ports: &HashMap<u16, _>| -> Option<u16> {
+        for _ in 0..20_001 {
             let p = *next;
             *next = if *next >= 60_000 { 40_000 } else { *next + 1 };
             if !udp_ports.contains_key(&p) {
-                return p;
+                return Some(p);
             }
         }
-        *next
+        None
     };
 
     loop {
@@ -715,13 +788,21 @@ async fn run_outbound_actor(
         let now = Instant::now();
         if now >= next_keepalive_check {
             next_keepalive_check = now + Duration::from_secs(1);
+            // Drop handles of dead flows whose CloseUdp command was lost (full channel).
+            udp_ports.retain(|_, tx| !tx.is_closed());
             for (peer_idx, peer) in peers.iter_mut().enumerate() {
+                peer.crypto.expire_sessions(now);
+                // Give up after REKEY_ATTEMPT_TIME: stale queued packets are discarded
+                // and a fresh attempt starts with the next outgoing packet.
+                if peer.crypto.attempt_expired(now) {
+                    peer.tx_queue.clear();
+                }
                 if !peer.tx_queue.is_empty() && peer.crypto.needs_handshake(now) {
                     if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
                         index_to_peer.insert(idx, peer_idx);
                         let _ = socket.send_to(&init_pkt, peer.endpoint).await;
                     }
-                } else if peer.crypto.has_active_session() && peer.crypto.needs_handshake(now) {
+                } else if peer.crypto.rekey_wanted(now) && peer.crypto.needs_handshake(now) {
                     if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
                         index_to_peer.insert(idx, peer_idx);
                         let _ = socket.send_to(&init_pkt, peer.endpoint).await;
@@ -730,6 +811,7 @@ async fn run_outbound_actor(
                     let _ = socket.send_to(&ka, peer.endpoint).await;
                 }
             }
+            prune_indexes(&mut index_to_peer, |p, i| peers[p].crypto.owns_index(i));
         }
 
         // 4. Compute next wakeup deadline.
@@ -834,7 +916,7 @@ async fn handle_outbound_cmd(
     tcp_bridges: &mut Vec<TcpBridge>,
     udp_ports: &mut HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     next_ephemeral: &mut u16,
-    alloc_port: &impl Fn(&mut u16, &HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>>) -> u16,
+    alloc_port: &impl Fn(&mut u16, &HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>>) -> Option<u16>,
     wake: &Arc<Notify>,
     allowed: &AllowedIpsTable,
     peers: &mut [OutboundPeer],
@@ -856,7 +938,12 @@ async fn handle_outbound_cmd(
                 )));
                 return;
             };
-            let local_port = alloc_port(next_ephemeral, udp_ports);
+            let Some(local_port) = alloc_port(next_ephemeral, udp_ports) else {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "WireGuard outbound has no free local port"
+                )));
+                return;
+            };
             let mut tcp_sock = new_tcp_socket();
             let cx = iface.context();
             if let Err(err) = tcp_sock.connect(
@@ -873,14 +960,23 @@ async fn handle_outbound_cmd(
             tcp_bridges.push(TcpBridge::new(handle, to_app, from_app, Some(conn_tx)));
             // Spawn a tiny waiter so the actor never blocks waiting for the TCP handshake.
             tokio::spawn(async move {
-                match conn_rx.await {
-                    Ok(Ok(())) => {
+                let mut reply = reply;
+                let mut conn_rx = conn_rx;
+                // If the dialer gave up (timeout), drop the stream so the bridge is torn down
+                // instead of retransmitting SYNs for a dead request.
+                let outcome = tokio::select! {
+                    _ = reply.closed() => None,
+                    r = &mut conn_rx => Some(r),
+                };
+                match outcome {
+                    None => drop(stream),
+                    Some(Ok(Ok(()))) => {
                         let _ = reply.send(Ok(stream));
                     }
-                    Ok(Err(e)) => {
+                    Some(Ok(Err(e))) => {
                         let _ = reply.send(Err(e));
                     }
-                    Err(_) => {
+                    Some(Err(_)) => {
                         let _ = reply.send(Err(anyhow::anyhow!("WireGuard TCP dial cancelled")));
                     }
                 }
@@ -898,7 +994,12 @@ async fn handle_outbound_cmd(
                 )));
                 return;
             }
-            let local_port = alloc_port(next_ephemeral, udp_ports);
+            let Some(local_port) = alloc_port(next_ephemeral, udp_ports) else {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "WireGuard outbound has no free local port"
+                )));
+                return;
+            };
             let (tx, rx) = mpsc::channel(64);
             udp_ports.insert(local_port, tx);
             let _ = reply.send(Ok((local_port, rx)));
@@ -949,6 +1050,7 @@ async fn handle_outbound_cmd(
                 {
                     let _ = socket.send_to(&ka, peer.endpoint).await;
                 }
+                peer.crypto.reset_attempt();
                 if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
                     index_to_peer.insert(idx, peer_idx);
                     let _ = socket.send_to(&init_pkt, peer.endpoint).await;
@@ -971,11 +1073,16 @@ async fn send_or_queue_to_peer(
         }
         return;
     }
+    let now = Instant::now();
+    if peer.crypto.attempt_expired(now) {
+        // The previous attempt gave up: drop stale packets, start over for this one.
+        peer.tx_queue.clear();
+        peer.crypto.reset_attempt();
+    }
     if peer.tx_queue.len() >= MAX_QUEUED_PACKETS_PER_PEER {
         peer.tx_queue.pop_front();
     }
     peer.tx_queue.push_back(ip_pkt);
-    let now = Instant::now();
     if peer.crypto.needs_handshake(now) {
         if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
             index_to_peer.insert(idx, peer_idx);
@@ -1067,7 +1174,8 @@ async fn handle_outbound_wire_packet(
 struct RawInboundProfile {
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     settings: serde_json::Value,
     sniffing: Option<Sniffing>,
 }
@@ -1085,7 +1193,8 @@ impl Inbound {
             serde_json::from_value(value).context("invalid WireGuard inbound")?;
         ensure!(profile.port != 0, "WireGuard inbound without a port");
         let config = DeviceConfig::parse(profile.settings, false)?;
-        let listen_ip = profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let listen_ip =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(listen_ip, profile.port),
@@ -1145,6 +1254,53 @@ fn bind_inbound_udp(address: SocketAddr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(sock.into())?)
 }
 
+/// Bookkeeping of inbound userspace TCP flows: tuple/handle maps, per-peer counts and
+/// streams parked until the in-tunnel 3-way handshake completes.
+#[derive(Default)]
+struct TcpFlows {
+    tuples: HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle>,
+    owners: HashMap<smoltcp::iface::SocketHandle, ((SocketAddr, SocketAddr), usize)>,
+    per_peer: HashMap<usize, usize>,
+    pending: HashMap<(SocketAddr, SocketAddr), PendingFlow>,
+}
+
+struct PendingFlow {
+    stream: WgTcpStream,
+    since: Instant,
+    peer_idx: usize,
+}
+
+impl TcpFlows {
+    fn can_admit(&self, peer_idx: usize) -> bool {
+        self.tuples.len() < MAX_TCP_TOTAL
+            && self.per_peer.get(&peer_idx).copied().unwrap_or(0) < MAX_TCP_PER_PEER
+    }
+
+    fn insert(
+        &mut self,
+        key: (SocketAddr, SocketAddr),
+        handle: smoltcp::iface::SocketHandle,
+        peer_idx: usize,
+    ) {
+        self.tuples.insert(key, handle);
+        self.owners.insert(handle, (key, peer_idx));
+        *self.per_peer.entry(peer_idx).or_insert(0) += 1;
+    }
+
+    /// O(1) removal when a bridge finished.
+    fn remove(&mut self, handle: smoltcp::iface::SocketHandle) {
+        if let Some((key, peer_idx)) = self.owners.remove(&handle) {
+            if self.tuples.get(&key) == Some(&handle) {
+                self.tuples.remove(&key);
+            }
+            self.pending.remove(&key);
+            if let Some(n) = self.per_peer.get_mut(&peer_idx) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
+}
+
 struct InboundPeer {
     crypto: PeerCrypto,
     endpoint: Option<SocketAddr>,
@@ -1188,8 +1344,8 @@ async fn run_inbound_actor(
     );
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
-    let mut active_tcp_tuples: HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle> =
-        HashMap::new();
+    let mut flows = TcpFlows::default();
+    let mut hs_limiter = HandshakeLimiter::new(Instant::now());
 
     let allowed = inbound.config.build_allowed_ips();
     let mut peers: Vec<InboundPeer> = Vec::with_capacity(inbound.config.peers.len());
@@ -1197,13 +1353,14 @@ async fn run_inbound_actor(
     let mut index_to_peer: HashMap<u32, usize> = HashMap::new();
 
     for (idx, p) in inbound.config.peers.iter().enumerate() {
-        let crypto = PeerCrypto::new(
+        let mut crypto = PeerCrypto::new(
             inbound.config.secret_key,
             p.public_key,
             p.preshared_key,
             inbound.config.reserved,
             p.keepalive,
         )?;
+        crypto.set_mtu(inbound.config.mtu);
         pub_to_peer.insert(p.public_key, idx);
         peers.push(InboundPeer {
             crypto,
@@ -1230,7 +1387,7 @@ async fn run_inbound_actor(
             while i < tcp_bridges.len() {
                 if tcp_bridges[i].pump(&mut sockets) {
                     let b = tcp_bridges.swap_remove(i);
-                    active_tcp_tuples.retain(|_, h| *h != b.handle);
+                    flows.remove(b.handle);
                     sockets.remove(b.handle);
                 } else {
                     i += 1;
@@ -1243,6 +1400,17 @@ async fn run_inbound_actor(
                 break;
             }
         }
+
+        // 1b. Start upstream dials for flows whose in-tunnel handshake completed, abort stale ones.
+        spawn_established_flows(
+            &mut flows,
+            &mut sockets,
+            listener_addr,
+            &inbound,
+            &backend,
+            &traffic,
+            &peers,
+        );
 
         // 2. Drain outbound IP packets from smoltcp -> encrypt -> send to peer.
         while let Some(ip_pkt) = device.pop_tx() {
@@ -1263,14 +1431,17 @@ async fn run_inbound_actor(
         if now >= next_maintenance {
             next_maintenance = now + Duration::from_secs(1);
             for peer in &mut peers {
+                peer.crypto.expire_sessions(now);
                 if let Some(ep) = peer.endpoint {
                     if let Some(ka) = peer.crypto.maybe_keepalive(now) {
                         let _ = socket.send_to(&ka, ep).await;
                     }
                 }
             }
-            udp_sessions
-                .retain(|_, s| now.saturating_duration_since(s.last_active) < UDP_SESSION_IDLE);
+            prune_indexes(&mut index_to_peer, |p, i| peers[p].crypto.owns_index(i));
+            udp_sessions.retain(|_, s| {
+                !s.tx.is_closed() && now.saturating_duration_since(s.last_active) < UDP_SESSION_IDLE
+            });
         }
 
         let poll_wait = iface
@@ -1294,7 +1465,14 @@ async fn run_inbound_actor(
                 }
             }
             res = socket.recv_from(&mut recv_buf) => {
-                if let Ok((n, from)) = res {
+                let mut next = Some(res);
+                // Drain up to 64 additional immediately readable datagrams per wakeup.
+                for _ in 0..65 {
+                    let r = match next.take() {
+                        Some(r) => r,
+                        None => socket.try_recv_from(&mut recv_buf),
+                    };
+                    let Ok((n, from)) = r else { break };
                     handle_inbound_wire_packet(
                         &recv_buf[..n],
                         from,
@@ -1310,12 +1488,13 @@ async fn run_inbound_actor(
                         &mut iface,
                         &mut sockets,
                         &mut tcp_bridges,
-                        &mut active_tcp_tuples,
+                        &mut flows,
                         &wake,
                         &mut udp_sessions,
                         &udp_reply_tx,
                         &socket,
                         epoch,
+                        &mut hs_limiter,
                     ).await;
                 }
             }
@@ -1359,18 +1538,23 @@ async fn handle_inbound_wire_packet(
     iface: &mut smoltcp::iface::Interface,
     sockets: &mut SocketSet<'static>,
     tcp_bridges: &mut Vec<TcpBridge>,
-    active_tcp_tuples: &mut HashMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle>,
+    flows: &mut TcpFlows,
     wake: &Arc<Notify>,
     udp_sessions: &mut HashMap<(usize, SocketAddr), InboundUdpSession>,
     udp_reply_tx: &mpsc::Sender<InboundUdpReply>,
     socket: &UdpSocket,
     epoch: Instant,
+    hs_limiter: &mut HandshakeLimiter,
 ) {
     if raw.len() < 8 {
         return;
     }
     match raw[0] {
         MSG_HANDSHAKE_INIT if raw.len() == HANDSHAKE_INIT_LEN => {
+            // Unauthenticated packets reach an X25519 here: bound the global rate.
+            if !hs_limiter.allow(Instant::now()) {
+                return;
+            }
             let Ok(parsed) = parse_handshake_initiation(
                 &inbound.config.secret_key,
                 &inbound.config.public_key,
@@ -1413,6 +1597,17 @@ async fn handle_inbound_wire_packet(
                 let email = peer.email.clone();
                 let key = (peer_idx, src);
                 let now = Instant::now();
+                // A session whose relay task ended is a black hole: recreate it.
+                if udp_sessions.get(&key).is_some_and(|s| s.tx.is_closed()) {
+                    udp_sessions.remove(&key);
+                }
+                if !udp_sessions.contains_key(&key)
+                    && (udp_sessions.len() >= MAX_UDP_TOTAL
+                        || udp_sessions.keys().filter(|(p, _)| *p == peer_idx).count()
+                            >= MAX_UDP_PER_PEER)
+                {
+                    return;
+                }
                 let session = udp_sessions.entry(key).or_insert_with(|| {
                     let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
                     let (rep_tx, mut rep_rx) = mpsc::channel::<Packet>(64);
@@ -1473,45 +1668,27 @@ async fn handle_inbound_wire_packet(
 
             // 2. TCP SYN: create a listening smoltcp socket on `dst` and feed the SYN.
             if let Some((src, dst)) = parse_tcp_syn(&ip_pkt) {
-                if !active_tcp_tuples.contains_key(&(src, dst)) {
+                if !flows.tuples.contains_key(&(src, dst)) {
+                    if !flows.can_admit(peer_idx) {
+                        // Per-peer / global flow limit reached: drop the SYN.
+                        return;
+                    }
                     let mut tcp_sock = new_tcp_socket();
                     if tcp_sock.listen(to_smol_endpoint(dst)).is_ok() {
                         let handle = sockets.add(tcp_sock);
-                        active_tcp_tuples.insert((src, dst), handle);
+                        flows.insert((src, dst), handle, peer_idx);
                         let (stream, to_app, from_app) = WgTcpStream::pair(wake.clone());
                         tcp_bridges.push(TcpBridge::new(handle, to_app, from_app, None));
-
-                        let email = peer.email.clone();
-                        let inbound = inbound.clone();
-                        let backend = backend.clone();
-                        let traffic = traffic.clone();
-                        let wg_counters =
-                            traffic.metrics.inbound_counters(&inbound.tag, "wireguard");
-                        tokio::spawn(async move {
-                            let _active = traffic.metrics.track_connection(&wg_counters);
-                            let tag = inbound.tag.clone();
-                            if let Err(err) = serve_inbound_tcp(
+                        // The upstream dial starts only after the in-tunnel handshake
+                        // completed (see `spawn_established_flows`).
+                        flows.pending.insert(
+                            (src, dst),
+                            PendingFlow {
                                 stream,
-                                src,
-                                dst,
-                                listener_addr,
-                                inbound,
-                                email,
-                                backend,
-                                traffic,
-                            )
-                            .await
-                            {
-                                crate::inbound_pipeline::log_inbound_event(
-                                    &tag,
-                                    "wireguard",
-                                    Some(src),
-                                    "tcp",
-                                    crate::log::Level::Debug,
-                                    &format!("dst={dst} closed: {err:#}"),
-                                );
-                            }
-                        });
+                                since: Instant::now(),
+                                peer_idx,
+                            },
+                        );
                     }
                 }
             }
@@ -1522,6 +1699,86 @@ async fn handle_inbound_wire_packet(
             iface.poll(smol_instant(epoch, Instant::now()), device, sockets);
         }
         _ => {}
+    }
+}
+
+/// Starts the upstream dial for every parked flow whose TCP handshake finished, and aborts
+/// flows that never left `Listen`/`SynReceived` within `PENDING_SYN_TIMEOUT`.
+fn spawn_established_flows(
+    flows: &mut TcpFlows,
+    sockets: &mut SocketSet<'static>,
+    listener_addr: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: &Arc<Traffic>,
+    peers: &[InboundPeer],
+) {
+    use smoltcp::socket::tcp::{Socket, State};
+    if flows.pending.is_empty() {
+        return;
+    }
+    let keys: Vec<_> = flows.pending.keys().copied().collect();
+    for key in keys {
+        let Some(handle) = flows.tuples.get(&key).copied() else {
+            flows.pending.remove(&key);
+            continue;
+        };
+        let sock = sockets.get_mut::<Socket>(handle);
+        match sock.state() {
+            State::Established | State::CloseWait => {
+                let Some(flow) = flows.pending.remove(&key) else {
+                    continue;
+                };
+                let (src, dst) = key;
+                let email = peers
+                    .get(flow.peer_idx)
+                    .map(|p| p.email.clone())
+                    .unwrap_or_default();
+                let inbound = inbound.clone();
+                let backend = backend.clone();
+                let traffic = traffic.clone();
+                let wg_counters = traffic.metrics.inbound_counters(&inbound.tag, "wireguard");
+                let stream = flow.stream;
+                tokio::spawn(async move {
+                    let _active = traffic.metrics.track_connection(&wg_counters);
+                    let tag = inbound.tag.clone();
+                    if let Err(err) = serve_inbound_tcp(
+                        stream,
+                        src,
+                        dst,
+                        listener_addr,
+                        inbound,
+                        email,
+                        backend,
+                        traffic,
+                    )
+                    .await
+                    {
+                        crate::inbound_pipeline::log_inbound_event(
+                            &tag,
+                            "wireguard",
+                            Some(src),
+                            "tcp",
+                            crate::log::Level::Debug,
+                            &format!("dst={dst} closed: {err:#}"),
+                        );
+                    }
+                });
+            }
+            State::Closed | State::TimeWait => {
+                flows.pending.remove(&key);
+            }
+            _ => {
+                if flows
+                    .pending
+                    .get(&key)
+                    .is_some_and(|f| f.since.elapsed() > PENDING_SYN_TIMEOUT)
+                {
+                    sock.abort();
+                    flows.pending.remove(&key);
+                }
+            }
+        }
     }
 }
 

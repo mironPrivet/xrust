@@ -8,9 +8,68 @@ fn main() -> anyhow::Result<()> {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
 
-    tokio::runtime::Builder::new_multi_thread()
+    let run_mode = is_run_mode(std::env::args().skip(1));
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .global_queue_interval(61)
         .build()?
-        .block_on(xrust::run_cli())
+        .block_on(xrust::run_cli());
+    match result {
+        Err(error) if run_mode => {
+            // Go main/run.go: configuration/start errors exit with 23 so that
+            // systemd's RestartPreventExitStatus=23 stops restart loops.
+            println!("Failed to start: {error:#}");
+            std::process::exit(23);
+        }
+        other => other,
+    }
+}
+
+/// True when the CLI arguments select the run/-test/-dump modes (the default
+/// mode or an explicit `run`), as opposed to a utility subcommand.
+fn is_run_mode(args: impl IntoIterator<Item = String>) -> bool {
+    match args.into_iter().next() {
+        None => false,
+        Some(first) => !matches!(
+            first.as_str(),
+            "version"
+                | "-version"
+                | "--version"
+                | "-v"
+                | "help"
+                | "-h"
+                | "--help"
+                | "api"
+                | "tls"
+                | "uuid"
+                | "x25519"
+                | "wg"
+                | "ed25519"
+                | "mldsa65"
+                | "mlkem768"
+                | "vlessenc"
+                | "base64"
+                | "convert"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_run_mode;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn run_mode_detection() {
+        assert!(is_run_mode(args(&["-c", "config.json"])));
+        assert!(is_run_mode(args(&["run", "-test"])));
+        assert!(is_run_mode(args(&["config.json"])));
+        assert!(!is_run_mode(args(&["api", "stats"])));
+        assert!(!is_run_mode(args(&["uuid"])));
+        assert!(!is_run_mode(args(&["version"])));
+        assert!(!is_run_mode(args(&[])));
+    }
 }

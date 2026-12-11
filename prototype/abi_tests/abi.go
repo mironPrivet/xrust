@@ -17,6 +17,7 @@ extern char *xrust_abi_vision_unpad_roundtrip(const char *uuid_str, const char *
 extern char *xrust_abi_reality_validate_json(const char *json);
 extern char *xrust_abi_tls_extract_sni(const uint8_t *data, size_t len);
 extern char *xrust_abi_xhttp_parse_config_json(const char *json);
+extern char *xrust_abi_hysteria_inbound_json(const char *json);
 extern char *xrust_abi_hysteria2_tcp_frame_roundtrip(const char *addr, const char *pad, const uint8_t *raw_wire, size_t raw_len);
 extern char *xrust_abi_hysteria2_udp_frame_roundtrip(uint32_t session_id, uint16_t packet_id, const char *addr, const uint8_t *payload, size_t payload_len, size_t max_datagram);
 */
@@ -146,6 +147,14 @@ func Hysteria2UDPFrameRoundtrip(sessionID uint32, packetID uint16, addr string, 
 		C.size_t(len(payload)),
 		C.size_t(maxDatagram),
 	)
+	defer C.xrust_abi_free_string(res)
+	return C.GoString(res)
+}
+
+func HysteriaInboundJSON(jsonStr string) string {
+	cs := C.CString(jsonStr)
+	defer C.free(unsafe.Pointer(cs))
+	res := C.xrust_abi_hysteria_inbound_json(cs)
 	defer C.xrust_abi_free_string(res)
 	return C.GoString(res)
 }

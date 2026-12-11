@@ -1,5 +1,7 @@
 # Contributing to xrust
 
+> Каталоги `tools/` (`cargo dev`), `docs/en`, `docs/adr`, корневой `src/` удалены; актуальная карта репозитория, сборка и тесты: [docs/MAP.md](docs/MAP.md).
+
 xrust is a forward-only project: changes should improve the current
 contract rather than preserve obsolete product behavior. Read [AGENTS.md](AGENTS.md)
 for the engineering invariants before making a change.

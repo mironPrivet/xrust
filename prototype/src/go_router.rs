@@ -30,6 +30,16 @@ mod imp {
         pub torrent_rule_tag: String,
     }
 
+    /// The companion needs the user's `level` too (policy levels, per-level stats).
+    pub(super) fn companion_client(user: &Value) -> Value {
+        let mut client =
+            json!({"id": user["id"], "email": user["email"].as_str().unwrap_or_default()});
+        if let Some(level) = user.get("level").filter(|level| level.is_number()) {
+            client["level"] = level.clone();
+        }
+        client
+    }
+
     pub async fn connect_abstract(name: &str) -> Result<UnixStream> {
         let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
         let stream = tokio::task::spawn_blocking(move || {
@@ -53,7 +63,8 @@ mod imp {
             let mut inbounds = vec![
                 json!({"tag":"REMNAWAVE_API_INBOUND","listen":format!("@{api_name}"),"protocol":"tunnel"}),
             ];
-            let original = profile["inbounds"].as_array().context("inbounds missing")?;
+            let no_inbounds = Vec::new();
+            let original = profile["inbounds"].as_array().unwrap_or(&no_inbounds);
             for inbound in original
                 .iter()
                 .filter(|inbound| inbound["protocol"] == "vless")
@@ -61,10 +72,12 @@ mod imp {
                 let tag = inbound["tag"].as_str().context("inbound tag missing")?;
                 let name = format!("{base}-{}", names.len());
                 names.insert(tag.to_owned(), name.clone());
-                let clients = inbound["settings"]["clients"]
+                let clients: Vec<_> = inbound["settings"]["clients"]
                     .as_array()
-                    .context("clients missing")?;
-                let clients: Vec<_> = clients.iter().map(|user| json!({"id": user["id"], "email": user["email"].as_str().unwrap_or_default()})).collect();
+                    .unwrap_or(&no_inbounds)
+                    .iter()
+                    .map(companion_client)
+                    .collect();
                 inbounds.push(json!({
                     "listen": format!("@{name}"), "tag": tag, "protocol": "vless",
                     "settings": {"clients": clients, "decryption":"none"},
@@ -72,11 +85,31 @@ mod imp {
                     "sniffing": inbound.get("sniffing").cloned().unwrap_or_else(|| json!({"enabled": false})),
                 }));
             }
+            ensure!(
+                profile.is_object() || profile.is_null(),
+                "profile must be a JSON object"
+            );
             profile["inbounds"] = json!(inbounds);
             profile["api"] = json!({"tag":"REMNAWAVE_API","services":["HandlerService","StatsService","RoutingService"]});
             profile["stats"] = json!({});
-            profile["policy"]["system"]["statsOutboundUplink"] = true.into();
-            profile["policy"]["system"]["statsOutboundDownlink"] = true.into();
+            let policy = profile
+                .as_object_mut()
+                .context("profile must be a JSON object")?
+                .entry("policy")
+                .or_insert_with(|| json!({}));
+            if !policy.is_object() {
+                *policy = json!({});
+            }
+            let system = policy
+                .as_object_mut()
+                .context("policy must be an object")?
+                .entry("system")
+                .or_insert_with(|| json!({}));
+            if !system.is_object() {
+                *system = json!({});
+            }
+            system["statsOutboundUplink"] = true.into();
+            system["statsOutboundDownlink"] = true.into();
             profile["log"] = json!({"loglevel":"warning", "access":"none", "error":"none"});
             if profile["routing"].is_null() {
                 profile["routing"] = json!({});
@@ -245,6 +278,9 @@ mod imp {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(test)]
+use imp::companion_client;
 pub use imp::{GoRouter, connect_abstract};
 
 use anyhow::{Result, ensure};
@@ -272,7 +308,41 @@ pub async fn read_response_hint(
     }
     let mut addons = vec![0; len];
     stream.read_exact(&mut addons).await?;
-    let hint = crate::hints::decode_response_addons(&addons)
-        .map_err(|err| anyhow::anyhow!("invalid VLESS response addons: {err}"))?;
-    Ok(hint)
+    // The hint is advisory: a newer version or a foreign addon must not tear down
+    // the connection (Go's proto.Unmarshal tolerates unknown fields as well).
+    Ok(crate::hints::decode_response_addons(&addons).unwrap_or(None))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn companion_client_keeps_level_only_when_present() {
+        let with = companion_client(&json!({"id": "u", "email": "a@b", "level": 3, "flow": "x"}));
+        assert_eq!(with, json!({"id": "u", "email": "a@b", "level": 3}));
+        let without = companion_client(&json!({"id": "u"}));
+        assert_eq!(without, json!({"id": "u", "email": ""}));
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsupported_hint_version_does_not_fail_the_response() {
+        let hint = crate::hints::NodeHint::from_metrics(Some(0.5), 0.1, 0.1, 0.1, false, 20, 1);
+        let mut addons = crate::hints::encode_response_addons(&hint);
+        addons[2] = 0x20; // version 2
+        let mut wire = vec![0u8, addons.len() as u8];
+        wire.extend_from_slice(&addons);
+        assert!(
+            read_response_hint(&mut wire.as_slice())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

@@ -30,9 +30,17 @@ use crate::xhttp_link::Outgoing;
 
 const CHUNK: usize = 32 * 1024;
 const UPSTREAM: Duration = Duration::from_secs(30);
+/// Upstream connections a masquerade proxy keeps at once; Go's pooled
+/// transport never opens a handshake per visitor stream.
+const MAX_UPSTREAMS: usize = 64;
+
+fn upstream_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_UPSTREAMS)))
+}
 
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     #[serde(rename = "type")]
     kind: String,
@@ -79,7 +87,11 @@ pub struct Proxy {
 pub enum Body {
     Bytes(Bytes),
     File(tokio::fs::File, u64),
-    Upstream(hyper::body::Incoming),
+    /// The permit keeps the upstream slot until the visitor has the whole body.
+    Upstream(
+        hyper::body::Incoming,
+        #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit,
+    ),
 }
 
 impl Body {
@@ -97,7 +109,7 @@ impl Body {
                 *left -= size as u64;
                 Ok(Some(data.freeze()))
             }
-            Self::Upstream(body) => {
+            Self::Upstream(body, _) => {
                 use http_body::Body as _;
                 while let Some(frame) =
                     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await
@@ -174,7 +186,11 @@ impl Masquerade {
                 Ok(response) => response,
                 Err(error) => {
                     eprintln!("masquerade proxy failed: {error:#}");
-                    plain(StatusCode::BAD_GATEWAY, "")?
+                    // Go answers with the bare status.
+                    Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .header("content-length", 0)
+                        .body(Body::Bytes(Bytes::new()))?
                 }
             },
         };
@@ -290,12 +306,15 @@ async fn listing(directory: &Path) -> Result<Response<Body>> {
         let escaped = name
             .replace('&', "&amp;")
             .replace('<', "&lt;")
-            .replace('"', "&#34;");
+            .replace('>', "&gt;")
+            .replace('"', "&#34;")
+            .replace('\'', "&#39;");
         let url = name
             .replace('%', "%25")
             .replace('"', "%22")
             .replace('#', "%23")
-            .replace('?', "%3F");
+            .replace('?', "%3F")
+            .replace(' ', "%20");
         page.push_str(&format!("<a href=\"{url}\">{escaped}</a>\n"));
     }
     page.push_str("</pre>\n");
@@ -432,6 +451,21 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
+/// Headers named by `Connection` are hop-by-hop too (Go's ReverseProxy).
+fn remove_connection_tokens(headers: &mut http::HeaderMap) {
+    let named: Vec<String> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    for name in named {
+        headers.remove(name.as_str());
+    }
+}
+
 impl Proxy {
     fn compile(settings: &Settings) -> Result<Self> {
         let url = settings.url.as_str();
@@ -477,7 +511,12 @@ impl Proxy {
                 .unwrap_or(if secure { 443 } else { 80 });
             (
                 Upstream::Tcp { host, port, tls },
-                authority.as_str().to_owned(),
+                authority
+                    .as_str()
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
                 uri.path().trim_end_matches('/').to_owned(),
             )
         };
@@ -527,6 +566,7 @@ impl Proxy {
             .unwrap_or_default();
         let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
         parts.uri = Uri::try_from(format!("{}{path}", self.base))?;
+        remove_connection_tokens(&mut parts.headers);
         for name in HOP_BY_HOP {
             parts.headers.remove(name);
         }
@@ -575,6 +615,7 @@ impl Proxy {
         } else {
             Outgoing::Full(None)
         };
+        let permit = timeout(UPSTREAM, upstream_slots().clone().acquire_owned()).await??;
         let response = timeout(UPSTREAM, async {
             let io = hyper_util::rt::TokioIo::new(self.connect().await?);
             let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
@@ -589,11 +630,12 @@ impl Proxy {
         })
         .await??;
         let (mut parts, body) = response.into_parts();
+        remove_connection_tokens(&mut parts.headers);
         for name in HOP_BY_HOP {
             parts.headers.remove(name);
         }
         parts.version = http::Version::HTTP_3;
-        Ok(Response::from_parts(parts, Body::Upstream(body)))
+        Ok(Response::from_parts(parts, Body::Upstream(body, permit)))
     }
 }
 
@@ -653,6 +695,62 @@ mod tests {
             assert_eq!(get(&masquerade, escape).await.0, 404, "{escape}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn connection_tokens_are_hop_by_hop_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(header::CONNECTION, "close, X-Secret".parse().unwrap());
+        headers.insert("x-secret", "1".parse().unwrap());
+        headers.insert("x-keep", "2".parse().unwrap());
+        remove_connection_tokens(&mut headers);
+        assert!(!headers.contains_key("x-secret"));
+        assert!(headers.contains_key("x-keep"));
+    }
+
+    #[test]
+    fn proxy_host_has_no_userinfo() {
+        let proxy = Proxy::compile(&Settings {
+            url: "http://user:pass@example.test:8080/base/".into(),
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(proxy.authority, "example.test:8080");
+        assert_eq!(proxy.base, "/base");
+    }
+
+    #[tokio::test]
+    async fn listing_escapes_like_go() {
+        let root = std::env::temp_dir().join(format!("masq-list-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a b'>.txt"), "x").unwrap();
+        let (_, page) = get(&Masquerade::Files(root.clone()), "/").await;
+        let page = String::from_utf8(page).unwrap();
+        assert!(
+            page.contains("<a href=\"a%20b'>.txt\">a b&#39;&gt;.txt</a>"),
+            "{page}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_gateway_has_no_extra_headers() {
+        let proxy = Masquerade::Proxy(
+            Proxy::compile(&Settings {
+                url: "http://127.0.0.1:1/".into(),
+                ..Settings::default()
+            })
+            .unwrap(),
+        );
+        let request = Request::get("https://site.test/").body(()).unwrap();
+        let (_, body) = mpsc::channel(1);
+        let response = proxy
+            .serve(request, body, "127.0.0.1".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(!response.headers().contains_key("content-type"));
+        assert!(!response.headers().contains_key("x-content-type-options"));
     }
 
     #[test]

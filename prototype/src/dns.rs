@@ -21,13 +21,18 @@ use crate::routing::Domains;
 use crate::tls_stream::TlsStream;
 
 const CACHE_LIMIT: usize = 4096;
-const QUERY_TIMEOUT: Duration = Duration::from_millis(1400);
+/// Caps concurrent blocking `getaddrinfo` calls so a dead system resolver cannot
+/// exhaust tokio's blocking pool.
+static SYSTEM_LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+/// Max addresses kept per answer (a hostile upstream can return thousands).
+const MAX_ANSWER_IPS: usize = 64;
+const QUERY_TIMEOUT: Duration = Duration::from_millis(4000);
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
-    hosts: HashMap<String, HostValue>,
+    hosts: HostMap,
     #[serde(default)]
     servers: Vec<ServerConfig>,
     #[serde(default)]
@@ -62,6 +67,47 @@ enum HostValue {
 enum HostTarget {
     Ips(Vec<IpAddr>),
     Alias(String),
+    /// Xray `"#<rcode>"`: answer with this RCODE (`#0` = empty answer).
+    Rcode(u16),
+}
+
+/// DNS RCODE carried as an error (Xray `dns.RCodeError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsRcode(pub u16);
+
+impl std::fmt::Display for DnsRcode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DNS rcode {}", self.0)
+    }
+}
+
+impl std::error::Error for DnsRcode {}
+
+/// `hosts` object keeping the written order (Xray evaluates rules in order).
+#[derive(Default)]
+struct HostMap(Vec<(String, HostValue)>);
+
+impl<'de> Deserialize<'de> for HostMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = HostMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a DNS hosts object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = map.next_entry::<String, HostValue>()? {
+                    out.push(entry);
+                }
+                Ok(HostMap(out))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 struct HostRule {
@@ -103,12 +149,29 @@ struct ServerObject {
     final_query: bool,
 }
 
-#[derive(Default, Clone, Copy, Deserialize)]
+#[derive(Default, Clone, Copy)]
 enum Strategy {
     #[default]
     UseIP,
     UseIPv4,
     UseIPv6,
+}
+
+/// Xray `resolveQueryStrategy`: case-insensitive with `_`/`-` aliases. `UseSys`
+/// maps to `UseIP` (no route check here). Unknown values are rejected.
+impl<'de> Deserialize<'de> for Strategy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let key = text.to_ascii_lowercase().replace(['_', '-'], "");
+        match key.as_str() {
+            "" | "useip" | "usesys" | "usesystem" => Ok(Self::UseIP),
+            "useip4" | "useipv4" => Ok(Self::UseIPv4),
+            "useip6" | "useipv6" => Ok(Self::UseIPv6),
+            _ => Err(serde::de::Error::custom(format!(
+                "unknown DNS queryStrategy {text:?}"
+            ))),
+        }
+    }
 }
 
 enum ServerAddress {
@@ -483,6 +546,9 @@ struct Server {
     timeout: Duration,
     expect_ips: Vec<IpNet>,
     unexpected_ips: Vec<IpNet>,
+    /// `"*"` in expectIPs / unexpectedIPs: filter only reorders, never drops the answer.
+    expect_prior: bool,
+    unexpected_prior: bool,
     client_subnet: Option<ClientSubnet>,
     final_query: bool,
 }
@@ -532,9 +598,10 @@ fn load_system_hosts(hosts: &mut Vec<HostRule>, geodata: &mut Geodata) {
     let path = "/etc/hosts";
     #[cfg(windows)]
     let path = r"C:\Windows\System32\drivers\etc\hosts";
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return;
     };
+    let text = String::from_utf8_lossy(&bytes);
     let mut by_name: HashMap<String, Vec<IpAddr>> = HashMap::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -546,7 +613,11 @@ fn load_system_hosts(hosts: &mut Vec<HostRule>, geodata: &mut Geodata) {
             continue;
         };
         for name in parts {
-            let entry = by_name.entry(name.to_ascii_lowercase()).or_default();
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            let entry = by_name.entry(name).or_default();
             if !entry.contains(&ip) {
                 entry.push(ip);
             }
@@ -579,6 +650,10 @@ fn parse_client_subnet(text: &str) -> Result<Option<ClientSubnet>> {
 fn compile_ip_nets(items: &[String], geodata: &mut Geodata) -> Result<Vec<IpNet>> {
     let mut nets = Vec::new();
     for item in items {
+        if item == "*" {
+            // Xray "priority" mode, handled by the caller.
+            continue;
+        }
         if let Some((group, _)) = geodata.cidrs(item)? {
             nets.extend(group);
         } else if let Ok(net) = item.parse::<IpNet>() {
@@ -594,8 +669,8 @@ fn compile_ip_nets(items: &[String], geodata: &mut Geodata) -> Result<Vec<IpNet>
 
 impl Resolver {
     pub fn compile(config: Config, geodata: &mut Geodata) -> Result<Self> {
-        let mut hosts = Vec::with_capacity(config.hosts.len());
-        for (pattern, value) in config.hosts {
+        let mut hosts = Vec::with_capacity(config.hosts.0.len());
+        for (pattern, value) in config.hosts.0 {
             let spec = if pattern.contains(':') {
                 pattern
             } else {
@@ -605,6 +680,11 @@ impl Resolver {
             let target = match value {
                 HostValue::One(text) => match text.parse::<IpAddr>() {
                     Ok(ip) => HostTarget::Ips(vec![ip]),
+                    Err(_) if text.starts_with('#') => HostTarget::Rcode(
+                        text[1..]
+                            .parse::<u16>()
+                            .with_context(|| format!("invalid DNS host rcode: {text}"))?,
+                    ),
                     Err(_) => {
                         ensure!(!text.is_empty(), "empty DNS host mapping");
                         HostTarget::Alias(text.trim_end_matches('.').to_ascii_lowercase())
@@ -640,7 +720,7 @@ impl Resolver {
                     },
                     ServerConfig::WithDomains(obj) => obj,
                 };
-                let address = if obj.address == "localhost" {
+                let address = if obj.address.eq_ignore_ascii_case("localhost") {
                     ServerAddress::System
                 } else if matches!(
                     obj.address.to_ascii_lowercase().as_str(),
@@ -692,6 +772,8 @@ impl Resolver {
                     },
                     expect_ips: compile_ip_nets(&obj.expect_ips, geodata)?,
                     unexpected_ips: compile_ip_nets(&obj.unexpected_ips, geodata)?,
+                    expect_prior: obj.expect_ips.iter().any(|item| item == "*"),
+                    unexpected_prior: obj.unexpected_ips.iter().any(|item| item == "*"),
                     client_subnet,
                     final_query: obj.final_query,
                 })
@@ -708,6 +790,8 @@ impl Resolver {
                 timeout: QUERY_TIMEOUT,
                 expect_ips: Vec::new(),
                 unexpected_ips: Vec::new(),
+                expect_prior: false,
+                unexpected_prior: false,
                 client_subnet: default_subnet,
                 final_query: false,
             });
@@ -764,6 +848,8 @@ impl Resolver {
         self.fakedns.as_ref()
     }
 
+    /// Resolves `name` for internal use (routing, dialing). The `fakedns` server is
+    /// skipped, as in Xray (`FakeEnable` is only set for DNS-protocol queries).
     pub async fn lookup(
         &self,
         name: &str,
@@ -771,7 +857,22 @@ impl Resolver {
         allow_udp: impl Fn(&str, SocketAddr) -> bool,
         allow_tcp: impl Fn(&str, SocketAddr) -> bool,
     ) -> Result<Vec<IpAddr>> {
+        self.lookup_with(name, ipv4_only, false, allow_udp, allow_tcp)
+            .await
+    }
+
+    /// Like [`Self::lookup`]; `fake` enables the `fakedns` server (answers to clients
+    /// of the `dns` outbound/inbound only).
+    pub async fn lookup_with(
+        &self,
+        name: &str,
+        ipv4_only: bool,
+        fake: bool,
+        allow_udp: impl Fn(&str, SocketAddr) -> bool,
+        allow_tcp: impl Fn(&str, SocketAddr) -> bool,
+    ) -> Result<Vec<IpAddr>> {
         let mut name = name.trim_end_matches('.').to_ascii_lowercase();
+        ensure!(!name.is_empty(), "empty domain name");
         let (v4, v6) = match self.strategy {
             Strategy::UseIP => (true, !ipv4_only),
             Strategy::UseIPv4 => (true, false),
@@ -779,25 +880,38 @@ impl Resolver {
             Strategy::UseIPv6 => bail!("DNS strategy excludes IPv4"),
         };
         for _ in 0..4 {
-            let Some(rule) = self.hosts.iter().find(|rule| rule.matcher.matches(&name)) else {
-                break;
-            };
-            match &rule.target {
-                HostTarget::Ips(ips) => {
-                    let matched: Vec<IpAddr> = ips
-                        .iter()
-                        .copied()
-                        .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
-                        .collect();
-                    ensure!(!matched.is_empty(), "DNS host mapping excluded by strategy");
-                    return Ok(matched);
-                }
-                HostTarget::Alias(alias) => {
-                    if *alias == name {
-                        break;
+            // Xray merges every matching rule: an RCODE rule wins, IPs are concatenated.
+            let mut matched_any = false;
+            let mut ips: Vec<IpAddr> = Vec::new();
+            let mut alias: Option<&String> = None;
+            for rule in self.hosts.iter().filter(|rule| rule.matcher.matches(&name)) {
+                matched_any = true;
+                match &rule.target {
+                    HostTarget::Rcode(code) => {
+                        bail!(DnsRcode(*code));
                     }
-                    name = alias.clone();
+                    HostTarget::Ips(list) => ips.extend(list.iter().copied()),
+                    HostTarget::Alias(target) => {
+                        alias.get_or_insert(target);
+                    }
                 }
+            }
+            if !matched_any {
+                break;
+            }
+            if !ips.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                ips.retain(|ip| seen.insert(*ip));
+                let matched: Vec<IpAddr> = ips
+                    .into_iter()
+                    .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
+                    .collect();
+                ensure!(!matched.is_empty(), "DNS host mapping excluded by strategy");
+                return Ok(matched);
+            }
+            match alias {
+                Some(alias) if *alias != name => name = alias.clone(),
+                _ => break,
             }
         }
         let key = (name, ipv4_only);
@@ -819,11 +933,7 @@ impl Resolver {
         let query = Name::from_ascii(format!("{}.", key.0))?;
         let priority = |server: &&Server| {
             server.domains.matches(&key.0)
-                || matches!(server.address, ServerAddress::System)
-                    && (!key.0.contains('.')
-                        || key.0.ends_with(".localhost")
-                        || key.0.ends_with(".local")
-                        || key.0.ends_with(".home.arpa"))
+                || matches!(server.address, ServerAddress::System) && is_local_name(&key.0)
         };
         for server in self.order(priority) {
             let (sv4, sv6) = match server.query_strategy {
@@ -844,6 +954,9 @@ impl Resolver {
             let allow_tcp = |address| allow_tcp(tag, address);
             let (mut ips, ttl) = match &server.address {
                 ServerAddress::FakeDns => {
+                    if !fake {
+                        continue;
+                    }
                     let Some(fakedns) = &self.fakedns else {
                         continue;
                     };
@@ -854,12 +967,11 @@ impl Resolver {
                     continue;
                 }
                 ServerAddress::System => {
-                    let Ok(Ok(addresses)) =
-                        timeout(server.timeout, lookup_host((key.0.as_str(), 0))).await
-                    else {
+                    let Ok(addresses) = system_lookup(&key.0, 0, server.timeout).await else {
                         continue;
                     };
                     let ips = addresses
+                        .into_iter()
                         .map(|addr| addr.ip())
                         .filter(|ip| (sv4 && ip.is_ipv4()) || (sv6 && ip.is_ipv6()))
                         .collect::<Vec<_>>();
@@ -893,7 +1005,7 @@ impl Resolver {
                         ),
                         _ => continue,
                     };
-                    resolve_records(
+                    let (ips, ttl, complete) = resolve_records(
                         transport,
                         &query,
                         QueryOptions {
@@ -905,14 +1017,30 @@ impl Resolver {
                         &allow_udp,
                         &allow_tcp,
                     )
-                    .await
+                    .await;
+                    // A failed A/AAAA branch must not poison the cache with a partial answer.
+                    (ips, if complete { ttl } else { 0 })
                 }
             };
             if !server.expect_ips.is_empty() {
-                ips.retain(|ip| server.expect_ips.iter().any(|net| net.contains(ip)));
+                let kept: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| server.expect_ips.iter().any(|net| net.contains(ip)))
+                    .collect();
+                if !server.expect_prior || !kept.is_empty() {
+                    ips = kept;
+                }
             }
             if !server.unexpected_ips.is_empty() {
-                ips.retain(|ip| !server.unexpected_ips.iter().any(|net| net.contains(ip)));
+                let kept: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| !server.unexpected_ips.iter().any(|net| net.contains(ip)))
+                    .collect();
+                if !server.unexpected_prior || !kept.is_empty() {
+                    ips = kept;
+                }
             }
             if ips.is_empty() {
                 if server.final_query {
@@ -920,7 +1048,9 @@ impl Resolver {
                 }
                 continue;
             }
-            ips.dedup();
+            let mut seen = std::collections::HashSet::new();
+            ips.retain(|ip| seen.insert(*ip));
+            ips.truncate(MAX_ANSWER_IPS);
             if let Some(cache) = &self.cache
                 && !server.disable_cache
             {
@@ -928,7 +1058,13 @@ impl Resolver {
                     let mut cache = cache.lock().unwrap();
                     if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
                         let now = Instant::now();
-                        cache.retain(|_, answer| answer.expires > now);
+                        let grace = if self.serve_stale && !self.serve_expired_ttl.is_zero() {
+                            self.serve_expired_ttl
+                        } else {
+                            Duration::ZERO
+                        };
+                        let keep_all = self.serve_stale && self.serve_expired_ttl.is_zero();
+                        cache.retain(|_, answer| keep_all || answer.expires + grace > now);
                         if cache.len() >= CACHE_LIMIT {
                             if let Some(oldest) = cache.keys().next().cloned() {
                                 cache.remove(&oldest);
@@ -1046,6 +1182,10 @@ impl Resolver {
         if order.is_empty() {
             order.extend(self.servers.first());
         }
+        // Xray `sortClients`: the list ends at the first `finalQuery` server.
+        if let Some(position) = order.iter().position(|server| server.final_query) {
+            order.truncate(position + 1);
+        }
         order
     }
 }
@@ -1073,7 +1213,7 @@ async fn resolve_records(
     options: QueryOptions,
     allow_udp: &impl Fn(SocketAddr) -> bool,
     allow_tcp: &impl Fn(SocketAddr) -> bool,
-) -> (Vec<IpAddr>, u32) {
+) -> (Vec<IpAddr>, u32, bool) {
     let find = |enabled, kind| async move {
         if enabled {
             timeout(
@@ -1100,13 +1240,14 @@ async fn resolve_records(
     );
     let mut ips = Vec::new();
     let mut ttl = u32::MAX;
+    let complete = (!options.v4 || a.is_some()) && (!options.v6 || aaaa.is_some());
     for (mut records, expires) in [a, aaaa].into_iter().flatten() {
         if !records.is_empty() {
             ips.append(&mut records);
             ttl = ttl.min(expires);
         }
     }
-    (ips, ttl)
+    (ips, ttl, complete)
 }
 
 async fn resolve(
@@ -1605,6 +1746,34 @@ async fn exchange(
     Ok(reply)
 }
 
+/// Xray `localTLDsAndDotlessDomainsRules`: names the system resolver answers first.
+fn is_local_name(name: &str) -> bool {
+    const TLDS: [&str; 8] = [
+        "local",
+        "localdomain",
+        "localhost",
+        "lan",
+        "home.arpa",
+        "example",
+        "invalid",
+        "test",
+    ];
+    !name.contains('.')
+        || TLDS.iter().any(|tld| {
+            name.strip_suffix(tld)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+}
+
+/// System (getaddrinfo) lookup bounded in time and in concurrent blocking threads.
+async fn system_lookup(host: &str, port: u16, limit: Duration) -> Result<Vec<SocketAddr>> {
+    timeout(limit, async {
+        let _permit = SYSTEM_LOOKUPS.acquire().await?;
+        Ok::<_, anyhow::Error>(lookup_host((host, port)).await?.collect::<Vec<_>>())
+    })
+    .await?
+}
+
 async fn udp_exchange(
     address: SocketAddr,
     bytes: &[u8],
@@ -1621,8 +1790,14 @@ async fn udp_exchange(
     socket.connect(address).await?;
     socket.send(bytes).await?;
     let mut buffer = [0u8; 4096];
-    let size = socket.recv(&mut buffer).await?;
-    let reply = checked_reply(&buffer[..size], id, query)?;
+    // The socket is connected, but datagrams with a wrong id/question (spoof attempts
+    // or late replies) are ignored; the caller's timeout bounds the wait.
+    let reply = loop {
+        let size = socket.recv(&mut buffer).await?;
+        if let Ok(reply) = checked_reply(&buffer[..size], id, query) {
+            break reply;
+        }
+    };
     if !reply.metadata.truncation {
         return Ok(reply);
     }
@@ -1653,6 +1828,18 @@ fn checked_reply(bytes: &[u8], id: u16, query: &Query) -> Result<Message> {
         "DNS reply does not match the query"
     );
     Ok(reply)
+}
+
+fn rcode_from_u16(code: u16) -> ResponseCode {
+    match code {
+        0 => ResponseCode::NoError,
+        1 => ResponseCode::FormErr,
+        2 => ResponseCode::ServFail,
+        3 => ResponseCode::NXDomain,
+        4 => ResponseCode::NotImp,
+        5 => ResponseCode::Refused,
+        _ => ResponseCode::ServFail,
+    }
 }
 
 /// Handles a single raw DNS wire query for Xray's `dns` outbound (`protocol: "dns"`).
@@ -1715,21 +1902,31 @@ pub async fn handle_dns_packet(
     let domain = query.name().to_utf8();
     let domain = domain.trim_end_matches('.');
     let ipv4_only = qtype == RecordType::A;
+    let mut rcode = ResponseCode::NoError;
     let resolved: Vec<IpAddr> = if let Some(resolver) = resolver {
-        resolver
-            .lookup(domain, ipv4_only, |_, _| true, |_, _| true)
+        match resolver
+            .lookup_with(domain, ipv4_only, true, |_, _| true, |_, _| true)
             .await
-            .unwrap_or_default()
+        {
+            Ok(ips) => ips,
+            Err(error) => {
+                // Hosts `#<rcode>` rules answer with that RCODE; other failures stay an empty NOERROR.
+                if let Some(DnsRcode(code)) = error.downcast_ref::<DnsRcode>() {
+                    rcode = rcode_from_u16(*code);
+                }
+                Vec::new()
+            }
+        }
     } else {
-        lookup_host((domain, 53))
+        system_lookup(domain, 53, Duration::from_secs(4))
             .await
-            .map(|iter| iter.map(|addr| addr.ip()).collect())
+            .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
             .unwrap_or_default()
     };
     let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
     resp.metadata.recursion_desired = request.metadata.recursion_desired;
     resp.metadata.recursion_available = true;
-    resp.metadata.response_code = ResponseCode::NoError;
+    resp.metadata.response_code = rcode;
     resp.add_query(query.clone());
     let name = query.name().clone();
     for ip in resolved {
@@ -3072,6 +3269,175 @@ mod doq_tests {
             .lookup("example.com", false, |_, _| true, |_, _| true)
             .await?;
         assert!(!ips.is_empty(), "expected at least one IP from public DoQ");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn compile(value: serde_json::Value) -> Result<Resolver> {
+        let config: Config = serde_json::from_value(value)?;
+        Resolver::compile(config, &mut Geodata::default())
+    }
+
+    async fn look(resolver: &Resolver, name: &str) -> Result<Vec<IpAddr>> {
+        resolver.lookup(name, false, |_, _| true, |_, _| true).await
+    }
+
+    #[test]
+    fn query_timeout_matches_xray() {
+        assert_eq!(QUERY_TIMEOUT, Duration::from_millis(4000));
+    }
+
+    #[test]
+    fn query_strategy_is_case_insensitive_with_aliases() -> Result<()> {
+        for (text, v4_only) in [
+            ("useip", false),
+            ("UseIP", false),
+            ("use_ip", false),
+            ("useipv4", true),
+            ("use-ip4", true),
+            ("UseIPv4", true),
+        ] {
+            let config: Config =
+                serde_json::from_value(serde_json::json!({ "queryStrategy": text }))?;
+            assert_eq!(
+                matches!(config.query_strategy, Strategy::UseIPv4),
+                v4_only,
+                "{text}"
+            );
+        }
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"queryStrategy": "useip6"}))?;
+        assert!(matches!(config.query_strategy, Strategy::UseIPv6));
+        assert!(
+            serde_json::from_value::<Config>(serde_json::json!({"queryStrategy": "bogus"}))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosts_rcode_rule_blocks_domain() -> Result<()> {
+        let resolver = compile(serde_json::json!({"hosts": {"blocked.test": "#3"}}))?;
+        let error = look(&resolver, "blocked.test").await.unwrap_err();
+        assert_eq!(error.downcast_ref::<DnsRcode>(), Some(&DnsRcode(3)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosts_merge_all_matching_rules_in_written_order() -> Result<()> {
+        let resolver = compile(serde_json::json!({"hosts": {
+            "domain:example.com": "1.1.1.1",
+            "full:a.example.com": "2.2.2.2"
+        }}))?;
+        let ips = look(&resolver, "a.example.com").await?;
+        assert_eq!(
+            ips,
+            vec!["1.1.1.1".parse::<IpAddr>()?, "2.2.2.2".parse::<IpAddr>()?]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_names_follow_xray_list() {
+        for name in [
+            "printer",
+            "x.lan",
+            "lan",
+            "a.local",
+            "a.home.arpa",
+            "a.test",
+            "b.invalid",
+            "c.example",
+            "d.localdomain",
+        ] {
+            assert!(is_local_name(name), "{name}");
+        }
+        // Go: regex `^[^.]+$` makes every dotless name local (so "mylan" is),
+        // the TLD rules are suffix matches on label boundaries.
+        assert!(is_local_name("mylan"));
+        for name in ["example.com", "notlan.com", "a.testing", "my.lan.com"] {
+            assert!(!is_local_name(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fakedns_server_is_skipped_for_internal_lookups() -> Result<()> {
+        let resolver = compile(serde_json::json!({"servers": ["fakedns"], "hosts": {}}))?;
+        assert!(look(&resolver, "fake.test").await.is_err());
+        let ips = resolver
+            .lookup_with("fake.test", true, true, |_, _| true, |_, _| true)
+            .await?;
+        assert_eq!(ips.len(), 1);
+        assert!(resolver.fakedns().unwrap().lookup(ips[0]).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_name_is_rejected() -> Result<()> {
+        let resolver = compile(serde_json::json!({}))?;
+        assert!(look(&resolver, ".").await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn expect_ips_star_is_priority_mode() -> Result<()> {
+        let resolver = compile(serde_json::json!({"servers": [
+            {"address": "192.0.2.1", "port": 1, "expectIPs": ["*", "10.0.0.0/8"], "unexpectedIPs": ["*"]}
+        ]}))?;
+        let server = &resolver.servers[0];
+        assert!(server.expect_prior && server.unexpected_prior);
+        assert_eq!(server.expect_ips.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn final_query_truncates_order() -> Result<()> {
+        let resolver = compile(serde_json::json!({"servers": [
+            {"address": "192.0.2.1", "port": 1, "finalQuery": true},
+            {"address": "192.0.2.2", "port": 2}
+        ]}))?;
+        assert_eq!(resolver.order(|_| true).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn localhost_server_is_case_insensitive() -> Result<()> {
+        let resolver = compile(serde_json::json!({"servers": ["LocalHost"]}))?;
+        assert!(matches!(resolver.servers[0].address, ServerAddress::System));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_exchange_ignores_mismatched_datagrams() -> Result<()> {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let address = server.local_addr()?;
+        let query = Query::query(Name::from_ascii("spoof.test.")?, RecordType::A);
+        let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+        message.add_query(query.clone());
+        let bytes = message.to_vec()?;
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (_, peer) = server.recv_from(&mut buf).await?;
+            let mut bad = Message::new(99, MessageType::Response, OpCode::Query);
+            bad.add_query(query.clone());
+            server.send_to(&bad.to_vec()?, peer).await?;
+            let mut good = Message::new(7, MessageType::Response, OpCode::Query);
+            good.add_query(query);
+            server.send_to(&good.to_vec()?, peer).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let query = Query::query(Name::from_ascii("spoof.test.")?, RecordType::A);
+        let reply = timeout(
+            Duration::from_secs(3),
+            udp_exchange(address, &bytes, 7, &query, |_| false),
+        )
+        .await??;
+        assert_eq!(reply.metadata.id, 7);
+        task.await??;
         Ok(())
     }
 }

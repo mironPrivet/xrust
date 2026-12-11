@@ -1,8 +1,9 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use rustls::quic::{Side, Suite, Version};
 use rustls::server::RealityClientHelloProbe;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{Instant, timeout_at};
 
@@ -11,12 +12,18 @@ use tokio::time::{Instant, timeout_at};
 pub struct Sniffing {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dest_override")]
     dest_override: Vec<String>,
-    #[serde(default, alias = "excludedDomains")]
-    domains_excluded: Vec<String>,
-    #[serde(default)]
-    _ips_excluded: Vec<String>,
+    /// As Xray: a bare entry is a substring match; `domain:`/`full:`/`regexp:`/
+    /// `geosite:`/`dotless:` are supported like in routing rules.
+    #[serde(
+        default,
+        alias = "excludedDomains",
+        deserialize_with = "deserialize_domains_excluded"
+    )]
+    domains_excluded: crate::routing::Domains,
+    #[serde(default, deserialize_with = "deserialize_ips_excluded")]
+    ips_excluded: crate::routing::IpGroups,
     #[serde(default)]
     pub route_only: bool,
     #[serde(default)]
@@ -29,23 +36,55 @@ pub struct Detected {
     pub domain: Option<String>,
 }
 
+/// As Xray (infra/conf/xray.go): case-insensitive, `https`/`ssl` mean `tls`,
+/// `fakedns+others` means `fakedns`, anything else is a config error.
+fn deserialize_dest_override<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .into_iter()
+        .map(|protocol| match protocol.to_ascii_lowercase().as_str() {
+            "http" => Ok("http".to_owned()),
+            "tls" | "https" | "ssl" => Ok("tls".to_owned()),
+            "quic" => Ok("quic".to_owned()),
+            "fakedns" | "fakedns+others" => Ok("fakedns".to_owned()),
+            _ => Err(D::Error::custom(format!("unknown protocol: {protocol}"))),
+        })
+        .collect()
+}
+
+fn deserialize_domains_excluded<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<crate::routing::Domains, D::Error> {
+    let items = Vec::<String>::deserialize(d)?;
+    crate::routing::Domains::compile(items, &mut crate::geodata::Geodata::default())
+        .map_err(|err| D::Error::custom(format!("invalid domainsExcluded: {err:#}")))
+}
+
+fn deserialize_ips_excluded<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<crate::routing::IpGroups, D::Error> {
+    let items = Vec::<String>::deserialize(d)?;
+    crate::routing::IpGroups::compile(items, &mut crate::geodata::Geodata::default())
+        .map_err(|err| D::Error::custom(format!("invalid ipsExcluded: {err:#}")))
+}
+
 impl Sniffing {
     pub fn wants_fakedns(&self) -> bool {
-        self.enabled
-            && self.dest_override.iter().any(|p| {
-                p.eq_ignore_ascii_case("fakedns") || p.eq_ignore_ascii_case("fakedns+others")
-            })
+        self.enabled && self.dest_override.iter().any(|p| p == "fakedns")
     }
 
-    pub fn routing_domain<'a>(&self, result: &'a Detected) -> Option<&'a str> {
+    /// The sniffed domain to route by. `target_ip` is the real destination IP:
+    /// Xray never overrides it when it is listed in `ipsExcluded`.
+    pub fn routing_domain<'a>(
+        &self,
+        result: &'a Detected,
+        target_ip: Option<IpAddr>,
+    ) -> Option<&'a str> {
         result.domain.as_deref().filter(|name| {
             self.dest_override
                 .iter()
                 .any(|protocol| protocol == result.protocol)
-                && !self
-                    .domains_excluded
-                    .iter()
-                    .any(|pattern| domain_excluded(name, pattern))
+                && !self.domains_excluded.matches(name)
+                && !target_ip.is_some_and(|ip| self.ips_excluded.matches(ip))
         })
     }
 
@@ -122,7 +161,9 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
     ];
     if METHODS.iter().any(|method| bytes.starts_with(method)) {
         let last_nl = bytes.iter().rposition(|&b| b == b'\n')?;
-        let text = std::str::from_utf8(&bytes[..last_nl]).ok()?;
+        // Go parses headers bytewise; a latin-1 header or a binary body must not
+        // make the sniffer wait out its whole deadline.
+        let text = String::from_utf8_lossy(&bytes[..last_nl]);
         let mut saw_end = false;
         let mut domain = None;
         for raw in text.split('\n').skip(1) {
@@ -135,6 +176,8 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                 && key.eq_ignore_ascii_case("host")
             {
                 domain = normalize(value.trim().split(':').next().unwrap_or_default());
+                // The Host header was found; nothing more to wait for.
+                saw_end = true;
                 break;
             }
         }
@@ -166,31 +209,6 @@ fn normalize(domain: &str) -> Option<String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)))
     .then(|| name.to_ascii_lowercase())
-}
-
-fn domain_excluded(name: &str, pattern: &str) -> bool {
-    let name = name.trim_end_matches('.');
-    match pattern.split_once(':') {
-        Some(("full", exact)) => name.eq_ignore_ascii_case(exact.trim_end_matches('.')),
-        Some(("domain", suffix)) => {
-            let suffix = suffix.trim_start_matches('.').trim_end_matches('.');
-            name.eq_ignore_ascii_case(suffix)
-                || (name.len() > suffix.len()
-                    && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
-                    && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
-        }
-        Some(("keyword" | "plain", kw)) => {
-            name.to_ascii_lowercase().contains(&kw.to_ascii_lowercase())
-        }
-        Some(_) => false,
-        None => {
-            let pattern = pattern.trim_start_matches('.').trim_end_matches('.');
-            name.eq_ignore_ascii_case(pattern)
-                || (name.len() > pattern.len()
-                    && name.as_bytes()[name.len() - pattern.len() - 1] == b'.'
-                    && name[name.len() - pattern.len()..].eq_ignore_ascii_case(pattern))
-        }
-    }
 }
 
 /// Detects HTTP BitTorrent tracker requests (BEP-3 announce / scrape with `info_hash=`).
@@ -500,6 +518,84 @@ fn quic_initial(datagram: &[u8]) -> Option<(&[u8], &[u8], Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sniffing(value: serde_json::Value) -> Sniffing {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn dest_override_is_normalized_like_xray() {
+        let s = sniffing(serde_json::json!({
+            "enabled": true, "destOverride": ["HTTP", "HTTPS", "Ssl", "fakedns+others"]
+        }));
+        let hit = |protocol| Detected {
+            protocol,
+            domain: Some("a.example".into()),
+        };
+        assert_eq!(s.routing_domain(&hit("tls"), None), Some("a.example"));
+        assert_eq!(s.routing_domain(&hit("http"), None), Some("a.example"));
+        assert!(s.wants_fakedns());
+        assert!(
+            serde_json::from_value::<Sniffing>(serde_json::json!({"destOverride": ["bogus"]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn domains_excluded_uses_xray_substring_and_prefixes() {
+        let s = sniffing(serde_json::json!({
+            "enabled": true, "destOverride": ["tls"],
+            "domainsExcluded": ["example.com", "full:exact.test", "regexp:^cdn[0-9]+\\.x$"]
+        }));
+        let hit = |name: &str| Detected {
+            protocol: "tls",
+            domain: Some(name.into()),
+        };
+        assert_eq!(s.routing_domain(&hit("myexample.com"), None), None);
+        assert_eq!(s.routing_domain(&hit("exact.test"), None), None);
+        assert_eq!(s.routing_domain(&hit("cdn7.x"), None), None);
+        assert_eq!(s.routing_domain(&hit("other.org"), None), Some("other.org"));
+        assert!(
+            serde_json::from_value::<Sniffing>(serde_json::json!({"domainsExcluded": ["bogus:x"]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ips_excluded_disables_override() {
+        let s = sniffing(serde_json::json!({
+            "enabled": true, "destOverride": ["tls"], "ipsExcluded": ["10.0.0.0/8"]
+        }));
+        let hit = Detected {
+            protocol: "tls",
+            domain: Some("a.example".into()),
+        };
+        assert_eq!(
+            s.routing_domain(&hit, Some("10.1.1.1".parse().unwrap())),
+            None
+        );
+        assert_eq!(
+            s.routing_domain(&hit, Some("8.8.8.8".parse().unwrap())),
+            Some("a.example")
+        );
+    }
+
+    #[test]
+    fn http_with_non_utf8_header_still_yields_host() {
+        let mut request = b"GET / HTTP/1.1\r\nX-Bin: ".to_vec();
+        request.extend_from_slice(&[0xff, 0xfe]);
+        request.extend_from_slice(b"\r\nHost: Example.com:8080\r\n\r\n");
+        let detected = tcp_protocol(&request).unwrap();
+        assert_eq!(detected.protocol, "http");
+        assert_eq!(detected.domain.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn http_unparseable_host_does_not_wait_for_more_data() {
+        let detected = tcp_protocol(b"GET / HTTP/1.1\r\nHost: [::1]:80\r\nX: y\r\n").unwrap();
+        assert_eq!(detected.protocol, "http");
+        assert_eq!(detected.domain, None);
+    }
+
     use std::sync::Arc;
 
     #[test]

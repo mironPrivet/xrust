@@ -76,7 +76,7 @@ impl Params {
 
     /// `unnamed` stands for an empty `congestion`.
     pub fn congestion(&self, unnamed: Congestion) -> Result<Congestion> {
-        Ok(match self.congestion.as_str() {
+        Ok(match self.congestion.to_ascii_lowercase().as_str() {
             "" => unnamed,
             "reno" => Congestion::Reno,
             "bbr" => Congestion::Bbr,
@@ -89,6 +89,49 @@ impl Params {
         })
     }
 
+    /// Xray's `QuicParamsConfig.Build` checks.
+    pub fn validate(&self) -> Result<()> {
+        let (up, down) = (self.up()?, self.down()?);
+        ensure!(
+            up == 0 || up >= 65536,
+            "brutalUp must be at least 65536 bytes per second"
+        );
+        ensure!(
+            down == 0 || down >= 65536,
+            "brutalDown must be at least 65536 bytes per second"
+        );
+        for (name, window) in [
+            ("initStreamReceiveWindow", self.init_stream_receive_window),
+            ("maxStreamReceiveWindow", self.max_stream_receive_window),
+            (
+                "initConnectionReceiveWindow",
+                self.init_connection_receive_window,
+            ),
+            (
+                "maxConnectionReceiveWindow",
+                self.max_connection_receive_window,
+            ),
+        ] {
+            ensure!(
+                window == 0 || window >= 16384,
+                "{name} must be at least 16384"
+            );
+        }
+        ensure!(
+            self.max_idle_timeout == 0 || (4..=120).contains(&self.max_idle_timeout),
+            "maxIdleTimeout must be between 4 and 120"
+        );
+        ensure!(
+            self.keep_alive_period == 0 || (2..=60).contains(&self.keep_alive_period),
+            "keepAlivePeriod must be between 2 and 60"
+        );
+        ensure!(
+            self.max_incoming_streams == 0 || self.max_incoming_streams >= 8,
+            "maxIncomingStreams must be at least 8"
+        );
+        Ok(())
+    }
+
     /// `rate` is Brutal's, in bytes per second; 0 leaves it to BBR.
     pub fn transport(
         &self,
@@ -96,6 +139,7 @@ impl Params {
         congestion: Congestion,
         rate: Arc<AtomicU64>,
     ) -> Result<quinn::TransportConfig> {
+        self.validate()?;
         let or = |value: u64, default: u64| if value == 0 { default } else { value };
         // quinn does not grow its windows, so the largest allowed is used.
         let stream_window = or(
@@ -272,17 +316,18 @@ pub fn bandwidth(text: &str) -> Result<u64> {
     let value: f64 = text[..split].parse().context("invalid bandwidth")?;
     let unit: u64 = match text[split..].trim() {
         "" | "b" | "bps" => 1,
-        "k" | "kb" | "kbps" => 1000,
-        "m" | "mb" | "mbps" => 1_000_000,
-        "g" | "gb" | "gbps" => 1_000_000_000,
-        "t" | "tb" | "tbps" => 1_000_000_000_000,
+        // Xray's infra/conf Bandwidth.Bps: binary multiples.
+        "k" | "kb" | "kbps" => 1 << 10,
+        "m" | "mb" | "mbps" => 1 << 20,
+        "g" | "gb" | "gbps" => 1 << 30,
+        "t" | "tb" | "tbps" => 1 << 40,
         _ => bail!("unsupported bandwidth unit"),
     };
     Ok((value * unit as f64) as u64 / 8)
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Certificate {
     pub certificate: Option<Vec<String>>,
     pub certificate_file: Option<PathBuf>,
@@ -299,8 +344,15 @@ pub struct Certificate {
 pub struct Certificates {
     source: Certificate,
     current: RwLock<(Instant, Arc<CertifiedKey>)>,
+    /// One handshake at a time rereads the files, outside of the `current` lock.
+    reloading: std::sync::atomic::AtomicBool,
+    /// After a failed reload the next attempt waits until then (not a whole period).
+    retry_at: std::sync::Mutex<Option<Instant>>,
     reject_unknown_sni: bool,
 }
+
+/// How soon a failed certificate reload is tried again.
+const RELOAD_RETRY: Duration = Duration::from_secs(10);
 
 impl Certificates {
     fn load(source: &Certificate) -> Result<Arc<CertifiedKey>> {
@@ -325,29 +377,63 @@ impl Certificates {
         Ok(Self {
             source,
             current: RwLock::new((Instant::now(), loaded)),
+            reloading: std::sync::atomic::AtomicBool::new(false),
+            retry_at: std::sync::Mutex::new(None),
             reject_unknown_sni,
         })
+    }
+
+    /// The certificate to serve, reread from its files when its period is up.
+    /// The files are read without holding the lock, so handshakes never wait on
+    /// disk; a failed reload keeps the old certificate and is retried soon
+    /// instead of a whole period later.
+    fn current_key(&self) -> Arc<CertifiedKey> {
+        use std::sync::atomic::Ordering;
+        let period = Duration::from_secs(match self.source.ocsp_stapling {
+            0 => 3600,
+            seconds => seconds,
+        });
+        let (since, key) = self.current.read().unwrap().clone();
+        if self.source.one_time_loading || since.elapsed() < period {
+            return key;
+        }
+        if self
+            .retry_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return key;
+        }
+        if self
+            .reloading
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return key;
+        }
+        let loaded = Self::load(&self.source);
+        let key = match loaded {
+            Ok(loaded) => {
+                *self.current.write().unwrap() = (Instant::now(), loaded.clone());
+                *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                loaded
+            }
+            Err(error) => {
+                eprintln!("certificate reload failed: {error:#}");
+                *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + RELOAD_RETRY);
+                key
+            }
+        };
+        self.reloading.store(false, Ordering::Release);
+        key
     }
 }
 
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let period = Duration::from_secs(match self.source.ocsp_stapling {
-            0 => 3600,
-            seconds => seconds,
-        });
-        let (since, mut key) = self.current.read().unwrap().clone();
-        if !self.source.one_time_loading && since.elapsed() >= period {
-            let mut current = self.current.write().unwrap();
-            if current.0 == since {
-                current.0 = Instant::now();
-                match Self::load(&self.source) {
-                    Ok(loaded) => current.1 = loaded,
-                    Err(error) => eprintln!("certificate reload failed: {error:#}"),
-                }
-            }
-            key = current.1.clone();
-        }
+        let key = self.current_key();
         if self.reject_unknown_sni {
             let name = ServerName::try_from(hello.server_name()?.to_owned()).ok()?;
             let leaf = tls::server::ParsedCertificate::try_from(key.cert.first()?).ok()?;
@@ -505,6 +591,7 @@ pub struct RebindableEndpoint {
 }
 
 impl RebindableEndpoint {
+    #[cfg(test)]
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
     }
@@ -574,6 +661,7 @@ pub async fn connect_with_endpoint(
 }
 
 /// A connection from a socket of its own, as Xray dials; `mark` as in `sockopt`.
+#[cfg(test)]
 pub async fn connect(
     address: SocketAddr,
     name: &str,
@@ -739,7 +827,8 @@ impl Controller for Brutal {
 
     fn window(&self) -> u64 {
         match self.per_round_trip() {
-            Some(bytes) => (2 * bytes).max(10 * self.mtu),
+            // Go's cwnd floor is one datagram; two keep quinn able to send.
+            Some(bytes) => bytes.saturating_mul(2).max(2 * self.mtu),
             None => self.bbr.window(),
         }
     }
@@ -747,7 +836,7 @@ impl Controller for Brutal {
     fn pacing_window(&self) -> u64 {
         match self.per_round_trip() {
             // quinn paces at 5/4 of this per round trip.
-            Some(bytes) => (bytes / 5 * 4).max(10 * self.mtu),
+            Some(bytes) => (bytes / 5 * 4).max(self.mtu),
             None => self.bbr.pacing_window(),
         }
     }
@@ -777,6 +866,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_certificate_reload_is_retried_soon_and_keeps_the_old_key() {
+        let dir = std::env::temp_dir().join(format!("xrust-quic-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_path, key_path) = (dir.join("c.pem"), dir.join("k.pem"));
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        std::fs::write(&cert_path, generated.cert.pem()).unwrap();
+        std::fs::write(&key_path, generated.signing_key.serialize_pem()).unwrap();
+        let source = Certificate {
+            certificate: None,
+            certificate_file: Some(cert_path.clone()),
+            key: None,
+            key_file: Some(key_path),
+            ocsp_stapling: 1,
+            one_time_loading: false,
+        };
+        let certs = Certificates::new(source, false).unwrap();
+        let first = certs.current_key();
+        // Make the held certificate stale, then break the file.
+        certs.current.write().unwrap().0 = Instant::now() - Duration::from_secs(5);
+        std::fs::write(&cert_path, b"-----BEGIN CERTIFICATE-----\ntruncated").unwrap();
+        let after_failure = certs.current_key();
+        assert!(Arc::ptr_eq(&first, &after_failure), "old key is kept");
+        assert!(
+            certs.current.read().unwrap().0.elapsed() >= Duration::from_secs(5),
+            "a failed reload must not postpone the next one by a period"
+        );
+        // Repair the file and let the retry window pass.
+        std::fs::write(&cert_path, generated.cert.pem()).unwrap();
+        *certs.retry_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        let reloaded = certs.current_key();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!Arc::ptr_eq(&first, &reloaded), "reloaded on the next tick");
+    }
+
+    #[test]
     fn brutal_makes_up_for_recent_loss_only_so_far() {
         let start = Instant::now();
         let mut losses = Losses::new(start);
@@ -790,9 +915,50 @@ mod tests {
     }
 
     #[test]
+    fn brutal_floor_does_not_exceed_configured_rate() {
+        let mut brutal = Brutal {
+            rate: Arc::new(AtomicU64::new(125_000)),
+            bbr: Arc::new(BbrConfig(Profile::Standard)).build(Instant::now(), 1200),
+            compensate: false,
+            rtt: Duration::from_millis(50),
+            mtu: 1200,
+            losses: Losses::new(Instant::now()),
+        };
+        // 125 kB/s * 50 ms = 6250 B per round trip: paced at 5/4 of 5000.
+        assert_eq!(brutal.pacing_window(), 5000);
+        assert_eq!(brutal.window(), 12_500);
+        brutal.rate.store(u64::MAX / 8, Relaxed);
+        brutal.rtt = Duration::from_secs(60);
+        assert_eq!(brutal.window(), u64::MAX, "no overflow");
+    }
+
+    #[test]
+    fn validates_quic_params_like_xray() {
+        let ok = |json: &str| serde_json::from_str::<Params>(json).unwrap().validate();
+        assert!(ok("{}").is_ok());
+        assert!(ok(r#"{"brutalUp":"100 mbps","maxIdleTimeout":30}"#).is_ok());
+        // Go: uint64(1*1)/8 == 0, i.e. "unset", so a bare "1" is not an error.
+        assert!(ok(r#"{"brutalUp":"1"}"#).is_ok());
+        assert!(ok(r#"{"brutalUp":"100 kbps"}"#).is_err());
+        assert!(ok(r#"{"brutalDown":"1 kbps"}"#).is_err());
+        assert!(ok(r#"{"maxStreamReceiveWindow":100}"#).is_err());
+        assert!(ok(r#"{"maxIdleTimeout":1}"#).is_err());
+        assert!(ok(r#"{"maxIdleTimeout":121}"#).is_err());
+        assert!(ok(r#"{"keepAlivePeriod":1}"#).is_err());
+        assert!(ok(r#"{"maxIncomingStreams":7}"#).is_err());
+        let params: Params = serde_json::from_str(r#"{"congestion":"BBR"}"#).unwrap();
+        assert_eq!(
+            params.congestion(Congestion::Reno).unwrap(),
+            Congestion::Bbr
+        );
+    }
+
+    #[test]
     fn reads_xray_bandwidths() {
-        assert_eq!(bandwidth("100 mbps").unwrap(), 12_500_000);
-        assert_eq!(bandwidth("1g").unwrap(), 125_000_000);
+        assert_eq!(bandwidth("100 mbps").unwrap(), 13_107_200);
+        assert_eq!(bandwidth("1g").unwrap(), 134_217_728);
+        assert_eq!(bandwidth("8 kbps").unwrap(), 1024);
+        assert_eq!(bandwidth("8t").unwrap(), 1 << 40);
         assert_eq!(bandwidth("").unwrap(), 0);
         assert!(bandwidth("fast").is_err());
     }

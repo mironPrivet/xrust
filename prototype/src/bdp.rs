@@ -132,6 +132,9 @@ impl Estimator {
         if self.window >= ceiling {
             return None;
         }
+        if rtt.is_zero() {
+            return None;
+        }
         self.samples = self.samples.saturating_add(1);
         let rtt = rtt.as_secs_f64();
         if self.samples < 10 {
@@ -257,6 +260,9 @@ pub async fn run(
     let mut published = window;
     let mut pressure = received.budget().subscribe();
     let mut seen = received.bytes.load(Relaxed);
+    // Moved only by traffic or a ping, never by window pressure or stream churn, so a
+    // dead peer is found however often streams open and close.
+    let mut last_activity = Instant::now();
     loop {
         let cap = received.budget().ceiling(window, limit);
         if adaptive && published > cap {
@@ -267,9 +273,13 @@ pub async fn run(
             }
         }
         let can_grow = adaptive && estimator.window < cap;
+        let watch_data = can_grow || keepalive.is_some();
         // One ping at a time, and only after new data: an idle connection stays quiet
         // unless it is to be checked.
         let arrived = async {
+            if !watch_data {
+                return std::future::pending().await;
+            }
             loop {
                 let cur = received.bytes.load(Relaxed);
                 if cur != seen {
@@ -289,6 +299,7 @@ pub async fn run(
             let Some(ka) = keepalive else {
                 return std::future::pending().await;
             };
+            let mut deadline = last_activity + ka.idle;
             loop {
                 if !ka.permit_without_stream && received.active_streams.load(Relaxed) == 0 {
                     let notified = received.stream_activity.notified();
@@ -296,10 +307,11 @@ pub async fn run(
                     notified.as_mut().enable();
                     if received.active_streams.load(Relaxed) == 0 {
                         notified.await;
+                        deadline = Instant::now() + ka.idle;
                         continue;
                     }
                 }
-                tokio::time::sleep(ka.idle).await;
+                tokio::time::sleep_until(deadline).await;
                 if ka.permit_without_stream || received.active_streams.load(Relaxed) > 0 {
                     return;
                 }
@@ -317,6 +329,7 @@ pub async fn run(
                 if !can_grow {
                     // Data arrived while window is capped or fixed: reset the idle timer.
                     seen = cur;
+                    last_activity = Instant::now();
                     continue;
                 }
                 true
@@ -339,6 +352,7 @@ pub async fn run(
             return;
         }
         seen = received.bytes.load(Relaxed);
+        last_activity = Instant::now();
         if measuring {
             let cap = received.budget().ceiling(window, limit);
             if let Some(next) = estimator.sample_capped(seen - before, sent.elapsed(), cap) {
@@ -452,6 +466,60 @@ mod tests {
             () = &mut dead => {}
             _ = &mut connection => panic!("the connection ended by itself"),
             () = tokio::time::sleep(Duration::from_secs(5)) => panic!("still waiting"),
+        }
+        peer.abort();
+    }
+
+    #[test]
+    fn a_zero_round_trip_is_not_a_sample() {
+        let mut estimator = Estimator::new(1 << 20, LIMIT);
+        assert_eq!(estimator.sample(900_000, Duration::ZERO), None);
+        assert_eq!(estimator.sample(900_000, RTT), Some(1_800_000));
+    }
+
+    // Opening and closing streams (window pressure) must not postpone the ping.
+    #[tokio::test]
+    async fn stream_churn_does_not_postpone_the_keepalive_ping() {
+        let (client, mut peer) = tokio::io::duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut sink = [0; 1024];
+            while peer.read(&mut sink).await.is_ok_and(|size| size != 0) {}
+        });
+        let (_sender, mut connection) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(client)
+            .await
+            .unwrap();
+        let ping_pong = connection.ping_pong().unwrap();
+        let received = Arc::new(Received::default());
+        let (grown, _window) = watch::channel(1 << 20);
+        let keepalive = Keepalive {
+            idle: Duration::from_millis(150),
+            timeout: Duration::from_millis(100),
+            permit_without_stream: true,
+        };
+        let dead = run(
+            ping_pong,
+            received.clone(),
+            1 << 20,
+            LIMIT,
+            grown,
+            Some(keepalive),
+            true,
+        );
+        tokio::pin!(dead);
+        let churn = async {
+            loop {
+                drop(received.track_stream());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = &mut dead => {}
+            () = churn => {}
+            _ = &mut connection => panic!("the connection ended by itself"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("churn postponed the ping"),
         }
         peer.abort();
     }

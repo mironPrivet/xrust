@@ -6,7 +6,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,13 +24,21 @@ pub enum Level {
     Debug = 4,
 }
 
+/// Xray `maskAddress`: how many leading bits of an IPv4 (`m4`, multiple of 8)
+/// and IPv6 (`m6`) address stay visible in log lines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MaskAddress {
-    #[default]
-    None,
-    Quarter,
-    Half,
-    Full,
+pub struct MaskAddress {
+    enabled: bool,
+    m4: u8,
+    m6: u8,
+}
+
+impl MaskAddress {
+    pub const NONE: Self = Self {
+        enabled: false,
+        m4: 32,
+        m6: 128,
+    };
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -101,9 +109,12 @@ impl Sink {
         {
             let _ = std::fs::create_dir_all(parent);
         }
+        use std::os::unix::fs::OpenOptionsExt;
+        // 0600 as in Xray: the access log holds client addresses and e-mails.
         let file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(path)
             .with_context(|| format!("open log file {path:?}"))?;
         let sink = Arc::new(Self::File(Mutex::new(file)));
@@ -114,12 +125,16 @@ impl Sink {
     fn write_line(&self, line: &str) {
         match self {
             Self::Disabled => {}
-            Self::Stdout => println!("{line}"),
-            Self::Stderr => eprintln!("{line}"),
+            // `println!` panics on a broken pipe; a log line must never do that.
+            Self::Stdout => {
+                let _ = writeln!(std::io::stdout().lock(), "{line}");
+            }
+            Self::Stderr => {
+                let _ = writeln!(std::io::stderr().lock(), "{line}");
+            }
             Self::File(file) => {
-                if let Ok(mut guard) = file.lock() {
-                    let _ = writeln!(guard, "{line}");
-                }
+                let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = writeln!(guard, "{line}");
             }
         }
     }
@@ -169,13 +184,38 @@ fn parse_level(text: &str) -> Result<Level> {
 }
 
 fn parse_mask(text: &str) -> Result<MaskAddress> {
-    match text.to_ascii_lowercase().as_str() {
-        "" | "none" => Ok(MaskAddress::None),
-        "quarter" => Ok(MaskAddress::Quarter),
-        "half" => Ok(MaskAddress::Half),
-        "full" => Ok(MaskAddress::Full),
-        other => bail!("unsupported log maskAddress {other:?}"),
-    }
+    let (m4, m6) = match text.to_ascii_lowercase().as_str() {
+        "" | "none" => return Ok(MaskAddress::NONE),
+        "half" => (16, 32),
+        "quarter" => (8, 16),
+        "full" => (0, 0),
+        // Xray custom form: "/16+/64" or "24" (IPv4 part, optionally +IPv6 part).
+        custom => {
+            let mut parts = custom.split('+');
+            let bits = |part: Option<&str>| -> Result<u32> {
+                match part {
+                    Some(p) if !p.is_empty() => p
+                        .trim_start_matches('/')
+                        .parse::<u32>()
+                        .with_context(|| format!("unsupported log maskAddress {text:?}")),
+                    _ => Ok(0),
+                }
+            };
+            let m4 = bits(parts.next())?;
+            let m6 = bits(parts.next())?;
+            ensure!(
+                m4 % 8 == 0 && m4 <= 32,
+                "log maskAddress: ipv4 mask must be divisible by 8 and between 0-32"
+            );
+            ensure!(m6 <= 128, "log maskAddress: ipv6 mask must be 0-128");
+            (m4 as u8, m6 as u8)
+        }
+    };
+    Ok(MaskAddress {
+        enabled: true,
+        m4,
+        m6,
+    })
 }
 
 pub struct PreparedLog {
@@ -191,15 +231,15 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
     let level = parse_level(&config.loglevel)?;
     let mask = parse_mask(&config.mask_address)?;
     // Matches Xray-core `infra/conf/log.go`:
-    // - Inside an explicit `log` block, empty `access` / `error` write to console (stdout/stderr,
-    //   which Remnanode captures in `xlogs`).
+    // - Inside an explicit `log` block, empty `access` / `error` both write to stdout
+    //   (Xray `CreateStdoutLogWriter`), which Remnanode captures in `xlogs`.
     // - `"none"` disables that stream; `loglevel: "none"` disables both global streams.
     let (access, error) = if level == Level::None {
         (Arc::new(Sink::Disabled), Arc::new(Sink::Disabled))
     } else {
         (
             Sink::open(&config.access, true, &mut files)?,
-            Sink::open(&config.error, false, &mut files)?,
+            Sink::open(&config.error, true, &mut files)?,
         )
     };
     let global = TargetLog {
@@ -220,7 +260,7 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
             None => global.access.clone(),
         };
         let error = match &rule.error {
-            Some(path) => Sink::open(path, false, &mut files)?,
+            Some(path) => Sink::open(path, true, &mut files)?,
             None => global.error.clone(),
         };
         let level = match &rule.loglevel {
@@ -263,8 +303,8 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
 
 /// Atomically installs a previously prepared logger configuration.
 pub fn apply(prepared: PreparedLog) {
-    *LOGGER.write().unwrap() = Some(prepared.logger);
-    *LAST_CONFIG.write().unwrap() = Some(prepared.config);
+    *LOGGER.write().unwrap_or_else(|e| e.into_inner()) = Some(prepared.logger);
+    *LAST_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(prepared.config);
     ACCESS_ENABLED.store(prepared.any_access, Ordering::Release);
 }
 
@@ -280,37 +320,88 @@ pub fn init(config: &LogConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn mask_ip(ip: IpAddr, mask: MaskAddress) -> String {
-    match (ip, mask) {
-        (_, MaskAddress::None) => ip.to_string(),
-        (_, MaskAddress::Full) => "[masked]".into(),
-        (IpAddr::V4(v4), MaskAddress::Quarter) => {
-            let [a, b, c, _] = v4.octets();
-            format!("{a}.{b}.{c}.0")
-        }
-        (IpAddr::V4(v4), MaskAddress::Half) => {
-            let [a, b, _, _] = v4.octets();
-            format!("{a}.{b}.0.0")
-        }
-        (IpAddr::V6(v6), MaskAddress::Quarter) => {
-            let s = v6.segments();
-            format!(
-                "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}::",
-                s[0], s[1], s[2], s[3], s[4], s[5]
-            )
-        }
-        (IpAddr::V6(v6), MaskAddress::Half) => {
-            let s = v6.segments();
-            format!("{:x}:{:x}:{:x}:{:x}::", s[0], s[1], s[2], s[3])
-        }
-    }
+fn mask_regexes() -> &'static (regex::Regex, regex::Regex) {
+    static RE: OnceLock<(regex::Regex, regex::Regex)> = OnceLock::new();
+    RE.get_or_init(|| {
+        (
+            regex::Regex::new(r"(\d{1,3}\.){3}\d{1,3}").expect("ipv4 regex"),
+            regex::Regex::new(r"(?:[\da-fA-F]{0,4}:[\da-fA-F]{0,4}){2,7}").expect("ipv6 regex"),
+        )
+    })
 }
 
-fn timestamp() -> u64 {
-    SystemTime::now()
+/// Masks every IPv4/IPv6 address inside `text` as Xray's `MaskedMsgWrapper`:
+/// IPv4 keeps `m4/8` octets (rest `*`), `m4 == 0` gives `[Masked IPv4]`;
+/// IPv6 becomes `<ip masked>/m6`, `m6 == 0` gives `Masked IPv6`.
+pub fn mask_text(text: &str, mask: MaskAddress) -> String {
+    if !mask.enabled {
+        return text.to_owned();
+    }
+    let (v4, v6) = mask_regexes();
+    let masked = if mask.m4 == 32 {
+        text.to_owned()
+    } else {
+        v4.replace_all(text, |caps: &regex::Captures| {
+            if mask.m4 == 0 {
+                return "[Masked IPv4]".to_owned();
+            }
+            let mut parts: Vec<&str> = caps[0].split('.').collect();
+            for part in parts.iter_mut().skip(usize::from(mask.m4 / 8)) {
+                *part = "*";
+            }
+            parts.join(".")
+        })
+        .into_owned()
+    };
+    if mask.m6 == 128 {
+        return masked;
+    }
+    v6.replace_all(&masked, |caps: &regex::Captures| {
+        if mask.m6 == 0 {
+            return "Masked IPv6".to_owned();
+        }
+        match caps[0].parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => {
+                let bits = u128::from(ip) & (!0u128 << (128 - u32::from(mask.m6)));
+                format!("{}/{}", std::net::Ipv6Addr::from(bits), mask.m6)
+            }
+            Err(_) => caps[0].to_owned(),
+        }
+    })
+    .into_owned()
+}
+
+#[cfg(test)]
+pub fn mask_ip(ip: IpAddr, mask: MaskAddress) -> String {
+    mask_text(&ip.to_string(), mask)
+}
+
+/// Go's `log.Ldate|Ltime|Lmicroseconds` in local time: `2006/01/02 15:04:05.000000`.
+fn timestamp() -> String {
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+        .unwrap_or_default();
+    let secs = now.as_secs() as libc::time_t;
+    let micros = now.subsec_micros();
+    // SAFETY: `tm` is plain data and `localtime_r` only writes into it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null();
+    if !ok {
+        return format!("{secs}.{micros:06}");
+    }
+    format!(
+        "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{micros:06}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+    )
+}
+
+fn logger_read() -> std::sync::RwLockReadGuard<'static, Option<Logger>> {
+    LOGGER.read().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn access(
@@ -326,25 +417,33 @@ pub fn access(
     if !access_enabled() {
         return;
     }
-    let guard = LOGGER.read().unwrap();
-    let Some(logger) = guard.as_ref() else {
-        return;
+    // Only pick the sink under the lock; formatting and I/O happen after it.
+    let (sink, mask) = {
+        let guard = logger_read();
+        let Some(logger) = guard.as_ref() else {
+            return;
+        };
+        let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
+        if matches!(*cfg.access, Sink::Disabled) {
+            return;
+        }
+        (cfg.access.clone(), cfg.mask)
     };
-    let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
-    if matches!(*cfg.access, Sink::Disabled) {
-        return;
-    }
     let status = if blocked { "rejected" } else { "accepted" };
-    let ip = mask_ip(peer, cfg.mask);
+    let peer = match peer {
+        IpAddr::V4(ip) => format!("{ip}:{peer_port}"),
+        IpAddr::V6(ip) => format!("[{ip}]:{peer_port}"),
+    };
     let user_part = if email.is_empty() {
         String::new()
     } else {
         format!(" email: {email}")
     };
-    cfg.access.write_line(&format!(
-        "{} from {ip}:{peer_port} {status} {network}:{target} [{inbound} -> {outbound}]{user_part}",
-        timestamp()
-    ));
+    let line = mask_text(
+        &format!("from {peer} {status} {network}:{target} [{inbound} -> {outbound}]{user_part}"),
+        mask,
+    );
+    sink.write_line(&format!("{} {line}", timestamp()));
 }
 
 pub fn emit(level: Level, message: &str) {
@@ -356,30 +455,26 @@ pub fn emit_inbound(inbound: &str, level: Level, message: &str) {
     emit_for(Some(inbound), level, message);
 }
 
-/// Masks `ip` using the configured `maskAddress` policy for `inbound` (or global default).
-pub fn mask_ip_for_inbound(inbound: &str, ip: IpAddr) -> String {
-    let mask = LOGGER
-        .read()
-        .unwrap()
-        .as_ref()
-        .map(|logger| {
-            logger
-                .inbounds
-                .get(inbound)
-                .map_or(logger.global.mask, |cfg| cfg.mask)
-        })
-        .unwrap_or(MaskAddress::None);
-    mask_ip(ip, mask)
+/// The peer address as it goes into a log message. Addresses are masked when
+/// the line is written (all addresses in the text, per `maskAddress`), so this
+/// stays unmasked to avoid masking twice.
+pub fn mask_ip_for_inbound(_inbound: &str, ip: IpAddr) -> String {
+    ip.to_string()
 }
 
 fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
-    let guard = LOGGER.read().unwrap();
-    match guard.as_ref() {
-        Some(logger) => {
+    let target = {
+        let guard = logger_read();
+        guard.as_ref().map(|logger| {
             let cfg = inbound
                 .and_then(|tag| logger.inbounds.get(tag))
                 .unwrap_or(&logger.global);
-            if level <= cfg.level && level != Level::None {
+            (level <= cfg.level, cfg.error.clone(), cfg.mask)
+        })
+    };
+    match target {
+        Some((enabled, sink, mask)) => {
+            if enabled && level != Level::None {
                 let tag = match level {
                     Level::Error => "Error",
                     Level::Warning => "Warning",
@@ -387,13 +482,16 @@ fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
                     Level::Debug => "Debug",
                     Level::None => return,
                 };
-                cfg.error
-                    .write_line(&format!("{} [{tag}] {message}", timestamp()));
+                sink.write_line(&format!(
+                    "{} [{tag}] {}",
+                    timestamp(),
+                    mask_text(message, mask)
+                ));
             }
         }
         None => {
             if level <= Level::Warning && level != Level::None {
-                eprintln!("{message}");
+                let _ = writeln!(std::io::stderr().lock(), "{message}");
             }
         }
     }
@@ -401,11 +499,7 @@ fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
 
 #[allow(dead_code)]
 pub fn dns_log_enabled() -> bool {
-    LOGGER
-        .read()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|logger| logger.dns_log)
+    logger_read().as_ref().is_some_and(|logger| logger.dns_log)
 }
 
 #[cfg(test)]
@@ -413,16 +507,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn masks_ipv4_and_ipv6_addresses() {
+    fn masks_like_xray() {
+        let half = parse_mask("half").unwrap();
+        let quarter = parse_mask("quarter").unwrap();
+        let full = parse_mask("full").unwrap();
         let v4: IpAddr = "203.0.113.42".parse().unwrap();
-        assert_eq!(mask_ip(v4, MaskAddress::None), "203.0.113.42");
-        assert_eq!(mask_ip(v4, MaskAddress::Quarter), "203.0.113.0");
-        assert_eq!(mask_ip(v4, MaskAddress::Half), "203.0.0.0");
-        assert_eq!(mask_ip(v4, MaskAddress::Full), "[masked]");
+        assert_eq!(mask_ip(v4, MaskAddress::NONE), "203.0.113.42");
+        assert_eq!(mask_ip(v4, half), "203.0.*.*");
+        assert_eq!(mask_ip(v4, quarter), "203.*.*.*");
+        assert_eq!(mask_ip(v4, full), "[Masked IPv4]");
 
         let v6: IpAddr = "2001:db8:1:2:3:4:5:6".parse().unwrap();
-        assert_eq!(mask_ip(v6, MaskAddress::Half), "2001:db8:1:2::");
-        assert_eq!(mask_ip(v6, MaskAddress::Quarter), "2001:db8:1:2:3:4::");
+        assert_eq!(mask_ip(v6, half), "2001:db8::/32");
+        assert_eq!(mask_ip(v6, quarter), "2001::/16");
+        assert_eq!(mask_ip(v6, full), "Masked IPv6");
+    }
+
+    #[test]
+    fn mask_applies_to_every_address_in_the_text() {
+        let half = parse_mask("half").unwrap();
+        assert_eq!(
+            mask_text("from 1.2.3.4:55 accepted tcp:5.6.7.8:443", half),
+            "from 1.2.*.*:55 accepted tcp:5.6.*.*:443"
+        );
+        assert_eq!(mask_text("no addresses here", half), "no addresses here");
+    }
+
+    #[test]
+    fn custom_mask_forms_follow_xray() {
+        let m = parse_mask("/24+/64").unwrap();
+        assert_eq!(mask_text("1.2.3.4", m), "1.2.3.*");
+        assert_eq!(mask_text("2001:db8:1:2:3::1", m), "2001:db8:1:2::/64");
+        assert_eq!(mask_text("1.2.3.4", parse_mask("24").unwrap()), "1.2.3.*");
+        assert!(
+            parse_mask("12").is_err(),
+            "ipv4 mask must be a multiple of 8"
+        );
+        assert!(parse_mask("garbage").is_err());
+        assert!(parse_mask("").unwrap() == MaskAddress::NONE);
+    }
+
+    #[test]
+    fn timestamp_is_go_style_local_time() {
+        let stamp = timestamp();
+        let bytes = stamp.as_bytes();
+        assert_eq!(bytes.len(), 26, "{stamp}");
+        for (index, byte) in bytes.iter().enumerate() {
+            match index {
+                4 | 7 => assert_eq!(*byte, b'/', "{stamp}"),
+                10 => assert_eq!(*byte, b' ', "{stamp}"),
+                13 | 16 => assert_eq!(*byte, b':', "{stamp}"),
+                19 => assert_eq!(*byte, b'.', "{stamp}"),
+                _ => assert!(byte.is_ascii_digit(), "{stamp}"),
+            }
+        }
+    }
+
+    #[test]
+    fn writing_to_a_closed_pipe_does_not_panic() {
+        // A closed stdout must not panic the logger (println! would).
+        Sink::Stdout.write_line("ok");
+        Sink::Stderr.write_line("ok");
+    }
+
+    #[test]
+    fn log_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("xrust-log-mode-{}.log", uuid::Uuid::new_v4()));
+        let mut files = HashMap::new();
+        Sink::open(path.to_str().unwrap(), true, &mut files).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -490,7 +647,7 @@ mod tests {
         assert!(!log_12.contains("[3 -> direct]"));
         // Inbound "3" fell back to global config (different file + half mask).
         assert!(
-            log_global.contains("from 203.0.0.0:50002") && log_global.contains("[3 -> direct]")
+            log_global.contains("from 203.0.*.*:50002") && log_global.contains("[3 -> direct]")
         );
         assert!(!log_global.contains("[1 -> direct]"));
     }

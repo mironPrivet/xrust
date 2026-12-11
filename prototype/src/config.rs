@@ -104,6 +104,74 @@ pub struct UnixListen {
     pub mode: Option<u32>,
 }
 
+/// Xray's JSON decoder ignores fields it does not know. Doing the same keeps a panel
+/// profile loadable when the panel is newer than this core, but a typo must not pass
+/// unseen, so each ignored name is logged as a warning.
+pub(crate) fn warn_unknown_fields(value: Option<&serde_json::Value>, known: &[&str], what: &str) {
+    let Some(object) = value.and_then(|value| value.as_object()) else {
+        return;
+    };
+    for name in object.keys().filter(|name| !known.contains(&name.as_str())) {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!("{what}: ignoring unknown field {name:?}"),
+        );
+    }
+}
+
+/// A string list as Xray's `StringList` reads it: `["a", "b"]` or `"a,b"`.
+fn de_string_list<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        Many(Vec<String>),
+        One(String),
+    }
+    Ok(match List::deserialize(input)? {
+        List::Many(items) => items,
+        List::One(text) => text
+            .split(',')
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    })
+}
+
+/// An inbound port: a number or its decimal string. Xray also takes ranges and
+/// lists there, which would open several listeners; they are refused by name.
+fn de_port<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<u16, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Port {
+        Number(u16),
+        Text(String),
+    }
+    match Port::deserialize(input)? {
+        Port::Number(port) => Ok(port),
+        Port::Text(text) => text.trim().parse().map_err(|_| {
+            serde::de::Error::custom(format!(
+                "unsupported inbound port {text:?}: only a single port number is supported"
+            ))
+        }),
+    }
+}
+
+/// An inbound's `listen` as Xray reads it: absent or empty is `default` (every
+/// address), `localhost` is loopback, otherwise an IP literal.
+pub(crate) fn listen_ip(listen: Option<&str>, default: IpAddr) -> Result<IpAddr> {
+    match listen.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(name) if name.eq_ignore_ascii_case("localhost") => {
+            Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        }
+        Some(text) => text
+            .parse()
+            .with_context(|| format!("unsupported listen address {text:?}")),
+    }
+}
+
 fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option<UnixListen>)> {
     let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let listen = listen.unwrap_or_default();
@@ -121,11 +189,7 @@ fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option
         };
         return Ok((SocketAddr::new(any, 0), Some(unix)));
     }
-    let ip = if listen.is_empty() {
-        any
-    } else {
-        listen.parse().context("unsupported listen address")?
-    };
+    let ip = listen_ip(Some(listen), any)?;
     ensure!(port != 0, "inbound without a port");
     Ok((SocketAddr::new(ip, port), None))
 }
@@ -161,7 +225,6 @@ struct LegacyConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct VersionConfig {
     #[serde(default)]
     min: String,
@@ -228,7 +291,7 @@ struct MetricsConfig {
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PolicyConfig {
     #[serde(default)]
     pub max_connections_per_user: usize,
@@ -247,7 +310,7 @@ pub(crate) struct PolicyConfig {
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PolicySystemConfig {
     #[serde(default)]
     pub stats_inbound_uplink: bool,
@@ -260,7 +323,7 @@ pub(crate) struct PolicySystemConfig {
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PolicyLevelConfig {
     #[serde(default)]
     pub handshake: Option<u64>,
@@ -310,6 +373,63 @@ impl CompiledPolicy {
     }
 }
 
+const POLICY_FIELDS: &[&str] = &[
+    "maxConnectionsPerUser",
+    "speedLimit",
+    "uplinkSpeedLimit",
+    "downlinkSpeedLimit",
+    "speedBurst",
+    "levels",
+    "system",
+];
+const POLICY_SYSTEM_FIELDS: &[&str] = &[
+    "statsInboundUplink",
+    "statsInboundDownlink",
+    "statsOutboundUplink",
+    "statsOutboundDownlink",
+];
+const POLICY_LEVEL_FIELDS: &[&str] = &[
+    "handshake",
+    "connIdle",
+    "uplinkOnly",
+    "downlinkOnly",
+    "maxConnectionsPerUser",
+    "speedLimit",
+    "uplinkSpeedLimit",
+    "downlinkSpeedLimit",
+    "speedBurst",
+    "bufferSize",
+    "statsUserUplink",
+    "statsUserDownlink",
+    "statsUserOnline",
+];
+
+/// Xray ignores policy fields it does not know; so do we, but each one is logged.
+pub(crate) fn warn_policy_fields(policy: Option<&serde_json::Value>) {
+    warn_unknown_fields(policy, POLICY_FIELDS, "policy");
+    warn_unknown_fields(
+        policy.and_then(|policy| policy.get("system")),
+        POLICY_SYSTEM_FIELDS,
+        "policy.system",
+    );
+    if let Some(levels) = policy
+        .and_then(|policy| policy.get("levels"))
+        .and_then(|levels| levels.as_object())
+    {
+        for (level, value) in levels {
+            warn_unknown_fields(
+                Some(value),
+                POLICY_LEVEL_FIELDS,
+                &format!("policy.levels.{level}"),
+            );
+        }
+    }
+}
+
+fn no_outbounds() -> serde_json::Value {
+    serde_json::Value::Array(Vec::new())
+}
+
 #[derive(Deserialize)]
 struct Profile {
     #[serde(default)]
@@ -326,6 +446,8 @@ struct Profile {
     fakedns: Option<crate::fakedns::FakeDnsConfig>,
     #[serde(default)]
     inbounds: Vec<serde_json::Value>,
+    /// Optional as in Xray: Remnanode serves `{}` until the panel sends a profile.
+    #[serde(default = "no_outbounds")]
     outbounds: serde_json::Value,
     #[serde(default)]
     routing: serde_json::Value,
@@ -345,31 +467,107 @@ struct Profile {
 #[serde(rename_all = "camelCase")]
 struct VlessInbound {
     tag: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_port")]
     port: u16,
     #[serde(default)]
     listen: Option<String>,
     settings: VlessSettings,
+    // Xray: absent streamSettings is plain raw TCP.
+    #[serde(default)]
     stream_settings: StreamSettings,
     #[serde(default)]
     sniffing: Option<Sniffing>,
 }
 
+const VLESS_SETTINGS_FIELDS: &[&str] = &[
+    "users",
+    "clients",
+    "decryption",
+    "fallbacks",
+    "flow",
+    "testseed",
+];
+const VLESS_CLIENT_FIELDS: &[&str] = &[
+    "id",
+    "email",
+    "flow",
+    "level",
+    "encryption",
+    "reverse",
+    "testseed",
+    "speedLimit",
+    "uplinkSpeedLimit",
+    "downlinkSpeedLimit",
+    "speedBurst",
+];
+
+/// Unknown fields as Xray treats them: ignored, but not silently.
+fn warn_vless_inbound_fields(value: &serde_json::Value) {
+    let settings = value.get("settings");
+    warn_unknown_fields(settings, VLESS_SETTINGS_FIELDS, "VLESS settings");
+    for list in ["users", "clients"] {
+        for client in settings
+            .and_then(|settings| settings.get(list))
+            .and_then(|list| list.as_array())
+            .into_iter()
+            .flatten()
+        {
+            warn_unknown_fields(Some(client), VLESS_CLIENT_FIELDS, "VLESS client");
+        }
+    }
+    let stream = value.get("streamSettings");
+    warn_unknown_fields(stream, STREAM_SETTINGS_FIELDS, "streamSettings");
+    warn_unknown_fields(
+        stream.and_then(|stream| stream.get("tlsSettings")),
+        TLS_SETTINGS_FIELDS,
+        "tlsSettings",
+    );
+    warn_unknown_fields(
+        stream.and_then(|stream| stream.get("realitySettings")),
+        REALITY_SETTINGS_FIELDS,
+        "realitySettings",
+    );
+    warn_unknown_fields(
+        stream.and_then(|stream| stream.get("sockopt")),
+        SOCKOPT_FIELDS,
+        "sockopt",
+    );
+}
+
+// Fields Xray reads that this core accepts and does not use.
+#[allow(dead_code)]
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct VlessSettings {
+    #[serde(default)]
     decryption: String,
     #[serde(default)]
     flow: String,
-    clients: Vec<VlessClient>,
+    /// Xray reads `users` and `clients`; `clients` wins when both are present.
+    #[serde(default)]
+    users: Option<Vec<VlessClient>>,
+    #[serde(default)]
+    clients: Option<Vec<VlessClient>>,
     #[serde(default)]
     fallbacks: Vec<FallbackConfig>,
+    /// Vision padding test seed: read by Xray, no effect on a server here.
+    #[serde(default)]
+    testseed: serde::de::IgnoredAny,
 }
 
+// Fields Xray reads that this core accepts and does not use.
+#[allow(dead_code)]
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct VlessClient {
     id: String,
+    /// Xray refuses a non-empty `encryption` on an inbound user.
+    #[serde(default)]
+    encryption: String,
+    #[serde(default)]
+    testseed: serde::de::IgnoredAny,
+    /// Reverse proxy account: not served by this core.
+    #[serde(default)]
+    reverse: Option<serde_json::Value>,
     #[serde(default)]
     email: String,
     #[serde(default)]
@@ -387,14 +585,14 @@ struct VlessClient {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct InboundTcpHeader {
     #[serde(default, rename = "type")]
     kind: String,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct InboundTcpSettings {
     #[serde(default)]
     accept_proxy_protocol: bool,
@@ -402,14 +600,59 @@ struct InboundTcpSettings {
     header: InboundTcpHeader,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+const STREAM_SETTINGS_FIELDS: &[&str] = &[
+    "address",
+    "port",
+    "method",
+    "network",
+    "security",
+    "finalmask",
+    "tlsSettings",
+    "realitySettings",
+    "rawSettings",
+    "tcpSettings",
+    "xhttpSettings",
+    "splithttpSettings",
+    "kcpSettings",
+    "grpcSettings",
+    "wsSettings",
+    "httpupgradeSettings",
+    "hysteriaSettings",
+    "masqueSettings",
+    "xdriveSettings",
+    "sockopt",
+];
+
+// Fields Xray reads that this core accepts and does not use.
+#[allow(dead_code)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StreamSettings {
-    network: String,
+    /// Xray's `method` overrides `network`; absent both, the transport is raw TCP.
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    network: Option<String>,
     #[serde(default)]
     security: String,
-    reality_settings: Option<RealitySettings>,
-    tls_settings: Option<InboundTlsSettings>,
+    // Fields of Xray's StreamConfig that no inbound here uses.
+    #[serde(default)]
+    address: serde::de::IgnoredAny,
+    #[serde(default)]
+    port: serde::de::IgnoredAny,
+    #[serde(default)]
+    kcp_settings: serde::de::IgnoredAny,
+    #[serde(default)]
+    hysteria_settings: serde::de::IgnoredAny,
+    #[serde(default)]
+    masque_settings: serde::de::IgnoredAny,
+    #[serde(default)]
+    xdrive_settings: serde::de::IgnoredAny,
+    /// Parsed only under `security: "reality"`: Xray's `Build` ignores a leftover
+    /// block otherwise, so its required fields must not fail a plain-security inbound.
+    reality_settings: Option<serde_json::Value>,
+    /// Parsed only under `security: "tls"` (see `reality_settings`).
+    tls_settings: Option<serde_json::Value>,
     #[serde(alias = "rawSettings")]
     tcp_settings: Option<InboundTcpSettings>,
     ws_settings: Option<crate::ws::Settings>,
@@ -422,8 +665,30 @@ struct StreamSettings {
     finalmask: Option<crate::finalmask::FinalMask>,
 }
 
+const TLS_SETTINGS_FIELDS: &[&str] = &[
+    "allowInsecure",
+    "certificates",
+    "serverName",
+    "alpn",
+    "enableSessionResumption",
+    "disableSystemRoot",
+    "minVersion",
+    "maxVersion",
+    "cipherSuites",
+    "fingerprint",
+    "rejectUnknownSni",
+    "curvePreferences",
+    "masterKeyLog",
+    "pinnedPeerCertSha256",
+    "verifyPeerCertByName",
+    "echServerKeys",
+    "echConfigList",
+    "echSockopt",
+    "useSystemCA",
+];
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct InboundTlsSettings {
     certificates: Vec<InboundTlsCertificate>,
     // Xray accepts serverName on inbound TLS. With a single certificate it
@@ -434,7 +699,7 @@ pub(crate) struct InboundTlsSettings {
     min_version: String,
     #[serde(default)]
     max_version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_list")]
     alpn: Vec<String>,
     #[serde(default)]
     pub(crate) reject_unknown_sni: bool,
@@ -448,18 +713,27 @@ pub(crate) struct InboundTlsSettings {
     _cipher_suites: String,
     #[serde(default)]
     _fingerprint: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_list")]
     _curve_preferences: Vec<String>,
     #[serde(default)]
     _master_key_log: String,
     #[serde(default)]
     _ech_server_keys: String,
+    // Client-side fields Xray reads on every TLS block; an inbound does not use them.
+    #[serde(default)]
+    _pinned_peer_cert_sha256: serde::de::IgnoredAny,
+    #[serde(default)]
+    _verify_peer_cert_by_name: serde::de::IgnoredAny,
+    #[serde(default)]
+    _ech_config_list: serde::de::IgnoredAny,
+    #[serde(default)]
+    _ech_sockopt: serde::de::IgnoredAny,
     #[serde(default)]
     pub(crate) allow_insecure: bool,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct InboundTlsCertificate {
     certificate: Option<Vec<String>>,
     certificate_file: Option<PathBuf>,
@@ -470,12 +744,29 @@ struct InboundTlsCertificate {
     ocsp_stapling: u64,
     #[serde(default)]
     one_time_loading: bool,
+    /// Xray's `usage` and `buildChain`: read, not needed by a server certificate here.
+    #[serde(default, rename = "usage")]
+    _usage: String,
+    #[serde(default, rename = "buildChain")]
+    _build_chain: bool,
 }
 
 impl InboundTlsSettings {
+    /// Xray's `usage` "verify" and "issue" certificates are for client
+    /// verification and CA signing, never for serving; only the others are kept.
+    fn keep_server_certificates(&mut self) {
+        self.certificates.retain(|certificate| {
+            !matches!(
+                certificate._usage.to_ascii_lowercase().as_str(),
+                "verify" | "issue"
+            )
+        });
+    }
+
     /// The listener of XHTTP/3, with quic-go's defaults as Xray leaves them.
     fn compile_h3(mut self, params: &crate::quic::Params) -> Result<quinn::ServerConfig> {
         use crate::quic::{self, Congestion};
+        self.keep_server_certificates();
         ensure!(
             self.certificates.len() == 1,
             "expected one inbound TLS certificate"
@@ -516,6 +807,7 @@ impl InboundTlsSettings {
             "allowInsecure has been removed; use pinnedPeerCertSha256 and verifyPeerCertByName"
         );
         let provider = tls_provider(&self.min_version, &self.max_version)?;
+        self.keep_server_certificates();
         ensure!(
             self.certificates.len() == 1,
             "expected one inbound TLS certificate"
@@ -539,7 +831,12 @@ impl InboundTlsSettings {
             provider,
         };
         let build = move || {
-            build_inbound_tls_config(&source, &alpn, reject_unknown_sni, enable_session_resumption)
+            build_inbound_tls_config(
+                &source,
+                &alpn,
+                reject_unknown_sni,
+                enable_session_resumption,
+            )
         };
         let acceptor = match reload_paths {
             Some((cert_path, key_path)) => {
@@ -637,10 +934,13 @@ impl ServerCredentialResolver for StaticCertificate {
 }
 
 fn tls_pem(inline: Option<&[String]>, path: Option<&std::path::Path>) -> Result<Vec<u8>> {
+    // Xray reads the file when both are given.
     match (inline, path) {
-        (Some(lines), None) => Ok(lines.join("\n").into_bytes()),
-        (None, Some(path)) => std::fs::read(path).context("read inbound TLS PEM file"),
-        _ => bail!("expected exactly one source for inbound TLS PEM"),
+        (_, Some(path)) if !path.as_os_str().is_empty() => {
+            std::fs::read(path).context("read inbound TLS PEM file")
+        }
+        (Some(lines), _) if !lines.is_empty() => Ok(lines.join("\n").into_bytes()),
+        _ => bail!("expected a file or inline source for inbound TLS PEM"),
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -881,14 +1181,41 @@ fn de_tcp_fast_open<'de, D: serde::Deserializer<'de>>(
         }
 
         fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<i32, E> {
+            // `as` saturates at both ends and maps NaN to 0.
             Ok(v.min(i32::MAX as f64) as i32)
         }
     }
     input.deserialize_any(TfoVisitor)
 }
 
+pub(crate) const SOCKOPT_FIELDS: &[&str] = &[
+    "mark",
+    "tcpFastOpen",
+    "tproxy",
+    "acceptProxyProtocol",
+    "domainStrategy",
+    "dialerProxy",
+    "tcpKeepAliveInterval",
+    "tcpKeepAliveIdle",
+    "tcpCongestion",
+    "tcpWindowClamp",
+    "tcpMaxSeg",
+    "penetrate",
+    "tcpUserTimeout",
+    "v6only",
+    "interface",
+    "tcpMptcp",
+    "customSockopt",
+    "addressPortStrategy",
+    "happyEyeballs",
+    "trustedXForwardedFor",
+    // XRUST's own, besides Xray's:
+    "tcpNoDelay",
+    "trustedProxyProtocolSources",
+];
+
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SocketOptions {
     #[serde(default)]
     pub mark: i32,
@@ -945,8 +1272,34 @@ impl SocketOptions {
     }
 }
 
+const REALITY_SETTINGS_FIELDS: &[&str] = &[
+    "masterKeyLog",
+    "show",
+    "target",
+    "dest",
+    "type",
+    "xver",
+    "serverNames",
+    "privateKey",
+    "minClientVer",
+    "maxClientVer",
+    "maxTimeDiff",
+    "shortIds",
+    "mldsa65Seed",
+    "limitFallbackUpload",
+    "limitFallbackDownload",
+    "requireMlkem",
+    "fingerprint",
+    "serverName",
+    "password",
+    "publicKey",
+    "shortId",
+    "mldsa65Verify",
+    "spiderX",
+];
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct RealitySettings {
     #[serde(default)]
     show: bool,
@@ -978,6 +1331,19 @@ struct RealitySettings {
     _fingerprint: String,
     #[serde(default, rename = "publicKey")]
     _public_key: String,
+    // Client-side fields Xray reads on every REALITY block.
+    #[serde(default, rename = "type")]
+    _kind: serde::de::IgnoredAny,
+    #[serde(default, rename = "masterKeyLog")]
+    _master_key_log: serde::de::IgnoredAny,
+    #[serde(default, rename = "serverName")]
+    _server_name: serde::de::IgnoredAny,
+    #[serde(default, rename = "password")]
+    _password: serde::de::IgnoredAny,
+    #[serde(default, rename = "shortId")]
+    _short_id: serde::de::IgnoredAny,
+    #[serde(default, rename = "mldsa65Verify")]
+    _mldsa65_verify: serde::de::IgnoredAny,
 }
 
 pub enum RealityTarget {
@@ -1042,14 +1408,16 @@ impl RealityTarget {
                 return Ok(RealityTarget::Address(address));
             }
         } else if let Some((name, port)) = value.rsplit_once(':') {
-            if let (Ok(name), Ok(port)) = (rustls::pki_types::DnsName::try_from(name), port.parse())
+            // Go accepts any name here (underscores, IDN); a colon would be a bare IPv6.
+            if let Ok(port) = port.parse::<u16>()
+                && port != 0
+                && !name.is_empty()
+                && !name.contains([':', '/', ' '])
             {
-                if port != 0 {
-                    return Ok(RealityTarget::Domain(Target {
-                        host: Host::Name(name.as_ref().to_owned()),
-                        port,
-                    }));
-                }
+                return Ok(RealityTarget::Domain(Target {
+                    host: Host::Name(name.to_owned()),
+                    port,
+                }));
             }
         }
         bail!("invalid target address")
@@ -1328,10 +1696,12 @@ pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::V
             std::fs::read(PathBuf::from(argument))
                 .with_context(|| format!("read config file {argument}"))?
         };
+        // Xray reads JSONC (comments, trailing commas) from every config file.
+        let text = String::from_utf8(bytes).context("config is not valid UTF-8")?;
         let value: serde_json::Value =
-            serde_json::from_slice(&bytes).context("decode config JSON")?;
+            serde_json::from_str(&crate::cli::strip_jsonc(&text)).context("decode config JSON")?;
         if let Some(base) = merged.as_mut() {
-            crate::cli::merge_json(base, value);
+            crate::cli::merge_json_named(base, value, argument);
         } else {
             merged = Some(value);
         }
@@ -1369,18 +1739,74 @@ async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config
 async fn load_value(mut value: serde_json::Value) -> Result<Config> {
     strip_nulls(&mut value);
     if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
+        // Xray's `env` is a map of strings; anything else is refused before it is applied.
+        for (k, v) in env_map {
+            ensure!(v.is_string(), "env.{k} must be a string");
+        }
         for (k, v) in env_map {
             if let Some(s) = v.as_str() {
-                // SAFETY: called during single-threaded config startup before worker tasks spawn.
+                // SAFETY: Xray applies `env` with os.Setenv at the same point; XRUST has
+                // no code reading the environment concurrently during config load.
                 unsafe { std::env::set_var(k, s) };
             }
         }
     }
     refuse_retired(&value)?;
-    if value.get("inbounds").is_some() || value.get("reverse").is_some() {
-        from_profile(value).await
+    if is_legacy_fixture(&value) {
+        from_legacy(serde_json::from_value(value).context("decode legacy test fixture config")?)
     } else {
-        from_legacy(serde_json::from_value(value).context("decode test config")?)
+        from_profile(value).await
+    }
+}
+
+/// The isolated REALITY test fixture (`listen`/`targets`/`private_key`...), not an
+/// Xray profile. Anything else is a profile: Xray accepts `{}` (Remnanode serves it
+/// until the panel sends a config) and then idles with no inbounds.
+fn is_legacy_fixture(value: &serde_json::Value) -> bool {
+    value.get("inbounds").is_none()
+        && value.get("reverse").is_none()
+        && [
+            "listen",
+            "targets",
+            "private_key",
+            "short_id",
+            "client_version",
+        ]
+        .iter()
+        .any(|key| value.get(key).is_some())
+}
+
+/// Remnanode starts the core before its internal server listens, and the core is
+/// restarted by the supervisor when it exits. Waiting a few seconds for the socket
+/// avoids a restart loop; the error names the socket as Xray's does.
+async fn connect_config_socket(
+    name: &str,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
+    connect_config_socket_within(name, Duration::from_secs(5)).await
+}
+
+async fn connect_config_socket_within(
+    name: &str,
+    wait: Duration,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match connect_abstract(name).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                let retry = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                });
+                if !retry || Instant::now() >= deadline {
+                    return Err(error)
+                        .with_context(|| format!("failed to dial to config socket @{name}"));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
     }
 }
 
@@ -1394,7 +1820,7 @@ async fn fetch(reference: &str) -> Result<Vec<u8>> {
             && !path.contains(['\r', '\n', ' ']),
         "invalid internal config path"
     );
-    let mut stream = connect_abstract(name).await?;
+    let mut stream = connect_config_socket(name).await?;
     stream
         .write_all(
             format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -1442,6 +1868,55 @@ async fn fetch(reference: &str) -> Result<Vec<u8>> {
         );
     }
     Ok(response.split_off(head + 4))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod config_socket_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dialling_gives_up_after_the_wait_and_names_the_socket() {
+        let name = format!("rwint-gone-{}", uuid::Uuid::new_v4().simple());
+        let started = Instant::now();
+        let error = connect_config_socket_within(&name, Duration::from_millis(500))
+            .await
+            .err()
+            .unwrap();
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("@{name}")), "{text}");
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn dialling_succeeds_once_the_socket_appears() {
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("rwint-late-{}", uuid::Uuid::new_v4().simple());
+        let late = name.clone();
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let address =
+                std::os::unix::net::SocketAddr::from_abstract_name(late.as_bytes()).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(listener);
+        });
+        connect_config_socket_within(&name, Duration::from_secs(3))
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        server.abort();
+    }
+
+    #[test]
+    fn listen_reads_as_xray_does() {
+        let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(listen_ip(None, any).unwrap(), any);
+        assert_eq!(listen_ip(Some(""), any).unwrap(), any);
+        assert_eq!(listen_ip(Some(" "), any).unwrap(), any);
+        assert!(listen_ip(Some("localhost"), any).unwrap().is_loopback());
+        assert!(listen_ip(Some("::1"), any).unwrap().is_loopback());
+        assert!(listen_ip(Some("nonsense"), any).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1618,6 +2093,7 @@ fn api_inbound_tags(
 pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
     refuse_retired(&value)?;
+    warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
@@ -1636,7 +2112,8 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
     let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
-    for value in profile.inbounds {
+    for mut value in profile.inbounds {
+        lowercase_protocol(&mut value);
         match value["protocol"].as_str() {
             Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {}
             Some("dokodemo-door" | "tunnel")
@@ -1646,7 +2123,9 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
             Some("vless") => {
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
-            Some("hysteria" | "hysteria2") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("hysteria" | "hysteria2") => {
+                hysteria.push(crate::hysteria::Inbound::parse(value)?)
+            }
             Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
@@ -1676,17 +2155,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     } else {
         (Vec::new(), Vec::new())
     };
-    ensure!(
-        !inbounds.is_empty()
-            || !shadowsocks.is_empty()
-            || !hysteria.is_empty()
-            || !wireguard.is_empty()
-            || !local.is_empty()
-            || !dokodemo.is_empty()
-            || !tun.is_empty()
-            || !reverse_bridges.is_empty(),
-        "no proxy inbounds"
-    );
+    // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = std::collections::HashSet::new();
     for tag in inbounds
         .iter()
@@ -1746,7 +2215,34 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     })
 }
 
+/// Whether a VLESS inbound on this transport can run Vision (TLS or REALITY over TCP).
+fn vision_capable(transport: &Transport) -> bool {
+    matches!(
+        transport,
+        Transport::Tls {
+            xhttp: None,
+            grpc: None,
+            ..
+        } | Transport::Reality {
+            xhttp: None,
+            grpc: None,
+            ..
+        }
+    )
+}
+
+/// Xray lower-cases `protocol`, so `"VLESS"` is `"vless"`.
+fn lowercase_protocol(value: &mut serde_json::Value) {
+    if let Some(protocol) = value.get_mut("protocol")
+        && let Some(text) = protocol.as_str()
+        && text.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        *protocol = serde_json::Value::String(text.to_ascii_lowercase());
+    }
+}
+
 fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
+    warn_vless_inbound_fields(&value);
     let config: VlessInbound =
         serde_json::from_value(value).context("unsupported VLESS inbound")?;
     let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
@@ -1759,31 +2255,43 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
     let mut stream = config.stream_settings;
     let transport = stream.transport(address)?;
     let mut users = HashMap::new();
-    for client in config.settings.clients {
+    let mut emails = std::collections::HashSet::new();
+    // Xray: `clients` takes the place of `users` when both are present.
+    let clients = config
+        .settings
+        .clients
+        .or(config.settings.users)
+        .unwrap_or_default();
+    for client in clients {
+        ensure!(
+            client.encryption.is_empty(),
+            "VLESS users: \"encryption\" should not be in inbound settings"
+        );
         let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
+        ensure!(
+            client.email.is_empty() || emails.insert(client.email.to_lowercase()),
+            "VLESS users: user {} already exists",
+            client.email
+        );
         let flow = if client.flow.is_empty() {
             &default_flow
         } else {
             &client.flow
         };
-        ensure!(
-            !matches!(
-                transport,
-                Transport::WebSocket(_)
-                    | Transport::WebSocketTls { .. }
-                    | Transport::HttpUpgrade(_)
-                    | Transport::HttpUpgradeTls { .. }
-                    | Transport::Grpc(_)
-                    | Transport::Raw
-                    | Transport::Xhttp(_)
-                    | Transport::Http3 { .. }
-                    | Transport::Tls { xhttp: Some(_), .. }
-                    | Transport::Tls { grpc: Some(_), .. }
-                    | Transport::Reality { xhttp: Some(_), .. }
-                    | Transport::Reality { grpc: Some(_), .. }
-            ) || flow.is_empty(),
-            "Vision requires a TLS or REALITY TCP inbound"
-        );
+        let flow = if flow.is_empty() || vision_capable(&transport) {
+            flow
+        } else {
+            // Xray loads this and the flow simply never works there; one default flow
+            // for every client of a panel inbound must not stop the whole profile.
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!(
+                    "VLESS client {:?}: ignoring flow {flow:?}, Vision needs a TLS or REALITY TCP inbound",
+                    client.email
+                ),
+            );
+            ""
+        };
         let client_speed = crate::shaper::resolve_speed_fields(
             client.speed_limit.as_deref(),
             client.uplink_speed_limit.as_deref(),
@@ -1871,6 +2379,7 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
 
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
+    warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
@@ -1908,7 +2417,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             );
         }
     }
-    for value in profile.inbounds {
+    for mut value in profile.inbounds {
+        lowercase_protocol(&mut value);
         match value["protocol"].as_str() {
             Some("tunnel") if value["tag"] == "REMNAWAVE_API_INBOUND" => {
                 ensure!(api.is_none(), "duplicate Remnanode API inbound");
@@ -1924,12 +2434,11 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     .as_str()
                     .is_some_and(|tag| api_inbounds.contains(tag)) =>
             {
-                let listen_ip = value["listen"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("127.0.0.1")
-                    .parse::<IpAddr>()
-                    .context("invalid API inbound listen IP")?;
+                let listen_ip = listen_ip(
+                    value["listen"].as_str(),
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                )
+                .context("invalid API inbound listen IP")?;
                 let port = value["port"]
                     .as_u64()
                     .and_then(|p| u16::try_from(p).ok())
@@ -1938,131 +2447,11 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 api_tcp = Some(SocketAddr::new(listen_ip, port));
             }
             Some("vless") => {
-                let config: VlessInbound =
-                    serde_json::from_value(value).context("unsupported VLESS inbound")?;
-                let decryption =
-                    crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
-                let default_flow = config.settings.flow;
-                ensure!(
-                    matches!(default_flow.as_str(), "" | VISION),
-                    "unsupported inbound flow"
-                );
-                let (address, unix) = listen_address(config.listen.as_deref(), config.port)?;
-                let mut stream = config.stream_settings;
-                let transport = stream.transport(address)?;
-                let mut users = HashMap::new();
-                for client in config.settings.clients {
-                    let id = Uuid::parse_str(&client.id).context("invalid client UUID")?;
-                    let flow = if client.flow.is_empty() {
-                        &default_flow
-                    } else {
-                        &client.flow
-                    };
-                    ensure!(
-                        !matches!(
-                            transport,
-                            Transport::WebSocket(_)
-                                | Transport::WebSocketTls { .. }
-                                | Transport::HttpUpgrade(_)
-                                | Transport::HttpUpgradeTls { .. }
-                                | Transport::Grpc(_)
-                                | Transport::Raw
-                                | Transport::Xhttp(_)
-                                | Transport::Http3 { .. }
-                                | Transport::Tls { xhttp: Some(_), .. }
-                                | Transport::Tls { grpc: Some(_), .. }
-                                | Transport::Reality { xhttp: Some(_), .. }
-                                | Transport::Reality { grpc: Some(_), .. }
-                        ) || flow.is_empty(),
-                        "Vision requires a TLS or REALITY TCP inbound"
-                    );
-                    let client_speed = crate::shaper::resolve_speed_fields(
-                        client.speed_limit.as_deref(),
-                        client.uplink_speed_limit.as_deref(),
-                        client.downlink_speed_limit.as_deref(),
-                        client.speed_burst.as_deref(),
-                    )
-                    .with_context(|| {
-                        format!("invalid speed limit for client {:?}", client.email)
-                    })?;
-                    ensure!(
-                        users
-                            .insert(
-                                user_key(id),
-                                User::new(client.email, flow)?
-                                    .with_id(id)
-                                    .with_level(client.level)
-                                    .with_speed_limit(client_speed),
-                            )
-                            .is_none(),
-                        "duplicate client UUID"
-                    );
-                }
-                ensure!(
-                    unix.is_none()
-                        || matches!(
-                            transport,
-                            Transport::Xhttp(_)
-                                | Transport::Grpc(_)
-                                | Transport::WebSocket(_)
-                                | Transport::HttpUpgrade(_)
-                        ),
-                    "a unix socket inbound carries a cleartext transport"
-                );
-                ensure!(
-                    !inbounds.iter().any(|old: &Inbound| old.tag == config.tag
-                        || unix.is_none() && old.unix.is_none() && old.address == address
-                            // One port may serve TCP and QUIC at once.
-                            && matches!(old.transport, Transport::Http3 { .. })
-                                == matches!(transport, Transport::Http3 { .. })),
-                    "duplicate or invalid inbound"
-                );
-                let fallbacks = config
-                    .settings
-                    .fallbacks
-                    .into_iter()
-                    .map(Fallback::compile)
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    decryption.is_none() || fallbacks.is_empty(),
-                    "VLESS settings: fallbacks cannot be used together with decryption"
-                );
-                ensure!(
-                    fallbacks.is_empty()
-                        || matches!(
-                            transport,
-                            Transport::Tls { xhttp: None, grpc: None, .. }
-                                | Transport::Reality { xhttp: None, grpc: None, .. }
-                        )
-                        // Xray ignores the list on other transports.
-                        || matches!(transport, Transport::Tls { .. }),
-                    "fallbacks require a TLS or REALITY TCP inbound"
-                );
-                let fragment = stream
-                    .finalmask
-                    .take()
-                    .map(crate::finalmask::FinalMask::compile)
-                    .transpose()?
-                    .flatten();
-                ensure!(
-                    fragment.as_ref().is_none_or(|f| !f.requires_tls())
-                        || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
-                    "finalmask tlshello fragmentation requires a TLS or REALITY inbound"
-                );
-                inbounds.push(Inbound {
-                    tag: config.tag,
-                    address,
-                    unix,
-                    fallbacks,
-                    fragment,
-                    transport,
-                    users: Arc::new(RwLock::new(users)),
-                    socket_options: stream.sockopt,
-                    sniffing: config.sniffing.unwrap_or_default(),
-                    decryption,
-                });
+                inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
-            Some("hysteria" | "hysteria2") => hysteria.push(crate::hysteria::Inbound::parse(value)?),
+            Some("hysteria" | "hysteria2") => {
+                hysteria.push(crate::hysteria::Inbound::parse(value)?)
+            }
             Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
             Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
             Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
@@ -2092,17 +2481,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     } else {
         (Vec::new(), Vec::new())
     };
-    ensure!(
-        !inbounds.is_empty()
-            || !shadowsocks.is_empty()
-            || !hysteria.is_empty()
-            || !wireguard.is_empty()
-            || !local.is_empty()
-            || !dokodemo.is_empty()
-            || !tun.is_empty()
-            || !reverse_bridges.is_empty(),
-        "no proxy inbounds"
-    );
+    // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = std::collections::HashSet::new();
     for tag in inbounds
         .iter()
@@ -2224,6 +2603,38 @@ type Carrier = (
 );
 
 impl StreamSettings {
+    /// Xray only reads the settings block of the network in use; a panel template
+    /// may carry the others over. They are dropped with a warning, like unknown fields.
+    fn drop_foreign_settings(&mut self, network: &str) {
+        fn drop_block<T>(block: &mut Option<T>, name: &str, network: &str) {
+            if block.take().is_some() {
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!("streamSettings: ignoring {name} on a {network} inbound"),
+                );
+            }
+        }
+        if !matches!(network, "raw" | "tcp") {
+            drop_block(&mut self.tcp_settings, "tcpSettings", network);
+        }
+        if !matches!(network, "ws" | "websocket") {
+            drop_block(&mut self.ws_settings, "wsSettings", network);
+        }
+        if network != "httpupgrade" {
+            drop_block(
+                &mut self.httpupgrade_settings,
+                "httpupgradeSettings",
+                network,
+            );
+        }
+        if !matches!(network, "xhttp" | "splithttp") {
+            drop_block(&mut self.xhttp_settings, "xhttpSettings", network);
+        }
+        if network != "grpc" {
+            drop_block(&mut self.grpc_settings, "grpcSettings", network);
+        }
+    }
+
     fn xhttp(&mut self) -> Result<Arc<crate::xhttp::Settings>> {
         Ok(Arc::new(self.xhttp_settings.take().unwrap_or_default()))
     }
@@ -2253,12 +2664,44 @@ impl StreamSettings {
         Ok((xhttp, grpc))
     }
 
+    fn take_tls_settings(&mut self) -> Result<InboundTlsSettings> {
+        let raw = self.tls_settings.take().context("missing tlsSettings")?;
+        serde_json::from_value(raw).context("invalid tlsSettings")
+    }
+
     fn transport(&mut self, address: SocketAddr) -> Result<Transport> {
+        // Xray lower-cases network and security, lets `method` replace `network`,
+        // and reads only the settings block of the chosen network.
+        let network = self
+            .method
+            .as_deref()
+            .or(self.network.as_deref())
+            .unwrap_or("raw")
+            .to_ascii_lowercase();
+        let network = if network.is_empty() {
+            "raw".into()
+        } else {
+            network
+        };
+        let security = self.security.to_ascii_lowercase();
+        self.drop_foreign_settings(&network);
+        if security != "tls" {
+            if self.tls_settings.take().is_some() {
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    "streamSettings: ignoring tlsSettings without security \"tls\"",
+                );
+            }
+        }
+        if security != "reality" {
+            if self.reality_settings.take().is_some() {
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    "streamSettings: ignoring realitySettings without security \"reality\"",
+                );
+            }
+        }
         if let Some(tcp) = self.tcp_settings.take() {
-            ensure!(
-                matches!(self.network.as_str(), "raw" | "tcp"),
-                "tcpSettings/rawSettings is only valid on raw/tcp transport"
-            );
             ensure!(
                 tcp.header.kind.is_empty() || tcp.header.kind.eq_ignore_ascii_case("none"),
                 "unsupported tcpSettings header type: {}",
@@ -2266,7 +2709,6 @@ impl StreamSettings {
             );
             self.sockopt.accept_proxy_protocol |= tcp.accept_proxy_protocol;
         }
-        let (network, security) = (self.network.clone(), self.security.clone());
         if network == "httpupgrade" {
             ensure!(
                 self.reality_settings.is_none()
@@ -2297,11 +2739,7 @@ impl StreamSettings {
                             || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                         "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                     );
-                    let tls = self
-                        .tls_settings
-                        .take()
-                        .context("missing tlsSettings")?
-                        .compile()?;
+                    let tls = self.take_tls_settings()?.compile()?;
                     Ok(Transport::HttpUpgradeTls { tls, settings })
                 }
                 _ => bail!("unsupported HTTPUpgrade security"),
@@ -2354,11 +2792,7 @@ impl StreamSettings {
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                 );
-                let tls = self
-                    .tls_settings
-                    .take()
-                    .context("missing tlsSettings")?
-                    .compile()?;
+                let tls = self.take_tls_settings()?.compile()?;
                 Ok(Transport::WebSocketTls { tls, settings })
             }
             ("grpc", "" | "none") => {
@@ -2409,10 +2843,12 @@ impl StreamSettings {
                     "public REALITY PROXY protocol requires trustedProxyProtocolSources"
                 );
                 let (xhttp, grpc) = self.carrier(network)?;
-                let reality = self
-                    .reality_settings
-                    .take()
-                    .context("missing realitySettings")?;
+                let reality: RealitySettings = serde_json::from_value(
+                    self.reality_settings
+                        .take()
+                        .context("missing realitySettings")?,
+                )
+                .context("invalid realitySettings")?;
                 let _ = reality.show;
                 ensure!(
                     reality.xver <= 2,
@@ -2454,7 +2890,7 @@ impl StreamSettings {
                     "unexpected transport settings or PROXY protocol on TLS inbound"
                 );
                 let (xhttp, grpc) = self.carrier(network)?;
-                let tls = self.tls_settings.take().context("missing tlsSettings")?;
+                let tls = self.take_tls_settings()?;
                 if let Some(xhttp) = &xhttp
                     && tls.alpn == ["h3"]
                 {
@@ -2482,6 +2918,18 @@ pub(crate) fn tls_provider(
     min_version: &str,
     max_version: &str,
 ) -> Result<rustls::crypto::CryptoProvider> {
+    // Xray ignores a version it does not know. TLS 1.0 and 1.1 are not offered by
+    // this stack, so as a minimum they mean the 1.2 floor; as a maximum they cannot
+    // be honoured and stay an error.
+    let min_version = match min_version {
+        "1.0" | "1.1" => "1.2",
+        "1.2" | "1.3" => min_version,
+        _ => "",
+    };
+    let max_version = match max_version {
+        "1.2" | "1.3" | "1.0" | "1.1" => max_version,
+        _ => "",
+    };
     match (min_version, max_version) {
         ("" | "1.2", "" | "1.3") => Ok(DEFAULT_PROVIDER),
         ("" | "1.2", "1.2") => Ok(DEFAULT_TLS12_PROVIDER),
@@ -2552,9 +3000,7 @@ pub(crate) fn reality_tls(
     );
     let parse_id = |id: &str| -> Result<Vec<u8>> {
         ensure!(
-            id.len() <= 16
-                && id.len() % 2 == 0
-                && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            id.len() <= 16 && id.len() % 2 == 0 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid REALITY short ID"
         );
         (0..id.len())
@@ -2623,11 +3069,14 @@ pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
         .iter()
         .map(|id| {
             let mut padded = [0u8; 8];
-            for (i, chunk) in id.as_bytes().chunks_exact(2).enumerate() {
+            for (i, chunk) in id.as_bytes().chunks_exact(2).take(8).enumerate() {
                 let s = std::str::from_utf8(chunk).unwrap_or("00");
                 padded[i] = u8::from_str_radix(s, 16).unwrap_or(0);
             }
-            padded.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            padded
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         })
         .collect();
     let target_type = match &reality.target {
@@ -2705,11 +3154,7 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
                 lp.downlink_only_secs = v;
             }
             if let Some(bs) = cfg.buffer_size {
-                lp.buffer_size = if bs < 0 {
-                    -1
-                } else {
-                    bs.saturating_mul(1024)
-                };
+                lp.buffer_size = if bs < 0 { -1 } else { bs.saturating_mul(1024) };
             }
             lp.stats_user_uplink = cfg.stats_user_uplink;
             lp.stats_user_downlink = cfg.stats_user_downlink;
@@ -3335,5 +3780,39 @@ mod api_inbound_tests {
         .unwrap();
         assert_eq!(config.api_tcp, Some("127.0.0.1:10090".parse().unwrap()));
         assert!(config.dokodemo.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod read_and_merge_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn merge_honours_tail_file_name_and_jsonc() {
+        let dir = std::env::temp_dir().join(format!("xrust-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("00_base.json");
+        let head = dir.join("10_extra.json");
+        let tail = dir.join("99_tail.json");
+        std::fs::write(&base, r#"{"outbounds": [{"tag": "a"}]}"#).unwrap();
+        std::fs::write(
+            &head,
+            "// comment\n{\"outbounds\": [{\"tag\": \"h\"},], # x\n}",
+        )
+        .unwrap();
+        std::fs::write(&tail, "/* c */ {\"outbounds\": [{\"tag\": \"z\"}]}").unwrap();
+        let args: Vec<String> = [&base, &head, &tail]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let merged = read_and_merge(&args).await.unwrap();
+        let tags: Vec<&str> = merged["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["tag"].as_str().unwrap())
+            .collect();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(tags, ["h", "a", "z"]);
     }
 }

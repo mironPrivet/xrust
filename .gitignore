@@ -1,13 +1,11 @@
 # Rust build output
-#
-# Unanchored so it also covers the independent tooling workspace at
-# tools/target, which a root-anchored `/target` would miss.
 target/
 /dist/
 
 # Local runtime configuration
 /config.toml
 /.env
+.env
 
 # Secrets
 /secrets/
@@ -19,42 +17,33 @@ target/
 *.pcap
 *.pcapng
 
-# Temporary test output
+# Temporary / diagnostic output
 /test-output/
-/scripts/__pycache__/
-/fuzz/artifacts/
-/fuzz/corpus/
-/fuzz/coverage/
-/benchmarks/xrust-matrix.*/
-/benchmarks/deployment.*/
-/benchmarks/soak.*/
-/benchmarks/.asset-cache/
-/fuzz/target/
 /artifacts/
+/diagnostics/
 
-# Editor files
+# Editor and OS files
 __pycache__/
+*.pyc
 *.swp
 *.swo
 /.idea/
 /.vscode/
-/benchmarks/profile-validation/
-/benchmarks/profile-validation.*/
+.DS_Store
 
-# Transient diagnostic run output (bench pressure default)
-/diagnostics/
+# Leftovers of patches, backups, logs
+*.orig
+*.rej
+*.bak
+*.log
 
-# Review mirror: omit local benchmark evidence archives and captures.
-/benchmarks/evidence/
-
-# RemnaNode Rust prototype
+# RemnaNode Rust prototype (patched REALITY checkout is created by install.py,
+# it is not part of this repository)
 /reality-rs/
 /xray-go
 /xray-go.exe
 /prototype/target/
 /prototype/target-musl/
-*.pyc
-.env
 
 # Standalone test builds of the shared crate (it is outside every workspace).
 /crates/xcommon/Cargo.lock

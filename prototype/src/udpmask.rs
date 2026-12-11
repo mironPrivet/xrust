@@ -120,10 +120,35 @@ impl UdpMask {
         self.obfs.is_none() && self.hop.is_none() && self.layers.is_empty()
     }
 
+    /// Gecko fragmentation next to a non-filter layer is not implemented.
+    fn gecko_with_layers(&self) -> bool {
+        self.obfs.as_ref().is_some_and(|obfs| obfs.gecko.is_some())
+            && self
+                .layers
+                .layers
+                .iter()
+                .any(|l| !matches!(l, UdpLayer::Filter(_)))
+    }
+
     pub fn compile(masks: &[Mask], client: bool) -> Result<Self> {
         let mut out = Self::default();
+        // Go puts the LAST mask closest to the wire. xrust keeps salamander
+        // outside all layers and udphop at the socket, so only those orders
+        // are representable; the rest is rejected instead of silently
+        // producing a different wire format.
+        let mut after_salamander = false;
+        let mut after_hop = false;
         for mask in masks {
-            match mask.kind.as_str() {
+            let kind = mask.kind.as_str();
+            ensure!(
+                !after_hop,
+                "udphop must be the last UDP finalmask (as in Xray)"
+            );
+            ensure!(
+                !after_salamander || matches!(kind, "filter" | "udphop"),
+                "salamander must be the last UDP finalmask before udphop; {kind} after it is not supported"
+            );
+            match kind {
                 "salamander" => {
                     ensure!(out.obfs.is_none(), "duplicate salamander UDP obfuscation");
                     let settings: SalamanderSettings =
@@ -147,6 +172,7 @@ impl UdpMask {
                         keyed: Blake2b::new_with_prefix(settings.password.as_bytes()),
                         gecko,
                     });
+                    after_salamander = true;
                 }
                 "udphop" => {
                     ensure!(client, "udphop is for outbounds only");
@@ -179,6 +205,7 @@ impl UdpMask {
                     ensure!(local || remote || once, "udphop without a mode");
                     // Without a remote mode the dialled address is kept.
                     let rewrite = remote || once;
+                    after_hop = true;
                     out.hop = Some(Hop {
                         local,
                         remote,
@@ -200,14 +227,24 @@ impl UdpMask {
                 }
             }
         }
+        ensure!(
+            !out.gecko_with_layers(),
+            "salamander packetSize (gecko) cannot be combined with other UDP finalmask layers"
+        );
         Ok(out)
     }
 
     /// Encodes a single UDP payload through all configured layers (and `salamander` if present).
     /// Returns `(noise_packets_to_send_first, encoded_packet)`.
     pub fn seal_packet(&self, peer: SocketAddr, payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
-        let (noise_out, mut buf) = self.layers.seal(peer, payload)?;
+        let (mut noise_out, mut buf) = self.layers.seal(peer, payload)?;
         if let Some(obfs) = &self.obfs {
+            // Noise sits above salamander in the list, so it is obfuscated too.
+            for noise in &mut noise_out {
+                let mut sealed = Vec::with_capacity(SALT + noise.len());
+                obfs.seal(noise, &mut sealed);
+                *noise = sealed;
+            }
             let mut sealed = Vec::with_capacity(SALT + buf.len());
             obfs.seal(&buf, &mut sealed);
             buf = sealed;
@@ -388,6 +425,14 @@ impl Reassembly {
             chunk: data,
         } = gecko::parse_frame(frame)?;
         let key = (from, id);
+        // An expired partial must not be completed by a later message reusing the id.
+        if self
+            .packets
+            .get(&key)
+            .is_some_and(|p| p.deadline <= Instant::now())
+        {
+            self.packets.remove(&key);
+        }
         if !self.packets.contains_key(&key) {
             let now = Instant::now();
             self.packets.retain(|_, partial| partial.deadline > now);
@@ -458,6 +503,12 @@ impl std::fmt::Debug for Masked {
 }
 
 impl Masked {
+    /// Layers other than a lone filter go through `seal_packet`/`open_packet`;
+    /// with gecko only a filter can be present (see `compile`).
+    fn layered(&self) -> bool {
+        !self.layers.is_empty() && self.obfs.as_ref().is_none_or(|obfs| obfs.gecko.is_none())
+    }
+
     fn mask_view(&self) -> UdpMask {
         UdpMask {
             obfs: self.obfs.clone(),
@@ -547,6 +598,10 @@ impl Masked {
             meta.stride = stride.saturating_sub(SALT).max(1);
             return;
         }
+        if !self.layers.permits(meta.addr.ip()) {
+            meta.len = 0;
+            return;
+        }
         // Frames and packets are told apart only once in the clear, and their
         // lengths differ, so each packet is handed on by itself.
         let mut ready = Vec::new();
@@ -622,6 +677,9 @@ impl AsyncUdpSocket for Masked {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
         let socket = self.sockets.read().unwrap().current.clone();
+        // Layer state is keyed by the address quinn dialled (receive is
+        // normalised to it), not by the hopped destination.
+        let layer_peer = transmit.destination;
         let destination = match &self.hop {
             Some(hop) => *hop.now.read().unwrap(),
             None => transmit.destination,
@@ -638,11 +696,11 @@ impl AsyncUdpSocket for Masked {
             .unwrap_or(transmit.contents.len())
             .max(1);
 
-        if !self.layers.is_empty() {
+        if self.layered() {
             let mask = self.mask_view();
             for packet in transmit.contents.chunks(segment) {
                 let (noises, wire) = mask
-                    .seal_packet(transmit.destination, packet)
+                    .seal_packet(layer_peer, packet)
                     .map_err(|e| io::Error::other(e.to_string()))?;
                 for n in noises {
                     let _ = socket.try_send(&Transmit {
@@ -730,7 +788,7 @@ impl AsyncUdpSocket for Masked {
             if let Some(hop) = &self.hop {
                 meta.addr = hop.peer;
             }
-            if !self.layers.is_empty() {
+            if self.layered() {
                 self.unmask_layers(buffer, meta);
             } else if let Some(obfs) = &self.obfs {
                 self.unmask(obfs, buffer, meta);
@@ -845,6 +903,42 @@ mod tests {
             b"hello world"
         );
         assert!(reassembly.packets.is_empty());
+    }
+
+    #[test]
+    fn unrepresentable_layer_orders_are_rejected() {
+        let layer = serde_json::json!({"type": "mkcp-aes128gcm", "settings": {"password": "kcp-password-1"}});
+        let salamander =
+            serde_json::json!({"type": "salamander", "settings": {"password": "salamander-pw"}});
+        let gecko = serde_json::json!({"type": "salamander", "settings": {
+            "password": "salamander-pw", "packetSize": "400-600"}});
+        let hop = serde_json::json!({"type": "udphop", "settings": {
+            "mode": "intervalLocal", "interval": "10-20"}});
+        // [layer, salamander] is the Xray order; [salamander, layer] is not.
+        assert!(compile(serde_json::json!([layer, salamander]), true).is_ok());
+        assert!(compile(serde_json::json!([salamander, layer]), true).is_err());
+        // udphop must be last; gecko cannot share the list with real layers.
+        assert!(compile(serde_json::json!([salamander, hop]), true).is_ok());
+        assert!(compile(serde_json::json!([hop, salamander]), true).is_err());
+        assert!(compile(serde_json::json!([layer, gecko]), true).is_err());
+        assert!(compile(serde_json::json!([gecko]), true).is_ok());
+    }
+
+    #[test]
+    fn noise_is_obfuscated_when_below_salamander() {
+        let mask = compile(
+            serde_json::json!([
+                {"type": "noise", "settings": {"noise": [{"packet": [1, 2, 3, 4]}]}},
+                {"type": "salamander", "settings": {"password": "salamander-pw"}}
+            ]),
+            true,
+        )
+        .unwrap();
+        let peer: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        let (noise, _) = mask.seal_packet(peer, b"payload").unwrap();
+        assert!(!noise.is_empty());
+        // Salt + obfuscated bytes, not the plain packet.
+        assert_eq!(noise[0].len(), SALT + 4);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # xrust Engineering Constitution
 
+> **Статус структуры (после чистки):** рабочий код теперь только `prototype/` и `crates/xcommon`; корневой `src/`, `tools/` (`cargo dev`), `fuzz/`, `benches/`, `crates/rr-*`, `docs/en`, `docs/adr` из репозитория удалены (остались в git-истории). Пункты ниже про `cargo dev`, эти каталоги и ADR относятся к удалённому ядру. Актуальная карта и команды: [docs/MAP.md](docs/MAP.md).
+
 This file is the normative engineering constitution for every contributor —
 human and autonomous coding agent alike — working in the xrust
 repository. It is binding law, not advice.

@@ -73,7 +73,8 @@ impl Client {
 pub struct Profile {
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     settings: Settings,
     stream_settings: Stream,
     sniffing: Option<Sniffing>,
@@ -132,14 +133,42 @@ struct Tls {
     _max_version: String,
 }
 
+/// Xray's `HysteriaConfig`. Unknown names are ignored there and here (with a warning,
+/// see `Inbound::parse`).
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 struct HysteriaSettings {
     version: u8,
     auth: String,
     udp_idle_timeout: u64,
     masquerade: crate::masquerade::Settings,
+    /// Not in Xray 26.11.9 (its decoder ignores it), but a panel passes it on from
+    /// Hysteria's own server option: congestion control ignores the bandwidth the
+    /// client declares, so Brutal never starts and BBR carries the connection.
+    ignore_client_bandwidth: bool,
 }
+
+/// The names `HysteriaSettings` reads.
+const HYSTERIA_SETTINGS: &[&str] = &[
+    "version",
+    "auth",
+    "udpIdleTimeout",
+    "masquerade",
+    "ignoreClientBandwidth",
+];
+
+/// The names `masquerade` reads, as Xray's `Masquerade`.
+const MASQUERADE_SETTINGS: &[&str] = &[
+    "type",
+    "dir",
+    "url",
+    "rewriteHost",
+    "xForwarded",
+    "insecure",
+    "content",
+    "headers",
+    "statusCode",
+];
 
 pub struct Inbound {
     pub tag: String,
@@ -152,6 +181,8 @@ pub struct Inbound {
     udp_idle: Duration,
     masquerade: Arc<Masquerade>,
     congestion: Congestion,
+    /// `ignoreClientBandwidth`: Brutal is left out, as when the client names no rate.
+    ignore_client_bandwidth: bool,
     up: u64,
     down: u64,
     quic: Params,
@@ -160,6 +191,17 @@ pub struct Inbound {
 
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
+        let what = format!(
+            "Hysteria inbound {}",
+            value["tag"].as_str().unwrap_or("untagged")
+        );
+        let hysteria = value.pointer("/streamSettings/hysteriaSettings");
+        crate::config::warn_unknown_fields(hysteria, HYSTERIA_SETTINGS, &what);
+        crate::config::warn_unknown_fields(
+            hysteria.and_then(|settings| settings.get("masquerade")),
+            MASQUERADE_SETTINGS,
+            &format!("{what} masquerade"),
+        );
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Hysteria inbound")?;
         let stream = profile.stream_settings;
@@ -202,7 +244,11 @@ impl Inbound {
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(
-                profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                crate::config::listen_ip(
+                    profile.listen.as_deref(),
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                )
+                .context("invalid Hysteria listen address")?,
                 profile.port,
             ),
             users: Arc::new(RwLock::new(users)),
@@ -215,11 +261,32 @@ impl Inbound {
             }),
             masquerade: Arc::new(Masquerade::compile(settings.masquerade)?),
             congestion,
+            ignore_client_bandwidth: settings.ignore_client_bandwidth,
             up,
             down,
             quic,
             udp_mask,
         })
+    }
+
+    pub(crate) fn udp_idle_seconds(&self) -> u64 {
+        self.udp_idle.as_secs()
+    }
+
+    pub(crate) fn ignore_client_bandwidth(&self) -> bool {
+        self.ignore_client_bandwidth
+    }
+
+    /// Brutal's rate in bytes per second for a client that can receive `receive`;
+    /// 0 leaves the connection to BBR (Xray's hub.go).
+    fn brutal_rate(&self, receive: u64) -> u64 {
+        match self.congestion {
+            Congestion::Brutal if self.up != 0 && receive != 0 && !self.ignore_client_bandwidth => {
+                self.up.min(receive)
+            }
+            Congestion::ForceBrutal => self.up,
+            _ => 0,
+        }
     }
 
     fn authenticate(&self, auth: &str) -> Option<(Client, u16)> {
@@ -422,12 +489,8 @@ async fn authenticate(
             return Ok(None);
         };
         let (request, mut stream) = timeout(CONNECT_TIMEOUT, resolver.resolve_request()).await??;
-        let is_hysteria_host = request.uri().host() == Some("hysteria")
-            || request
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-                == Some("hysteria");
+        // Go checks only r.Host (the :authority), never a separate Host header.
+        let is_hysteria_host = request.uri().host() == Some("hysteria");
         let auth = (request.method() == http::Method::POST
             && is_hysteria_host
             && request.uri().path() == "/auth")
@@ -448,18 +511,15 @@ async fn authenticate(
             .get("hysteria-cc-rx")
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .unwrap_or(0);
-        rate.store(
-            match inbound.congestion {
-                Congestion::Brutal if inbound.up != 0 && receive != 0 => inbound.up.min(receive),
-                Congestion::ForceBrutal => inbound.up,
-                _ => 0,
-            },
-            Relaxed,
-        );
+        rate.store(inbound.brutal_rate(receive), Relaxed);
         let response = http::Response::builder()
             .status(STATUS_AUTH_OK)
             .header("hysteria-udp", "true")
-            .header("hysteria-cc-rx", inbound.down)
+            // 0 tells the client the server takes no declared rate, so it runs BBR too.
+            .header(
+                "hysteria-cc-rx",
+                if inbound.ignore_client_bandwidth { 0 } else { inbound.down },
+            )
             .header("hysteria-padding", padding(256, 2048));
         stream.send_response(response.body(())?).await?;
         stream.finish().await?;
@@ -549,6 +609,15 @@ async fn read_varint(input: &mut (impl AsyncRead + Unpin)) -> Result<u64> {
     Ok(value)
 }
 
+pub(crate) fn varint_len(value: u64) -> usize {
+    match value {
+        0..64 => 1,
+        64..16_384 => 2,
+        16_384..1_073_741_824 => 4,
+        _ => 8,
+    }
+}
+
 pub(crate) fn put_varint(buffer: &mut impl BufMut, value: u64) {
     match value {
         0..64 => buffer.put_u8(value as u8),
@@ -626,11 +695,10 @@ async fn tcp_stream(
             read_varint(&mut receive).await? == FRAME_TCP_REQUEST,
             "not a Hysteria TCP request"
         );
-        let length = read_varint(&mut receive).await? as usize;
-        ensure!(
-            (1..=MAX_ADDRESS).contains(&length),
-            "invalid address length"
-        );
+        let length = usize::try_from(read_varint(&mut receive).await?)
+            .ok()
+            .filter(|length| (1..=MAX_ADDRESS).contains(length))
+            .context("invalid address length")?;
         let mut address = vec![0; length];
         receive.read_exact(&mut address).await?;
         let padding = read_varint(&mut receive).await?;
@@ -736,7 +804,8 @@ impl Datagram {
     }
 
     pub fn encode(&self) -> Bytes {
-        let mut out = BytesMut::with_capacity(UDP_HEADER + 2 + self.address.len() + self.data.len());
+        let mut out =
+            BytesMut::with_capacity(UDP_HEADER + 2 + self.address.len() + self.data.len());
         out.put_u32(self.session);
         out.put_u16(self.packet);
         out.put_u8(self.fragment);
@@ -747,9 +816,14 @@ impl Datagram {
         out.freeze()
     }
 
+    /// Exact encoded header length (varint length of the address is 1/2/4/8 bytes).
+    fn header_size(&self) -> usize {
+        UDP_HEADER + varint_len(self.address.len() as u64) + self.address.len()
+    }
+
     /// Splits a packet into datagrams of at most `limit` bytes.
     pub fn fragments(self, limit: usize, id: u16) -> Vec<Self> {
-        let header = UDP_HEADER + 2 + self.address.len();
+        let header = self.header_size();
         if header + self.data.len() <= limit {
             return vec![self];
         }
@@ -854,6 +928,31 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
     }
 }
 
+/// Last-activity clock of one UDP session, shared by the uplink and downlink halves.
+struct Activity {
+    start: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn deadline(&self, idle: Duration) -> tokio::time::Instant {
+        let last = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
+        self.start + Duration::from_millis(last) + idle
+    }
+}
+
 async fn udp_session(
     connection: quinn::Connection,
     session: Arc<Session>,
@@ -868,10 +967,25 @@ async fn udp_session(
         sniffing: &session.inbound.sniffing,
         flow: session.flow(),
     };
+    let activity = Activity::new();
+    let idle = session.inbound.udp_idle;
     let send = async {
-        while let Ok(Some(packet)) = timeout(session.inbound.udp_idle, input.recv()).await {
-            if packets.send(packet).await.is_err() {
-                break;
+        // Idle time counts traffic in both directions, as Go's InterConn does.
+        loop {
+            let deadline = activity.deadline(idle);
+            tokio::select! {
+                packet = input.recv() => {
+                    let Some(packet) = packet else { break };
+                    activity.touch();
+                    if packets.send(packet).await.is_err() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    if activity.deadline(idle) <= tokio::time::Instant::now() {
+                        break;
+                    }
+                }
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -879,6 +993,7 @@ async fn udp_session(
     let receive = async {
         let mut next: u16 = 0;
         while let Some(reply) = replies.recv().await {
+            activity.touch();
             let Some(limit) = connection.max_datagram_size() else {
                 continue;
             };
@@ -908,6 +1023,114 @@ async fn udp_session(
 mod tests {
     use super::*;
 
+    fn inbound_json(settings: serde_json::Value, quic: serde_json::Value) -> serde_json::Value {
+        let key = rcgen::generate_simple_self_signed(vec!["hy2.test".into()]).unwrap();
+        let pem = |text: String| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        serde_json::json!({
+            "tag": "hy2", "port": 8443, "protocol": "hysteria",
+            "settings": {"version": 2, "clients": [{"auth": "pw", "email": "a@b"}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [{
+                    "certificate": pem(key.cert.pem()),
+                    "key": pem(key.signing_key.serialize_pem()),
+                    "usage": "encipherment", "buildChain": true}]},
+                "hysteriaSettings": settings,
+                "finalmask": {"quicParams": quic},
+            }
+        })
+    }
+
+    #[test]
+    fn go_only_fields_do_not_reject_the_inbound() {
+        // The names Xray's decoder ignores, as a panel sends them.
+        let inbound = Inbound::parse(inbound_json(
+            serde_json::json!({
+                "version": 2, "auth": "", "udpIdleTimeout": 30,
+                "ignoreClientBandwidth": true, "someFutureOption": 1,
+                "masquerade": {"type": "string", "content": "hi", "statusCode": 200,
+                               "unknownMasq": true}
+            }),
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        assert!(inbound.ignore_client_bandwidth);
+        assert_eq!(inbound.udp_idle, Duration::from_secs(30));
+        assert_eq!(inbound.address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn listen_is_optional_empty_or_localhost() {
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        assert!(value.get("listen").is_none());
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        value["listen"] = serde_json::json!("");
+        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        value["listen"] = serde_json::json!("localhost");
+        assert!(
+            Inbound::parse(value.clone())
+                .unwrap()
+                .address
+                .ip()
+                .is_loopback()
+        );
+        value["listen"] = serde_json::json!("192.0.2.7");
+        assert_eq!(
+            Inbound::parse(value.clone())
+                .unwrap()
+                .address
+                .ip()
+                .to_string(),
+            "192.0.2.7"
+        );
+        value["listen"] = serde_json::json!("not-an-address");
+        assert!(Inbound::parse(value).is_err());
+    }
+
+    #[test]
+    fn validation_xray_has_still_applies() {
+        for (settings, message) in [
+            (serde_json::json!({"version": 1}), "version 2"),
+            (serde_json::json!({"udpIdleTimeout": 1}), "udpIdleTimeout"),
+            (serde_json::json!({"udpIdleTimeout": 601}), "udpIdleTimeout"),
+            (
+                serde_json::json!({"masquerade": {"type": "nonsense"}}),
+                "unknown masquerade type",
+            ),
+        ] {
+            let error = Inbound::parse(inbound_json(settings, serde_json::json!({})))
+                .err()
+                .unwrap_or_else(|| panic!("{message} accepted"));
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn ignore_client_bandwidth_keeps_brutal_off() {
+        let quic = serde_json::json!({"congestion": "brutal", "brutalUp": "100 mbps",
+                                      "brutalDown": "100 mbps"});
+        let honour = Inbound::parse(inbound_json(serde_json::json!({}), quic.clone())).unwrap();
+        let ignore = Inbound::parse(inbound_json(
+            serde_json::json!({"ignoreClientBandwidth": true}),
+            quic,
+        ))
+        .unwrap();
+        let client = 5_000_000;
+        assert_eq!(honour.brutal_rate(client), client);
+        assert_eq!(honour.brutal_rate(0), 0);
+        assert_eq!(ignore.brutal_rate(client), 0);
+        assert_eq!(ignore.brutal_rate(0), 0);
+
+        let forced = Inbound::parse(inbound_json(
+            serde_json::json!({"ignoreClientBandwidth": true}),
+            serde_json::json!({"congestion": "force-brutal", "brutalUp": "100 mbps"}),
+        ))
+        .unwrap();
+        // 100 mbps = 100 * 2^20 / 8 (Go Bandwidth.Bps uses binary multiples).
+        assert_eq!(forced.brutal_rate(0), 13_107_200);
+    }
+
     #[test]
     fn datagrams_split_and_join() {
         let datagram = Datagram {
@@ -931,6 +1154,37 @@ mod tests {
             whole.unwrap(),
             (0..3000).map(|i| i as u8).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn fragment_header_size_is_exact() {
+        let address = "192.0.2.1:53".to_string();
+        let mut datagram = Datagram {
+            session: 1,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address,
+            data: Bytes::new(),
+        };
+        assert_eq!(datagram.header_size(), UDP_HEADER + 1 + 12);
+        // Exactly fits the limit: no fragmentation.
+        datagram.data = vec![7u8; 1200 - datagram.header_size()].into();
+        assert_eq!(datagram.fragments(1200, 3).len(), 1);
+        assert_eq!(varint_len(63), 1);
+        assert_eq!(varint_len(64), 2);
+        assert_eq!(varint_len(16_384), 4);
+        assert_eq!(varint_len(1 << 30), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_deadline_moves_with_traffic() {
+        let activity = Activity::new();
+        let idle = Duration::from_secs(60);
+        let first = activity.deadline(idle);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        activity.touch();
+        assert_eq!(activity.deadline(idle) - first, Duration::from_secs(30));
     }
 
     #[test]

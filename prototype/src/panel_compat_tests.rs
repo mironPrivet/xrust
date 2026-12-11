@@ -313,3 +313,375 @@ async fn routing_accepts_string_list_and_source_local_ports() {
         "DIRECT"
     );
 }
+
+// Remnanode hands the core Xray's own profiles, where most inbound fields are optional.
+
+#[tokio::test]
+async fn an_empty_profile_loads_and_idles_as_in_xray() {
+    for profile in [
+        json!({}),
+        json!({"log": {"loglevel": "warning"}}),
+        json!({"inbounds": [], "outbounds": []}),
+        json!({"outbounds": [direct()]}),
+    ] {
+        let config = load(profile.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{profile}: {error:#}"));
+        assert!(config.inbounds.is_empty() && config.dokodemo.is_empty());
+    }
+}
+
+#[test]
+fn the_reload_path_takes_the_same_profiles() {
+    // `{}` and a profile without outbounds, as Remnanode may send them.
+    for profile in [json!({}), json!({"inbounds": []}), json!({"log": {}})] {
+        let parts = crate::config::parse_reload_parts(profile.clone())
+            .unwrap_or_else(|error| panic!("{profile}: {error:#}"));
+        assert!(parts.inbounds.is_empty() && parts.hysteria.is_empty());
+    }
+    // No `listen` and a Hysteria setting this core's own schema never had.
+    let hysteria = hysteria_in(json!({"version": 2, "ignoreClientBandwidth": true}));
+    assert!(hysteria.get("listen").is_none());
+    let mut dokodemo = json!({"tag": "dk", "port": 18445, "protocol": "dokodemo-door",
+        "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"}});
+    let parts =
+        crate::config::parse_reload_parts(json!({"inbounds": [hysteria, dokodemo.clone()]}))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(parts.hysteria.len(), 1);
+    assert!(parts.hysteria[0].ignore_client_bandwidth());
+    assert_eq!(parts.dokodemo.len(), 1);
+    dokodemo["listen"] = json!("localhost");
+    let parts = crate::config::parse_reload_parts(json!({"inbounds": [dokodemo]})).unwrap();
+    assert!(parts.dokodemo[0].address.ip().is_loopback());
+}
+
+#[tokio::test]
+async fn the_legacy_test_fixture_still_takes_its_own_path() {
+    let error = load(json!({"listen": "127.0.0.1:1", "targets": ["127.0.0.1:2"]}))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("legacy test fixture"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn inbounds_without_listen_bind_every_address() {
+    let reality = json!({"network": "raw", "security": "reality", "realitySettings": {
+        "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"],
+        "dest": "a.test:443"}});
+    let mut vless = vless_in(reality);
+    vless.as_object_mut().unwrap().remove("listen");
+    let ss = json!({"tag": "ss", "port": 18444, "protocol": "shadowsocks",
+        "settings": {"method": "chacha20-ietf-poly1305", "password": "pw", "network": "tcp,udp"}});
+    let dokodemo = json!({"tag": "dk", "port": 18445, "protocol": "dokodemo-door",
+        "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"}});
+    let config = load(json!({
+        "inbounds": [vless, ss, dokodemo],
+        "outbounds": [direct()]
+    }))
+    .await
+    .unwrap_or_else(|error| panic!("{error:#}"));
+    let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    assert_eq!(config.inbounds[0].address.ip(), any);
+    assert_eq!(config.shadowsocks[0].address.ip(), any);
+    assert_eq!(config.dokodemo[0].address.ip(), any);
+    // Empty and `localhost` as Xray reads them.
+    let mut empty = json!({"tag": "e", "port": 18447, "protocol": "dokodemo-door",
+        "listen": "", "settings": {"address": "127.0.0.1", "port": 80}});
+    let config = load(json!({"inbounds": [empty.clone()], "outbounds": [direct()]}))
+        .await
+        .unwrap();
+    assert_eq!(config.dokodemo[0].address.ip(), any);
+    empty["listen"] = json!("localhost");
+    let config = load(json!({"inbounds": [empty], "outbounds": [direct()]}))
+        .await
+        .unwrap();
+    assert!(config.dokodemo[0].address.ip().is_loopback());
+}
+
+#[tokio::test]
+async fn a_profile_without_outbounds_loads_and_drops_traffic() {
+    let config = load(json!({"inbounds": [socks_in()]})).await.unwrap();
+    assert_eq!(config.local.len(), 1);
+}
+
+fn hysteria_in(settings: Value) -> Value {
+    let key = rcgen::generate_simple_self_signed(vec!["hy2.test".into()]).unwrap();
+    let pem = |text: String| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    // No `listen`, as the panel writes it.
+    json!({"tag": "hy2", "port": 18443, "protocol": "hysteria",
+        "settings": {"version": 2, "clients": [{"auth": "pw", "email": "a@b"}]},
+        "streamSettings": {"network": "hysteria", "security": "tls",
+            "tlsSettings": {"certificates": [{"certificate": pem(key.cert.pem()),
+                "key": pem(key.signing_key.serialize_pem()), "usage": "encipherment"}]},
+            "hysteriaSettings": settings}})
+}
+
+#[tokio::test]
+async fn hysteria_inbound_takes_the_panel_shape() {
+    let settings = json!({"version": 2, "auth": "", "udpIdleTimeout": 60,
+        "ignoreClientBandwidth": true, "masquerade": {"type": "string", "content": "ok"}});
+    let config = load(json!({"inbounds": [hysteria_in(settings)], "outbounds": [direct()]}))
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(config.hysteria.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn config_fetch_waits_for_remnanodes_socket_and_names_it_on_failure() {
+    use std::os::linux::net::SocketAddrExt;
+
+    let name = format!("rwint-test-{}", uuid::Uuid::new_v4().simple());
+    // Nobody listens: the error says which socket and why, as Xray's does.
+    let error = crate::config::load_many(&[format!("@{name}-absent:/internal/get-config?token=t")])
+        .await
+        .err()
+        .unwrap();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains(&format!("@{name}-absent")) && text.contains("os error"),
+        "{text}"
+    );
+
+    // The server comes up a moment after the core was started.
+    let late = name.clone();
+    let server = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let address = std::os::unix::net::SocketAddr::from_abstract_name(late.as_bytes()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut request = vec![0; 1024];
+        let _ = stream.read(&mut request).await.unwrap();
+        let body = r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let config = crate::config::load_many(&[format!("@{name}:/internal/get-config?token=t")])
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert!(config.inbounds.is_empty());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_outbound_may_have_no_tag() {
+    let profile = json!({"inbounds": [socks_in()], "outbounds": [{"protocol": "freedom"}]});
+    load(profile)
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+const UUID_A: &str = "00000000-0000-0000-0000-00000000000a";
+const UUID_B: &str = "00000000-0000-0000-0000-00000000000b";
+
+fn reality_stream(extra: Value) -> Value {
+    let mut stream = json!({"network": "raw", "security": "reality", "realitySettings": {
+        "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"], "dest": "a.test:443"}});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        stream[key] = value.clone();
+    }
+    stream
+}
+
+async fn rejects(inbound: Value) {
+    let profile = json!({"inbounds": [inbound], "outbounds": [direct()]});
+    assert!(load(profile).await.is_err());
+}
+
+#[tokio::test]
+async fn vless_settings_take_users_testseed_and_unknown_fields() {
+    let mut inbound = vless_in(reality_stream(json!({
+        "address": "1.2.3.4", "port": 1, "kcpSettings": {"mtu": 1350},
+        "hysteriaSettings": {"auth": "x"}, "masqueSettings": {}, "xdriveSettings": {},
+        "unknownBlock": {"a": 1}})));
+    inbound["settings"] = json!({
+        "decryption": "none", "testseed": [900, 500, 900, 256], "futureField": true,
+        "users": [{"id": UUID_A, "email": "a@x", "testseed": [1, 2, 3, 4], "reverse": {"tag": "r"},
+                   "unknownClientField": 1}]});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(config.inbounds[0].users.read().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn vless_clients_win_over_users_and_may_be_absent() {
+    let mut inbound = vless_in(reality_stream(json!({})));
+    inbound["settings"] = json!({"decryption": "none",
+        "clients": [{"id": UUID_A}], "users": [{"id": UUID_B}, {"id": UUID_A}]});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap();
+    assert_eq!(config.inbounds[0].users.read().unwrap().len(), 1);
+
+    let mut inbound = vless_in(reality_stream(json!({})));
+    inbound["settings"] = json!({"decryption": "none"});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap();
+    assert!(config.inbounds[0].users.read().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vless_client_encryption_and_duplicate_email_stay_strict() {
+    let mut inbound = vless_in(reality_stream(json!({})));
+    inbound["settings"]["clients"] = json!([{"id": UUID_A, "encryption": "none"}]);
+    rejects(inbound).await;
+
+    let mut inbound = vless_in(reality_stream(json!({})));
+    inbound["settings"]["clients"] =
+        json!([{"id": UUID_A, "email": "A@x"}, {"id": UUID_B, "email": "a@X"}]);
+    rejects(inbound).await;
+
+    let mut inbound = vless_in(reality_stream(json!({})));
+    inbound["settings"]["clients"] = json!([{"id": UUID_A}, {"id": UUID_B}]);
+    accepts(inbound, direct()).await;
+}
+
+#[tokio::test]
+async fn inbound_without_stream_settings_is_raw_tcp_and_port_may_be_a_string() {
+    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "18444", "protocol": "VLESS",
+        "settings": {"decryption": "none", "clients": [{"id": UUID_A}]}});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert!(matches!(
+        config.inbounds[0].transport,
+        crate::config::Transport::Raw
+    ));
+    assert_eq!(config.inbounds[0].address.port(), 18444);
+
+    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1000-2000",
+        "protocol": "vless", "settings": {"decryption": "none"}});
+    rejects(inbound).await;
+}
+
+#[tokio::test]
+async fn network_and_security_names_are_case_insensitive_and_method_replaces_network() {
+    let mut stream = reality_stream(json!({}));
+    stream["network"] = json!("RAW");
+    stream["security"] = json!("Reality");
+    accepts(vless_in(stream), direct()).await;
+
+    let mut stream = reality_stream(json!({}));
+    stream["network"] = json!("ws");
+    stream["method"] = json!("tcp");
+    accepts(vless_in(stream), direct()).await;
+}
+
+#[tokio::test]
+async fn settings_of_other_networks_are_ignored() {
+    let stream = reality_stream(json!({
+        "tcpSettings": {"header": {"type": "none"}}, "wsSettings": {"path": "/x"},
+        "grpcSettings": {"serviceName": "s"}, "httpupgradeSettings": {"path": "/h"},
+        "xhttpSettings": {"path": "/x"}}));
+    let mut stream = stream;
+    stream["network"] = json!("xhttp");
+    accepts(vless_in(stream), direct()).await;
+
+    // tls/reality blocks left over without the matching security
+    let stream = json!({"network": "raw", "security": "none", "tlsSettings": {},
+        "realitySettings": {"privateKey": KEY}});
+    accepts(vless_in(stream), direct()).await;
+}
+
+#[tokio::test]
+async fn reality_inbound_takes_every_client_field_xray_knows() {
+    let stream = json!({"network": "raw", "security": "reality", "realitySettings": {
+        "privateKey": KEY, "serverNames": ["a.test"], "shortIds": ["01"], "dest": "a_b.test:443",
+        "type": "tcp", "masterKeyLog": "", "serverName": "a.test", "password": KEY,
+        "shortId": "01", "mldsa65Verify": "", "newInFutureXray": 1}});
+    accepts(vless_in(stream), direct()).await;
+}
+
+#[tokio::test]
+async fn sockopt_with_unknown_field_loads() {
+    let mut stream = reality_stream(json!({}));
+    stream["sockopt"] = json!({"tcpFastOpen": true, "futureOption": 1, "mark": 5});
+    accepts(vless_in(stream), direct()).await;
+}
+
+#[tokio::test]
+async fn policy_with_unknown_fields_loads() {
+    let profile = json!({"inbounds": [], "outbounds": [direct()], "policy": {
+        "levels": {"0": {"handshake": 4, "statsUserUplink": true, "futureKnob": 1}},
+        "system": {"statsInboundUplink": true, "other": true}, "extra": {}}});
+    load(profile)
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+#[tokio::test]
+async fn vision_flow_on_a_cleartext_transport_is_dropped_not_fatal() {
+    let mut inbound = vless_in(json!({"network": "raw", "security": "none"}));
+    inbound["settings"] = json!({"decryption": "none", "flow": "xtls-rprx-vision",
+        "clients": [{"id": UUID_A, "flow": "xtls-rprx-vision"}]});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert!(
+        config.inbounds[0]
+            .users
+            .read()
+            .unwrap()
+            .values()
+            .all(|u| !u.vision)
+    );
+}
+
+#[test]
+fn tls_inbound_alpn_string_and_extra_client_fields() {
+    let settings: crate::config::InboundTlsSettings = serde_json::from_value(json!({
+        "certificates": [{"certificateFile": "/a", "keyFile": "/b", "usage": "verify"}],
+        "alpn": "h2,http/1.1", "curvePreferences": "X25519", "pinnedPeerCertSha256": "x",
+        "verifyPeerCertByName": "y", "echConfigList": "z", "echSockopt": {}, "newField": 1}))
+    .unwrap();
+    let _ = settings;
+}
+
+#[test]
+fn tls_provider_ignores_unknown_and_floors_old_minimum() {
+    use crate::config::tls_provider;
+    assert!(tls_provider("1.0", "").is_ok());
+    assert!(tls_provider("1.1", "1.3").is_ok());
+    assert!(tls_provider("bogus", "bogus").is_ok());
+    assert!(tls_provider("1.3", "1.2").is_err());
+}
+
+#[tokio::test]
+async fn config_files_may_carry_comments_and_env_must_be_strings() {
+    let path = std::env::temp_dir().join(format!("xrust-jsonc-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        "// panel\n{\"outbounds\": [{\"tag\": \"d\", /* c */ \"protocol\": \"freedom\"},],}\n",
+    )
+    .unwrap();
+    let loaded = crate::config::load(path.to_str().unwrap()).await;
+    std::fs::remove_file(path).unwrap();
+    loaded.unwrap_or_else(|error| panic!("{error:#}"));
+
+    let bad = json!({"env": {"A_NUMBER": 1}, "outbounds": [direct()]});
+    assert!(load(bad).await.is_err());
+}
+
+#[test]
+fn reality_target_accepts_domain_with_underscore() {
+    assert!(crate::config::RealityTarget::parse("a_b.test:443").is_ok());
+    assert!(crate::config::RealityTarget::parse("a.test:0").is_err());
+    assert!(crate::config::RealityTarget::parse("a.test").is_err());
+}

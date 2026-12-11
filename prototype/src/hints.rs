@@ -294,8 +294,15 @@ impl NodeLoadSampler {
                     (cur_proc_bytes.saturating_sub(prev_proc_bytes) as f64 * 8.0) / dt_secs;
                 prev_proc_bytes = cur_proc_bytes;
 
+                // A proxied byte crosses the interface twice (RX and TX), and a link's
+                // capacity is per direction: use the busier direction, not RX + TX.
                 let iface_bps = match (prev_iface_bytes, cur_iface_bytes) {
-                    (Some(prev), Some(cur)) => (cur.saturating_sub(prev) as f64 * 8.0) / dt_secs,
+                    (Some((prev_rx, prev_tx)), Some((cur_rx, cur_tx))) => {
+                        let delta = cur_rx
+                            .saturating_sub(prev_rx)
+                            .max(cur_tx.saturating_sub(prev_tx));
+                        (delta as f64 * 8.0) / dt_secs
+                    }
                     _ => 0.0,
                 };
                 prev_iface_bytes = cur_iface_bytes;
@@ -526,11 +533,27 @@ fn read_cgroup_mem_util() -> Option<f32> {
     }
     let cur_str = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok()?;
     let cur_bytes: u64 = cur_str.trim().parse().ok()?;
-    Some((cur_bytes as f64 / max_bytes as f64).clamp(0.0, 1.0) as f32)
+    let inactive_file = std::fs::read_to_string("/sys/fs/cgroup/memory.stat")
+        .ok()
+        .map_or(0, |stat| parse_inactive_file(&stat));
+    Some(cgroup_mem_ratio(cur_bytes, inactive_file, max_bytes))
 }
 
-/// Reads total RX + TX bytes from Linux `/proc/net/dev` for `iface` (or all non-loopback if `None`).
-fn read_iface_bytes(iface: Option<&str>) -> Option<u64> {
+/// `inactive_file` from cgroup v2 `memory.stat` (reclaimable page cache).
+fn parse_inactive_file(stat: &str) -> u64 {
+    stat.lines()
+        .find_map(|line| line.strip_prefix("inactive_file "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Working-set ratio: page cache is reclaimable, so it is not memory pressure.
+fn cgroup_mem_ratio(current: u64, inactive_file: u64, max: u64) -> f32 {
+    (current.saturating_sub(inactive_file) as f64 / max as f64).clamp(0.0, 1.0) as f32
+}
+
+/// Reads total (RX, TX) bytes from Linux `/proc/net/dev` for `iface` (or all non-loopback if `None`).
+fn read_iface_bytes(iface: Option<&str>) -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
         let content = std::fs::read_to_string("/proc/net/dev").ok()?;
@@ -543,8 +566,9 @@ fn read_iface_bytes(iface: Option<&str>) -> Option<u64> {
     }
 }
 
-fn parse_proc_net_dev(content: &str, target_iface: Option<&str>) -> Option<u64> {
-    let mut sum = 0u64;
+fn parse_proc_net_dev(content: &str, target_iface: Option<&str>) -> Option<(u64, u64)> {
+    let mut sum_rx = 0u64;
+    let mut sum_tx = 0u64;
     let mut found = false;
     for line in content.lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else {
@@ -562,16 +586,27 @@ fn parse_proc_net_dev(content: &str, target_iface: Option<&str>) -> Option<u64> 
         if cols.len() >= 9 {
             let rx = cols[0].parse::<u64>().unwrap_or(0);
             let tx = cols[8].parse::<u64>().unwrap_or(0);
-            sum = sum.saturating_add(rx).saturating_add(tx);
+            sum_rx = sum_rx.saturating_add(rx);
+            sum_tx = sum_tx.saturating_add(tx);
             found = true;
         }
     }
-    found.then_some(sum)
+    found.then_some((sum_rx, sum_tx))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cgroup_memory_excludes_inactive_page_cache() {
+        let stat = "anon 100\ninactive_file 4096\nactive_file 10\n";
+        assert_eq!(parse_inactive_file(stat), 4096);
+        assert_eq!(parse_inactive_file("anon 1\n"), 0);
+        let ratio = cgroup_mem_ratio(10_000, 6_000, 10_000);
+        assert!((ratio - 0.4).abs() < 1e-6);
+        assert_eq!(cgroup_mem_ratio(100, 500, 1000), 0.0);
+    }
 
     #[test]
     fn proc_parsers_work() {
@@ -583,8 +618,8 @@ mod tests {
         assert!((util - 0.75).abs() < 1e-4);
 
         let net = "Inter-|   Receive |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n    lo: 999 0 0 0 0 0 0 0 999 0\n  eth0: 1000 1 0 0 0 0 0 0 2000 1\n  eth1: 500 1 0 0 0 0 0 0 500 1\n";
-        assert_eq!(parse_proc_net_dev(net, Some("eth0")), Some(3000));
-        assert_eq!(parse_proc_net_dev(net, None), Some(4000));
+        assert_eq!(parse_proc_net_dev(net, Some("eth0")), Some((1000, 2000)));
+        assert_eq!(parse_proc_net_dev(net, None), Some((1500, 2500)));
         assert_eq!(parse_proc_net_dev(net, Some("missing")), None);
     }
 

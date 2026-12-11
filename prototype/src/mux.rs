@@ -19,7 +19,7 @@ use crate::routing::Target;
 use crate::sniff::Detected;
 use crate::state::{Traffic, User};
 use crate::udp::{self, ContextInfo, Packet};
-use crate::vless::{put_target, read_target, vision_first};
+use crate::vless::{put_target, read_target_allow_zero_port, vision_first};
 
 const NEW: u8 = 1;
 const KEEP: u8 = 2;
@@ -29,8 +29,8 @@ const DATA: u8 = 1;
 const ERROR: u8 = 2;
 const TCP: u8 = 1;
 const UDP: u8 = 2;
-const MAX_SESSIONS: usize = 128;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SESSIONS: usize = 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_MAX_CHUNK: usize = 8192;
 const CLIENT_MAX_CONNECTIONS: usize = 1024;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -81,25 +81,20 @@ impl Frame {
         let mut metadata = &storage[..length];
         let id = metadata.read_u16().await?;
         let status = metadata.read_u8().await?;
-        let options = metadata.read_u8().await?;
-        ensure!(options & !(DATA | ERROR) == 0, "invalid Mux options");
+        // Go does not reject unknown option bits.
+        let options = metadata.read_u8().await? & (DATA | ERROR);
         let (network, target) = match status {
             NEW => {
                 let network = metadata.read_u8().await?;
                 ensure!(matches!(network, TCP | UDP), "invalid Mux network");
-                let target = read_target(&mut metadata).await?;
-                // XUDP includes an optional global ID. Each connection has its
-                // own UDP state, as with the previous XUDP implementation.
-                ensure!(
-                    metadata.is_empty() || network == UDP && metadata.len() == 8,
-                    "unexpected Mux start metadata"
-                );
+                let target = read_target_allow_zero_port(&mut metadata).await?;
+                // The tail (XUDP global ID, source/local, padding) is ignored,
+                // as in Go. Each connection has its own UDP state.
                 (Some(network), Some(target))
             }
-            KEEP if !metadata.is_empty() => {
-                ensure!(metadata.read_u8().await? == UDP, "invalid Mux UDP target");
-                let target = read_target(&mut metadata).await?;
-                ensure!(metadata.is_empty(), "unexpected Mux UDP metadata");
+            KEEP if metadata.first() == Some(&UDP) => {
+                metadata = &metadata[1..];
+                let target = read_target_allow_zero_port(&mut metadata).await?;
                 (Some(UDP), Some(target))
             }
             KEEP | END | HEARTBEAT => (None, None),
@@ -336,10 +331,18 @@ async fn dispatch(
                     None => return Ok(()),
                 },
                 finished = workers.join_next_with_id(), if !workers.is_empty() => {
-                    if let Some(Ok((task, id))) = finished {
-                        if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
-                            sessions.remove(&id);
+                    match finished {
+                        Some(Ok((task, id))) => {
+                            if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
+                                sessions.remove(&id);
+                            }
                         }
+                        // A panicked worker must not hold its slot forever.
+                        Some(Err(error)) if !error.is_cancelled() => {
+                            let task = error.id();
+                            sessions.retain(|_, entry| entry.worker.id() != task);
+                        }
+                        _ => {}
                     }
                     idle.as_mut().reset(tokio::time::Instant::now() + mux_idle);
                 }
@@ -391,8 +394,17 @@ async fn dispatch(
             sessions.insert(id, session);
         }
         if let Some(data) = payload {
-            if let Some(session) = sessions.get_mut(&id) {
-                if let Some(input) = session.input.as_mut() {
+            match sessions.get_mut(&id) {
+                // Unknown session: Go answers with a clean END.
+                None => {
+                    replies.send(response(id, None, None, false)).await?;
+                    continue;
+                }
+                // Input already closed by the client's END: data is dropped.
+                Some(Session { input: None, .. }) => continue,
+                Some(Session {
+                    input: Some(input), ..
+                }) => {
                     if input.send(target, data).await.is_ok() {
                         continue;
                     }
@@ -705,7 +717,17 @@ impl MuxWorker {
                             idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
                         }
                         _ = &mut idle => {
-                            if active.load(Ordering::Relaxed) == 0 {
+                            // Mark closed under the sessions lock so a concurrent
+                            // allocate_session cannot slip a session in and lose it.
+                            let empty = {
+                                let map = sessions.lock().unwrap();
+                                let empty = map.is_empty();
+                                if empty {
+                                    closed.store(true, Ordering::Release);
+                                }
+                                empty
+                            };
+                            if empty {
                                 break;
                             }
                             idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
@@ -1143,27 +1165,49 @@ mod tests {
             &mut tcp_body,
             &Target::socket("127.0.0.1:80".parse().unwrap()),
         );
-        let mut tcp_extra = tcp_body.clone();
-        tcp_extra.extend_from_slice(&[0; 8]);
 
         let cases = [
             // Metadata length < 4
             vec![0, 3, 0, 1, HEARTBEAT],
             // Metadata length > 512
             vec![2, 1, 0, 1, HEARTBEAT, 0],
-            // Invalid options bitmask
-            frame_wire(1, HEARTBEAT, 0x04, &[], None),
             // Invalid status
             frame_wire(1, 99, 0, &[], None),
             // Invalid network byte on NEW
             frame_wire(1, NEW, 0, &[9, 0, 80, 1, 127, 0, 0, 1], None),
-            // Extra global ID trailing TCP NEW (only UDP supports XUDP 8-byte global ID)
-            frame_wire(1, NEW, 0, &tcp_extra, None),
         ];
+        let _ = tcp_body;
         for wire in cases {
             let mut cursor = wire.as_slice();
             assert!(Frame::read(&mut cursor).await.is_err());
         }
+    }
+
+    // Go ignores unknown option bits, trailing NEW metadata and non-UDP KEEP tails.
+    #[tokio::test]
+    async fn xray_mux_frame_tolerates_extra_metadata_like_go() {
+        let mut tcp_extra = vec![TCP];
+        put_target(
+            &mut tcp_extra,
+            &Target::socket("127.0.0.1:80".parse().unwrap()),
+        );
+        tcp_extra.extend_from_slice(&[0; 8]);
+        let mut stream = Vec::new();
+        stream.extend(frame_wire(1, NEW, 0, &tcp_extra, None));
+        stream.extend(frame_wire(1, HEARTBEAT, 0x04, &[], None));
+        stream.extend(frame_wire(1, KEEP, DATA, &[9, 9, 9], Some(b"x")));
+        // Port 0 is allowed in Mux frames.
+        stream.extend(frame_wire(2, NEW, 0, &[UDP, 0, 0, 1, 1, 1, 1, 1], None));
+        let mut cursor = stream.as_slice();
+        let f = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(f.network, Some(TCP));
+        let f = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(f.options, 0);
+        let f = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!((f.status, f.target.is_none()), (KEEP, true));
+        assert_eq!(f.payload.as_deref(), Some(&b"x"[..]));
+        let f = Frame::read(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(f.target.unwrap().port, 0);
     }
 
     #[test]

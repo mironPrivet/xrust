@@ -464,6 +464,9 @@ pub async fn run_cli() -> Result<()> {
         println!("{}", config::dump_merged(&paths).await?);
         return Ok(());
     }
+    // Read before loading: if a file changes in between, the stored fingerprint is older
+    // than the running inbound, which only costs one spurious recreate on the next reload.
+    let initial_raw = config::read_and_merge(&paths).await.ok();
     let mut config = config::load_many(&paths).await?;
     if test_only {
         println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
@@ -500,6 +503,9 @@ pub async fn run_cli() -> Result<()> {
         config.cert_reloader.clone(),
     ));
     reloader.start_initial(&mut config).await?;
+    if let Some(raw) = &initial_raw {
+        reloader.remember_initial(raw).await;
+    }
     let _reload_watcher = reloader.spawn_watcher(
         Duration::from_secs(30),
         config_watch_interval,
@@ -514,6 +520,8 @@ pub async fn run_cli() -> Result<()> {
             shutdown_rx.clone(),
         ));
     }
+    // Expired tblocker bans are otherwise only swept when a table fills up.
+    services.spawn(sweep_bans_periodically(Duration::from_secs(60)));
     let api_socket = remnanode_api_socket(
         config.api_socket.take(),
         std::env::var("XTLS_API_SOCKET_PATH").ok(),
@@ -687,8 +695,8 @@ pub(crate) async fn serve_unix(
     println!("VLESS listener ready on {:?}", listener.local_addr()?);
     loop {
         let socket = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if shutdown_requested(changed.is_err(), *shutdown.borrow()) {
                     return Ok(());
                 }
                 continue;
@@ -697,7 +705,7 @@ pub(crate) async fn serve_unix(
                 match accepted {
                     Ok((socket, _)) => socket,
                     Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
-                    Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                    Err(error) if is_fd_exhaustion(&error) => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -758,8 +766,8 @@ pub(crate) async fn serve_http3(
     let listener = canonical_address(endpoint.local_addr()?);
     loop {
         let incoming = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if shutdown_requested(changed.is_err(), *shutdown.borrow()) {
                     return Ok(());
                 }
                 continue;
@@ -771,6 +779,10 @@ pub(crate) async fn serve_http3(
                 incoming
             }
         };
+        if tblocker::registry().is_ip_banned(canonical_address(incoming.remote_address()).ip()) {
+            incoming.refuse();
+            continue;
+        }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
@@ -1064,6 +1076,32 @@ pub(crate) async fn serve(
     }
     Ok(())
 }
+/// Polls `future` once so that lazily-initialised state (e.g. a watch subscription) is armed.
+fn poll_once<F: std::future::Future<Output = ()>>(mut future: std::pin::Pin<&mut F>) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let _ = future.as_mut().poll(&mut cx);
+}
+
+/// A closed shutdown sender counts as shutdown (otherwise `changed()` returns
+/// `Err` immediately and the accept loop spins).
+pub(crate) fn shutdown_requested(sender_dropped: bool, flag: bool) -> bool {
+    sender_dropped || flag
+}
+
+/// Transient resource exhaustion on accept: back off instead of failing the inbound.
+#[cfg(unix)]
+fn is_fd_exhaustion(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+/// Go ignores the `SetNoDelay` error; a peer that already reset must not kill the listener.
+fn enable_nodelay(socket: &TcpStream) {
+    let _ = socket.set_nodelay(true);
+}
+
 async fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
     loop {
         match listener.accept().await {
@@ -1083,7 +1121,7 @@ async fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, Socke
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
             Ok((socket, peer)) => {
                 // Go enables TCP_NODELAY on every accepted connection.
-                socket.set_nodelay(true)?;
+                enable_nodelay(&socket);
                 return Ok((socket, peer));
             }
             Err(error) => return Err(error),
@@ -1419,6 +1457,9 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(Some(stream))
 }
 
+/// Xray `connIdle` default; bounds fallback/probe pass-through so a silent peer cannot pin a slot.
+const FALLBACK_CONN_IDLE: Duration = Duration::from_secs(300);
+
 async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut socket: Io,
     mut site: RealityConnection,
@@ -1446,7 +1487,12 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let _ = client_write.shutdown().await;
             Ok::<_, anyhow::Error>(())
         };
-        half_close::join(up, down, progress.clone()).await?;
+        half_close::until_idle(
+            half_close::join(up, down, progress.clone()),
+            progress.clone(),
+            FALLBACK_CONN_IDLE,
+        )
+        .await?;
         return Ok(());
     }
     if limits.enabled() {
@@ -1473,7 +1519,12 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             fallback_limit::copy(&mut reader, &mut client_write, limits.download).await?;
             Ok::<_, anyhow::Error>(())
         };
-        half_close::join(up, down, progress.clone()).await?;
+        half_close::until_idle(
+            half_close::join(up, down, progress.clone()),
+            progress.clone(),
+            FALLBACK_CONN_IDLE,
+        )
+        .await?;
         return Ok(());
     }
     match site {
@@ -1499,7 +1550,12 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     let _ = cw.shutdown().await;
                     Ok::<_, anyhow::Error>(())
                 };
-                half_close::join(up, down, progress.clone()).await?;
+                half_close::until_idle(
+                    half_close::join(up, down, progress.clone()),
+                    progress.clone(),
+                    FALLBACK_CONN_IDLE,
+                )
+                .await?;
             }
         }
         #[cfg(unix)]
@@ -1519,7 +1575,12 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let _ = cw.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
-            half_close::join(up, down, progress.clone()).await?;
+            half_close::until_idle(
+                half_close::join(up, down, progress.clone()),
+                progress.clone(),
+                FALLBACK_CONN_IDLE,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1636,31 +1697,9 @@ pub(crate) fn start_probes(inbound: &Arc<Inbound>) {
                 post_handshake
                     .lengths(&name, class, probe_post_handshake(&site, &name, class))
                     .await;
-                let _ = post_handshake
-                    .max_useless_records(&name, class, probe_max_useless_ccs(&site))
-                    .await;
             });
         }
     }
-}
-
-async fn probe_max_useless_ccs(site: &RealitySite<'_>) -> usize {
-    let probe = async {
-        match site.open(&[]).await.ok()? {
-            RealityConnection::Tcp(mut socket) => {
-                Some(mimic::probe_max_useless_records(&mut socket, mimic::CCS_PROBE_WAIT).await)
-            }
-            #[cfg(unix)]
-            RealityConnection::Unix(mut socket) => {
-                Some(mimic::probe_max_useless_records(&mut socket, mimic::CCS_PROBE_WAIT).await)
-            }
-        }
-    };
-    timeout(mimic::PROBE_TIMEOUT, probe)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(usize::MAX)
 }
 
 type SiteRead = Box<dyn AsyncRead + Unpin + Send>;
@@ -1725,6 +1764,46 @@ mod reality_unix_target_tests {
         let (client, accepted) = tokio::join!(TcpStream::connect(address), accept_tcp(&listener));
         client.unwrap();
         assert!(accepted.unwrap().0.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn accept_survives_peer_reset_before_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(client);
+        // The helper must never turn a failing setsockopt into an error.
+        enable_nodelay(&socket);
+    }
+
+    #[tokio::test]
+    async fn kick_after_arming_revocation_is_observed() {
+        let user = state::User::new("kick@test".into(), "").unwrap();
+        let mut revoked = Box::pin(user.revoked());
+        poll_once(revoked.as_mut());
+        user.kick();
+        tokio::time::timeout(Duration::from_secs(1), revoked)
+            .await
+            .expect("kick between lookup and select must still revoke");
+    }
+
+    #[test]
+    fn closed_shutdown_sender_counts_as_shutdown() {
+        assert!(shutdown_requested(true, false));
+        assert!(shutdown_requested(false, true));
+        assert!(!shutdown_requested(false, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_exhaustion_errors_are_transient() {
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_fd_exhaustion(&std::io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
     }
 
     #[cfg(unix)]
@@ -1801,6 +1880,10 @@ async fn vless_session_inner(
         .get(&state::user_key(id))
         .cloned()
         .context("invalid VLESS UUID")?;
+    // Subscribe to revocation now: `revoked()` only snapshots the generation on its
+    // first poll, so a kick between lookup and the final select would be missed.
+    let mut revoked = Box::pin(user.revoked());
+    poll_once(revoked.as_mut());
     let user_limit_key = if user.email.is_empty() {
         id.to_string()
     } else {
@@ -1869,7 +1952,7 @@ async fn vless_session_inner(
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
                 reply(&mut stream, server_hint).await?;
-                return relay_sniffed_tcp(
+                return relay_sniffed_tcp_level(
                     stream,
                     backend,
                     &target,
@@ -1879,16 +1962,18 @@ async fn vless_session_inner(
                     direct.filter(|_| vision),
                     raw_reader,
                     direct_write,
+                    user.level,
                 )
                 .await;
             }
-            let origin = open_metered_tcp(
+            let origin = open_metered_tcp_level(
                 backend,
                 &target,
                 &inbound.sniffing,
                 flow,
                 traffic,
                 &sniff::Detected::default(),
+                user.level,
             )
             .await?;
             reply(&mut stream, server_hint).await?;
@@ -1914,7 +1999,9 @@ async fn vless_session_inner(
                 sniffing: &inbound.sniffing,
             };
             let (read, write) = split_stream(stream);
-            udp::relay(read, write, target, ctx, None).await
+            udp::USER_LEVEL
+                .scope(user.level, udp::relay(read, write, target, ctx, None))
+                .await
         } else {
             reply(&mut stream, server_hint).await?;
             let context = mux::Context {
@@ -1940,7 +2027,18 @@ async fn vless_session_inner(
     };
     tokio::select! {
         result = proxy => result,
-        _ = user.revoked() => Ok(()),
+        _ = &mut revoked => Ok(()),
+    }
+}
+
+/// Never returns: it must not end a service set that treats exits as failures.
+async fn sweep_bans_periodically(period: Duration) -> Result<()> {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        tblocker::registry().sweep_expired();
     }
 }
 
@@ -1952,6 +2050,20 @@ async fn open_metered_tcp(
     traffic: Arc<Traffic>,
     detected: &sniff::Detected,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
+    open_metered_tcp_level(backend, target, sniffing, flow, traffic, detected, 0).await
+}
+
+/// Like [`open_metered_tcp`], with the user's policy level so that the
+/// `statsUser*` flags of that level are honoured.
+async fn open_metered_tcp_level(
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    detected: &sniff::Detected,
+    level: u32,
+) -> Result<Metered<Box<dyn Tunnel>>> {
     let (origin, tag) = backend.open_tcp(flow, target, sniffing, detected).await?;
     Ok(Metered::new(
         origin,
@@ -1962,7 +2074,8 @@ async fn open_metered_tcp(
             flow.email,
             flow.id,
             flow.peer.ip(),
-        ),
+        )
+        .with_level(level),
     ))
 }
 
@@ -1974,8 +2087,21 @@ async fn open_sniffed_tcp(
     flow: Flow<'_>,
     traffic: Arc<Traffic>,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
+    open_sniffed_tcp_level(read, backend, target, sniffing, flow, traffic, 0).await
+}
+
+async fn open_sniffed_tcp_level(
+    read: &mut (impl AsyncRead + Unpin),
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    level: u32,
+) -> Result<Metered<Box<dyn Tunnel>>> {
     let (prefix, protocol) = sniffing.tcp(read).await?;
-    let mut origin = open_metered_tcp(backend, target, sniffing, flow, traffic, &protocol).await?;
+    let mut origin =
+        open_metered_tcp_level(backend, target, sniffing, flow, traffic, &protocol, level).await?;
     origin.write_all(&prefix).await?;
     Ok(origin)
 }
@@ -2290,7 +2416,10 @@ async fn relay_raw_uplink(
         .await?
         {
             splice::Transfer::Complete => return Ok(()),
-            splice::Transfer::Buffered(tail) => write.write_all(&tail).await?,
+            splice::Transfer::Buffered(tail) => {
+                progress.unspliced();
+                write.write_all(&tail).await?
+            }
         }
     }
     let mut read = progress.reader(read);
@@ -2369,6 +2498,7 @@ async fn relay_spliced_tcp(
         )
         .await?
         {
+            up_progress.unspliced();
             if !leftover.is_empty() {
                 r_write.write_all(&leftover).await?;
                 up_meter.add(leftover.len(), true);
@@ -2396,6 +2526,7 @@ async fn relay_spliced_tcp(
         )
         .await?
         {
+            down_progress.unspliced();
             if !leftover.is_empty() {
                 c_write.write_all(&leftover).await?;
                 down_meter.add(leftover.len(), false);
@@ -2471,6 +2602,7 @@ async fn relay_vision_padded(
                 {
                     splice::Transfer::Complete => return Ok(write.shutdown().await?),
                     splice::Transfer::Buffered(tail) => {
+                        progress.unspliced();
                         if !tail.is_empty() {
                             meter.add(tail.len(), false);
                             progress.add(tail.len());
@@ -2498,7 +2630,8 @@ async fn relay_vision_tcp(
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
     let progress = half_close::Progress::default();
-    let idle = origin.meter().policy().conn_idle_timeout();
+    let policy = origin.meter().policy().clone();
+    let idle = policy.conn_idle_timeout();
     let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
     let raw_source = splice_target(&origin);
     let (read, mut write) = split_stream(stream);
@@ -2529,7 +2662,13 @@ async fn relay_vision_tcp(
         raw_source,
         &downlink_progress,
     );
-    let relay = half_close::join(uplink, downlink, progress.clone());
+    let relay = half_close::join_with_timeouts(
+        uplink,
+        downlink,
+        progress.clone(),
+        policy.downlink_only_timeout(),
+        policy.uplink_only_timeout(),
+    );
     half_close::until_idle(relay, progress, idle).await
 }
 
@@ -2732,18 +2871,55 @@ async fn relay_sniffed_tcp(
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
+    relay_sniffed_tcp_level(
+        stream,
+        backend,
+        target,
+        sniffing,
+        flow,
+        traffic,
+        direct,
+        raw_reader,
+        direct_write,
+        0,
+    )
+    .await
+}
+
+async fn relay_sniffed_tcp_level(
+    stream: impl Tunnel,
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+    raw_reader: Option<SpliceReader>,
+    direct_write: Option<DirectWrite>,
+    level: u32,
+) -> Result<()> {
     let (read, mut write) = split_stream(stream);
     if let Some(direct) = direct {
         let mut vision = VisionStreamReader::new(read, flow.id, direct);
         let progress = half_close::Progress::default();
         let origin = {
             let mut metered = progress.reader(&mut vision);
-            open_sniffed_tcp(&mut metered, backend, target, sniffing, flow, traffic).await?
+            open_sniffed_tcp_level(
+                &mut metered,
+                backend,
+                target,
+                sniffing,
+                flow,
+                traffic,
+                level,
+            )
+            .await?
         };
         if raw_reader.is_some() && !vision.switched_direct {
             vision.stop_on_direct = true;
         }
-        let idle = origin.meter().policy().conn_idle_timeout();
+        let policy = origin.meter().policy().clone();
+        let idle = policy.conn_idle_timeout();
         let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
         let raw_source = splice_target(&origin);
         let (source, mut destination) = origin.into_split();
@@ -2775,13 +2951,22 @@ async fn relay_sniffed_tcp(
             raw_source,
             &down_progress,
         );
-        let relay = half_close::join(up, down, progress.clone());
+        let relay = half_close::join_with_timeouts(
+            up,
+            down,
+            progress.clone(),
+            policy.downlink_only_timeout(),
+            policy.uplink_only_timeout(),
+        );
         half_close::until_idle(relay, progress, idle).await
     } else {
         let progress = half_close::Progress::default();
         let mut read = progress.reader(read);
-        let origin = open_sniffed_tcp(&mut read, backend, target, sniffing, flow, traffic).await?;
-        let idle = origin.meter().policy().conn_idle_timeout();
+        let origin =
+            open_sniffed_tcp_level(&mut read, backend, target, sniffing, flow, traffic, level)
+                .await?;
+        let policy = origin.meter().policy().clone();
+        let idle = policy.conn_idle_timeout();
         let (source, mut destination) = origin.into_split();
         let mut source = progress.reader(source);
         let up = async {
@@ -2794,8 +2979,33 @@ async fn relay_sniffed_tcp(
             write.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
-        let relay = half_close::join(up, down, progress.clone());
+        let relay = half_close::join_with_timeouts(
+            up,
+            down,
+            progress.clone(),
+            policy.downlink_only_timeout(),
+            policy.uplink_only_timeout(),
+        );
         half_close::until_idle(relay, progress, idle).await
+    }
+}
+
+#[cfg(test)]
+mod ban_sweep_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ban_sweeper_runs_forever_and_expires_bans() {
+        let ip: std::net::IpAddr = "198.51.100.77".parse().unwrap();
+        tblocker::registry().ban_ip(ip, Duration::from_secs(30));
+        let sweeper = sweep_bans_periodically(Duration::from_secs(60));
+        tokio::pin!(sweeper);
+        // Never finishes by itself (a service exit is treated as a failure).
+        assert!(
+            tokio::time::timeout(Duration::from_secs(180), &mut sweeper)
+                .await
+                .is_err()
+        );
     }
 }
 

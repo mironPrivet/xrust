@@ -26,12 +26,15 @@ impl WebhookConfig {
     }
 }
 
+const MAX_SEEN: usize = 4096;
+
 pub struct Webhook {
     address: String,
     path: String,
     dedup: Duration,
     seen: Mutex<HashMap<String, Instant>>,
     slots: Arc<Semaphore>,
+    last_sweep: Mutex<Option<Instant>>,
 }
 
 impl Webhook {
@@ -53,7 +56,38 @@ impl Webhook {
             dedup: Duration::from_secs(config.deduplication),
             seen: Mutex::new(HashMap::new()),
             slots: Arc::new(Semaphore::new(64)),
+            last_sweep: Mutex::new(None),
         })
+    }
+
+    /// Records `email` and reports whether it was already seen within the
+    /// deduplication window. The table is bounded; when full, expired entries
+    /// are swept (at most once per window) and then the oldest one is evicted.
+    fn is_duplicate(&self, email: &str, now: Instant) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen
+            .get(email)
+            .is_some_and(|last| now.duration_since(*last) < self.dedup)
+        {
+            return true;
+        }
+        if seen.len() >= MAX_SEEN {
+            let mut last_sweep = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            if last_sweep.is_none_or(|prev| now.duration_since(prev) >= self.dedup) {
+                seen.retain(|_, last| now.duration_since(*last) < self.dedup);
+                *last_sweep = Some(now);
+            }
+            if seen.len() >= MAX_SEEN
+                && let Some(oldest) = seen
+                    .iter()
+                    .min_by_key(|(_, last)| **last)
+                    .map(|(k, _)| k.clone())
+            {
+                seen.remove(&oldest);
+            }
+        }
+        seen.insert(email.into(), now);
+        false
     }
 
     pub fn fire(
@@ -66,22 +100,14 @@ impl Webhook {
         tag: &str,
     ) {
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            eprintln!("Remnanode route webhook dropped: too many in flight");
             return;
         };
-        if !self.dedup.is_zero() {
+        // Xray does not deduplicate flows without an e-mail.
+        if !self.dedup.is_zero() && !flow.email.is_empty() {
             let now = Instant::now();
-            let mut seen = self.seen.lock().unwrap();
-            if seen.len() >= 4096 {
-                seen.retain(|_, last| now.duration_since(*last) < self.dedup);
-            }
-            if seen
-                .get(flow.email)
-                .is_some_and(|last| now.duration_since(*last) < self.dedup)
-            {
+            if self.is_duplicate(flow.email, now) {
                 return;
-            }
-            if seen.len() < 4096 {
-                seen.insert(flow.email.into(), now);
             }
         }
         let body = json!({
@@ -123,5 +149,42 @@ impl Webhook {
                 eprintln!("Remnanode route webhook failed");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn webhook(dedup: u64) -> Webhook {
+        Webhook::compile(WebhookConfig::new(
+            "@sock:/internal/webhook?token=x".into(),
+            dedup,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn duplicate_email_is_suppressed_within_the_window() {
+        let hook = webhook(60);
+        let now = Instant::now();
+        assert!(!hook.is_duplicate("a@test", now));
+        assert!(hook.is_duplicate("a@test", now));
+        assert!(!hook.is_duplicate("b@test", now));
+    }
+
+    #[test]
+    fn full_table_evicts_the_oldest_instead_of_losing_dedup() {
+        let hook = webhook(3600);
+        let start = Instant::now();
+        for n in 0..MAX_SEEN {
+            assert!(!hook.is_duplicate(&format!("u{n}@test"), start));
+        }
+        assert!(!hook.is_duplicate("new@test", start));
+        assert!(
+            hook.is_duplicate("new@test", start),
+            "new e-mail must be deduplicated"
+        );
+        assert_eq!(hook.seen.lock().unwrap().len(), MAX_SEEN);
     }
 }

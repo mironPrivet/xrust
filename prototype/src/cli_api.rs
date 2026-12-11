@@ -227,6 +227,14 @@ fn try_parse_common(
             ensure!(common.timeout_secs > 0, "timeout must be > 0");
             Ok(true)
         }
+        // Go `-json` (shared.go): output here is always JSON, accept the flag for compatibility.
+        "json" => {
+            if let Some(v) = val {
+                v.parse::<bool>()
+                    .with_context(|| format!("invalid value for -json: {v}"))?;
+            }
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -258,9 +266,9 @@ async fn connect(common: &CommonOpts) -> Result<Channel> {
         .with_context(|| format!("invalid API server address: {server}"))?
         .connect_timeout(timeout)
         .timeout(timeout);
-    endpoint
-        .connect()
+    tokio::time::timeout(timeout, endpoint.connect())
         .await
+        .map_err(|_| anyhow::anyhow!("timed out connecting to API server {uri}"))?
         .with_context(|| format!("failed to connect to API server {uri}"))
 }
 
@@ -279,19 +287,8 @@ async fn connect_unix(server: &str, timeout: Duration) -> Result<Channel> {
             let stream = if let Some(abs_name) = target.strip_prefix('@') {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
-                    #[cfg(target_os = "android")]
-                    use std::os::android::net::SocketAddrExt;
-                    #[cfg(target_os = "linux")]
-                    use std::os::linux::net::SocketAddrExt;
-
                     let name = abs_name.to_owned();
-                    let std_stream = tokio::task::spawn_blocking(move || {
-                        let addr =
-                            std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-                        std::os::unix::net::UnixStream::connect_addr(&addr)
-                    })
-                    .await
-                    .map_err(std::io::Error::other)??;
+                    let std_stream = connect_abstract_nonblocking(name.as_bytes()).await?;
                     std_stream.set_nonblocking(true)?;
                     UnixStream::from_std(std_stream)?
                 }
@@ -310,10 +307,57 @@ async fn connect_unix(server: &str, timeout: Duration) -> Result<Channel> {
             Ok::<_, std::io::Error>(TokioIo::new(stream))
         }
     });
-    endpoint
-        .connect_with_connector(service)
+    // tonic's connect_timeout does not apply to custom connectors: bound it explicitly.
+    tokio::time::timeout(timeout, endpoint.connect_with_connector(service))
         .await
+        .map_err(|_| anyhow::anyhow!("timed out connecting to Unix API socket {server}"))?
         .with_context(|| format!("failed to connect to Unix API socket {server}"))
+}
+
+/// Connects to a Linux abstract Unix socket without blocking a thread: a non-blocking
+/// `connect` returns EAGAIN when the accept backlog is full, so retry until the caller's
+/// outer timeout fires (a `spawn_blocking` connect cannot be cancelled and would hang exit).
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+async fn connect_abstract_nonblocking(
+    name: &[u8],
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    use std::os::fd::FromRawFd;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    let _ = std::os::unix::net::SocketAddr::from_abstract_name(name)?; // validates length
+    loop {
+        // SAFETY: plain libc socket/connect calls; fd ownership moves into UnixStream or is closed.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (i, b) in name.iter().enumerate() {
+            addr.sun_path[i + 1] = *b as libc::c_char;
+        }
+        let len = (std::mem::size_of::<libc::sa_family_t>() + 1 + name.len()) as libc::socklen_t;
+        let rc = unsafe { libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), len) };
+        if rc == 0 {
+            return Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) });
+        }
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) | Some(libc::EINTR) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            _ => return Err(err),
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -1377,6 +1421,16 @@ async fn cmd_add_rules(args: &[String]) -> Result<String> {
     let mut all_rules = Vec::new();
     for file in files {
         let doc = read_json_file(&file)?;
+        // The AddRule payload only carries rules; do not drop other routing keys silently.
+        if let Some(routing) = doc.get("routing").and_then(Value::as_object) {
+            for key in ["balancers", "domainStrategy", "domainMatcher"] {
+                if routing.contains_key(key) {
+                    eprintln!(
+                        "warning: routing.{key} in {file} is ignored by adrules (only rules are sent)"
+                    );
+                }
+            }
+        }
         if let Some(rules) = doc
             .get("routing")
             .and_then(|r| r.get("rules"))
@@ -1565,12 +1619,15 @@ async fn cmd_source_ip_block(args: &[String]) -> Result<String> {
     let mut outbound = String::new();
     let mut inbound = String::new();
     let mut reset = false;
+    let mut rule_tag = "sourceIpBlock".to_owned();
     let mut ips = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if let Some((k, v)) = split_flag(&args[i]) {
             if try_parse_common(k, v, args, &mut i, &mut common)? {
                 // handled
+            } else if k == "ruletag" {
+                rule_tag = take_str_flag(k, v, args, &mut i)?;
             } else if k == "outbound" {
                 outbound = take_str_flag(k, v, args, &mut i)?;
             } else if k == "inbound" {
@@ -1587,11 +1644,7 @@ async fn cmd_source_ip_block(args: &[String]) -> Result<String> {
     }
     ensure!(!outbound.is_empty(), "outbound tag is required (-outbound)");
     ensure!(!ips.is_empty(), "supply at least one source IP or CIDR");
-    let rule_tag = if inbound.is_empty() {
-        format!("sib-{outbound}")
-    } else {
-        format!("sib-{outbound}-{inbound}")
-    };
+    ensure!(!rule_tag.is_empty(), "ruletag must not be empty");
     let mut rule = Map::new();
     rule.insert("type".into(), Value::String("field".into()));
     rule.insert("ruleTag".into(), Value::String(rule_tag.clone()));
@@ -1936,7 +1989,19 @@ mod tests {
         .await
         .unwrap();
         let out = execute_api(&sv(&["lsrules", &sflag])).await.unwrap();
-        assert!(out.contains("sib-PROXY_A-vless-in"));
+        assert!(out.contains("sourceIpBlock"));
+
+        execute_api(&sv(&[
+            "sib",
+            &sflag,
+            "-outbound=PROXY_A",
+            "-ruletag=custom-sib",
+            "198.51.100.2",
+        ]))
+        .await
+        .unwrap();
+        let out = execute_api(&sv(&["lsrules", &sflag])).await.unwrap();
+        assert!(out.contains("custom-sib"));
 
         let _ = std::fs::remove_dir_all(&tmp);
         server_task.abort();

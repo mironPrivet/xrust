@@ -37,6 +37,7 @@ const MAX_UDP_SESSIONS: usize = 4096;
 const MAX_SALTS: usize = 262_144;
 const AUTH_WORK_PER_TICK: usize = 4_096;
 const AUTH_TICK: Duration = Duration::from_millis(20);
+const MAX_AUTH_PEERS: usize = 4_096;
 pub const ACCOUNT_TYPE: &str = "xray.proxy.shadowsocks.Account";
 #[cfg(test)]
 const METHOD: &str = "chacha20-ietf-poly1305";
@@ -63,6 +64,8 @@ pub struct Modern {
     key: Arc<[u8]>,
     /// Users have keys of their own, named by an identity header.
     many: bool,
+    /// Without `many`, the one user the server's key stands for.
+    single: Option<Uuid>,
 }
 
 pub type Users = RwLock<HashMap<Uuid, Client>>;
@@ -192,7 +195,7 @@ impl Client {
         let cipher = match account.cipher_type {
             0 | 7 => Cipher::Chacha20Poly1305,
             6 => Cipher::Aes256Gcm,
-            5 => Cipher::Aes128Gcm,
+            // aes-128-gcm uses a 16 byte salt; the wire code here reads 32.
             _ => anyhow::bail!("unsupported Shadowsocks cipher"),
         };
         Self::with_cipher(Self::id_of(&email)?, email, account.password, cipher)
@@ -232,7 +235,8 @@ struct Profile {
     protocol: String,
     tag: String,
     port: u16,
-    listen: Option<IpAddr>,
+    #[serde(default)]
+    listen: Option<String>,
     settings: Settings,
     sniffing: Option<Sniffing>,
 }
@@ -241,7 +245,7 @@ struct Profile {
 #[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default = "tcp_only")]
-    network: String,
+    network: Network,
     clients: Option<Vec<ProfileClient>>,
     #[serde(default)]
     method: String,
@@ -253,8 +257,25 @@ struct Settings {
     _level: u32,
 }
 
-fn tcp_only() -> String {
-    "tcp".into()
+/// Xray's network list: `"tcp,udp"` or `["tcp", "udp"]`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Network {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Network {
+    fn joined(&self) -> String {
+        match self {
+            Self::One(value) => value.clone(),
+            Self::Many(values) => values.join(","),
+        }
+    }
+}
+
+fn tcp_only() -> Network {
+    Network::One("tcp".into())
 }
 
 #[derive(Deserialize)]
@@ -279,15 +300,23 @@ impl Inbound {
             profile.protocol == "shadowsocks" && profile.port != 0,
             "invalid Shadowsocks inbound"
         );
-        let settings = profile.settings;
-        let networks: HashSet<_> = settings.network.split(',').map(str::trim).collect();
+        let mut settings = profile.settings;
+        let network = settings.network.joined();
+        let networks: HashSet<_> = network.split(',').map(str::trim).collect();
         ensure!(
             !networks.is_empty() && networks.iter().all(|value| matches!(*value, "tcp" | "udp")),
             "unsupported Shadowsocks network"
         );
         let mut users = HashMap::<Uuid, Client>::new();
         let method = Method::parse(&settings.method);
-        let modern = match method {
+        // As Xray: chacha20 2022 has no user list; an empty one means the server's key.
+        if method.is_some_and(Method::is_chacha)
+            && settings.clients.as_ref().is_some_and(Vec::is_empty)
+        {
+            settings.clients = None;
+        }
+        let many = settings.clients.is_some();
+        let mut modern = match method {
             Some(method) => {
                 ensure!(
                     !method.is_chacha() || settings.clients.is_none(),
@@ -298,7 +327,8 @@ impl Inbound {
                     key: method.key(&settings.password)?.into(),
                     // A list, even an empty one the API will fill, means many users:
                     // the server's own key alone never admits anyone then.
-                    many: settings.clients.is_some(),
+                    many,
+                    single: None,
                 })
             }
             None => None,
@@ -327,8 +357,12 @@ impl Inbound {
                 _iv_check: false,
             }],
         };
-        for config in clients {
+        for (index, mut config) in clients.into_iter().enumerate() {
             ensure!(config.level == 0, "unsupported Shadowsocks client settings");
+            if many && config.email.is_empty() {
+                // As Xray: users without an email are told apart by their place.
+                config.email = format!("unnamed-user-{index}");
+            }
             let mut client = match method {
                 Some(method) => {
                     ensure!(
@@ -360,6 +394,11 @@ impl Inbound {
                     .any(|old| old.user.email == client.user.email || old.same_key(&client)),
                 "duplicate Shadowsocks credentials"
             );
+            if !many {
+                if let Some(modern) = &mut modern {
+                    modern.single = Some(client.id());
+                }
+            }
             ensure!(
                 users.insert(client.id(), client).is_none(),
                 "duplicate Shadowsocks user ID"
@@ -368,7 +407,10 @@ impl Inbound {
         Ok(Self {
             tag: profile.tag,
             address: SocketAddr::new(
-                profile.listen.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                crate::config::listen_ip(
+                    profile.listen.as_deref(),
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                )?,
                 profile.port,
             ),
             users: Arc::new(RwLock::new(users)),
@@ -377,10 +419,7 @@ impl Inbound {
             udp: networks.contains("udp"),
             salts: Arc::new(Mutex::new(Salts::default())),
             modern,
-            auth_budget: Mutex::new(AuthBudget {
-                updated: Instant::now(),
-                remaining: AUTH_WORK_PER_TICK,
-            }),
+            auth_budget: Mutex::new(AuthBudget::default()),
         })
     }
 
@@ -486,9 +525,16 @@ impl Salts {
     fn accept(&mut self, key_scope: [u8; 16], salt: Salt) -> Result<()> {
         self.prune();
         let now = Instant::now();
-        ensure!(self.seen.len() < MAX_SALTS, "Shadowsocks replay cache full");
         let entry = (key_scope, salt);
-        ensure!(self.seen.insert(entry), "duplicate Shadowsocks salt");
+        ensure!(!self.seen.contains(&entry), "duplicate Shadowsocks salt");
+        // A full cache forgets its oldest salts rather than refusing new ones.
+        while self.seen.len() >= MAX_SALTS {
+            let Some((_, oldest)) = self.expiry.pop_front() else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(entry);
         self.expiry.push_back((now + UDP_IDLE, entry));
         Ok(())
     }
@@ -516,55 +562,94 @@ fn session_key(client: &Client, salt: &Salt) -> aead::LessSafeKey {
     )
 }
 
+/// Authentication work each source address may cause per tick, so one flooder
+/// cannot starve everybody else.
+#[derive(Default)]
 struct AuthBudget {
-    updated: Instant,
-    remaining: usize,
+    peers: HashMap<IpAddr, (Instant, usize)>,
 }
 
 impl AuthBudget {
-    fn take(&mut self, work: usize) -> bool {
-        if self.updated.elapsed() >= AUTH_TICK {
-            self.updated = Instant::now();
-            self.remaining = AUTH_WORK_PER_TICK;
+    fn take(&mut self, peer: IpAddr, work: usize) -> bool {
+        let now = Instant::now();
+        let mut peer = peer;
+        if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_AUTH_PEERS {
+            self.peers
+                .retain(|_, (updated, _)| now.duration_since(*updated) < AUTH_TICK);
+            if self.peers.len() >= MAX_AUTH_PEERS {
+                // Too many sources at once: the rest share one budget.
+                peer = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            }
         }
-        let Some(remaining) = self.remaining.checked_sub(work) else {
+        let entry = self.peers.entry(peer).or_insert((now, AUTH_WORK_PER_TICK));
+        if now.duration_since(entry.0) >= AUTH_TICK {
+            *entry = (now, AUTH_WORK_PER_TICK);
+        }
+        let Some(remaining) = entry.1.checked_sub(work) else {
             return false;
         };
-        self.remaining = remaining;
+        entry.1 = remaining;
         true
     }
 }
 
+/// Finds the user whose key opens `ciphertext`. TCP (`replay`) records the salt;
+/// UDP, like Xray's legacy mode, has no replay filter. A `hint` (the user this
+/// peer last authenticated as) is tried first and costs no budget.
 fn authenticate(
     inbound: &Inbound,
+    peer: IpAddr,
     salt: Salt,
     ciphertext: &[u8],
+    replay: bool,
+    hint: Option<Uuid>,
 ) -> Result<(Client, aead::LessSafeKey, Vec<u8>)> {
     let users = inbound.users.read().unwrap();
-    // Budget failed authentication too. Each candidate key processes the packet.
-    let work = (1 + ciphertext.len() / 1024)
-        .saturating_mul(users.len())
-        .min(AUTH_WORK_PER_TICK);
-    ensure!(
-        inbound.auth_budget.lock().unwrap().take(work),
-        "Shadowsocks authentication rate limit reached"
-    );
     let mut plaintext = ciphertext.to_vec();
-    for client in users.values().filter(|client| client.psk.is_none()) {
+    let mut open = |client: &Client| {
         let key = session_key(client, &salt);
         plaintext.copy_from_slice(ciphertext);
-        if let Ok(opened) = key.open_in_place(nonce(0), aead::Aad::empty(), &mut plaintext) {
-            let size = opened.len();
-            plaintext.truncate(size);
-            inbound
-                .salts
-                .lock()
-                .unwrap()
-                .accept(client.salt_scope, salt)?;
-            return Ok((client.clone(), key, plaintext));
+        let opened = key
+            .open_in_place(nonce(0), aead::Aad::empty(), &mut plaintext)
+            .ok()?
+            .len();
+        plaintext.truncate(opened);
+        Some(key)
+    };
+    let hinted = hint
+        .and_then(|id| users.get(&id))
+        .filter(|client| client.psk.is_none());
+    let mut found = hinted.and_then(|client| open(client).map(|key| (client, key)));
+    if found.is_none() {
+        // Budget failed authentication too. Each candidate key processes the packet.
+        let work = (1 + ciphertext.len() / 1024)
+            .saturating_mul(users.len())
+            .min(AUTH_WORK_PER_TICK);
+        ensure!(
+            inbound.auth_budget.lock().unwrap().take(peer, work),
+            "Shadowsocks authentication rate limit reached"
+        );
+        for client in users.values().filter(|client| client.psk.is_none()) {
+            if hinted.is_some_and(|hinted| hinted.id == client.id) {
+                continue;
+            }
+            if let Some(key) = open(client) {
+                found = Some((client, key));
+                break;
+            }
         }
     }
-    anyhow::bail!("Shadowsocks authentication failed");
+    let Some((client, key)) = found else {
+        anyhow::bail!("Shadowsocks authentication failed");
+    };
+    if replay {
+        inbound
+            .salts
+            .lock()
+            .unwrap()
+            .accept(client.salt_scope, salt)?;
+    }
+    Ok((client.clone(), key, plaintext))
 }
 
 fn nonce(sequence: u64) -> aead::Nonce {
@@ -584,10 +669,11 @@ fn seal(key: &aead::LessSafeKey, sequence: u64, data: &mut Vec<u8>) -> Result<()
         .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))
 }
 
-fn response_salt(client: &Client, salts: &Mutex<Salts>) -> Result<Salt> {
+/// A random salt of the server's own: the peer's replay filter is its business,
+/// ours only holds what clients sent.
+fn response_salt(_client: &Client, _salts: &Mutex<Salts>) -> Result<Salt> {
     let mut salt = [0; SALT_SIZE];
     rand::fill(&mut salt).map_err(|_| anyhow::anyhow!("Shadowsocks random salt failed"))?;
-    salts.lock().unwrap().accept(client.salt_scope, salt)?;
     Ok(salt)
 }
 
@@ -652,8 +738,11 @@ async fn tcp_session(
                 socket.read_exact(&mut header).await?;
                 let (client, key, length) = authenticate(
                     inbound,
+                    peer.ip(),
                     header[..SALT_SIZE].try_into()?,
                     &header[SALT_SIZE..],
+                    true,
+                    None,
                 )?;
                 Ok(Opening::Legacy {
                     client,
@@ -1238,6 +1327,19 @@ impl Inbound {
     /// The 2022 user whose key hashes to `identity`; the only user without one.
     fn named(&self, identity: Option<[u8; 16]>) -> Result<Client> {
         let users = self.users.read().unwrap();
+        if let (
+            None,
+            Some(Modern {
+                single: Some(id), ..
+            }),
+        ) = (identity, &self.modern)
+        {
+            // Users added later never share the server's own key.
+            return users
+                .get(id)
+                .cloned()
+                .context("unknown Shadowsocks 2022 user");
+        }
         users
             .values()
             .find(|client| {
@@ -1378,6 +1480,8 @@ async fn serve_udp(
     println!("Shadowsocks UDP listener ready on {listener}");
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<(SocketAddr, Uuid), mpsc::Sender<Packet>>::new();
+    // Whom each peer last authenticated as: its next packets try that user first.
+    let mut known = HashMap::<SocketAddr, Uuid>::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cleanup.tick().await;
@@ -1391,19 +1495,33 @@ async fn serve_udp(
             }
             _ = cleanup.tick() => {
                 sessions.retain(|_, sender| !sender.is_closed());
+                known.retain(|peer, id| sessions.contains_key(&(*peer, *id)));
                 inbound.salts.lock().unwrap().prune();
                 continue;
             }
-            received = socket.recv_from(&mut data) => received?,
+            // A failed receive (ICMP error, ENOBUFS) must not end the listener.
+            received = socket.recv_from(&mut data) => match received {
+                Ok(received) => received,
+                Err(_) => continue,
+            },
         };
         if size < SALT_SIZE + TAG_SIZE + 1 {
             continue;
         }
         let salt = data[..SALT_SIZE].try_into()?;
-        let Ok((client, _, mut plaintext)) = authenticate(&inbound, salt, &data[SALT_SIZE..size])
-        else {
+        let Ok((client, _, mut plaintext)) = authenticate(
+            &inbound,
+            peer.ip(),
+            salt,
+            &data[SALT_SIZE..size],
+            false,
+            known.get(&peer).copied(),
+        ) else {
             continue;
         };
+        if known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer) {
+            known.insert(peer, client.id);
+        }
         plaintext[0] &= 0x0f;
         let mut body = plaintext.as_slice();
         let Ok(target) = read_socks_target(&mut body).await else {
@@ -1491,7 +1609,10 @@ async fn serve_modern_udp(
                 sessions.retain(|_, session| !session.sender.is_closed());
                 continue;
             }
-            received = socket.recv_from(&mut data) => received?,
+            received = socket.recv_from(&mut data) => match received {
+                Ok(received) => received,
+                Err(_) => continue,
+            },
         };
         let packet = &mut data[..size];
         let (id, number, client, psk, target, payload) = if modern.method.is_chacha() {
@@ -1563,8 +1684,10 @@ async fn serve_modern_udp(
             }
             let (sender, input) = mpsc::channel(32);
             let at = Arc::new(Mutex::new(peer));
-            let answers =
-                Answers::Modern(ss2022::Replies::new(modern.method, &psk, id)?, at.clone());
+            let Ok(replies) = ss2022::Replies::new(modern.method, &psk, id) else {
+                continue;
+            };
+            let answers = Answers::Modern(replies, at.clone());
             let (socket, inbound, backend, traffic, owner) = (
                 socket.clone(),
                 inbound.clone(),
@@ -1649,7 +1772,8 @@ async fn udp_session(
                 }
             };
             if wire.len() <= MAX_DATAGRAM {
-                socket.send_to(&wire, peer).await?;
+                // One unreachable reply must not end the session.
+                let _ = socket.send_to(&wire, peer).await;
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -1761,7 +1885,7 @@ struct RemoteSettings {
     _email: String,
     // Which networks the server takes; ours are asked for either.
     #[serde(default, rename = "network")]
-    _network: String,
+    _network: serde_json::Value,
     #[serde(default)]
     uot: bool,
     #[serde(default, rename = "UoTVersion")]
@@ -1851,7 +1975,10 @@ impl Remote {
                 None => relay_client(socket, remote, header, client).await,
             };
             if let Err(error) = relayed {
-                eprintln!("Shadowsocks outbound closed: {error:#}");
+                crate::log::emit(
+                    crate::log::Level::Debug,
+                    &format!("Shadowsocks outbound closed: {error:#}"),
+                );
             }
         });
         Ok(local)
@@ -2128,5 +2255,174 @@ mod remote_tests {
         writer_task.await??;
         assert_eq!(got, expected);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    const KEY32: &str = "c2VydmVyIGtleSBvZiB0aGlydHktdHdvIGJ5dGVzISE=";
+
+    fn parse(settings: serde_json::Value) -> Result<Inbound> {
+        Inbound::parse(serde_json::json!({
+            "protocol": "shadowsocks", "tag": "ss", "port": 1, "settings": settings}))
+    }
+
+    fn packet(client: &Client, salt: Salt, body: &[u8]) -> Vec<u8> {
+        let mut data = body.to_vec();
+        seal(&session_key(client, &salt), 0, &mut data).unwrap();
+        data
+    }
+
+    #[test]
+    fn a_full_replay_cache_forgets_the_oldest_instead_of_refusing() {
+        let mut salts = Salts::default();
+        let salt = |n: usize| {
+            let mut salt = [0; SALT_SIZE];
+            salt[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            salt
+        };
+        for n in 0..MAX_SALTS + 5 {
+            salts.accept([0; 16], salt(n)).unwrap();
+        }
+        assert_eq!(salts.seen.len(), MAX_SALTS);
+        // The newest are still remembered, the oldest are gone.
+        assert!(salts.accept([0; 16], salt(MAX_SALTS + 4)).is_err());
+        assert!(salts.accept([0; 16], salt(0)).is_ok());
+    }
+
+    #[test]
+    fn replies_do_not_fill_the_replay_cache() {
+        let client = Client::new(Uuid::nil(), "u".into(), "p".into()).unwrap();
+        let salts = Mutex::new(Salts::default());
+        for _ in 0..1000 {
+            response_salt(&client, &salts).unwrap();
+        }
+        assert!(salts.lock().unwrap().seen.is_empty());
+    }
+
+    #[test]
+    fn udp_authentication_has_no_replay_filter_and_tcp_has() {
+        let inbound = parse(serde_json::json!({
+            "method": METHOD, "password": "secret", "network": ["tcp", "udp"]}))
+        .unwrap();
+        assert!(inbound.tcp && inbound.udp);
+        let client = inbound
+            .users
+            .read()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let salt = [7; SALT_SIZE];
+        let wire = packet(&client, salt, b"\x01\x02\x03\x04\x05\x06");
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..3 {
+            authenticate(&inbound, peer, salt, &wire, false, None).unwrap();
+        }
+        authenticate(&inbound, peer, salt, &wire, true, None).unwrap();
+        assert!(authenticate(&inbound, peer, salt, &wire, true, None).is_err());
+    }
+
+    #[test]
+    fn a_known_user_is_tried_first_without_spending_the_budget() {
+        let inbound = parse(serde_json::json!({
+            "method": METHOD, "password": "secret"}))
+        .unwrap();
+        let client = inbound
+            .users
+            .read()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let salt = [9; SALT_SIZE];
+        let wire = packet(&client, salt, b"payload");
+        let peer: IpAddr = "192.0.2.2".parse().unwrap();
+        for _ in 0..100 {
+            authenticate(&inbound, peer, salt, &wire, false, Some(client.id)).unwrap();
+        }
+        assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn the_auth_budget_is_kept_per_source_address() {
+        let mut budget = AuthBudget::default();
+        let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        assert!(budget.take(a, AUTH_WORK_PER_TICK));
+        assert!(!budget.take(a, 1));
+        assert!(budget.take(b, 1));
+    }
+
+    #[test]
+    fn aes_128_gcm_accounts_are_refused_for_want_of_a_16_byte_salt() {
+        let account = Account {
+            password: "p".into(),
+            cipher_type: 5,
+            iv_check: true,
+        };
+        assert!(Client::from_account("u".into(), account).is_err());
+    }
+
+    #[test]
+    fn an_empty_client_list_with_2022_chacha_means_the_server_key() {
+        let inbound = parse(serde_json::json!({
+            "method": "2022-blake3-chacha20-poly1305", "password": KEY32, "clients": []}))
+        .unwrap();
+        assert!(!inbound.modern.as_ref().unwrap().many);
+        assert_eq!(inbound.users.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn users_added_later_never_take_over_a_single_key_inbound() {
+        let inbound = parse(serde_json::json!({
+            "method": "2022-blake3-chacha20-poly1305", "password": KEY32}))
+        .unwrap();
+        let first = inbound.named(None).unwrap().id();
+        for n in 0..16 {
+            let key = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                [n as u8 + 1; 32],
+            );
+            let extra = Client::modern(
+                Method::parse("2022-blake3-chacha20-poly1305").unwrap(),
+                format!("extra{n}"),
+                key,
+            )
+            .unwrap();
+            inbound.users.write().unwrap().insert(extra.id(), extra);
+            assert_eq!(inbound.named(None).unwrap().id(), first);
+        }
+    }
+
+    #[test]
+    fn many_users_without_an_email_get_names_of_their_own() {
+        let inbound = parse(serde_json::json!({
+            "method": "2022-blake3-aes-256-gcm", "password": KEY32,
+            "clients": [{"password": KEY32, "email": ""},
+                        {"password": "dXNlcidzIG93biBrZXk6IHRoaXJ0eS10d28gYnl0ZXM=", "email": ""}]}))
+        .unwrap();
+        assert_eq!(inbound.users.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn network_may_be_a_list_or_a_string() {
+        for network in [
+            serde_json::json!(["tcp", "udp"]),
+            serde_json::json!("tcp,udp"),
+        ] {
+            let inbound = parse(serde_json::json!({
+                "method": METHOD, "password": "p", "network": network}))
+            .unwrap();
+            assert!(inbound.tcp && inbound.udp);
+        }
+        assert!(
+            parse(serde_json::json!({
+            "method": METHOD, "password": "p", "network": ["sctp"]}))
+            .is_err()
+        );
     }
 }

@@ -2,10 +2,19 @@ package abi_tests
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"strings"
 	"testing"
+	"time"
 )
 
 func goAppendQuicVarint(dst []byte, v uint64) []byte {
@@ -155,5 +164,109 @@ func TestBlock6Hysteria2UDPFrameParity(t *testing.T) {
 	}
 	if bigResp.PayloadHex != hex.EncodeToString(big) {
 		t.Fatalf("fragmented udp payload mismatch")
+	}
+}
+
+// A Hysteria inbound as the panel writes it, without "listen". Xray 26.11.9 accepts
+// such a profile ("Configuration OK"): its JSON decoder ignores the names it does not
+// know, so ignoreClientBandwidth or a typo in masquerade cannot reject it, while
+// version != 2 and udpIdleTimeout outside 2..600 are refused (HysteriaConfig.Build).
+func hy2TestCertificate(t *testing.T) (certLines, keyLines []string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "hy2.test"},
+		DNSNames:     []string{"hy2.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := func(block *pem.Block) []string {
+		return strings.Split(strings.TrimSpace(string(pem.EncodeToMemory(block))), "\n")
+	}
+	return lines(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		lines(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+func hy2InboundProfile(t *testing.T, hysteriaSettings string) string {
+	t.Helper()
+	cert, key := hy2TestCertificate(t)
+	certJSON, _ := json.Marshal(cert)
+	keyJSON, _ := json.Marshal(key)
+	return `{
+		"tag": "hy2-in", "port": 8443, "protocol": "hysteria",
+		"settings": {"version": 2, "clients": [{"auth": "pw", "email": "a@b"}]},
+		"streamSettings": {
+			"network": "hysteria", "security": "tls",
+			"tlsSettings": {"certificates": [{"certificate": ` + string(certJSON) + `, "key": ` + string(keyJSON) + `, "usage": "encipherment"}]},
+			"hysteriaSettings": ` + hysteriaSettings + `
+		}
+	}`
+}
+
+type hy2InboundResp struct {
+	OK                    bool   `json:"ok"`
+	Error                 string `json:"error"`
+	Address               string `json:"address"`
+	UDPIdleSeconds        uint64 `json:"udpIdleSeconds"`
+	IgnoreClientBandwidth bool   `json:"ignoreClientBandwidth"`
+}
+
+func parseHy2Inbound(t *testing.T, settings string) hy2InboundResp {
+	t.Helper()
+	var resp hy2InboundResp
+	if err := json.Unmarshal([]byte(HysteriaInboundJSON(hy2InboundProfile(t, settings))), &resp); err != nil {
+		t.Fatalf("bad ABI response: %v", err)
+	}
+	return resp
+}
+
+func TestHysteriaInboundIgnoresUnknownFieldsLikeGo(t *testing.T) {
+	for settings, idle := range map[string]uint64{
+		`{"version": 2, "ignoreClientBandwidth": true}`:                                  60,
+		`{"version": 2, "auth": "x", "udpIdleTimeout": 30, "someFutureOption": 1}`:       30,
+		`{"version": 2, "masquerade": {"type": "string", "content": "x", "typo": true}}`: 60,
+		`{"version": 2, "udpIdleTimeout": 2}`:                                            2,
+		`{"version": 2, "udpIdleTimeout": 600}`:                                          600,
+	} {
+		resp := parseHy2Inbound(t, settings)
+		if !resp.OK {
+			t.Fatalf("%s: rejected: %s", settings, resp.Error)
+		}
+		// Go: no listen means every address.
+		if resp.Address != "0.0.0.0:8443" || resp.UDPIdleSeconds != idle {
+			t.Fatalf("%s: got %+v", settings, resp)
+		}
+		if resp.IgnoreClientBandwidth != strings.Contains(settings, `"ignoreClientBandwidth": true`) {
+			t.Fatalf("%s: ignoreClientBandwidth = %v", settings, resp.IgnoreClientBandwidth)
+		}
+	}
+}
+
+func TestHysteriaInboundKeepsGoValidation(t *testing.T) {
+	for settings, want := range map[string]string{
+		`{"version": 1}`:                                     "version 2",
+		`{"version": 2, "udpIdleTimeout": 1}`:                "udpIdleTimeout",
+		`{"version": 2, "udpIdleTimeout": 601}`:              "udpIdleTimeout",
+		`{"version": 2, "masquerade": {"type": "nonsense"}}`: "masquerade",
+	} {
+		resp := parseHy2Inbound(t, settings)
+		if resp.OK {
+			t.Fatalf("%s: accepted", settings)
+		}
+		if !strings.Contains(resp.Error, want) {
+			t.Fatalf("%s: error %q lacks %q", settings, resp.Error, want)
+		}
 	}
 }

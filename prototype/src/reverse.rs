@@ -58,6 +58,8 @@ const UDP: u8 = 2;
 const MAX_SESSIONS: usize = 256;
 const MAX_CHUNK: usize = 8192;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for one bridge -> portal dial (shutdown is also honoured while dialing).
+const BRIDGE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DRAIN_THRESHOLD: usize = 256;
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_MONITOR_INTERVAL: Duration = Duration::from_secs(2);
@@ -395,6 +397,7 @@ impl StaticMuxPicker {
         workers.push(worker);
     }
 
+    #[cfg(test)]
     fn cleanup(&self) {
         let mut workers = self.workers.lock().unwrap();
         workers.retain(|w| !w.is_closed());
@@ -866,20 +869,25 @@ impl Bridge {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut workers: Vec<Arc<BridgeWorker>> = Vec::new();
+        // Workers that left the active pool (DRAIN/closed control) but still serve
+        // sessions; kept so that shutdown can close them and their stop channel
+        // stays alive.
+        let mut draining: Vec<Arc<BridgeWorker>> = Vec::new();
         let mut interval = tokio::time::interval(self.monitor_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                r = shutdown.changed() => {
+                    // Err: the shutdown sender is gone, nobody can stop us any more.
+                    if r.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
                 _ = interval.tick() => {
                     // Retain only active (non-draining, non-closed) workers in the active pool.
                     // Draining workers continue serving existing connections until they close.
-                    workers.retain(|w| w.is_active());
+                    split_workers(&mut workers, &mut draining);
 
                     let num_workers = workers.len();
                     let num_connections: usize = workers.iter().map(|w| w.connections()).sum();
@@ -898,10 +906,25 @@ impl Bridge {
                             peer,
                             listener: peer,
                         };
-                        match backend
-                            .open_tcp(flow, &target, &Sniffing::default(), &Detected::default())
-                            .await
-                        {
+                        // Dial must not block shutdown/reload and must not hang forever.
+                        let sniffing = Sniffing::default();
+                        let detected = Detected::default();
+                        let dialed = tokio::select! {
+                            r = timeout(
+                                BRIDGE_DIAL_TIMEOUT,
+                                backend.open_tcp(flow, &target, &sniffing, &detected),
+                            ) => match r {
+                                Ok(r) => r,
+                                Err(_) => Err(anyhow::anyhow!("dial timed out")),
+                            },
+                            r = shutdown.changed() => {
+                                if r.is_err() || *shutdown.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        match dialed {
                             Ok((stream, _)) => {
                                 let worker = BridgeWorker::spawn(
                                     stream,
@@ -924,11 +947,37 @@ impl Bridge {
             }
         }
 
-        for worker in workers {
+        for worker in workers.into_iter().chain(draining) {
             worker.close();
         }
         Ok(())
     }
+}
+
+/// Moves workers that are no longer active into `draining` (still alive, still
+/// serving sessions) and forgets workers that have closed.
+fn split_workers(workers: &mut Vec<Arc<BridgeWorker>>, draining: &mut Vec<Arc<BridgeWorker>>) {
+    let mut keep = Vec::with_capacity(workers.len());
+    for w in workers.drain(..) {
+        if w.is_active() {
+            keep.push(w);
+        } else if !w.is_closed() {
+            draining.push(w);
+        }
+    }
+    *workers = keep;
+    draining.retain(|w| !w.is_closed());
+}
+
+/// Recomputes the number of live (non-control) sessions of a worker.
+fn recount_sessions(sessions: &HashMap<u16, BridgeSession>, active_connections: &AtomicUsize) {
+    active_connections.store(
+        sessions
+            .values()
+            .filter(|s| !matches!(s.input, Some(BridgeInput::Control)))
+            .count(),
+        Ordering::Relaxed,
+    );
 }
 
 enum BridgeInput {
@@ -1024,6 +1073,10 @@ impl BridgeWorker {
         self.active_connections.load(Ordering::Relaxed)
     }
 
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
@@ -1057,17 +1110,22 @@ async fn run_bridge_worker(
         let mut workers = JoinSet::new();
         let idle = tokio::time::sleep(inactivity_timeout);
         tokio::pin!(idle);
+        // After the stop sender is dropped `changed()` fails immediately; disable the branch.
+        let mut stop_open = true;
 
         loop {
             let read_fut = RevFrame::read(&mut reader);
             tokio::pin!(read_fut);
             let frame = loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            return Ok(());
+                    r = stop_rx.changed(), if stop_open => match r {
+                        Ok(()) => {
+                            if *stop_rx.borrow() {
+                                return Ok(());
+                            }
                         }
-                    }
+                        Err(_) => stop_open = false,
+                    },
                     res = &mut read_fut => match res? {
                         Some(f) => break f,
                         None => return Ok(()),
@@ -1080,15 +1138,10 @@ async fn run_bridge_worker(
                                 .is_some_and(|w| w.id() == task_id)
                             {
                                 sessions.remove(&id);
-                                active_connections.store(
-                                    sessions
-                                        .values()
-                                        .filter(|s| !matches!(s.input, Some(BridgeInput::Control)))
-                                        .count(),
-                                    Ordering::Relaxed,
-                                );
                             }
                         }
+                        // Aborted tasks (JoinError) and replaced sessions also change the count.
+                        recount_sessions(&sessions, &active_connections);
                     }
                     _ = &mut idle => {
                         return Ok(());
@@ -1125,6 +1178,7 @@ async fn run_bridge_worker(
                             handle.abort();
                         }
                     }
+                    recount_sessions(&sessions, &active_connections);
                 } else if let Some(session) = sessions.get_mut(&id) {
                     if let Some(BridgeInput::Tcp(mut s)) = session.input.take() {
                         let _ = s.shutdown().await;
@@ -1140,6 +1194,7 @@ async fn run_bridge_worker(
                     if let Some(handle) = old.worker {
                         handle.abort();
                     }
+                    recount_sessions(&sessions, &active_connections);
                     let _ = replies.send(encode_response(id, None, None, true)).await;
                     continue;
                 }
@@ -1170,13 +1225,7 @@ async fn run_bridge_worker(
                         dest,
                     );
                     sessions.insert(id, session);
-                    active_connections.store(
-                        sessions
-                            .values()
-                            .filter(|s| !matches!(s.input, Some(BridgeInput::Control)))
-                            .count(),
-                        Ordering::Relaxed,
-                    );
+                    recount_sessions(&sessions, &active_connections);
                 }
             }
 
@@ -1206,6 +1255,7 @@ async fn run_bridge_worker(
                         handle.abort();
                     }
                 }
+                recount_sessions(&sessions, &active_connections);
                 let _ = replies.send(encode_response(id, None, None, true)).await;
             }
         }
@@ -1374,6 +1424,85 @@ async fn bridge_udp(
 mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    fn test_bridge_worker(state: i32, closed: bool) -> Arc<BridgeWorker> {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        Arc::new(BridgeWorker {
+            state: Arc::new(AtomicI32::new(state)),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(closed)),
+            stop_tx,
+        })
+    }
+
+    #[test]
+    fn split_workers_keeps_draining_workers_for_shutdown() {
+        let active = test_bridge_worker(CONTROL_STATE_ACTIVE, false);
+        let drain = test_bridge_worker(CONTROL_STATE_DRAIN, false);
+        let dead = test_bridge_worker(CONTROL_STATE_DRAIN, true);
+        let mut workers = vec![active.clone(), drain.clone(), dead];
+        let mut draining = Vec::new();
+        split_workers(&mut workers, &mut draining);
+        assert_eq!(workers.len(), 1);
+        assert!(Arc::ptr_eq(&workers[0], &active));
+        // Draining worker is retained (so close() can reach it), closed one dropped.
+        assert_eq!(draining.len(), 1);
+        assert!(Arc::ptr_eq(&draining[0], &drain));
+        drain.close();
+        split_workers(&mut workers, &mut draining);
+        assert!(draining.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_branch_does_not_spin_after_sender_drop() {
+        // Mirrors the select in run_bridge_worker: after the sender is dropped the
+        // stop branch must be disabled instead of resolving immediately forever.
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        drop(stop_tx);
+        let mut stop_open = true;
+        let mut spins = 0u32;
+        let sleep = tokio::time::sleep(Duration::from_millis(50));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                r = stop_rx.changed(), if stop_open => {
+                    spins += 1;
+                    if r.is_err() { stop_open = false; }
+                }
+                _ = &mut sleep => break,
+            }
+        }
+        assert_eq!(spins, 1);
+    }
+
+    #[test]
+    fn recount_sessions_excludes_control_and_tracks_removals() {
+        let mut sessions = HashMap::new();
+        let counter = AtomicUsize::new(99);
+        sessions.insert(
+            1u16,
+            BridgeSession {
+                input: Some(BridgeInput::Control),
+                worker: None,
+            },
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        sessions.insert(
+            2u16,
+            BridgeSession {
+                input: Some(BridgeInput::Udp {
+                    packets: tx,
+                    target: Target::socket("127.0.0.1:1".parse().unwrap()),
+                }),
+                worker: None,
+            },
+        );
+        recount_sessions(&sessions, &counter);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        sessions.remove(&2);
+        recount_sessions(&sessions, &counter);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
 
     fn xray_bin() -> String {
         std::env::var("XRAY_BIN").unwrap_or_else(|_| "xray".to_string())

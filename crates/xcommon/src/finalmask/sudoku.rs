@@ -414,34 +414,14 @@ fn base_patterns() -> &'static Vec<Vec<[u8; 4]>> {
     })
 }
 
-/// Deterministic SplitMix64 PRNG seeded from SHA-256(password) for shuffling the 288 grids.
-struct DetRng(u64);
-
-impl DetRng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn shuffle(&mut self, slice: &mut [usize]) {
-        for i in (1..slice.len()).rev() {
-            let j = (self.next_u64() as usize) % (i + 1);
-            slice.swap(i, j);
-        }
-    }
-}
-
 fn build_table(c: CryptoRef, password: &str, layout: ByteLayout) -> Result<SudokuTable> {
     let patterns = base_patterns();
     ensure!(patterns.len() >= 256, "not enough sudoku grids");
     let mut order: Vec<usize> = (0..patterns.len()).collect();
 
     let h = c.sha256(&[password.as_bytes()]);
-    let seed = u64::from_be_bytes(h[..8].try_into().unwrap());
-    let mut rng = DetRng(seed);
+    let seed = u64::from_be_bytes(h[..8].try_into().unwrap()) as i64;
+    let mut rng = super::go_rand::GoRand::new(seed);
     rng.shuffle(&mut order);
 
     let mut encode = vec![Vec::new(); 256];

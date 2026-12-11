@@ -21,6 +21,28 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 pub const TCP_SOCKET_BUF: usize = 256 * 1024;
 pub const TCP_CHANNEL_CAP: usize = 64;
+/// How long a dropped stream may keep draining unsent data before the socket is reset.
+const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a closing bridge should keep the socket alive to deliver unsent data
+/// (graceful FIN) instead of aborting with RST.
+pub(crate) fn close_should_drain(
+    state: TcpState,
+    pending_write: bool,
+    send_queue: usize,
+    deadline_live: bool,
+) -> bool {
+    deadline_live
+        && matches!(
+            state,
+            TcpState::Established
+                | TcpState::CloseWait
+                | TcpState::FinWait1
+                | TcpState::Closing
+                | TcpState::LastAck
+        )
+        && (pending_write || send_queue > 0)
+}
 
 /// Converts a `std::time::Instant` relative to `epoch` into a `smoltcp::time::Instant`.
 pub fn smol_instant(epoch: Instant, now: Instant) -> SmolInstant {
@@ -123,10 +145,15 @@ pub fn build_interface(
     now: SmolInstant,
 ) -> Interface {
     let mut config = Config::new(HardwareAddress::Ip);
-    config.random_seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x5747_5852);
+    // Seeds TCP ISNs / ephemeral ports: use the CSPRNG, not the clock.
+    let mut seed = [0u8; 8];
+    config.random_seed = match aws_lc_rs::rand::fill(&mut seed) {
+        Ok(()) => u64::from_le_bytes(seed),
+        Err(_) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5747_5852),
+    };
     let mut iface = Interface::new(config, device, now);
     iface.set_any_ip(any_ip);
     iface.update_ip_addrs(|addrs| {
@@ -319,6 +346,7 @@ pub struct TcpBridge {
     pub app_shutdown: bool,
     pub app_closed: bool,
     pub connect_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+    close_deadline: Option<Instant>,
 }
 
 impl TcpBridge {
@@ -336,6 +364,7 @@ impl TcpBridge {
             app_shutdown: false,
             app_closed: false,
             connect_tx,
+            close_deadline: None,
         }
     }
 
@@ -397,6 +426,28 @@ impl TcpBridge {
         }
 
         if self.app_closed {
+            let now = Instant::now();
+            let deadline = *self.close_deadline.get_or_insert(now + CLOSE_DRAIN_TIMEOUT);
+            // Flush what the app already handed over before it closed.
+            while !self.pending_write.is_empty() && sock.can_send() {
+                match sock.send_slice(&self.pending_write) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => self.pending_write.advance(n),
+                }
+            }
+            if close_should_drain(
+                sock.state(),
+                !self.pending_write.is_empty(),
+                sock.send_queue(),
+                now < deadline,
+            ) {
+                // Graceful close: keep delivering the tail, then FIN; no RST truncation.
+                if self.pending_write.is_empty() && sock.may_send() {
+                    sock.close();
+                }
+                self.to_app = None;
+                return false;
+            }
             if sock.state() != TcpState::Closed {
                 sock.abort();
             }
@@ -521,10 +572,21 @@ pub fn packet_src_ip(pkt: &[u8]) -> Option<IpAddr> {
     parse_ip_packet(pkt).map(|p| p.src)
 }
 
-/// If `pkt` is an IPv4/IPv6 TCP SYN packet (SYN=1, ACK=0), returns `Some((src, dst))`.
+/// IPv4 packet with MF set or a non-zero fragment offset (not reassembled here).
+fn is_ipv4_fragment(pkt: &[u8]) -> bool {
+    pkt.len() >= 8 && pkt[0] >> 4 == 4 && (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0
+}
+
+/// If `pkt` is an IPv4/IPv6 TCP SYN packet (SYN=1, ACK=0) with a valid header and
+/// checksum, returns `Some((src, dst))`. Corrupt SYNs would otherwise leave a stuck
+/// listening socket behind (smoltcp drops them on checksum failure).
 pub fn parse_tcp_syn(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     let ip = parse_ip_packet(pkt)?;
-    if ip.proto != 6 || ip.payload.len() < 20 {
+    if ip.proto != 6 || ip.payload.len() < 20 || is_ipv4_fragment(pkt) {
+        return None;
+    }
+    let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload).ok()?;
+    if !tcp.verify_checksum(&to_smol_ip(ip.src), &to_smol_ip(ip.dst)) {
         return None;
     }
     let flags = ip.payload[13];
@@ -543,7 +605,7 @@ pub fn parse_tcp_syn(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
 /// If `pkt` is an IPv4/IPv6 UDP packet, returns `Some((src, dst, udp_payload))`.
 pub fn parse_udp_packet(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, Vec<u8>)> {
     let ip = parse_ip_packet(pkt)?;
-    if ip.proto != 17 || ip.payload.len() < 8 {
+    if ip.proto != 17 || ip.payload.len() < 8 || is_ipv4_fragment(pkt) {
         return None;
     }
     let src_port = u16::from_be_bytes([ip.payload[0], ip.payload[1]]);
