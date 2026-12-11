@@ -146,6 +146,16 @@ struct HysteriaSettings {
     /// Hysteria's own server option: congestion control ignores the bandwidth the
     /// client declares, so Brutal never starts and BBR carries the connection.
     ignore_client_bandwidth: bool,
+    // Xray's flat masquerade keys; `masquerade` is this core's own spelling.
+    masq_type: Option<String>,
+    masq_file: Option<std::path::PathBuf>,
+    masq_url: Option<String>,
+    masq_url_rewrite_host: Option<bool>,
+    masq_url_x_forwarded: Option<bool>,
+    masq_url_insecure: Option<bool>,
+    masq_string: Option<String>,
+    masq_string_headers: Option<HashMap<String, String>>,
+    masq_string_status_code: Option<i32>,
 }
 
 /// The names `HysteriaSettings` reads.
@@ -155,6 +165,16 @@ const HYSTERIA_SETTINGS: &[&str] = &[
     "udpIdleTimeout",
     "masquerade",
     "ignoreClientBandwidth",
+    // Xray's flat masquerade spelling, mapped in `Inbound::parse`.
+    "masqType",
+    "masqFile",
+    "masqUrl",
+    "masqUrlRewriteHost",
+    "masqUrlXForwarded",
+    "masqUrlInsecure",
+    "masqString",
+    "masqStringHeaders",
+    "masqStringStatusCode",
 ];
 
 /// The names `masquerade` reads, as Xray's `Masquerade`.
@@ -205,7 +225,19 @@ impl Inbound {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Hysteria inbound")?;
         let stream = profile.stream_settings;
-        let settings = stream.hysteria_settings;
+        let mut settings = stream.hysteria_settings;
+        let mut masquerade = std::mem::take(&mut settings.masquerade);
+        masquerade.apply_hysteria_masq(
+            settings.masq_type.as_deref(),
+            settings.masq_file.as_deref(),
+            settings.masq_url.as_deref(),
+            settings.masq_url_rewrite_host,
+            settings.masq_url_x_forwarded,
+            settings.masq_url_insecure,
+            settings.masq_string.as_deref(),
+            settings.masq_string_headers.as_ref(),
+            settings.masq_string_status_code,
+        )?;
         ensure!(
             profile.settings.version == 2 && matches!(settings.version, 0 | 2),
             "only Hysteria version 2 is supported"
@@ -259,7 +291,7 @@ impl Inbound {
                 0 => 60,
                 seconds => seconds,
             }),
-            masquerade: Arc::new(Masquerade::compile(settings.masquerade)?),
+            masquerade: Arc::new(Masquerade::compile(masquerade)?),
             congestion,
             ignore_client_bandwidth: settings.ignore_client_bandwidth,
             up,
@@ -1066,6 +1098,32 @@ mod tests {
         assert!(inbound.ignore_client_bandwidth);
         assert_eq!(inbound.udp_idle, Duration::from_secs(30));
         assert_eq!(inbound.address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn xray_masq_fields_fill_the_masquerade() {
+        let inbound = Inbound::parse(inbound_json(
+            serde_json::json!({
+                "version": 2,
+                "masqType": "string",
+                "masqString": "hello",
+                "masqStringStatusCode": 204,
+                "masqStringHeaders": {"x-test": "1"}
+            }),
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        let Masquerade::Text {
+            content,
+            headers,
+            status,
+        } = inbound.masquerade.as_ref()
+        else {
+            panic!("expected a text masquerade");
+        };
+        assert_eq!(content.as_ref(), b"hello");
+        assert_eq!(headers.get("x-test").map(String::as_str), Some("1"));
+        assert_eq!(*status, 204);
     }
 
     #[test]

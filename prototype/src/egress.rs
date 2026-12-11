@@ -1421,7 +1421,10 @@ fn hysteria(
             host,
             port: settings.port,
         },
-        name: tls.server_name.unwrap_or(settings.address),
+        name: tls
+            .server_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(settings.address),
         auth: stream.hysteria_settings.auth,
         crypto: crate::quic::client_crypto(
             parse_pins(&tls.pinned_peer_cert_sha256)?,
@@ -2410,7 +2413,10 @@ impl CascadeTls {
 
     fn compile(self, address: &str) -> Result<VlessSecurity> {
         ensure!(!self.allow_insecure, "allowInsecure is not supported");
-        let server_name_str = self.server_name.unwrap_or_else(|| address.to_owned());
+        let server_name_str = self
+            .server_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| address.to_owned());
         let name = ServerName::try_from(server_name_str.clone())?;
         let pins = parse_pins(&self.pinned_peer_cert_sha256)?;
         let profile = parse_client_hello_profile(&self.fingerprint, false)?;
