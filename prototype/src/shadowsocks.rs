@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::backend::{Backend, Flow};
 use crate::egress::{put_socks_target, read_socks_target};
 use crate::half_close;
-use crate::routing::Target;
+use crate::routing::{Host, Target, validate_domain};
 use crate::sniff::{Detected, Sniffing};
 use crate::ss2022::{self, Keys, Method};
 use crate::state::{Traffic, User};
@@ -80,6 +80,8 @@ pub struct Client {
     salt_scope: [u8; 16],
     /// A 2022 user's key and the hash identity headers refer to it by.
     psk: Option<(Arc<[u8]>, [u8; 16])>,
+    /// SS-2022 relay destination: this user's traffic goes here, not where it asks.
+    relay: Option<Target>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -152,6 +154,7 @@ impl Client {
             master,
             salt_scope: hash.as_ref()[..16].try_into()?,
             psk: None,
+            relay: None,
         })
     }
 
@@ -172,6 +175,7 @@ impl Client {
             master: [0; 32],
             salt_scope: hash,
             psk: Some((key.into(), hash)),
+            relay: None,
         })
     }
 
@@ -280,6 +284,22 @@ fn tcp_only() -> Network {
     Network::One("tcp".into())
 }
 
+/// A relay user's fixed destination.
+fn relay_target(address: &str, port: u16) -> Result<Target> {
+    ensure!(
+        !address.is_empty() && port != 0,
+        "invalid Shadowsocks relay address"
+    );
+    let host = match address.parse::<IpAddr>() {
+        Ok(ip) => Host::Ip(ip),
+        Err(_) => {
+            validate_domain(address)?;
+            Host::Name(address.to_ascii_lowercase())
+        }
+    };
+    Ok(Target { host, port })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileClient {
@@ -292,6 +312,11 @@ struct ProfileClient {
     level: u32,
     #[serde(default, rename = "ivCheck")]
     _iv_check: bool,
+    /// SS-2022 relay destination.
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    port: u16,
 }
 
 impl Inbound {
@@ -357,8 +382,31 @@ impl Inbound {
                 email: settings.email,
                 level: 0,
                 _iv_check: false,
+                address: None,
+                port: 0,
             }],
         };
+        // As Xray: the first user's relay address decides the mode; then every
+        // user needs one. Relay is a 2022-only feature.
+        let relay_mode = method.is_some()
+            && clients
+                .first()
+                .is_some_and(|client| client.address.is_some());
+        if relay_mode {
+            ensure!(many, "Shadowsocks relay needs a client list");
+            ensure!(
+                !modern
+                    .as_ref()
+                    .is_some_and(|modern| modern.method.is_chacha()),
+                "Shadowsocks relay needs a blake3-aes method"
+            );
+            ensure!(
+                clients
+                    .iter()
+                    .all(|client| client.address.is_some() && client.port != 0),
+                "every Shadowsocks relay user needs an address and a port"
+            );
+        }
         for (index, mut config) in clients.into_iter().enumerate() {
             ensure!(config.level == 0, "unsupported Shadowsocks client settings");
             if many && config.email.is_empty() {
@@ -389,6 +437,24 @@ impl Inbound {
             };
             if let Some(id) = config.id {
                 client.id = Uuid::parse_str(&id).context("invalid Shadowsocks user ID")?;
+            }
+            if relay_mode {
+                ensure!(
+                    config.method.is_empty(),
+                    "Shadowsocks relay users must not name a method"
+                );
+                client.relay = Some(relay_target(
+                    config.address.as_deref().context("relay address missing")?,
+                    config.port,
+                )?);
+            } else if config.address.is_some() {
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!(
+                        "Shadowsocks user {:?}: relay address is only used for 2022 methods",
+                        client.user.email
+                    ),
+                );
             }
             ensure!(
                 !users
@@ -787,6 +853,8 @@ async fn tcp_session(
             (reader, writer, target)
         }
     };
+    // A relay user's destination replaces the one in the request.
+    let target = client.relay.clone().unwrap_or(target);
     let flow = Flow {
         inbound: &inbound.tag,
         email: &client.user.email,
@@ -1749,8 +1817,12 @@ async fn udp_session(
             listener,
         },
     };
+    let relay = client.relay.clone();
     let send = async {
-        while let Ok(Some(packet)) = timeout(UDP_IDLE, input.recv()).await {
+        while let Ok(Some(mut packet)) = timeout(UDP_IDLE, input.recv()).await {
+            if let Some(relay) = &relay {
+                packet.target = relay.clone();
+            }
             if packets.send(packet).await.is_err() {
                 break;
             }
@@ -2425,6 +2497,52 @@ mod audit_fix_tests {
             parse(serde_json::json!({
             "method": METHOD, "password": "p", "network": ["sctp"]}))
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    const SERVER_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    const USER_KEY: &str = "ZmVkY2JhOTg3NjU0MzIxMA==";
+
+    fn profile(clients: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "tag": "ss", "port": 18444, "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": SERVER_KEY,
+                "clients": clients,
+                "network": "tcp"
+            }
+        })
+    }
+
+    #[test]
+    fn relay_users_keep_their_destination() {
+        let inbound = Inbound::parse(profile(serde_json::json!([
+            {"password": USER_KEY, "email": "a@test", "address": "192.0.2.10", "port": 1080}
+        ])))
+        .unwrap();
+        let users = inbound.users.read().unwrap();
+        let relay = users.values().next().unwrap().relay.as_ref().unwrap();
+        assert_eq!(relay.port, 1080);
+        assert!(matches!(relay.host, Host::Ip(_)));
+    }
+
+    #[test]
+    fn every_relay_user_needs_an_address() {
+        let error = Inbound::parse(profile(serde_json::json!([
+            {"password": USER_KEY, "email": "a@test", "address": "192.0.2.10", "port": 1080},
+            {"password": "ZmVkY2JhOTg3NjU0MzIxMQ==", "email": "b@test"}
+        ])))
+        .err()
+        .expect("relay without an address must be rejected");
+        assert!(
+            format!("{error:#}").contains("relay user needs"),
+            "{error:#}"
         );
     }
 }
