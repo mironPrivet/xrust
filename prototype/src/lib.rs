@@ -430,7 +430,22 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
 }
 
 pub async fn run_cli() -> Result<()> {
-    let (paths, test_only, dump, watch_secs) = match parse_cli(std::env::args().skip(1))? {
+    let action = parse_cli(std::env::args().skip(1))?;
+    // Every mode that prints and exits may be piped into a reader that closes
+    // early (`| head -n 1`). Restore SIGPIPE there, as Xray does, instead of
+    // panicking from `println!`. The daemon keeps Rust's ignored disposition so
+    // a lost log consumer cannot terminate live tunnels.
+    if !matches!(
+        &action,
+        CliAction::Run {
+            test_only: false,
+            dump: false,
+            ..
+        }
+    ) {
+        cli::allow_sigpipe();
+    }
+    let (paths, test_only, dump, watch_secs) = match action {
         CliAction::Version => {
             println!(
                 "XRUST Core {} (Xray-core compatible, Rust native core)",

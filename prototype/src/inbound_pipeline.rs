@@ -253,7 +253,7 @@ pub fn log_inbound_error(
         protocol,
         peer,
         stage,
-        Level::Warning,
+        crate::log::session_level(error),
         &format!("error={error:#}"),
     );
 }

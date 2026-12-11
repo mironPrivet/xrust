@@ -909,7 +909,10 @@ where
             )
             .await
             {
-                eprintln!("XHTTP request failed: {error:#}");
+                crate::log::emit(
+                    crate::log::session_level(&error),
+                    &format!("XHTTP request failed: {error:#}"),
+                );
             }
         });
     }
@@ -978,7 +981,10 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             let response = download_headers(config, status(StatusCode::OK)).body(())?;
             let send = reply.send_response(response, false)?;
             if let Err(error) = tunnel(Stream::new(source, Sink::H2(send))).await {
-                eprintln!("XHTTP session rejected or closed: {error:#}");
+                crate::log::emit(
+                    crate::log::session_level(&error),
+                    &format!("XHTTP session rejected or closed: {error:#}"),
+                );
             }
             Ok(())
         }
@@ -1156,7 +1162,10 @@ where
             tokio::spawn(async move {
                 let _held = (slot, forget);
                 if let Err(error) = run.await {
-                    eprintln!("XHTTP session rejected or closed: {error:#}");
+                    crate::log::emit(
+                        crate::log::session_level(&error),
+                        &format!("XHTTP session rejected or closed: {error:#}"),
+                    );
                 }
             });
             Ok(response.body(reply)?)
@@ -1218,7 +1227,10 @@ where
             };
             let served: Result<()> = served.await;
             if let Err(error) = served {
-                eprintln!("XHTTP request failed: {error:#}");
+                crate::log::emit(
+                    crate::log::session_level(&error),
+                    &format!("XHTTP request failed: {error:#}"),
+                );
             }
         });
     }

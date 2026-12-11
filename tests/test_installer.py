@@ -47,15 +47,53 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(install.InstallError):
                 install.clear_compose_env(project, value, separator)
 
-    def test_preflight_refuses_wrong_image_before_mutation(self):
+    def preflight_with(self, image, version='Xray 26.11.9 (Xray, Penetrates Everything.)'):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        project = Path(directory.name)
+        (project / 'compose.yaml').write_text('services: {}\n', encoding='utf-8')
+        responses = [
+            json.dumps({'services': {'remnanode': {'image': image}}}),
+            'container-id',
+            '/usr/local/bin/xray',
+            version,
+        ]
+        with patch.object(install, 'run', side_effect=responses):
+            return install.preflight(project)
+
+    def test_preflight_accepts_latest_image_tag(self):
+        info = self.preflight_with('remnawave/node:latest')
+        self.assertEqual(info['image'], 'remnawave/node:latest')
+        self.assertIn('Xray', info['core'])
+
+    def test_preflight_accepts_patch_release_346(self):
+        info = self.preflight_with('remnawave/node:3.4.6')
+        self.assertEqual(info['image'], 'remnawave/node:3.4.6')
+
+    def test_preflight_refuses_unknown_image_before_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             (project / 'compose.yaml').write_text('services: {}\n', encoding='utf-8')
-            fake = json.dumps({'services': {'remnanode': {'image': 'remnawave/node:latest'}}})
-            with patch.object(install, 'run', return_value=fake):
-                with self.assertRaisesRegex(install.InstallError, '3.4.3'):
-                    install.preflight(project)
+            for image in ['remnawave/node:4.0.0', 'someone/node:3.4.6', 'remnawave/node:dev']:
+                fake = json.dumps({'services': {'remnanode': {'image': image}}})
+                with patch.object(install, 'run', return_value=fake):
+                    with self.assertRaisesRegex(install.InstallError, '3\\.4'):
+                        install.preflight(project)
             self.assertFalse((project / install.OVERRIDE).exists())
+
+    def test_preflight_refuses_unrecognised_core(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / 'compose.yaml').write_text('services: {}\n', encoding='utf-8')
+            responses = [
+                json.dumps({'services': {'remnanode': {'image': 'remnawave/node:latest'}}}),
+                'container-id',
+                '/usr/local/bin/xray',
+                'some other core',
+            ]
+            with patch.object(install, 'run', side_effect=responses):
+                with self.assertRaisesRegex(install.InstallError, 'не распознано'):
+                    install.preflight(project)
 
     def test_override_mount_is_read_only(self):
         output = install.render_override(Path('/opt/xrust-xray/hash/xray'))
