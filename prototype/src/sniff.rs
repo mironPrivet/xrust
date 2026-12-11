@@ -554,9 +554,14 @@ mod tests {
         assert_eq!(s.routing_domain(&hit("exact.test"), None), None);
         assert_eq!(s.routing_domain(&hit("cdn7.x"), None), None);
         assert_eq!(s.routing_domain(&hit("other.org"), None), Some("other.org"));
-        assert!(
-            serde_json::from_value::<Sniffing>(serde_json::json!({"domainsExcluded": ["bogus:x"]}))
-                .is_err()
+        // Xray treats an unknown prefix as a plain substring of the whole string
+        // (`Domain_Substr`), so the config loads and the entry never matches a host.
+        let bogus = sniffing(serde_json::json!({
+            "enabled": true, "destOverride": ["tls"], "domainsExcluded": ["bogus:x"]
+        }));
+        assert_eq!(
+            bogus.routing_domain(&hit("other.org"), None),
+            Some("other.org")
         );
     }
 
