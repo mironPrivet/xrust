@@ -1,6 +1,6 @@
 # План: совместимость конфигов после v41
 
-Статус: **план**, код ещё не менялся.
+Статус: **реализовано в локальной ветке**, PR ещё не создан.
 База: `roadmap` = v41 (`4a0ba6d`).
 Ветка: `fix/config-compat-followup` (локальная, не запушена).
 
@@ -36,7 +36,7 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
 
 ## Планируемые коммиты
 
-### 1. `fix(prototype): accept Xray config spellings`
+### 1. `fix(prototype): accept Xray config spellings` — `4738356`
 
 Изменения:
 
@@ -58,7 +58,7 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
 - outbound с `serverName: ""` и `"   "` компилируется;
 - differential `xray -test` / `xrust -test` на тех же конфигах.
 
-### 2. `fix(prototype): carry TLS/REALITY to socks and http outbounds`
+### 2. `fix(prototype): carry TLS/REALITY to socks and http outbounds` — `129d977`
 
 Изменения:
 
@@ -79,7 +79,7 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
 - plaintext-путь без `security` не меняется;
 - регрессия: `sockopt` по-прежнему применяется.
 
-### 3. `fix(prototype): apply inbound sockopt to the listener`
+### 3. `fix(prototype): apply inbound sockopt to the listener` — `8b4f6b1`
 
 Изменения:
 
@@ -94,7 +94,7 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
   `getsockopt` подтверждает оба значения;
 - конфиг без этих полей сохраняет прежнее поведение.
 
-### 4. `fix(prototype): accept flat HTTP outbound settings and headers`
+### 4. `fix(prototype): accept flat HTTP outbound settings and headers` — `e06539f`
 
 Изменения:
 
@@ -113,7 +113,31 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
 
 - CHANGELOG: короткая запись о каждом поведении.
 - Обновление этого плана: что сделано, что перенесено в следующие PR.
-- Текст PR без реальных адресов, домён, UUID, имён нод и профилей.
+- Текст PR без реальных адресов, доменов, UUID, имён нод и профилей.
+
+## Результат
+
+Ветка `fix/config-compat-followup` от `4a0ba6d`:
+
+- `2db2566` docs: план;
+- `4738356` config spellings;
+- `129d977` TLS/REALITY для socks/http;
+- `8b4f6b1` inbound sockopt;
+- `e06539f` flat HTTP settings и headers;
+- документация (этот файл и CHANGELOG).
+
+Проверки на i3 (Debian 13, rustc 1.99.1):
+
+- `cargo test --locked --release`: **617 passed, 0 failed, 2 ignored**;
+- `cargo fmt -p xrust -- --check`: чисто;
+- `cargo clippy --locked --all-targets`: только прежние style-предупреждения,
+  новых correctness-находок нет;
+- дифференциальная матрица: было 89 both OK / 25 Xray-only / 1 xrust-only,
+  стало **92 both OK / 22 Xray-only / 1 xrust-only**. Исправлены HTTP outbound
+  (flat-форма и headers). `tcpcongestion` и Hysteria `masq*` уже принимались v41,
+  но теперь реально применяются; пустой `serverName` проверен отдельным кейсом.
+
+Не проверено: живой деплой этой ветки. Ноды остаются на v41.
 
 ## Проверки перед PR
 
@@ -125,7 +149,7 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
 
 ## Кандидаты на следующие PR (не входят в этот)
 
-Из тех же 25 расхождений:
+Из оставшихся 22 расхождений:
 
 - неизвестные поля `xhttpSettings` не должны отвергать конфиг;
 - `port` строкой и диапазоном для всех inbound'ов, необязательный `tag`;
@@ -136,8 +160,7 @@ PR #13 закрыт автором без merge. Часть фиксов уже 
 - `loglevel` с неизвестным значением;
 - оставшиеся `eprintln!` в production-путях перевести на общий логгер.
 
-## Что не делается сейчас
+## Что дальше
 
-- Код не меняется до утверждения плана.
-- Ветка не пушится, PR не создаётся.
+- Ветка не запушена, PR не создан: ждём отдельного решения.
 - Ноды не трогаются: на них остаётся v41.

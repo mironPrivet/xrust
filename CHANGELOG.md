@@ -2,6 +2,16 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Исправлено
+- `sockopt.tcpcongestion` (нижний регистр) разбирается как `tcpCongestion`: Go сопоставляет имена JSON-полей без учёта регистра.
+- Hysteria: плоские поля `masqType`, `masqFile`, `masqUrl*`, `masqString*` маппятся в `masquerade`.
+- Пустой или пробельный `tlsSettings.serverName` заменяется адресом сервера, как в Xray.
+- socks/http outbound: `security: tls/reality` применяется к соединению с прокси-сервером (раньше соединение шло plaintext), включая control-соединение SOCKS UDP; `sockopt` сохранён.
+- HTTP outbound: принимается flat-форма `settings.address`/`port`/`user`/`pass`, а `headers` отправляются в CONNECT.
+- inbound `sockopt`: `tcpCongestion`, `mark`, `interface` и `v6only` применяются к listening-сокету до `bind`.
+
 ## [v41] - 2026-12-11
 
 Исправления по issue #12 и PR #13 (совместимость с RemnaNode 3.4.x).
