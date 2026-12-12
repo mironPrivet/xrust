@@ -828,7 +828,7 @@ async fn tcp_stream(
 }
 
 /// One datagram of a UDP session, possibly a fragment of a packet.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Datagram {
     pub session: u32,
     pub packet: u16,
@@ -912,34 +912,66 @@ impl Datagram {
     }
 }
 
+const MAX_DEFRAG_BYTES: usize = 1 << 20;
+const DEFRAG_TTL: Duration = Duration::from_secs(5);
+
 /// Collects the fragments of one packet at a time, as Xray does.
 #[derive(Default)]
 pub(crate) struct Defragmenter {
     packet: u16,
     parts: Vec<Option<Bytes>>,
+    bytes: usize,
+    started: Option<tokio::time::Instant>,
 }
 
 impl Defragmenter {
+    fn reset(&mut self) {
+        self.parts.clear();
+        self.bytes = 0;
+        self.started = None;
+    }
+
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
         if datagram.count <= 1 {
+            self.reset();
             return Some(datagram.data.clone());
         }
         if datagram.fragment >= datagram.count {
             return None;
         }
-        if datagram.packet != self.packet || self.parts.len() != usize::from(datagram.count) {
+        let now = tokio::time::Instant::now();
+        let stale = self
+            .started
+            .is_none_or(|started| now.duration_since(started) >= DEFRAG_TTL);
+        if stale
+            || datagram.packet != self.packet
+            || self.parts.len() != usize::from(datagram.count)
+        {
             self.packet = datagram.packet;
             self.parts = vec![None; usize::from(datagram.count)];
+            self.bytes = 0;
+            self.started = Some(now);
         }
-        self.parts[usize::from(datagram.fragment)] = Some(datagram.data.clone());
+        let index = usize::from(datagram.fragment);
+        if let Some(old) = &self.parts[index] {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        self.bytes += datagram.data.len();
+        if self.bytes > MAX_DEFRAG_BYTES {
+            self.reset();
+            return None;
+        }
+        self.parts[index] = Some(datagram.data.clone());
         if self.parts.iter().any(Option::is_none) {
             return None;
         }
-        let total: usize = self.parts.iter().map(|p| p.as_ref().unwrap().len()).sum();
+        let total = self.bytes;
         let mut data = BytesMut::with_capacity(total);
         for part in self.parts.drain(..) {
             data.put_slice(&part.unwrap());
         }
+        self.bytes = 0;
+        self.started = None;
         Some(data.freeze())
     }
 }
@@ -1301,6 +1333,52 @@ mod tests {
             whole.unwrap(),
             (0..3000).map(|i| i as u8).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn unfinished_fragments_are_bounded_by_size() {
+        let mut defragmenter = Defragmenter::default();
+        let part = |index: u8, count: u8| Datagram {
+            session: 1,
+            packet: 7,
+            fragment: index,
+            count,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from(vec![0u8; 64 * 1024]),
+        };
+        let count = 20;
+        for index in 0..count {
+            assert!(defragmenter.push(&part(index, count)).is_none());
+            if index > 0 && defragmenter.parts.is_empty() {
+                break;
+            }
+        }
+        // The accumulated fragments exceeded the cap and were dropped.
+        assert!(defragmenter.parts.is_empty());
+        assert_eq!(defragmenter.bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_fragments_expire_after_the_ttl() {
+        let mut defragmenter = Defragmenter::default();
+        let first = Datagram {
+            session: 1,
+            packet: 9,
+            fragment: 0,
+            count: 2,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(b"a"),
+        };
+        let second = Datagram {
+            fragment: 1,
+            data: Bytes::from_static(b"b"),
+            ..first.clone()
+        };
+        assert!(defragmenter.push(&first).is_none());
+        tokio::time::advance(DEFRAG_TTL + Duration::from_secs(1)).await;
+        // The stale first fragment is forgotten, so the second starts a new set.
+        assert!(defragmenter.push(&second).is_none());
+        assert_eq!(defragmenter.push(&first).unwrap().as_ref(), b"ab");
     }
 
     #[test]

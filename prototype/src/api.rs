@@ -134,16 +134,16 @@ impl Api {
                 .map_err(|_| Status::invalid_argument("invalid Shadowsocks account"))?;
                 let mut client = client;
                 client.user = client.user.with_dynamic();
-                if users
-                    .values()
-                    .any(|old| old.user.email == client.user.email && old.same_key(&client))
-                {
+                if users.values().any(|old| {
+                    old.user.email.eq_ignore_ascii_case(&client.user.email) && old.same_key(&client)
+                }) {
                     return Ok(Response::new(AlterInboundResponse {}));
                 }
                 if users.contains_key(&client.id())
-                    || users
-                        .values()
-                        .any(|old| old.user.email == client.user.email || old.same_key(&client))
+                    || users.values().any(|old| {
+                        old.user.email.eq_ignore_ascii_case(&client.user.email)
+                            || old.same_key(&client)
+                    })
                 {
                     return Err(Status::already_exists("user already exists"));
                 }
@@ -212,13 +212,15 @@ impl Api {
                 let key = Client::key(&client.auth);
                 let mut users = users.write().unwrap();
                 if users.get(&key).is_some_and(|old| {
-                    old.user.email == client.user.email && old.auth == client.auth
+                    old.user.email.eq_ignore_ascii_case(&client.user.email)
+                        && old.auth == client.auth
                 }) {
                     return Ok(Response::new(AlterInboundResponse {}));
                 }
                 if users.contains_key(&key)
                     || users.values().any(|old| {
-                        old.user.email == client.user.email && !client.user.email.is_empty()
+                        old.user.email.eq_ignore_ascii_case(&client.user.email)
+                            && !client.user.email.is_empty()
                     })
                 {
                     return Err(Status::already_exists("user already exists"));
@@ -227,14 +229,18 @@ impl Api {
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
+                let mut removed = None;
                 users.write().unwrap().retain(|_, client| {
-                    let keep = client.user.email != email;
+                    let keep = !client.user.email.eq_ignore_ascii_case(&email);
                     if !keep {
+                        removed = Some(client.user.email.clone());
                         client.user.cancel();
                     }
                     keep
                 });
-                self.state.stats.remove_user(&email);
+                if let Some(email) = removed {
+                    self.state.stats.remove_user(&email);
+                }
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -2467,16 +2473,16 @@ impl HandlerService for Api {
                 let key = user_key(id);
                 {
                     let users = users.read().unwrap();
-                    if users
-                        .get(&key)
-                        .is_some_and(|old| old.email == client.email && old.vision == client.vision)
-                    {
+                    if users.get(&key).is_some_and(|old| {
+                        old.email.eq_ignore_ascii_case(&client.email) && old.vision == client.vision
+                    }) {
                         return Ok(Response::new(AlterInboundResponse {}));
                     }
                     if users.contains_key(&key)
-                        || users
-                            .values()
-                            .any(|old| old.email == client.email && !client.email.is_empty())
+                        || users.values().any(|old| {
+                            old.email.eq_ignore_ascii_case(&client.email)
+                                && !client.email.is_empty()
+                        })
                     {
                         return Err(Status::already_exists("user already exists"));
                     }
@@ -2497,14 +2503,15 @@ impl HandlerService for Api {
                     .read()
                     .unwrap()
                     .iter()
-                    .find_map(|(id, user)| (user.email == email).then_some(*id));
-                if let Some(id) = id {
+                    .find(|(_, user)| user.email.eq_ignore_ascii_case(&email))
+                    .map(|(id, user)| (*id, user.email.clone()));
+                if let Some((id, email)) = id {
                     self.forward(&request.tag, &op.r#type, op.value).await?;
                     if let Some(user) = users.write().unwrap().remove(&id) {
                         user.cancel();
                     }
+                    self.state.stats.remove_user(&email);
                 }
-                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -2531,7 +2538,10 @@ impl HandlerService for Api {
                 .read()
                 .unwrap()
                 .values()
-                .filter(|client| request.email.is_empty() || client.user.email == request.email)
+                .filter(|client| {
+                    request.email.is_empty()
+                        || client.user.email.eq_ignore_ascii_case(&request.email)
+                })
                 .map(|client| User {
                     level: 0,
                     email: client.user.email.clone(),
@@ -2559,7 +2569,10 @@ impl HandlerService for Api {
                 .read()
                 .unwrap()
                 .values()
-                .filter(|client| request.email.is_empty() || client.user.email == request.email)
+                .filter(|client| {
+                    request.email.is_empty()
+                        || client.user.email.eq_ignore_ascii_case(&request.email)
+                })
                 .map(|client| User {
                     level: 0,
                     email: client.user.email.clone(),
@@ -2578,7 +2591,9 @@ impl HandlerService for Api {
         let inbound = inbound_arc.read().unwrap();
         let users = inbound
             .iter()
-            .filter(|(_, user)| request.email.is_empty() || user.email == request.email)
+            .filter(|(_, user)| {
+                request.email.is_empty() || user.email.eq_ignore_ascii_case(&request.email)
+            })
             .map(|(_, user)| {
                 let account = Account {
                     id: user.id.to_string(),
@@ -3747,6 +3762,57 @@ mod tests {
                 .encode_to_vec(),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn vless_user_emails_are_case_insensitive_for_add_list_and_remove() {
+        let api = test_api(HashMap::new());
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        api.alter_inbound(Request::new(add_vless_req(
+            "vless-in",
+            "Alice@Test",
+            first,
+            "",
+        )))
+        .await
+        .unwrap();
+        let duplicate = api
+            .alter_inbound(Request::new(add_vless_req(
+                "vless-in",
+                "alice@test",
+                second,
+                "",
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+
+        let listed = api
+            .get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "alice@test".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.users.len(), 1);
+        assert_eq!(listed.users[0].email, "Alice@Test");
+
+        api.alter_inbound(Request::new(remove_user_req("vless-in", "ALICE@TEST")))
+            .await
+            .unwrap();
+        assert!(
+            api.state
+                .inbounds
+                .read()
+                .unwrap()
+                .get("vless-in")
+                .unwrap()
+                .read()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

@@ -1381,10 +1381,18 @@ pub struct InboundStreamSettings {
     pub sockopt: SocketOptions,
 }
 
+fn de_mark<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<i32, D::Error> {
+    let mark = i32::deserialize(input)?;
+    if mark < 0 {
+        return Err(serde::de::Error::custom("sockopt.mark must be >= 0"));
+    }
+    Ok(mark)
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SocketOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_mark")]
     pub mark: i32,
     // Accepted for Xray config compatibility; Nagle is always off, as in Go.
     #[serde(default, rename = "tcpNoDelay")]
@@ -3805,6 +3813,14 @@ mod client_profile_tests {
             "routing": {"domainStrategy": "AsIs", "domainMatcher": "hybrid", "rules": [
                 {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"}]}
         })
+    }
+
+    #[test]
+    fn a_negative_sockopt_mark_is_rejected() {
+        let error = serde_json::from_value::<super::SocketOptions>(json!({"mark": -1}))
+            .expect_err("negative mark must be rejected");
+        assert!(error.to_string().contains("mark"), "{error}");
+        assert!(serde_json::from_value::<super::SocketOptions>(json!({"mark": 0})).is_ok());
     }
 
     fn flat(mut profile: Value) -> Value {
