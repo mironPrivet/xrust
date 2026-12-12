@@ -46,7 +46,8 @@ type Salt = [u8; SALT_SIZE];
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     pub users: Arc<Users>,
     sniffing: Sniffing,
     tcp: bool,
@@ -252,7 +253,8 @@ struct Profile {
     protocol: String,
     #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: Settings,
@@ -324,7 +326,7 @@ impl Inbound {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Shadowsocks inbound")?;
         ensure!(
-            profile.protocol == "shadowsocks" && profile.port != 0,
+            profile.protocol == "shadowsocks" && !profile.port.is_empty(),
             "invalid Shadowsocks inbound"
         );
         let mut settings = profile.settings;
@@ -474,15 +476,17 @@ impl Inbound {
                 "duplicate Shadowsocks user ID"
             );
         }
+        let listen =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(
-                crate::config::listen_ip(
-                    profile.listen.as_deref(),
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                )?,
-                profile.port,
-            ),
+            addresses,
             socket_options: profile.stream_settings.sockopt,
             users: Arc::new(RwLock::new(users)),
             // A relay only sees ciphertext, so there is nothing to sniff.
@@ -499,9 +503,9 @@ impl Inbound {
         })
     }
 
-    pub(crate) fn bind_key(&self) -> (SocketAddr, bool, bool, Option<Method>) {
+    pub(crate) fn bind_key(&self) -> (Vec<SocketAddr>, bool, bool, Option<Method>) {
         (
-            self.address,
+            self.addresses.clone(),
             self.tcp,
             self.udp,
             self.modern.as_ref().map(|m| m.method),
@@ -514,48 +518,58 @@ impl Inbound {
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        let bind = |kind, protocol| -> Result<socket2::Socket> {
-            let address = match self.address {
-                SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
-                    (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
+        // Bind every socket before spawning any accept loop: a range that is
+        // only partially free must not leave half its ports listening.
+        let (tcp, udp) = {
+            let bind = |address: SocketAddr, kind, protocol| -> Result<socket2::Socket> {
+                let address = match address {
+                    SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
+                        (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
+                    }
+                    address => address,
+                };
+                let socket = socket2::Socket::new(
+                    socket2::Domain::for_address(address),
+                    kind,
+                    Some(protocol),
+                )?;
+                if address.is_ipv6() {
+                    socket.set_only_v6(self.socket_options.v6only)?;
                 }
-                address => address,
+                match kind {
+                    socket2::Type::STREAM => {
+                        crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
+                    }
+                    _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
+                }
+                socket.set_nonblocking(true)?;
+                if kind == socket2::Type::STREAM {
+                    socket.set_reuse_address(true)?;
+                }
+                socket.bind(&address.into())?;
+                Ok(socket)
             };
-            let socket =
-                socket2::Socket::new(socket2::Domain::for_address(address), kind, Some(protocol))?;
-            if address.is_ipv6() {
-                socket.set_only_v6(self.socket_options.v6only)?;
-            }
-            match kind {
-                socket2::Type::STREAM => {
-                    crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
+            let mut tcp = Vec::new();
+            if self.tcp {
+                for address in &self.addresses {
+                    let socket = bind(*address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
+                    socket.listen(crate::LISTEN_BACKLOG)?;
+                    tcp.push(TcpListener::from_std(socket.into())?);
                 }
-                _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
             }
-            socket.set_nonblocking(true)?;
-            if kind == socket2::Type::STREAM {
-                socket.set_reuse_address(true)?;
+            let mut udp = Vec::new();
+            if self.udp {
+                for address in &self.addresses {
+                    udp.push(UdpSocket::from_std(
+                        bind(*address, socket2::Type::DGRAM, socket2::Protocol::UDP)?.into(),
+                    )?);
+                }
             }
-            socket.bind(&address.into())?;
-            Ok(socket)
-        };
-        let tcp = if self.tcp {
-            let socket = bind(socket2::Type::STREAM, socket2::Protocol::TCP)?;
-            socket.listen(crate::LISTEN_BACKLOG)?;
-            Some(TcpListener::from_std(socket.into())?)
-        } else {
-            None
-        };
-        let udp = if self.udp {
-            Some(UdpSocket::from_std(
-                bind(socket2::Type::DGRAM, socket2::Protocol::UDP)?.into(),
-            )?)
-        } else {
-            None
+            (tcp, udp)
         };
         let inbound = Arc::new(self);
         let mut handles = Vec::new();
-        if let Some(listener) = tcp {
+        for listener in tcp {
             handles.push(tokio::spawn(serve_tcp(
                 listener,
                 inbound.clone(),
@@ -564,15 +578,23 @@ impl Inbound {
                 shutdown.clone(),
             )));
         }
-        if let Some(listener) = udp {
+        for listener in udp {
             let listener = Arc::new(listener);
             if inbound.modern.is_some() {
                 handles.push(tokio::spawn(serve_modern_udp(
-                    listener, inbound, backend, traffic, shutdown,
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
                 )));
             } else {
                 handles.push(tokio::spawn(serve_udp(
-                    listener, inbound, backend, traffic, shutdown,
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
                 )));
             }
         }

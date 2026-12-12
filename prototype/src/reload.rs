@@ -65,7 +65,7 @@ enum RunningKind {
         key: (Vec<SocketAddr>, bool, bool),
     },
     Shadowsocks {
-        key: (SocketAddr, bool, bool, Option<crate::ss2022::Method>),
+        key: (Vec<SocketAddr>, bool, bool, Option<crate::ss2022::Method>),
         users: Arc<crate::shadowsocks::Users>,
         config_users: HashSet<uuid::Uuid>,
     },
@@ -1256,7 +1256,7 @@ fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
         | RunningKind::Hysteria { address, .. }
         | RunningKind::WireGuard { address } => vec![*address],
         RunningKind::Dokodemo { key } => key.0.clone(),
-        RunningKind::Shadowsocks { key, .. } => vec![key.0],
+        RunningKind::Shadowsocks { key, .. } => key.0.clone(),
         RunningKind::Tun { .. } | RunningKind::ReverseBridge => Vec::new(),
     }
 }
@@ -3073,6 +3073,49 @@ mod tests {
         }
         reloader.stop_all().await;
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_port_list_binds_tcp_and_udp_on_every_port() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "ss",
+                "listen": "127.0.0.1",
+                "port": format!("{first},{second}"),
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": "chacha20-ietf-poly1305",
+                    "password": "test-password",
+                    "network": "tcp,udp",
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        for port in [first, second] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("Shadowsocks TCP listener must be up");
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+                "Shadowsocks UDP listener must own port {port}"
+            );
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("Shadowsocks TCP listener must survive a reload");
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+                "Shadowsocks UDP listener must survive a reload on port {port}"
+            );
+        }
+        reloader.stop_all().await;
     }
 
     #[tokio::test]

@@ -481,7 +481,7 @@ async fn inbounds_without_listen_bind_every_address() {
     .unwrap_or_else(|error| panic!("{error:#}"));
     let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     assert_eq!(config.inbounds[0].address.ip(), any);
-    assert_eq!(config.shadowsocks[0].address.ip(), any);
+    assert_eq!(config.shadowsocks[0].addresses[0].ip(), any);
     assert_eq!(config.dokodemo[0].addresses[0].ip(), any);
     // Empty and `localhost` as Xray reads them.
     let mut empty = json!({"tag": "e", "port": 18447, "protocol": "dokodemo-door",
