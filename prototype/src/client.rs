@@ -168,7 +168,15 @@ pub async fn serve_live(
     };
     let mut acceptor =
         crate::inbound_pipeline::TcpAcceptor::new(listener, tag, proto, traffic.clone(), shutdown);
-    println!("local proxy ready on {}", acceptor.local_addr()?);
+    crate::log::info(
+        "transport/internet/tcp",
+        &format!(
+            "listening tcp on {} [{}, {}]",
+            acceptor.local_addr()?,
+            acceptor.tag(),
+            acceptor.protocol(),
+        ),
+    );
     while let Some(accepted) = acceptor.next().await? {
         let inbound = live.read().unwrap().clone();
         let (backend, traffic) = (backend.clone(), traffic.clone());

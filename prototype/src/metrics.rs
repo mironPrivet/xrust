@@ -297,9 +297,9 @@ pub async fn serve(
     registry: Arc<MetricsRegistry>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    println!(
-        "Prometheus metrics ready on http://{}/metrics",
-        listener.local_addr()?
+    crate::log::info(
+        "app/metrics",
+        &format!("serving http://{}/metrics", listener.local_addr()?),
     );
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_METRICS_CONNECTIONS));
     loop {

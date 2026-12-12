@@ -4,6 +4,26 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+#### Изменено
+- Логи ядра приведены к формату Xray: `2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10 (build v41) started`,
+  то есть дата, `[Уровень]`, модуль, сообщение. Модули названы как в Xray, где есть аналог: `proxy/vless/inbound`,
+  `transport/internet/tcp`, `app/observatory`, `app/reload`, `transport/internet/splithttp`.
+- Всё, что демон раньше писал мимо логгера через `println!`/`eprintln!` («VLESS listener ready on …», «Session rejected or closed»,
+  «Config hot-reload …», сообщения observatory, webhook, WireGuard, XHTTP/gRPC-аутбаундов и др.), теперь идёт через логгер:
+  подчиняется `log.loglevel`, пишется в `log.error` и проходит через `maskAddress`.
+- Запуск слушателей пишется как у Xray: `[Info] transport/internet/tcp: listening tcp on 127.0.0.1:443 [reality-in, reality]`
+  (виден при `loglevel: info` и ниже; раньше печатался в stdout всегда).
+- События inbound: `inbound reality-in from 203.0.113.7:51234: session: broken pipe` вместо `inbound=… proto=… peer=… stage=… error=…`.
+- Перезагрузка конфига: `[Info] app/reload: configuration reloaded (SIGHUP): 0 inbound(s) added, 2 updated, …`.
+- Сообщения об ошибках сессий сохраняют уровень по `session_level`: обрыв пира и `broken pipe` идут в `debug`, остальное в `warning`.
+
+#### Добавлено
+- Номер билда ядра. Версия крейта следует за Xray и с v36 по v41 не менялась (26.11.10), поэтому в стартовом сообщении и в `xrust version`
+  теперь указан и билд: `XRUST Core 26.11.10 (build v41-20-g37cc219)`. Источник: `XRUST_BUILD` или `git describe` по тегам `vN`
+  (см. README, раздел «Версия и номер билда»). Стартовая строка выводится при любом `loglevel`, включая `none`, а без `log` в конфиге идёт в stdout.
+- `xrust version`: к первой строке добавлены короткий хеш коммита и версия компилятора, как у Xray (`xrust version | head -n 1`
+  по-прежнему отдаёт версию Xray первым числом, Remnawave Node разбирает её через `semver.coerce`).
+
 ## [v41] - 2026-12-11
 
 Исправления по issue #12 и PR #13 (совместимость с RemnaNode 3.4.x).

@@ -446,10 +446,10 @@ impl Inbound {
                 client.id = Uuid::parse_str(&id).context("invalid Shadowsocks user ID")?;
             }
             if config.address.is_some() && method.is_none() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "proxy/shadowsocks/inbound",
                     &format!(
-                        "Shadowsocks user {:?}: relay address is only used for 2022 methods",
+                        "user {:?}: relay address is only used for 2022 methods",
                         client.user.email
                     ),
                 );
@@ -767,9 +767,14 @@ async fn serve_tcp(
         traffic.clone(),
         shutdown,
     );
-    println!(
-        "Shadowsocks TCP listener ready on {}",
-        acceptor.local_addr()?
+    crate::log::info(
+        "transport/internet/tcp",
+        &format!(
+            "listening tcp on {} [{}, {}]",
+            acceptor.local_addr()?,
+            acceptor.tag(),
+            acceptor.protocol(),
+        ),
     );
     while let Some(accepted) = acceptor.next().await? {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
@@ -1620,7 +1625,10 @@ async fn serve_udp(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let listener = canonical_address(socket.local_addr()?);
-    println!("Shadowsocks UDP listener ready on {listener}");
+    crate::log::info(
+        "transport/internet/udp",
+        &format!("listening udp on {listener} [{}]", inbound.tag),
+    );
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<(SocketAddr, Uuid), mpsc::Sender<Packet>>::new();
     // Whom each peer last authenticated as: its next packets try that user first.
@@ -1736,7 +1744,10 @@ async fn serve_modern_udp(
 ) -> Result<()> {
     let modern = inbound.modern.clone().context("not a 2022 inbound")?;
     let listener = canonical_address(socket.local_addr()?);
-    println!("Shadowsocks UDP listener ready on {listener}");
+    crate::log::info(
+        "transport/internet/udp",
+        &format!("listening udp on {listener} [{}]", inbound.tag),
+    );
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<u64, Session>::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
@@ -2177,10 +2188,7 @@ impl Remote {
                 None => relay_client(socket, remote, header, client).await,
             };
             if let Err(error) = relayed {
-                crate::log::emit(
-                    crate::log::Level::Debug,
-                    &format!("Shadowsocks outbound closed: {error:#}"),
-                );
+                crate::log::debug("proxy/shadowsocks/outbound", &format!("closed: {error:#}"));
             }
         });
         Ok(local)

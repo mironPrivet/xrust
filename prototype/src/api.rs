@@ -331,7 +331,7 @@ pub async fn serve_tcp_with_reloader(
         backend,
         reloader,
     };
-    println!("gRPC API ready on {address}");
+    crate::log::info("app/commander", &format!("gRPC API listening on {address}"));
     build_server(api).serve(address).await?;
     Ok(())
 }
@@ -1587,7 +1587,10 @@ impl HandlerService for Api {
                 .and_then(|user| user.account)
                 .and_then(|account| crate::retired::named(&account.r#type))
         {
-            eprintln!("inbound {}: {}", request.tag, crate::retired::message(name));
+            crate::log::warn(
+                "app/proxyman/command",
+                &format!("inbound {}: {}", request.tag, crate::retired::message(name)),
+            );
             return Err(Status::unimplemented(crate::retired::message(name)));
         }
         let _guard = self.state.mutations.lock().await;

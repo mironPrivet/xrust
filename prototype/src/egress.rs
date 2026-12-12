@@ -233,9 +233,12 @@ impl Egress {
         let stream = outbound.stream;
         let mux = outbound.mux;
         if outbound.protocol != "vless" && mux.as_ref().is_some_and(|m| m.enabled) {
-            eprintln!(
-                "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
-                outbound.tag
+            crate::log::warn(
+                "infra/conf",
+                &format!(
+                    "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
+                    outbound.tag
+                ),
             );
         }
         let empty = |value: &serde_json::Value| {
@@ -356,8 +359,8 @@ fn proxy_stream(
         parsed.network.to_ascii_lowercase().as_str(),
         "" | "tcp" | "raw"
     ) {
-        crate::log::emit(
-            crate::log::Level::Warning,
+        crate::log::warn(
+            "infra/conf",
             &format!(
                 "outbound {tag}: streamSettings.network={} is not applied to socks/http outbounds",
                 parsed.network
@@ -376,8 +379,8 @@ fn proxy_stream(
             .with_context(|| format!("unsupported TLS settings for outbound {tag}"))?;
             if http1_only {
                 if !tls.alpn.is_empty() && tls.alpn != ["http/1.1"] {
-                    crate::log::emit(
-                        crate::log::Level::Warning,
+                    crate::log::warn(
+                        "infra/conf",
                         &format!(
                             "outbound {tag}: alpn {:?} is narrowed to http/1.1 for the HTTP proxy",
                             tls.alpn
@@ -407,8 +410,8 @@ fn proxy_stream(
             .collect();
     }
     if parsed.sockopt.domain_strategy.resolves() || !parsed.sockopt.dialer_proxy.is_empty() {
-        crate::log::emit(
-            crate::log::Level::Warning,
+        crate::log::warn(
+            "infra/conf",
             &format!(
                 "outbound {tag}: streamSettings.sockopt domainStrategy/dialerProxy are not applied to socks/http outbounds"
             ),

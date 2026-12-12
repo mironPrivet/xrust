@@ -762,8 +762,8 @@ impl Resolver {
                     parse_client_subnet(&obj.client_ip)?
                 };
                 if !obj.extra.is_empty() {
-                    crate::log::emit(
-                        crate::log::Level::Warning,
+                    crate::log::warn(
+                        "infra/conf",
                         &format!(
                             "dns server {}: ignoring unknown fields {:?}",
                             obj.address,

@@ -140,8 +140,8 @@ pub async fn bind_udp_with(
 /// traffic must not leave through another device.
 pub fn tolerate(result: std::io::Result<()>, option: &str) {
     if let Err(error) = result {
-        crate::log::emit(
-            crate::log::Level::Warning,
+        crate::log::warn(
+            "transport/internet",
             &format!("failed to apply socket option {option}: {error}"),
         );
     }

@@ -385,7 +385,14 @@ impl Inbound {
         )?;
         let inbound = Arc::new(self);
         Ok(tokio::spawn(async move {
-            println!("Hysteria listener ready on {}", endpoint.local_addr()?);
+            crate::log::info(
+                "proxy/hysteria/inbound",
+                &format!(
+                    "listening UDP on {} [{}]",
+                    endpoint.local_addr()?,
+                    inbound.tag
+                ),
+            );
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
             let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
             let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
@@ -539,7 +546,8 @@ async fn authenticate(
                 if let Err(error) = visit(request, stream, masquerade, peer).await {
                     crate::log::emit(
                         crate::log::session_level(&error),
-                        &format!("Hysteria masquerade request failed: {error:#}"),
+                        "proxy/hysteria/inbound",
+                        &format!("masquerade request failed: {error:#}"),
                     );
                 }
             });
@@ -609,7 +617,8 @@ async fn connection(
                         if let Err(error) = tcp_stream(send, receive, &session).await {
                             crate::log::emit(
                                 crate::log::session_level(&error),
-                                &format!("Hysteria stream closed: {error:#}"),
+                                "proxy/hysteria/inbound",
+                                &format!("stream closed: {error:#}"),
                             );
                         }
                     });
@@ -954,7 +963,8 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
                 if let Err(error) = udp_session(connection, session, id, input).await {
                     crate::log::emit(
                         crate::log::session_level(&error),
-                        &format!("Hysteria UDP session closed: {error:#}"),
+                        "proxy/hysteria/inbound",
+                        &format!("UDP session closed: {error:#}"),
                     );
                 }
             });

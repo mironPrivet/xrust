@@ -1025,9 +1025,7 @@ impl ConfigReloader {
                             let n = tokio::task::spawn_blocking(move || cert_reloader.check_mtime_all())
                                 .await
                                 .unwrap_or(0);
-                            if n > 0 {
-                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
-                            }
+                            report_cert_reload(n);
                         }
                         _ = async {
                             match config_ticker.as_mut() {
@@ -1036,15 +1034,7 @@ impl ConfigReloader {
                             }
                         } => {
                             if let Some(res) = reloader.check_config_mtime_and_reload().await {
-                                match res {
-                                    Ok(s) => eprintln!(
-                                        "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
-                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
-                                    ),
-                                    Err(err) => eprintln!(
-                                        "WARNING: config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
-                                    ),
-                                }
+                                report_reload("file change", &res);
                             }
                         }
                         _ = async {
@@ -1053,23 +1043,16 @@ impl ConfigReloader {
                                 None => std::future::pending::<()>().await,
                             }
                         } => {
-                            match reloader.reload_from_disk().await {
-                                Ok(s) => eprintln!(
-                                    "Config hot-reload (SIGHUP): added={} updated={} removed={} certs={}",
-                                    s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
-                                ),
-                                Err(err) => {
-                                    eprintln!(
-                                        "WARNING: config hot-reload (SIGHUP) failed (new routing/policy may already be active; see error): {err:#}"
-                                    );
-                                    // Still refresh file-backed certs and reopen logs on SIGHUP.
-                                    let cert_reloader = reloader.cert_reloader.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = cert_reloader.reload_all();
-                                        let _ = crate::log::restart();
-                                    })
-                                    .await;
-                                }
+                            let res = reloader.reload_from_disk().await;
+                            report_reload("SIGHUP", &res);
+                            if res.is_err() {
+                                // Still refresh file-backed certs and reopen logs on SIGHUP.
+                                let cert_reloader = reloader.cert_reloader.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = cert_reloader.reload_all();
+                                    let _ = crate::log::restart();
+                                })
+                                .await;
                             }
                         }
                     }
@@ -1087,9 +1070,7 @@ impl ConfigReloader {
                             let n = tokio::task::spawn_blocking(move || cert_reloader.check_mtime_all())
                                 .await
                                 .unwrap_or(0);
-                            if n > 0 {
-                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
-                            }
+                            report_cert_reload(n);
                         }
                         _ = async {
                             match config_ticker.as_mut() {
@@ -1098,21 +1079,41 @@ impl ConfigReloader {
                             }
                         } => {
                             if let Some(res) = reloader.check_config_mtime_and_reload().await {
-                                match res {
-                                    Ok(s) => eprintln!(
-                                        "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
-                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
-                                    ),
-                                    Err(err) => eprintln!(
-                                        "WARNING: config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
-                                    ),
-                                }
+                                report_reload("file change", &res);
                             }
                         }
                     }
                 }
             }
         })
+    }
+}
+
+/// Logs the outcome of a configuration reload the way Xray reports one.
+fn report_reload(trigger: &str, result: &Result<ReloadSummary>) {
+    match result {
+        Ok(s) => crate::log::info(
+            "app/reload",
+            &format!(
+                "configuration reloaded ({trigger}): {} inbound(s) added, {} updated, {} removed, {} certificate(s) reloaded",
+                s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+            ),
+        ),
+        Err(err) => crate::log::warn(
+            "app/reload",
+            &format!(
+                "configuration reload failed ({trigger}); new routing/policy may already be active: {err:#}"
+            ),
+        ),
+    }
+}
+
+fn report_cert_reload(refreshed: usize) {
+    if refreshed > 0 {
+        crate::log::info(
+            "transport/internet/tls",
+            &format!("certificate changed on disk, refreshed {refreshed} inbound(s)"),
+        );
     }
 }
 

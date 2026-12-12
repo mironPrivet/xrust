@@ -305,7 +305,10 @@ pub async fn tunnel(
 
 fn report(result: Result<()>) {
     if let Err(error) = result {
-        eprintln!("outbound XHTTP stream closed: {error:#}");
+        crate::log::warn(
+            "transport/internet/splithttp",
+            &format!("outbound stream closed: {error:#}"),
+        );
     }
 }
 
@@ -405,7 +408,10 @@ impl Packets {
                             moved = Some(next);
                         }
                         // The old connection may still take it.
-                        Some(Err(error)) => eprintln!("XHTTP upload stays put: {error:#}"),
+                        Some(Err(error)) => crate::log::debug(
+                            "transport/internet/splithttp",
+                            &format!("upload stays on the old connection: {error:#}"),
+                        ),
                         None => {}
                     }
                 }

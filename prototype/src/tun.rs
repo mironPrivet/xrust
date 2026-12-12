@@ -109,9 +109,9 @@ impl Inbound {
 
         if settings.auto_route {
             // Not fatal: such configs have always started, with routes set by the host.
-            crate::log::emit(
-                crate::log::Level::Warning,
-                "tun inbound autoRoute is ignored; configure routes externally",
+            crate::log::warn(
+                "proxy/tun",
+                "autoRoute is ignored; configure routes externally",
             );
         }
 
@@ -126,9 +126,9 @@ impl Inbound {
             || !settings.auto_system_wfp_block_leak.0.is_empty()
             || settings.auto_outbounds_interface.is_some()
         {
-            crate::log::emit(
-                crate::log::Level::Warning,
-                "tun inbound dns/autoSystemRoutingTable/autoOutboundsInterface/autoSystemWfpBlockLeak are ignored; configure routes and DNS externally",
+            crate::log::warn(
+                "proxy/tun",
+                "dns/autoSystemRoutingTable/autoOutboundsInterface/autoSystemWfpBlockLeak are ignored; configure routes and DNS externally",
             );
         }
         let _ = settings.desc;

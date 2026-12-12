@@ -18,6 +18,9 @@ jobs:
     steps:
       - name: Загрузить исходники
         uses: actions/checkout@v4
+        with:
+          # Теги vN нужны build.rs: по ним считается номер билда ядра (git describe).
+          fetch-depth: 0
       - name: Установить Rust
         uses: dtolnay/rust-toolchain@stable
         with:
