@@ -1693,6 +1693,17 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use std::time::Instant;
 
+    fn free_tcp_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(23_100);
+        loop {
+            let port = NEXT.fetch_add(1, Ordering::Relaxed);
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -1765,6 +1776,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_cli_end_to_end_stats_users_inbounds_outbounds_routing_logger() {
+        let _log = crate::log::test_log_guard();
         let (addr, _state, server_task) = spawn_test_api_server().await;
         let sflag = format!("--server={addr}");
 
@@ -1889,14 +1901,20 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xrust-cli-api-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let ib_file = tmp.join("ib.json");
+        let dyn_port = free_tcp_port();
         std::fs::write(
             &ib_file,
-            r#"{"inbounds":[{"tag":"dyn-in","protocol":"vless","settings":{"clients":[]}}]}"#,
+            format!(
+                r#"{{"inbounds":[{{"tag":"dyn-in","protocol":"vless","listen":"127.0.0.1","port":{dyn_port},"settings":{{"decryption":"none","clients":[]}}}}]}}"#
+            ),
         )
         .unwrap();
         execute_api(&sv(&["adi", &sflag, ib_file.to_str().unwrap()]))
             .await
             .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", dyn_port))
+            .await
+            .expect("adi must start the listener");
         let out = execute_api(&sv(&["lsi", &sflag])).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["inbounds"]
@@ -1906,6 +1924,16 @@ mod tests {
             2
         );
         execute_api(&sv(&["rmi", &sflag, "dyn-in"])).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::net::TcpStream::connect(("127.0.0.1", dyn_port))
+            )
+            .await
+            .map(|result| result.is_err())
+            .unwrap_or(true),
+            "rmi must stop the listener"
+        );
 
         let ob_file = tmp.join("ob.json");
         std::fs::write(

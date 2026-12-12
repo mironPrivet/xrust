@@ -109,10 +109,12 @@ pub struct DynamicInbound {
     pub receiver_value: Vec<u8>,
     pub proxy_type: String,
     pub proxy_value: Vec<u8>,
+    /// The full inbound JSON as applied, replayed by a config reload so an
+    /// inbound added through the gRPC API keeps listening.
+    pub config: serde_json::Value,
     pub users: Option<Arc<Users>>,
     pub ss_users: Option<Arc<crate::shadowsocks::Users>>,
     pub ss2022: Option<crate::ss2022::Method>,
-    pub task: Option<tokio::task::AbortHandle>,
 }
 
 pub struct State {

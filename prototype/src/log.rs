@@ -14,6 +14,49 @@ use serde::Deserialize;
 
 use crate::routing::StringList;
 
+/// Serializes tests that replace the process-global logger. Several modules
+/// configure it (`log::init`, `reload`, the gRPC API), so the lock has to be
+/// shared rather than local to one test module.
+///
+/// It is re-entrant for the current thread: config loading applies `log` too,
+/// and callers such as the reload tests already hold the guard around it.
+#[cfg(test)]
+mod test_log_guard {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) struct TestLogGuard {
+        guard: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Drop for TestLogGuard {
+        fn drop(&mut self) {
+            if self.guard.is_some() {
+                HELD.with(|held| held.set(false));
+            }
+        }
+    }
+
+    pub(crate) fn test_log_guard() -> TestLogGuard {
+        HELD.with(|held| {
+            if held.get() {
+                return TestLogGuard { guard: None };
+            }
+            let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            held.set(true);
+            TestLogGuard { guard: Some(guard) }
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_log_guard::test_log_guard;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     None = 0,
@@ -644,6 +687,7 @@ mod tests {
 
     #[test]
     fn parses_xray_log_config_and_per_inbound_overrides() {
+        let _log = crate::log::test_log_guard();
         let dir = std::env::temp_dir();
         let file_12 = dir.join(format!("xrust-log-12-{}.log", uuid::Uuid::new_v4()));
         let file_global = dir.join(format!("xrust-log-global-{}.log", uuid::Uuid::new_v4()));

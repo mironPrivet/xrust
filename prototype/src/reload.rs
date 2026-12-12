@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use crate::backend::Backend;
 use crate::cert_reload::CertReloader;
-use crate::config::{self, Config, Inbound, ReloadConfig, Transport};
+use crate::config::{self, Config, Inbound, ParsedInbound, ReloadConfig, Transport};
 use crate::state::{State, Users};
 use crate::{LiveInbound, quic};
 
@@ -216,6 +216,59 @@ impl ConfigReloader {
         stop_many(drained).await;
     }
 
+    /// Starts an inbound received through `HandlerService.AddInbound`.
+    ///
+    /// The caller holds `state.mutations`, so this must not take it again.
+    /// `value` is the full inbound JSON stored in `state.dynamic_inbounds` and
+    /// replayed on every config reload.
+    pub async fn add_dynamic_inbound(&self, value: serde_json::Value) -> Result<()> {
+        let fingerprint = value.to_string();
+        let parsed = config::parse_inbound(value, &[])?;
+        let tag = parsed.tag().to_owned();
+        let mut mgr = self.inbounds.lock().await;
+        anyhow::ensure!(!mgr.running.contains_key(&tag), "inbound already exists");
+        anyhow::ensure!(
+            !self
+                .state
+                .dynamic_inbounds
+                .read()
+                .unwrap()
+                .contains_key(&tag),
+            "inbound already exists"
+        );
+        match parsed {
+            ParsedInbound::Vless(inbound) => self.start_vless(&mut mgr, inbound, None)?,
+            ParsedInbound::Shadowsocks(inbound) => self.start_shadowsocks(&mut mgr, inbound)?,
+            ParsedInbound::Hysteria(inbound) => self.start_hysteria(&mut mgr, inbound)?,
+            ParsedInbound::Wireguard(inbound) => {
+                self.start_wireguard(&mut mgr, inbound)?;
+                mgr.fingerprints.insert(tag.clone(), fingerprint);
+            }
+            ParsedInbound::Local(inbound) => self.start_local(&mut mgr, inbound, None).await?,
+            ParsedInbound::Dokodemo(inbound) => {
+                self.start_dokodemo(&mut mgr, inbound)?;
+                mgr.fingerprints.insert(tag.clone(), fingerprint);
+            }
+            ParsedInbound::Tun(inbound) => self.start_tun(&mut mgr, inbound)?,
+        }
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
+        Ok(())
+    }
+
+    /// Stops one inbound started by the API or by the current configuration.
+    /// Returns `false` when no such listener was running. The caller cancels
+    /// the users and updates `state.dynamic_inbounds`/`removed_inbounds`.
+    pub async fn stop_inbound(&self, tag: &str) -> bool {
+        let mut mgr = self.inbounds.lock().await;
+        let Some(running) = mgr.running.remove(tag) else {
+            return false;
+        };
+        mgr.fingerprints.remove(tag);
+        self.remove_state_tag(tag);
+        running.stop().await;
+        true
+    }
+
     /// Resolves when an inbound task exits on its own. Inbounds stopped by a
     /// reload or shutdown leave `running` first, so they are never reported.
     pub async fn wait_inbound_failure(&self) -> anyhow::Error {
@@ -243,6 +296,8 @@ impl ConfigReloader {
             let cert_reloader = self.cert_reloader.clone();
             let certs = tokio::task::spawn_blocking(move || -> Result<u32> {
                 let certs = cert_reloader.reload_all() as u32;
+                #[cfg(test)]
+                let _log = crate::log::test_log_guard();
                 crate::log::restart()?;
                 Ok(certs)
             })
@@ -280,11 +335,39 @@ impl ConfigReloader {
     /// `dns`/`fakedns`, `outbounds`/`balancers`/`observatory`, `inbounds`) and
     /// pre-binds new non-conflicting listeners before mutating any live state.
     /// Any error aborts cleanly and keeps the previous configuration serving.
-    pub async fn reload_value(&self, value: serde_json::Value) -> Result<ReloadSummary> {
-        let mut mgr = self.inbounds.lock().await;
-        // Serialise with gRPC AddUser/RemoveUser/AlterInbound so a reload never
-        // interleaves with a user mutation.
+    pub async fn reload_value(&self, mut value: serde_json::Value) -> Result<ReloadSummary> {
+        // Lock order is `mutations` then `inbounds`, matching the API handlers
+        // that hold `mutations` and call into this manager.
         let _mutations = self.state.mutations.lock().await;
+        let mut mgr = self.inbounds.lock().await;
+
+        // Inbounds added through the gRPC API are not in the file, but they
+        // keep listening across a reload: replay their JSON as part of the
+        // desired profile. A tag defined in both places is a clear error rather
+        // than one of the two silently winning.
+        let dynamic: Vec<serde_json::Value> = self
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .values()
+            .map(|inbound| inbound.config.clone())
+            .collect();
+        if !dynamic.is_empty() {
+            let root = value
+                .as_object_mut()
+                .context("reload config is not a JSON object")?;
+            let inbounds = root
+                .entry("inbounds")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if inbounds.is_null() {
+                *inbounds = serde_json::Value::Array(Vec::new());
+            }
+            inbounds
+                .as_array_mut()
+                .context("inbounds is not a JSON array")?
+                .extend(dynamic);
+        }
 
         // ── Phase 1: Validate & prepare everything without mutating live state ──
         let backend = self.backend.clone();
@@ -391,10 +474,17 @@ impl ConfigReloader {
         }
 
         // ── Phase 2: Atomic Commit ──
-        if let Some(plog) = prepared_log {
-            crate::log::apply(plog);
-        } else {
-            crate::log::clear();
+        {
+            // A reload applies/clears the process-global logger; in tests a
+            // guard keeps that from interleaving with a logger test. The block
+            // has no await, so the reload future stays `Send`.
+            #[cfg(test)]
+            let _log = crate::log::test_log_guard();
+            if let Some(plog) = prepared_log {
+                crate::log::apply(plog);
+            } else {
+                crate::log::clear();
+            }
         }
 
         parsed.policy.apply(&self.state.stats);
@@ -795,6 +885,7 @@ impl ConfigReloader {
             self.state.stats.clone(),
             shutdown_rx,
         ));
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -816,6 +907,7 @@ impl ConfigReloader {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let tasks =
             inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -913,6 +1005,7 @@ impl ConfigReloader {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle =
             inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -930,6 +1023,7 @@ impl ConfigReloader {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle =
             inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -1065,6 +1159,8 @@ impl ConfigReloader {
                                     let cert_reloader = reloader.cert_reloader.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
                                         let _ = cert_reloader.reload_all();
+                                        #[cfg(test)]
+                                        let _log = crate::log::test_log_guard();
                                         let _ = crate::log::restart();
                                     })
                                     .await;
@@ -1405,6 +1501,7 @@ fn snapshot_watch_mtimes(paths: &[String]) -> Vec<(PathBuf, Option<SystemTime>)>
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
@@ -1413,8 +1510,6 @@ mod tests {
 
     /// The logger is process-global and every reload replaces it, so the tests
     /// that reload must not run beside the one that reads its own log files.
-    static LOG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn spawn_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1530,7 +1625,7 @@ mod tests {
     #[tokio::test]
     async fn hot_reload_routing_outbounds_balancers_observatory_and_tblocker_under_active_traffic()
     {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1683,7 +1778,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_log_and_logrotate_reopen_under_active_traffic() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let dir = std::env::temp_dir().join(format!("xrust-reload-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let access_a = dir.join("access.log");
@@ -1796,7 +1891,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_policy_timeouts_levels_and_max_conns_under_active_traffic() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1918,7 +2013,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_dns_and_fakedns_preserves_valid_mappings_under_active_traffic() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -2070,7 +2165,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_inbounds_add_live_update_users_tls_reality_and_graceful_drain() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let vless_port = free_tcp_port();
         let tls_port = free_tcp_port();
@@ -2345,7 +2440,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_rollback_on_invalid_config_keeps_old_serving() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let occupied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2459,7 +2554,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_triggers_grpc_mtime_and_sighup() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let dir = std::env::temp_dir().join(format!("xrust-reload-trig-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
@@ -2607,7 +2702,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_applies_hints_section_and_reports_a_dead_inbound() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let port = free_tcp_port();
         let mut config = serde_json::json!({
             "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": port}],
@@ -2644,7 +2739,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_speed_limit_policy_and_rollback_on_invalid_unit() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let vless_port = free_tcp_port();
         let socks_port = free_tcp_port();
@@ -2883,7 +2978,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_keeps_api_added_vless_user_and_unchanged_dokodemo() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let vless_port = free_tcp_port();
         let doko_port = free_tcp_port();
         let (echo_addr, echo_task) = spawn_echo_server().await;

@@ -2100,6 +2100,66 @@ pub(crate) struct ReloadConfig {
     pub client_hints: bool,
 }
 
+/// One inbound parsed outside the full profile, for `HandlerService.AddInbound`.
+pub(crate) enum ParsedInbound {
+    Vless(Inbound),
+    Shadowsocks(crate::shadowsocks::Inbound),
+    Hysteria(crate::hysteria::Inbound),
+    Wireguard(crate::wireguard::Inbound),
+    Local(crate::client::Inbound),
+    Dokodemo(crate::dokodemo::Inbound),
+    Tun(crate::tun::Inbound),
+}
+
+impl ParsedInbound {
+    pub(crate) fn tag(&self) -> &str {
+        match self {
+            Self::Vless(inbound) => &inbound.tag,
+            Self::Shadowsocks(inbound) => &inbound.tag,
+            Self::Hysteria(inbound) => &inbound.tag,
+            Self::Wireguard(inbound) => &inbound.tag,
+            Self::Local(inbound) => &inbound.tag,
+            Self::Dokodemo(inbound) => &inbound.tag,
+            Self::Tun(inbound) => &inbound.tag,
+        }
+    }
+}
+
+/// Parses one inbound object exactly as a config profile would, so a dynamic
+/// inbound and a configured one go through the same validation.
+pub(crate) fn parse_inbound(
+    mut value: serde_json::Value,
+    existing: &[Inbound],
+) -> Result<ParsedInbound> {
+    strip_nulls(&mut value);
+    refuse_retired(&value)?;
+    lowercase_protocol(&mut value);
+    match value["protocol"].as_str() {
+        Some("vless") => Ok(ParsedInbound::Vless(parse_vless_inbound(value, existing)?)),
+        Some("hysteria" | "hysteria2") => Ok(ParsedInbound::Hysteria(
+            crate::hysteria::Inbound::parse(value)?,
+        )),
+        Some("wireguard") => Ok(ParsedInbound::Wireguard(crate::wireguard::Inbound::parse(
+            value,
+        )?)),
+        Some("shadowsocks") => Ok(ParsedInbound::Shadowsocks(
+            crate::shadowsocks::Inbound::parse(value)?,
+        )),
+        Some("socks" | "http" | "mixed") => {
+            Ok(ParsedInbound::Local(crate::client::Inbound::parse(value)?))
+        }
+        Some("dokodemo-door" | "tunnel") => Ok(ParsedInbound::Dokodemo(
+            crate::dokodemo::Inbound::parse(value)?,
+        )),
+        Some("tun") => Ok(ParsedInbound::Tun(crate::tun::Inbound::parse(value)?)),
+        Some(other) => match crate::retired::named(other) {
+            Some(name) => bail!("{}", crate::retired::message(name)),
+            None => bail!("unsupported inbound protocol {other}"),
+        },
+        None => bail!("inbound without a protocol"),
+    }
+}
+
 /// Parses and validates an Xray/XRUST JSON profile for hot-reload without
 /// mutating global logger, router, or listener state.
 /// Inbound tags that serve the gRPC API: the one named like `api.tag` and, as in
@@ -2427,6 +2487,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
     if let Some(log) = &profile.log {
+        #[cfg(test)]
+        let _log = crate::log::test_log_guard();
         crate::log::init(log)?;
     }
     let mut inbounds = Vec::new();
