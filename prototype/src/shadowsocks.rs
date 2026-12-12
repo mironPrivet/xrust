@@ -424,11 +424,18 @@ impl Inbound {
                     let mut client = Client::modern(method, config.email, config.password)?;
                     if relay && let Some(address) = &config.address {
                         ensure!(config.port != 0, "Shadowsocks 2022 (relay): missing port");
+                        let host = match address.parse::<IpAddr>() {
+                            Ok(ip) => Host::Ip(ip),
+                            Err(_) => Host::Name(
+                                crate::routing::validate_domain(address)
+                                    .with_context(|| {
+                                        format!("invalid Shadowsocks relay address {address:?}")
+                                    })?
+                                    .to_ascii_lowercase(),
+                            ),
+                        };
                         client.relay = Some(Target {
-                            host: match address.parse::<IpAddr>() {
-                                Ok(ip) => Host::Ip(ip),
-                                Err(_) => Host::Name(address.clone()),
-                            },
+                            host,
                             port: config.port,
                         });
                     }
@@ -1008,6 +1015,8 @@ async fn relay_tcp(
         peer,
         listener,
     };
+    // Xray's RelayInbound dispatches the next hop through the router, so
+    // routing rules and the default outbound apply here too.
     let origin = crate::open_metered_tcp(
         backend,
         &target,
@@ -1023,6 +1032,8 @@ async fn relay_tcp(
     let (recv, mut send) = socket.into_split();
     let mut recv = progress.reader(recv);
     let mut source = progress.reader(source);
+    // `destination` is the metered writer, so these handshake bytes are
+    // counted as uplink just like the following copy.
     destination.write_all(&forwarded).await?;
     let uplink = async {
         half_close::copy_with_capacity(&mut recv, &mut destination, BATCH).await?;
@@ -2893,6 +2904,42 @@ mod relay_tests {
             .unwrap();
         assert_eq!(opened, target);
         assert_eq!(data, b"query");
+    }
+
+    #[test]
+    fn relay_destinations_are_validated() {
+        for (address, port) in [("bad domain", 1080u16), ("192.0.2.10", 0), ("", 1080)] {
+            let clients = serde_json::json!([{
+                "password": USER_KEY, "email": "a@test", "address": address, "port": port
+            }]);
+            assert!(
+                Inbound::parse(profile(clients)).is_err(),
+                "{address:?}:{port} was accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_udp_uses_the_named_users_key_and_keeps_empty_payload() {
+        let method = Method::Aes128;
+        let server = method.key(SERVER_KEY).unwrap();
+        let target = Target::socket("192.0.2.1:53".parse().unwrap());
+        for (user_text, payload) in [(USER_KEY, &b"a"[..]), (DESTINATION_KEY, &b""[..])] {
+            let user = method.key(user_text).unwrap();
+            let keys = Keys::parse(method, &format!("{SERVER_KEY}:{user_text}")).unwrap();
+            let wire = keys.seal_datagram(1, 0, &target, payload).unwrap();
+            let (header, identity) = ss2022::relay_identity(method, &server, &wire).unwrap();
+            assert_eq!(identity, ss2022::key_hash(&user));
+            let forwarded = ss2022::relay_packet(method, &user, &header, &wire).unwrap();
+            let (seen, none) = ss2022::packet_identity(method, &user, &forwarded, false).unwrap();
+            assert!(none.is_none());
+            let mut body = forwarded[16..].to_vec();
+            let (opened, data) = ss2022::packet_payload(method, &user, &seen, &mut body)
+                .await
+                .unwrap();
+            assert_eq!(opened, target);
+            assert_eq!(data, payload);
+        }
     }
 
     #[test]

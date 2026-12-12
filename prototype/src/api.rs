@@ -669,6 +669,32 @@ struct PbSs2022Account {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022RelayDestination {
+    #[prost(string, tag = "1")]
+    key: String,
+    #[prost(message, optional, tag = "2")]
+    address: Option<PbIpOrDomain>,
+    #[prost(uint32, tag = "3")]
+    port: u32,
+    #[prost(string, tag = "4")]
+    email: String,
+    #[prost(int32, tag = "5")]
+    level: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022Relay {
+    #[prost(string, tag = "1")]
+    method: String,
+    #[prost(string, tag = "2")]
+    key: String,
+    #[prost(message, repeated, tag = "3")]
+    destinations: Vec<PbSs2022RelayDestination>,
+    #[prost(int32, repeated, tag = "4")]
+    network: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 struct PbDokodemo {
     #[prost(message, optional, tag = "1")]
     rewrite_address: Option<PbIpOrDomain>,
@@ -1364,6 +1390,7 @@ const SHADOWSOCKS_INBOUND_TYPE: &str = "xray.proxy.shadowsocks.ServerConfig";
 const SHADOWSOCKS_2022_INBOUND_TYPE: &str = "xray.proxy.shadowsocks_2022.ServerConfig";
 const SHADOWSOCKS_2022_MULTI_INBOUND_TYPE: &str =
     "xray.proxy.shadowsocks_2022.MultiUserServerConfig";
+const SHADOWSOCKS_2022_RELAY_INBOUND_TYPE: &str = "xray.proxy.shadowsocks_2022.RelayServerConfig";
 const DOKODEMO_INBOUND_TYPE: &str = "xray.proxy.dokodemo.Config";
 const SOCKS_INBOUND_TYPE: &str = "xray.proxy.socks.ServerConfig";
 const HTTP_INBOUND_TYPE: &str = "xray.proxy.http.ServerConfig";
@@ -1750,6 +1777,54 @@ fn pb_shadowsocks_2022_multi_inbound(
     }))
 }
 
+fn pb_shadowsocks_2022_relay_inbound(config: &PbSs2022Relay) -> Result<serde_json::Value, Status> {
+    let clients = config
+        .destinations
+        .iter()
+        .map(|destination| {
+            let address = destination
+                .address
+                .as_ref()
+                .map(pb_ip_or_domain)
+                .transpose()?
+                .ok_or_else(|| {
+                    Status::invalid_argument("Shadowsocks 2022 relay destination missing address")
+                })?;
+            if destination.port == 0 || destination.port > u32::from(u16::MAX) {
+                return Err(Status::invalid_argument(
+                    "invalid Shadowsocks 2022 relay destination port",
+                ));
+            }
+            if destination.level < 0 {
+                return Err(Status::invalid_argument(
+                    "invalid Shadowsocks 2022 relay destination level",
+                ));
+            }
+            Ok(serde_json::json!({
+                "password": destination.key,
+                "email": destination.email,
+                "address": address,
+                "port": destination.port,
+                "level": destination.level,
+            }))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let network = if config.network.is_empty() {
+        "tcp,udp".to_owned()
+    } else {
+        pb_networks(&config.network)
+    };
+    Ok(serde_json::json!({
+        "protocol": "shadowsocks",
+        "settings": {
+            "method": config.method,
+            "password": config.key,
+            "network": network,
+            "clients": clients,
+        },
+    }))
+}
+
 fn pb_dokodemo_inbound(config: &PbDokodemo) -> Result<serde_json::Value, Status> {
     let address = config
         .rewrite_address
@@ -1832,6 +1907,12 @@ fn typed_inbound_json(proxy_type: &str, proxy_value: &[u8]) -> Result<serde_json
             })?;
             pb_shadowsocks_2022_multi_inbound(&config)
         }
+        SHADOWSOCKS_2022_RELAY_INBOUND_TYPE => {
+            let config = PbSs2022Relay::decode(proxy_value).map_err(|_| {
+                Status::invalid_argument("invalid Shadowsocks 2022 relay inbound config")
+            })?;
+            pb_shadowsocks_2022_relay_inbound(&config)
+        }
         DOKODEMO_INBOUND_TYPE => {
             let config = PbDokodemo::decode(proxy_value)
                 .map_err(|_| Status::invalid_argument("invalid dokodemo-door inbound config"))?;
@@ -1886,7 +1967,17 @@ fn dynamic_inbound_json(config: InboundHandlerConfig) -> Result<DynamicInboundCo
                     .and_then(|m| m.as_str())
                     .unwrap_or_default();
                 if crate::ss2022::Method::parse(method).is_some() {
-                    SHADOWSOCKS_2022_INBOUND_TYPE.to_owned()
+                    let relay = value
+                        .get("settings")
+                        .and_then(|settings| settings.get("clients"))
+                        .and_then(|clients| clients.as_array())
+                        .and_then(|clients| clients.first())
+                        .is_some_and(|client| client.get("address").is_some());
+                    if relay {
+                        SHADOWSOCKS_2022_RELAY_INBOUND_TYPE.to_owned()
+                    } else {
+                        SHADOWSOCKS_2022_INBOUND_TYPE.to_owned()
+                    }
                 } else {
                     SHADOWSOCKS_INBOUND_TYPE.to_owned()
                 }
@@ -2149,16 +2240,33 @@ impl HandlerService for Api {
             }
         }
         {
-            let ss2022 = self.state.ss2022.read().unwrap();
-            for tag in self.state.shadowsocks.read().unwrap().keys() {
-                if !removed.contains(tag) && seen.insert(tag.clone()) {
-                    let kind = if ss2022.contains_key(tag) {
-                        "xray.proxy.shadowsocks_2022.ServerConfig"
+            let shadowsocks: Vec<(String, Arc<crate::shadowsocks::Users>)> = self
+                .state
+                .shadowsocks
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(tag, users)| (tag.clone(), users.clone()))
+                .collect();
+            let ss2022 = self.state.ss2022.read().unwrap().clone();
+            for (tag, users) in shadowsocks {
+                if !removed.contains(&tag) && seen.insert(tag.clone()) {
+                    let relay = users
+                        .read()
+                        .unwrap()
+                        .values()
+                        .any(|client| client.is_relay());
+                    let kind = if ss2022.contains_key(&tag) {
+                        if relay {
+                            SHADOWSOCKS_2022_RELAY_INBOUND_TYPE
+                        } else {
+                            SHADOWSOCKS_2022_INBOUND_TYPE
+                        }
                     } else {
-                        "xray.proxy.shadowsocks.ServerConfig"
+                        SHADOWSOCKS_INBOUND_TYPE
                     };
                     inbounds.push(InboundHandlerConfig {
-                        tag: crate::state::display_tag(tag).to_owned(),
+                        tag: crate::state::display_tag(&tag).to_owned(),
                         receiver_settings: None,
                         proxy_settings: if is_only_tags {
                             None
@@ -2409,6 +2517,16 @@ impl HandlerService for Api {
     ) -> Result<Response<GetInboundUserResponse>, Status> {
         let request = request.into_inner();
         if let Some((users, _)) = self.shadowsocks_inbound(&request.tag) {
+            if users
+                .read()
+                .unwrap()
+                .values()
+                .any(|client| client.is_relay())
+            {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 relay inbound does not support user listing",
+                ));
+            }
             let users = users
                 .read()
                 .unwrap()
@@ -2490,6 +2608,16 @@ impl HandlerService for Api {
     ) -> Result<Response<GetInboundUsersCountResponse>, Status> {
         let tag = request.into_inner().tag;
         let count = if let Some((users, _)) = self.shadowsocks_inbound(&tag) {
+            if users
+                .read()
+                .unwrap()
+                .values()
+                .any(|client| client.is_relay())
+            {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 relay inbound does not support user listing",
+                ));
+            }
             users.read().unwrap().len()
         } else if !self.is_removed(&tag)
             && let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned()
@@ -3459,6 +3587,127 @@ mod tests {
             .code(),
             tonic::Code::Unimplemented
         );
+    }
+
+    const RELAY_SERVER_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    const RELAY_USER_KEY: &str = "ZmVkY2JhOTg3NjU0MzIxMA==";
+
+    fn relay_inbound() -> crate::shadowsocks::Inbound {
+        crate::shadowsocks::Inbound::parse(serde_json::json!({
+            "tag": "relay",
+            "port": 1,
+            "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": RELAY_SERVER_KEY,
+                "clients": [{
+                    "password": RELAY_USER_KEY,
+                    "email": "relay@test",
+                    "address": "192.0.2.10",
+                    "port": 1080,
+                }],
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn typed_relay_inbound_builds_relay_json() {
+        let config = PbSs2022Relay {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            destinations: vec![PbSs2022RelayDestination {
+                key: RELAY_USER_KEY.into(),
+                address: Some(PbIpOrDomain {
+                    address: Some(PbAddress::Domain("relay.test".into())),
+                }),
+                port: 1080,
+                email: "relay@test".into(),
+                level: 0,
+            }],
+            network: vec![2, 3],
+        };
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange { from: 1, to: 1 }],
+            }),
+            ..Default::default()
+        };
+        let built = dynamic_inbound_json(InboundHandlerConfig {
+            tag: "relay".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: receiver.encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: SHADOWSOCKS_2022_RELAY_INBOUND_TYPE.into(),
+                value: config.encode_to_vec(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(built.proxy_type, SHADOWSOCKS_2022_RELAY_INBOUND_TYPE);
+        let parsed = crate::config::parse_inbound(built.raw, &[]).unwrap();
+        let crate::config::ParsedInbound::Shadowsocks(inbound) = parsed else {
+            panic!("typed relay parsed as another protocol");
+        };
+        assert!(
+            inbound
+                .users
+                .read()
+                .unwrap()
+                .values()
+                .any(|client| client.is_relay())
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_inbound_rejects_user_listing_and_lists_as_relay() {
+        let api = test_api(HashMap::new());
+        let inbound = relay_inbound();
+        api.state
+            .shadowsocks
+            .write()
+            .unwrap()
+            .insert("relay".into(), inbound.users.clone());
+        api.state
+            .ss2022
+            .write()
+            .unwrap()
+            .insert("relay".into(), crate::ss2022::Method::Aes128);
+
+        let list = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let relay = list
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == "relay")
+            .expect("relay inbound listed");
+        assert_eq!(
+            relay.proxy_settings.as_ref().unwrap().r#type,
+            SHADOWSOCKS_2022_RELAY_INBOUND_TYPE
+        );
+
+        for error in [
+            api.get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "relay".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+            api.get_inbound_users_count(Request::new(GetInboundUserRequest {
+                tag: "relay".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+        }
     }
 
     fn add_vless_req(tag: &str, email: &str, id: uuid::Uuid, flow: &str) -> AlterInboundRequest {
