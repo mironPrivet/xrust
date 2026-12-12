@@ -1174,7 +1174,8 @@ async fn handle_outbound_wire_packet(
 struct RawInboundProfile {
     #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: serde_json::Value,
@@ -1185,7 +1186,8 @@ struct RawInboundProfile {
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     pub config: Arc<DeviceConfig>,
     socket_options: crate::config::SocketOptions,
     pub sniffing: Sniffing,
@@ -1195,13 +1197,19 @@ impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let profile: RawInboundProfile =
             serde_json::from_value(value).context("invalid WireGuard inbound")?;
-        ensure!(profile.port != 0, "WireGuard inbound without a port");
+        ensure!(!profile.port.is_empty(), "WireGuard inbound without a port");
         let config = DeviceConfig::parse(profile.settings, false)?;
         let listen_ip =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen_ip, *port))
+            .collect();
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(listen_ip, profile.port),
+            addresses,
             config: Arc::new(config),
             socket_options: profile.stream_settings.sockopt,
             sniffing: profile.sniffing.unwrap_or_default(),
@@ -1216,27 +1224,42 @@ impl Inbound {
         traffic: Arc<Traffic>,
     ) -> Result<()> {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = self.start_handle(backend, traffic, rx)?;
-        services.spawn(async move {
-            let _keep_tx = tx;
-            handle.await?
-        });
+        for handle in self.start_handles(backend, traffic, rx)? {
+            let tx = tx.clone();
+            services.spawn(async move {
+                let _keep_tx = tx;
+                handle.await?
+            });
+        }
         Ok(())
     }
 
-    pub fn start_handle(
+    pub fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let socket = bind_inbound_udp(self.address, &self.socket_options)?;
-        let local_addr = socket.local_addr()?;
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        // Bind every socket before spawning any actor: a range that is only
+        // partially free must not leave half its ports listening.
+        let mut sockets = Vec::new();
+        for address in &self.addresses {
+            sockets.push(bind_inbound_udp(*address, &self.socket_options)?);
+        }
         let inbound = Arc::new(self);
-        Ok(tokio::spawn(async move {
-            println!("WireGuard listener ready on {local_addr}");
-            run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
-        }))
+        let mut handles = Vec::new();
+        for socket in sockets {
+            let local_addr = socket.local_addr()?;
+            let inbound = inbound.clone();
+            let backend = backend.clone();
+            let traffic = traffic.clone();
+            let shutdown = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                println!("WireGuard listener ready on {local_addr}");
+                run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
+            }));
+        }
+        Ok(handles)
     }
 }
 

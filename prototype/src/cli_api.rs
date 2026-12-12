@@ -1704,6 +1704,28 @@ mod tests {
         }
     }
 
+    async fn assert_tcp_port_closed(port: u16) {
+        // A handshake already queued in the accept backlog may finish just after
+        // the listener closes; retry briefly rather than failing on that one.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            {
+                Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(stream)) => drop(stream),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener on port {port} must be closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -1924,16 +1946,7 @@ mod tests {
             2
         );
         execute_api(&sv(&["rmi", &sflag, "dyn-in"])).await.unwrap();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                tokio::net::TcpStream::connect(("127.0.0.1", dyn_port))
-            )
-            .await
-            .map(|result| result.is_err())
-            .unwrap_or(true),
-            "rmi must stop the listener"
-        );
+        assert_tcp_port_closed(dyn_port).await;
 
         let ob_file = tmp.join("ob.json");
         std::fs::write(

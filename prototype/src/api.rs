@@ -3192,16 +3192,26 @@ mod tests {
     }
 
     async fn assert_refused(port: u16) {
-        assert!(
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
+        // A connection that was already queued in the accept backlog can finish
+        // just after the listener closes; retry briefly instead of failing on
+        // that one stale handshake.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
             )
             .await
-            .map(|result| result.is_err())
-            .unwrap_or(true),
-            "listener on port {port} must be closed"
-        );
+            {
+                Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(stream)) => drop(stream),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener on port {port} must be closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

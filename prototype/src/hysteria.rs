@@ -73,7 +73,8 @@ impl Client {
 pub struct Profile {
     #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: Settings,
@@ -193,7 +194,8 @@ const MASQUERADE_SETTINGS: &[&str] = &[
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     pub socket_options: crate::config::SocketOptions,
     pub users: Arc<Users>,
     /// One password for everybody, used while there are no accounts.
@@ -249,7 +251,7 @@ impl Inbound {
             matches!(stream.network.as_str(), "hysteria" | "hysteria2") && stream.security == "tls",
             "Hysteria needs the hysteria transport with TLS"
         );
-        ensure!(profile.port != 0, "inbound without a port");
+        ensure!(!profile.port.is_empty(), "inbound without a port");
         ensure!(
             matches!(settings.udp_idle_timeout, 0 | 2..=600),
             "udpIdleTimeout must be between 2 and 600"
@@ -276,16 +278,18 @@ impl Inbound {
             certificates.pop().unwrap(),
             stream.tls_settings.reject_unknown_sni,
         )?;
+        let listen =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                .context("invalid Hysteria listen address")?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(
-                crate::config::listen_ip(
-                    profile.listen.as_deref(),
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                )
-                .context("invalid Hysteria listen address")?,
-                profile.port,
-            ),
+            addresses,
             socket_options,
             users: Arc::new(RwLock::new(users)),
             auth: settings.auth,
@@ -363,76 +367,91 @@ impl Inbound {
         traffic: Arc<Traffic>,
     ) -> Result<()> {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = self.start_handle(backend, traffic, rx)?;
-        services.spawn(async move {
-            let _keep_tx = tx;
-            handle.await?
-        });
+        for handle in self.start_handles(backend, traffic, rx)? {
+            let tx = tx.clone();
+            services.spawn(async move {
+                let _keep_tx = tx;
+                handle.await?
+            });
+        }
         Ok(())
     }
 
-    pub fn start_handle(
+    pub fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let endpoint = quic::listen_with(
-            self.address,
-            self.server_config(Arc::default())?,
-            &self.udp_mask,
-            self.socket_options.mark as u32,
-            &self.socket_options.interface,
-        )?;
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        // Bind every QUIC endpoint before spawning any accept loop: a range
+        // that is only partially free must not leave half its ports listening.
+        let mut endpoints = Vec::new();
+        for address in &self.addresses {
+            endpoints.push(quic::listen_with(
+                *address,
+                self.server_config(Arc::default())?,
+                &self.udp_mask,
+                self.socket_options.mark as u32,
+                &self.socket_options.interface,
+            )?);
+        }
         let inbound = Arc::new(self);
-        Ok(tokio::spawn(async move {
-            println!("Hysteria listener ready on {}", endpoint.local_addr()?);
-            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-            let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
-            let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
-            loop {
-                let incoming = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return Ok(()),
-                    next = endpoint.accept() => {
-                        let Some(incoming) = next else {
-                            break;
-                        };
-                        incoming
+        let mut handles = Vec::new();
+        for endpoint in endpoints {
+            let inbound = inbound.clone();
+            let backend = backend.clone();
+            let traffic = traffic.clone();
+            let shutdown = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                println!("Hysteria listener ready on {}", endpoint.local_addr()?);
+                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+                let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
+                let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+                loop {
+                    let incoming = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        next = endpoint.accept() => {
+                            let Some(incoming) = next else {
+                                break;
+                            };
+                            incoming
+                        }
+                    };
+                    let peer = canonical_address(incoming.remote_address());
+                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                        incoming.refuse();
+                        continue;
                     }
-                };
-                let peer = canonical_address(incoming.remote_address());
-                if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-                    incoming.refuse();
-                    continue;
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let active = traffic.metrics.track_connection(&counters);
+                    let (inbound, backend, traffic) =
+                        (inbound.clone(), backend.clone(), traffic.clone());
+                    let listener = canonical_address(endpoint.local_addr()?);
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let _active = active;
+                        let tag = inbound.tag.clone();
+                        if let Err(error) =
+                            connection(incoming, listener, inbound, backend, traffic).await
+                        {
+                            crate::inbound_pipeline::log_inbound_error(
+                                &tag,
+                                "hysteria2",
+                                Some(peer),
+                                "session",
+                                &error,
+                            );
+                        }
+                    });
                 }
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    incoming.refuse();
-                    continue;
-                };
-                let active = traffic.metrics.track_connection(&counters);
-                let (inbound, backend, traffic) =
-                    (inbound.clone(), backend.clone(), traffic.clone());
-                let listener = canonical_address(endpoint.local_addr()?);
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _active = active;
-                    let tag = inbound.tag.clone();
-                    if let Err(error) =
-                        connection(incoming, listener, inbound, backend, traffic).await
-                    {
-                        crate::inbound_pipeline::log_inbound_error(
-                            &tag,
-                            "hysteria2",
-                            Some(peer),
-                            "session",
-                            &error,
-                        );
-                    }
-                });
-            }
-            bail!("Hysteria endpoint closed")
-        }))
+                bail!("Hysteria endpoint closed")
+            }));
+        }
+        Ok(handles)
     }
 }
 
@@ -1103,7 +1122,7 @@ mod tests {
         .unwrap();
         assert!(inbound.ignore_client_bandwidth);
         assert_eq!(inbound.udp_idle, Duration::from_secs(30));
-        assert_eq!(inbound.address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(inbound.addresses[0].ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]
@@ -1141,26 +1160,73 @@ mod tests {
     }
 
     #[test]
+    fn a_port_spec_creates_one_listener_per_port() {
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        value["listen"] = serde_json::json!("127.0.0.1");
+        value["port"] = serde_json::json!("10443,10444");
+        let inbound = Inbound::parse(value).unwrap();
+        assert_eq!(inbound.addresses.len(), 2);
+        assert_eq!(inbound.addresses[0].port(), 10443);
+        assert_eq!(inbound.addresses[1].port(), 10444);
+    }
+
+    #[tokio::test]
+    async fn every_port_in_a_spec_is_bound_before_the_accept_loops() {
+        let sockets: Vec<std::net::UdpSocket> = (0..2)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<u16> = sockets
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        drop(sockets);
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        value["listen"] = serde_json::json!("127.0.0.1");
+        value["port"] = serde_json::json!(format!("{},{}", ports[0], ports[1]));
+        let inbound = Inbound::parse(value).unwrap();
+        let outbounds: Vec<crate::routing::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router =
+            crate::routing::Router::new(Default::default(), outbounds, None, None).unwrap();
+        let backend = Arc::new(Backend::Native(router));
+        let traffic = Arc::new(crate::state::Traffic::default());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let handles = inbound.start_handles(backend, traffic, rx).unwrap();
+        for port in ports {
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+                "Hysteria endpoint must own UDP port {port}"
+            );
+        }
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    #[test]
     fn listen_is_optional_empty_or_localhost() {
         let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
         assert!(value.get("listen").is_none());
         let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        assert_eq!(
+            Inbound::parse(value.clone()).unwrap().addresses[0].ip(),
+            any
+        );
         value["listen"] = serde_json::json!("");
-        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        assert_eq!(
+            Inbound::parse(value.clone()).unwrap().addresses[0].ip(),
+            any
+        );
         value["listen"] = serde_json::json!("localhost");
         assert!(
-            Inbound::parse(value.clone())
-                .unwrap()
-                .address
+            Inbound::parse(value.clone()).unwrap().addresses[0]
                 .ip()
                 .is_loopback()
         );
         value["listen"] = serde_json::json!("192.0.2.7");
         assert_eq!(
-            Inbound::parse(value.clone())
-                .unwrap()
-                .address
+            Inbound::parse(value.clone()).unwrap().addresses[0]
                 .ip()
                 .to_string(),
             "192.0.2.7"

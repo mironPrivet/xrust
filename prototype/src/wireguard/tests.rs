@@ -59,6 +59,44 @@ fn an_inbound_without_a_tag_parses() {
     assert!(inbound.tag.is_empty());
 }
 
+#[tokio::test]
+async fn every_port_in_a_spec_is_bound_before_the_actors_start() {
+    let sockets: Vec<std::net::UdpSocket> = (0..2)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<u16> = sockets
+        .iter()
+        .map(|socket| socket.local_addr().unwrap().port())
+        .collect();
+    drop(sockets);
+    let (server_priv, _) = generate_keypair().unwrap();
+    let inbound = Inbound::parse(serde_json::json!({
+        "listen": "127.0.0.1",
+        "port": format!("{},{}", ports[0], ports[1]),
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": b64(&server_priv),
+            "address": ["10.99.0.1/32"],
+            "peers": []
+        }
+    }))
+    .unwrap();
+    assert_eq!(inbound.addresses.len(), 2);
+    let backend = Arc::new(Backend::Native(direct_router_with_redirect(None)));
+    let traffic = Arc::new(Traffic::default());
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let handles = inbound.start_handles(backend, traffic, rx).unwrap();
+    for port in ports {
+        assert!(
+            std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+            "WireGuard actor must own UDP port {port}"
+        );
+    }
+    for handle in handles {
+        handle.abort();
+    }
+}
+
 fn free_tcp_port() -> u16 {
     let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     s.local_addr().unwrap().port()

@@ -70,12 +70,12 @@ enum RunningKind {
         config_users: HashSet<uuid::Uuid>,
     },
     Hysteria {
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         users: Arc<crate::hysteria::Users>,
         config_users: HashSet<String>,
     },
     WireGuard {
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
     },
     Tun {
         key: (String, u16, Option<i32>),
@@ -679,13 +679,13 @@ impl ConfigReloader {
             if let Some(RunningInbound {
                 kind:
                     RunningKind::Hysteria {
-                        address,
+                        addresses,
                         users: existing_users,
                         config_users,
                     },
                 ..
             }) = mgr.running.get_mut(&tag)
-                && *address == inbound.address
+                && *addresses == inbound.addresses
             {
                 sync_hysteria_users(existing_users, &inbound.users, config_users);
                 summary.inbounds_updated += 1;
@@ -968,12 +968,12 @@ impl ConfigReloader {
         inbound: crate::hysteria::Inbound,
     ) -> Result<()> {
         let tag = inbound.tag.clone();
-        let address = inbound.address;
+        let addresses = inbound.addresses.clone();
         let users = inbound.users.clone();
         let config_users: HashSet<String> = users.read().unwrap().keys().cloned().collect();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle =
-            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        let tasks =
+            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .hysteria
@@ -984,12 +984,12 @@ impl ConfigReloader {
             tag,
             RunningInbound {
                 kind: RunningKind::Hysteria {
-                    address,
+                    addresses,
                     users,
                     config_users,
                 },
                 shutdown_tx,
-                tasks: vec![handle],
+                tasks,
             },
         );
         Ok(())
@@ -1001,17 +1001,17 @@ impl ConfigReloader {
         inbound: crate::wireguard::Inbound,
     ) -> Result<()> {
         let tag = inbound.tag.clone();
-        let address = inbound.address;
+        let addresses = inbound.addresses.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle =
-            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        let tasks =
+            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
-                kind: RunningKind::WireGuard { address },
+                kind: RunningKind::WireGuard { addresses },
                 shutdown_tx,
-                tasks: vec![handle],
+                tasks,
             },
         );
         Ok(())
@@ -1252,9 +1252,10 @@ fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
             .then_some(key.address)
             .into_iter()
             .collect(),
-        RunningKind::Local { address, .. }
-        | RunningKind::Hysteria { address, .. }
-        | RunningKind::WireGuard { address } => vec![*address],
+        RunningKind::Local { address, .. } => vec![*address],
+        RunningKind::Hysteria { addresses, .. } | RunningKind::WireGuard { addresses } => {
+            addresses.clone()
+        }
         RunningKind::Dokodemo { key } => key.0.clone(),
         RunningKind::Shadowsocks { key, .. } => key.0.clone(),
         RunningKind::Tun { .. } | RunningKind::ReverseBridge => Vec::new(),
@@ -1280,10 +1281,10 @@ fn will_recreate_running(
             .shadowsocks
             .iter()
             .any(|i| i.tag == tag && i.bind_key() == *key),
-        RunningKind::Hysteria { address, .. } => !parsed
+        RunningKind::Hysteria { addresses, .. } => !parsed
             .hysteria
             .iter()
-            .any(|i| i.tag == tag && i.address == *address),
+            .any(|i| i.tag == tag && i.addresses == *addresses),
         RunningKind::Tun { key } => !parsed
             .tun
             .iter()
