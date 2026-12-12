@@ -89,6 +89,12 @@ impl Api {
         operation: TypedMessage,
     ) -> Result<Response<AlterInboundResponse>, Status> {
         let mut users = users.write().unwrap();
+        // Xray: the 2022 relay server is not a UserManager.
+        if users.values().any(|client| client.is_relay()) {
+            return Err(Status::unimplemented(
+                "Shadowsocks 2022 relay inbound does not support user changes",
+            ));
+        }
         match operation.r#type.as_str() {
             "xray.app.proxyman.command.AddUserOperation" => {
                 let user = decode::<AddUserOperation>(&operation.value)?

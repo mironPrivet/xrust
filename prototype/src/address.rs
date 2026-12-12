@@ -126,13 +126,25 @@ pub async fn bind_udp_with(
     bind_device(SockRef::from(&socket), device)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if mark != 0 {
-        SockRef::from(&socket).set_mark(mark)?;
+        tolerate(SockRef::from(&socket).set_mark(mark), "mark");
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = mark;
     socket.set_nonblocking(true)?;
     socket.bind(&bind.into())?;
     UdpSocket::from_std(socket.into())
+}
+
+/// Xray logs a socket option it cannot set (`failed to apply socket options`)
+/// and keeps the connection; only `sockopt.interface` is a hard failure, since
+/// traffic must not leave through another device.
+pub fn tolerate(result: std::io::Result<()>, option: &str) {
+    if let Err(error) = result {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!("failed to apply socket option {option}: {error}"),
+        );
+    }
 }
 
 /// Longest interface name Linux accepts (`IFNAMSIZ` is 16 including the NUL).
@@ -196,7 +208,7 @@ pub fn apply_socket_options(
     bind_device(SockRef::from(socket), device)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if mark != 0 {
-        SockRef::from(socket).set_mark(mark)?;
+        tolerate(SockRef::from(socket).set_mark(mark), "mark");
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = mark;
@@ -397,7 +409,10 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
     }
     #[cfg(target_os = "linux")]
     if !options.congestion.is_empty() {
-        raw.set_tcp_congestion(options.congestion.as_bytes())?;
+        tolerate(
+            raw.set_tcp_congestion(options.congestion.as_bytes()),
+            "tcpCongestion",
+        );
     }
     socket.connect(address).await
 }
@@ -575,6 +590,44 @@ mod tests {
         assert_eq!(
             attempt_budget(Duration::from_secs(16), 0),
             Duration::from_secs(16)
+        );
+    }
+
+    // As Xray (`failed to apply socket options` is logged, the connection goes
+    // on): a mark or congestion control the host refuses must not fail dialing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unusable_mark_or_congestion_control_does_not_fail_the_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let options = Options {
+            congestion: "no-such-algorithm".into(),
+            ..Options::default()
+        };
+        connect(&[address], None, &options).await.unwrap();
+        // 0xffff_fffe needs CAP_NET_ADMIN; unprivileged runs hit the tolerated path.
+        bind_udp_with("127.0.0.1:0".parse().unwrap(), 0xffff_fffe, "")
+            .await
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unusable_interface_still_fails_the_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = Options {
+            device: "nonexist0".into(),
+            ..Options::default()
+        };
+        assert!(
+            connect(&[listener.local_addr().unwrap()], None, &options)
+                .await
+                .is_err()
+        );
+        assert!(
+            bind_udp_with("127.0.0.1:0".parse().unwrap(), 0, "nonexist0")
+                .await
+                .is_err()
         );
     }
 }

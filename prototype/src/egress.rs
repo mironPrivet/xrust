@@ -1528,10 +1528,9 @@ impl HttpProxy {
                 .keys()
                 .any(|key| key.eq_ignore_ascii_case(name))
         };
-        let mut request = format!("CONNECT {authority} HTTP/1.1\r\n");
-        if !has("host") {
-            request.push_str(&format!("Host: {authority}\r\n"));
-        }
+        // As Xray (Go's `Request.Write`): `Host` is always the CONNECT target and
+        // a `Host` entry in `headers` is dropped.
+        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = self.users.first()
             && !has("proxy-authorization")
         {
@@ -1543,6 +1542,9 @@ impl HttpProxy {
                 !name.contains(['\r', '\n']) && !value.contains(['\r', '\n']),
                 "HTTP proxy header contains a line break"
             );
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
             request.push_str(&format!("{name}: {value}\r\n"));
         }
         stream.write_all((request + "\r\n").as_bytes()).await?;
@@ -1914,7 +1916,7 @@ impl OutboundSockopt {
         socket.set_nodelay(true)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.mark != 0 {
-            SockRef::from(socket).set_mark(self.mark)?;
+            address::tolerate(SockRef::from(socket).set_mark(self.mark), "mark");
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = self.mark;
@@ -3483,6 +3485,13 @@ mod send_through_tests {
             assert!(text.starts_with("CONNECT "), "{text}");
             assert!(text.contains("x-test: 1"), "{text}");
             assert!(text.contains("Proxy-Authorization: Basic "), "{text}");
+            // As Xray: `Host` stays the CONNECT target, a configured one is dropped.
+            assert_eq!(
+                text.to_ascii_lowercase().matches("host:").count(),
+                1,
+                "{text}"
+            );
+            assert!(text.contains("Host: 127.0.0.1:9"), "{text}");
             socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         });
 
@@ -3490,7 +3499,7 @@ mod send_through_tests {
             "tag": "h",
             "protocol": "http",
             "settings": {"address": "127.0.0.1", "port": port,
-                "user": "u", "pass": "p", "headers": {"x-test": "1"}}
+                "user": "u", "pass": "p", "headers": {"x-test": "1", "Host": "other.test"}}
         }))
         .unwrap();
         let Egress::Http(proxy) = Egress::compile(outbound).unwrap() else {
