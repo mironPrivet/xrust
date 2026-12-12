@@ -28,7 +28,8 @@ const MAX_DATAGRAM: usize = 65_535;
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     protocol: Protocol,
     accounts: Vec<Account>,
     udp: bool,
@@ -56,7 +57,8 @@ struct Profile {
     protocol: String,
     #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     #[serde(default)]
@@ -119,15 +121,21 @@ impl Inbound {
                 );
             }
         }
-        ensure!(profile.port != 0, "invalid local inbound port");
+        ensure!(!profile.port.is_empty(), "invalid local inbound port");
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), Ipv4Addr::LOCALHOST.into())
                 .context("invalid local listen IP")?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
         Ok(Self {
             tag: profile.tag,
             // Xray's default is every address; a client proxy without a password
             // must not become an open proxy by omission.
-            address: SocketAddr::new(listen, profile.port),
+            addresses,
             protocol,
             accounts,
             udp: settings.udp,
@@ -810,7 +818,7 @@ mod tests {
     #[test]
     fn listens_on_loopback_unless_told_otherwise() {
         let parsed = inbound(serde_json::json!({"protocol": "socks", "port": 1080}));
-        assert_eq!(parsed.address, "127.0.0.1:1080".parse().unwrap());
+        assert_eq!(parsed.addresses[0], "127.0.0.1:1080".parse().unwrap());
         assert!(!parsed.udp);
     }
 
@@ -854,7 +862,7 @@ mod tests {
             "listen": "",
             "settings": {"users": [{"user": "alice", "pass": "pw"}]}
         }));
-        assert_eq!(mixed.address, "127.0.0.1:1".parse().unwrap());
+        assert_eq!(mixed.addresses[0], "127.0.0.1:1".parse().unwrap());
         let (res, _) = run(&mixed, b"\x05\x01\x00").await;
         assert!(res.is_err(), "omitted auth with users must enforce auth");
         // SOCKS4 must be rejected when auth is enabled.

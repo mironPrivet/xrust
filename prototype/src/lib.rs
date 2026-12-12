@@ -636,8 +636,8 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
-    let mut address = inbound.address;
+pub(crate) fn bind(inbound: &Inbound, address: SocketAddr) -> Result<TcpListener> {
+    let mut address = address;
     if address.is_ipv4() && address.ip().is_unspecified() {
         address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()));
     }
@@ -1234,7 +1234,7 @@ async fn session(
             &mut socket,
             peer,
             local_listener,
-            inbound.address,
+            local_listener,
             &inbound.socket_options.trusted_proxy_protocol_sources,
         )
         .await?
@@ -3179,7 +3179,7 @@ mod listen_sockopt_tests {
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
         }))
         .unwrap();
-        let listener = bind(&parts.inbounds[0]).unwrap();
+        let listener = bind(&parts.inbounds[0], parts.inbounds[0].addresses[0]).unwrap();
         let raw = SockRef::from(&listener);
         assert!(raw.only_v6().unwrap());
         let mut congestion = raw.tcp_congestion().unwrap();

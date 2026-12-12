@@ -1402,26 +1402,27 @@ fn pb_ip_or_domain(value: &PbIpOrDomain) -> Result<String, Status> {
     }
 }
 
-/// Port ranges/lists are still refused by the config parser, so a dynamic
-/// inbound must say so instead of opening only the first port.
-fn pb_receiver_port(list: &PbPortList) -> Result<u16, Status> {
-    let mut port = None;
+/// A receiver `PortList` in the same syntax the JSON config parser accepts.
+fn pb_receiver_port(list: &PbPortList) -> Result<String, Status> {
+    if list.range.is_empty() {
+        return Err(Status::invalid_argument("receiver port list is empty"));
+    }
+    let mut parts = Vec::with_capacity(list.range.len());
     for range in &list.range {
-        if range.from == 0 || range.from > u32::from(u16::MAX) || range.to > u32::from(u16::MAX) {
+        if range.from == 0
+            || range.from > u32::from(u16::MAX)
+            || range.to > u32::from(u16::MAX)
+            || range.from > range.to
+        {
             return Err(Status::invalid_argument("invalid receiver port"));
         }
-        if range.from != range.to {
-            return Err(Status::unimplemented(
-                "port ranges are not supported for dynamic inbounds yet",
-            ));
-        }
-        if port.replace(range.from as u16).is_some() {
-            return Err(Status::unimplemented(
-                "port lists are not supported for dynamic inbounds yet",
-            ));
-        }
+        parts.push(if range.from == range.to {
+            range.from.to_string()
+        } else {
+            format!("{}-{}", range.from, range.to)
+        });
     }
-    port.ok_or_else(|| Status::invalid_argument("receiver port list is empty"))
+    Ok(parts.join(","))
 }
 
 fn pb_sockopt_json(sock: &PbSocketConfig) -> serde_json::Value {
@@ -3386,14 +3387,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(built.tag, "typed");
-        assert_eq!(built.raw["port"], 18443);
+        assert_eq!(built.raw["port"], "18443");
         assert_eq!(built.raw["listen"], "127.0.0.1");
         let parsed = crate::config::parse_inbound(built.raw, &[]).unwrap();
         assert_eq!(parsed.tag(), "typed");
     }
 
     #[test]
-    fn typed_receiver_port_ranges_and_tls_are_rejected_by_name() {
+    fn typed_receiver_port_ranges_are_accepted_and_tls_is_rejected() {
         let receiver = PbReceiverConfig {
             port_list: Some(PbPortList {
                 range: vec![PbPortRange {
@@ -3419,10 +3420,14 @@ mod tests {
                 value: proxy.encode_to_vec(),
             }),
         };
-        assert_eq!(
-            dynamic_inbound_json(request()).err().unwrap().code(),
-            tonic::Code::Unimplemented
-        );
+        let built = dynamic_inbound_json(request()).unwrap();
+        assert_eq!(built.raw["port"], "18443-18444");
+        match crate::config::parse_inbound(built.raw, &[]).unwrap() {
+            crate::config::ParsedInbound::Vless(inbound) => {
+                assert_eq!(inbound.addresses.len(), 2)
+            }
+            _ => panic!("typed VLESS inbound parsed as another protocol"),
+        }
 
         let receiver = PbReceiverConfig {
             port_list: Some(PbPortList {

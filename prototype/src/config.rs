@@ -30,8 +30,9 @@ use crate::state::{State, Traffic, User, Users, VISION, user_key};
 
 pub struct Inbound {
     pub tag: String,
-    /// 0.0.0.0:0 for a unix socket.
-    pub address: SocketAddr,
+    /// Every TCP/QUIC listener, in ascending port order. Empty for a unix
+    /// socket inbound.
+    pub addresses: Vec<SocketAddr>,
     pub unix: Option<UnixListen>,
     pub fallbacks: Vec<Fallback>,
     pub fragment: Option<crate::finalmask::Fragment>,
@@ -137,25 +138,6 @@ fn de_string_list<'de, D: serde::Deserializer<'de>>(
             .map(str::to_owned)
             .collect(),
     })
-}
-
-/// An inbound port: a number or its decimal string. Xray also takes ranges and
-/// lists there, which would open several listeners; they are refused by name.
-fn de_port<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<u16, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Port {
-        Number(u16),
-        Text(String),
-    }
-    match Port::deserialize(input)? {
-        Port::Number(port) => Ok(port),
-        Port::Text(text) => text.trim().parse().map_err(|_| {
-            serde::de::Error::custom(format!(
-                "unsupported inbound port {text:?}: only a single port number is supported"
-            ))
-        }),
-    }
 }
 
 /// Upper bound on listeners one inbound may open from a port range/list.
@@ -295,7 +277,10 @@ pub(crate) fn listen_ip(listen: Option<&str>, default: IpAddr) -> Result<IpAddr>
     }
 }
 
-fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option<UnixListen>)> {
+fn listen_addresses(
+    listen: Option<&str>,
+    ports: &PortSpec,
+) -> Result<(Vec<SocketAddr>, Option<UnixListen>)> {
     let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let listen = listen.unwrap_or_default();
     if listen.starts_with('/') {
@@ -310,11 +295,18 @@ fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option
             path: path.into(),
             mode,
         };
-        return Ok((SocketAddr::new(any, 0), Some(unix)));
+        return Ok((Vec::new(), Some(unix)));
     }
     let ip = listen_ip(Some(listen), any)?;
-    ensure!(port != 0, "inbound without a port");
-    Ok((SocketAddr::new(ip, port), None))
+    ensure!(!ports.is_empty(), "inbound without a port");
+    Ok((
+        ports
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(ip, *port))
+            .collect(),
+        None,
+    ))
 }
 
 pub struct Config {
@@ -591,8 +583,8 @@ struct Profile {
 struct VlessInbound {
     #[serde(default)]
     tag: String,
-    #[serde(default, deserialize_with = "de_port")]
-    port: u16,
+    #[serde(default)]
+    port: PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: VlessSettings,
@@ -2160,7 +2152,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
     Ok(assemble(
         vec![Inbound {
             tag: "test".into(),
-            address: config.listen,
+            addresses: vec![config.listen],
             unix: None,
             fallbacks: Vec::new(),
             fragment: None,
@@ -2507,9 +2499,13 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         matches!(default_flow.as_str(), "" | VISION),
         "unsupported inbound flow"
     );
-    let (address, unix) = listen_address(config.listen.as_deref(), config.port)?;
+    let (addresses, unix) = listen_addresses(config.listen.as_deref(), &config.port)?;
+    let transport_address = addresses
+        .first()
+        .copied()
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0));
     let mut stream = config.stream_settings;
-    let transport = stream.transport(address)?;
+    let transport = stream.transport(transport_address)?;
     let mut users = HashMap::new();
     let mut emails = std::collections::HashSet::new();
     // Xray: `clients` takes the place of `users` when both are present.
@@ -2580,13 +2576,18 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         "a unix socket inbound carries a cleartext transport"
     );
     ensure!(
-        !existing.iter().any(
-            |old: &Inbound| (!config.tag.is_empty() && old.tag == config.tag)
-                || unix.is_none() && old.unix.is_none() && old.address == address
-                // One port may serve TCP and QUIC at once.
-                && matches!(old.transport, Transport::Http3 { .. })
-                    == matches!(transport, Transport::Http3 { .. })
-        ),
+        !existing.iter().any(|old: &Inbound| {
+            (!config.tag.is_empty() && old.tag == config.tag)
+                || (unix.is_none()
+                    && old.unix.is_none()
+                    && old
+                        .addresses
+                        .iter()
+                        .any(|address| addresses.contains(address))
+                    // One port may serve TCP and QUIC at once.
+                    && matches!(old.transport, Transport::Http3 { .. })
+                        == matches!(transport, Transport::Http3 { .. }))
+        }),
         "duplicate or invalid inbound"
     );
     let fallbacks = config
@@ -2623,7 +2624,7 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
     );
     Ok(Inbound {
         tag: config.tag,
-        address,
+        addresses,
         unix,
         fallbacks,
         fragment,

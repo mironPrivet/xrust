@@ -480,7 +480,7 @@ async fn inbounds_without_listen_bind_every_address() {
     .await
     .unwrap_or_else(|error| panic!("{error:#}"));
     let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-    assert_eq!(config.inbounds[0].address.ip(), any);
+    assert_eq!(config.inbounds[0].addresses[0].ip(), any);
     assert_eq!(config.shadowsocks[0].addresses[0].ip(), any);
     assert_eq!(config.dokodemo[0].addresses[0].ip(), any);
     // Empty and `localhost` as Xray reads them.
@@ -659,9 +659,16 @@ async fn inbound_without_stream_settings_is_raw_tcp_and_port_may_be_a_string() {
         config.inbounds[0].transport,
         crate::config::Transport::Raw
     ));
-    assert_eq!(config.inbounds[0].address.port(), 18444);
+    assert_eq!(config.inbounds[0].addresses[0].port(), 18444);
 
-    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1000-2000",
+    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1000-1001",
+        "protocol": "vless", "settings": {"decryption": "none"}});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(config.inbounds[0].addresses.len(), 2);
+
+    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1-1025",
         "protocol": "vless", "settings": {"decryption": "none"}});
     rejects(inbound).await;
 }

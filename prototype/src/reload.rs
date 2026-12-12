@@ -29,7 +29,7 @@ pub struct ReloadSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VlessBindKey {
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
     unix: Option<(PathBuf, Option<u32>)>,
     is_h3: bool,
     tfo: bool,
@@ -38,7 +38,7 @@ struct VlessBindKey {
 impl VlessBindKey {
     fn from_inbound(inbound: &Inbound) -> Self {
         Self {
-            address: inbound.address,
+            addresses: inbound.addresses.clone(),
             unix: inbound.unix.as_ref().map(|u| (u.path.clone(), u.mode)),
             is_h3: matches!(inbound.transport, Transport::Http3 { .. }),
             tfo: inbound.socket_options.tcp_fast_open_enabled(),
@@ -54,11 +54,11 @@ enum RunningKind {
         /// Users that came from the config at the last start/reload. Users added
         /// later through the gRPC API are not in this set and survive a reload.
         config_users: HashSet<uuid::Uuid>,
-        /// Kept to push a new TLS server config into a running HTTP/3 endpoint.
-        endpoint: Option<quinn::Endpoint>,
+        /// Kept to push a new TLS server config into running HTTP/3 endpoints.
+        endpoints: Vec<quinn::Endpoint>,
     },
     Local {
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         live: crate::client::LiveInbound,
     },
     Dokodemo {
@@ -128,10 +128,10 @@ struct InboundManager {
 }
 
 enum PreboundVless {
-    Tcp(TcpListener),
+    Tcp(Vec<TcpListener>),
     #[cfg(unix)]
     Unix(UnixListener),
-    Http3(quinn::Endpoint),
+    Http3(Vec<quinn::Endpoint>),
 }
 
 /// Coordinates atomic hot-reload of all runtime sections:
@@ -453,23 +453,37 @@ impl ConfigReloader {
                 mgr.running.get(&inbound.tag).map(|r| &r.kind),
                 Some(RunningKind::Vless { key, .. }) if *key == VlessBindKey::from_inbound(inbound)
             );
-            if !can_live && !ports_to_be_freed.contains(&inbound.address) && inbound.unix.is_none()
+            if !can_live
+                && inbound.unix.is_none()
+                && !inbound
+                    .addresses
+                    .iter()
+                    .any(|address| ports_to_be_freed.contains(address))
             {
                 let pre = prebind_vless(inbound)?;
                 prebound_vless.insert(inbound.tag.clone(), pre);
             }
         }
-        let mut prebound_local: HashMap<String, TcpListener> = HashMap::new();
+        let mut prebound_local: HashMap<String, Vec<TcpListener>> = HashMap::new();
         for inbound in &parsed.local {
             let can_live = matches!(
                 mgr.running.get(&inbound.tag).map(|r| &r.kind),
-                Some(RunningKind::Local { address, .. }) if *address == inbound.address
+                Some(RunningKind::Local { addresses, .. }) if *addresses == inbound.addresses
             );
-            if !can_live && !ports_to_be_freed.contains(&inbound.address) {
-                let listener =
-                    crate::bind_tcp_listener(inbound.address, &inbound.socket_options)
-                        .with_context(|| format!("bind local inbound {}", inbound.address))?;
-                prebound_local.insert(inbound.tag.clone(), listener);
+            if !can_live
+                && !inbound
+                    .addresses
+                    .iter()
+                    .any(|address| ports_to_be_freed.contains(address))
+            {
+                let mut listeners = Vec::new();
+                for address in &inbound.addresses {
+                    listeners.push(
+                        crate::bind_tcp_listener(*address, &inbound.socket_options)
+                            .with_context(|| format!("bind local inbound {address}"))?,
+                    );
+                }
+                prebound_local.insert(inbound.tag.clone(), listeners);
             }
         }
 
@@ -559,7 +573,7 @@ impl ConfigReloader {
                         live,
                         users: existing_users,
                         config_users,
-                        endpoint,
+                        endpoints,
                     },
                 ..
             }) = mgr.running.get_mut(&tag)
@@ -580,10 +594,12 @@ impl ConfigReloader {
                 let mut updated = inbound;
                 updated.users = existing_users.clone();
                 register_vless_tls(&self.cert_reloader, &updated);
-                if let (Some(endpoint), Transport::Http3 { server, .. }) =
-                    (endpoint.as_ref(), &updated.transport)
+                if let (endpoints, Transport::Http3 { server, .. }) =
+                    (endpoints.as_slice(), &updated.transport)
                 {
-                    endpoint.set_server_config(Some(server.clone()));
+                    for endpoint in endpoints {
+                        endpoint.set_server_config(Some(server.clone()));
+                    }
                 }
                 let probed = reuse_post_handshake(&live.read().unwrap(), &mut updated);
                 let updated_arc = Arc::new(updated);
@@ -618,10 +634,10 @@ impl ConfigReloader {
         for inbound in parsed.local {
             let tag = inbound.tag.clone();
             if let Some(RunningInbound {
-                kind: RunningKind::Local { address, live },
+                kind: RunningKind::Local { addresses, live },
                 ..
             }) = mgr.running.get(&tag)
-                && *address == inbound.address
+                && *addresses == inbound.addresses
             {
                 *live.write().unwrap() = Arc::new(inbound);
                 summary.inbounds_updated += 1;
@@ -773,13 +789,13 @@ impl ConfigReloader {
         let key = VlessBindKey::from_inbound(&inbound);
         let users = inbound.users.clone();
         let config_users: HashSet<uuid::Uuid> = users.read().unwrap().keys().copied().collect();
-        let mut http3_endpoint = None;
+        let mut http3_endpoints = Vec::new();
         register_vless_tls(&self.cert_reloader, &inbound);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let backend = self.backend.clone();
         let stats = self.state.stats.clone();
 
-        let task = if let Some(unix) = &inbound.unix {
+        let (live, tasks) = if let Some(unix) = &inbound.unix {
             #[cfg(unix)]
             {
                 let listener = match prebound {
@@ -794,7 +810,7 @@ impl ConfigReloader {
                     stats,
                     shutdown_rx,
                 ));
-                (live, handle)
+                (live, vec![handle])
             }
             #[cfg(not(unix))]
             bail!(
@@ -802,42 +818,60 @@ impl ConfigReloader {
                 unix.path.display()
             );
         } else if let Transport::Http3 { server, mask, .. } = &inbound.transport {
-            let endpoint = match prebound {
-                Some(PreboundVless::Http3(ep)) => ep,
-                _ => quic::listen_with(
-                    inbound.address,
-                    server.clone(),
-                    mask,
-                    inbound.socket_options.mark as u32,
-                    &inbound.socket_options.interface,
-                )?,
+            let endpoints = match prebound {
+                Some(PreboundVless::Http3(endpoints)) => endpoints,
+                _ => {
+                    let mut endpoints = Vec::new();
+                    for address in &inbound.addresses {
+                        endpoints.push(quic::listen_with(
+                            *address,
+                            server.clone(),
+                            mask,
+                            inbound.socket_options.mark as u32,
+                            &inbound.socket_options.interface,
+                        )?);
+                    }
+                    endpoints
+                }
             };
             let live: LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
-            http3_endpoint = Some(endpoint.clone());
-            let handle = tokio::spawn(crate::serve_http3(
-                endpoint,
-                live.clone(),
-                backend,
-                stats,
-                shutdown_rx,
-            ));
-            (live, handle)
+            let mut tasks = Vec::new();
+            for endpoint in &endpoints {
+                tasks.push(tokio::spawn(crate::serve_http3(
+                    endpoint.clone(),
+                    live.clone(),
+                    backend.clone(),
+                    stats.clone(),
+                    shutdown_rx.clone(),
+                )));
+            }
+            http3_endpoints = endpoints;
+            (live, tasks)
         } else {
-            let listener = match prebound {
-                Some(PreboundVless::Tcp(l)) => l,
-                _ => crate::bind(&inbound)?,
+            let listeners = match prebound {
+                Some(PreboundVless::Tcp(listeners)) => listeners,
+                _ => {
+                    let mut listeners = Vec::new();
+                    for address in &inbound.addresses {
+                        listeners.push(crate::bind(&inbound, *address)?);
+                    }
+                    listeners
+                }
             };
             let inbound_arc = Arc::new(inbound);
             crate::start_probes(&inbound_arc);
             let live: LiveInbound = Arc::new(RwLock::new(inbound_arc));
-            let handle = tokio::spawn(crate::serve(
-                listener,
-                live.clone(),
-                backend,
-                stats,
-                shutdown_rx,
-            ));
-            (live, handle)
+            let mut tasks = Vec::new();
+            for listener in listeners {
+                tasks.push(tokio::spawn(crate::serve(
+                    listener,
+                    live.clone(),
+                    backend.clone(),
+                    stats.clone(),
+                    shutdown_rx.clone(),
+                )));
+            }
+            (live, tasks)
         };
 
         self.state.removed_inbounds.write().unwrap().remove(&tag);
@@ -851,13 +885,13 @@ impl ConfigReloader {
             RunningInbound {
                 kind: RunningKind::Vless {
                     key,
-                    live: task.0,
+                    live,
                     users,
                     config_users,
-                    endpoint: http3_endpoint,
+                    endpoints: http3_endpoints,
                 },
                 shutdown_tx,
-                tasks: vec![task.1],
+                tasks,
             },
         );
         Ok(())
@@ -867,31 +901,42 @@ impl ConfigReloader {
         &self,
         mgr: &mut InboundManager,
         inbound: crate::client::Inbound,
-        prebound: Option<TcpListener>,
+        prebound: Option<Vec<TcpListener>>,
     ) -> Result<()> {
         let tag = inbound.tag.clone();
-        let address = inbound.address;
-        let listener = match prebound {
-            Some(l) => l,
-            None => crate::bind_tcp_listener(address, &inbound.socket_options)
-                .with_context(|| format!("bind local inbound {address}"))?,
+        let addresses = inbound.addresses.clone();
+        let listeners = match prebound {
+            Some(listeners) => listeners,
+            None => {
+                let mut listeners = Vec::new();
+                for address in &inbound.addresses {
+                    listeners.push(
+                        crate::bind_tcp_listener(*address, &inbound.socket_options)
+                            .with_context(|| format!("bind local inbound {address}"))?,
+                    );
+                }
+                listeners
+            }
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let live: crate::client::LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
-        let handle = tokio::spawn(crate::client::serve_live(
-            listener,
-            live.clone(),
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        ));
+        let mut tasks = Vec::new();
+        for listener in listeners {
+            tasks.push(tokio::spawn(crate::client::serve_live(
+                listener,
+                live.clone(),
+                self.backend.clone(),
+                self.state.stats.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
-                kind: RunningKind::Local { address, live },
+                kind: RunningKind::Local { addresses, live },
                 shutdown_tx,
-                tasks: vec![handle],
+                tasks,
             },
         );
         Ok(())
@@ -1222,15 +1267,23 @@ fn prebind_vless(inbound: &Inbound) -> Result<PreboundVless> {
         );
     }
     if let Transport::Http3 { server, mask, .. } = &inbound.transport {
-        return Ok(PreboundVless::Http3(quic::listen_with(
-            inbound.address,
-            server.clone(),
-            mask,
-            inbound.socket_options.mark as u32,
-            &inbound.socket_options.interface,
-        )?));
+        let mut endpoints = Vec::new();
+        for address in &inbound.addresses {
+            endpoints.push(quic::listen_with(
+                *address,
+                server.clone(),
+                mask,
+                inbound.socket_options.mark as u32,
+                &inbound.socket_options.interface,
+            )?);
+        }
+        return Ok(PreboundVless::Http3(endpoints));
     }
-    Ok(PreboundVless::Tcp(crate::bind(inbound)?))
+    let mut listeners = Vec::new();
+    for address in &inbound.addresses {
+        listeners.push(crate::bind(inbound, *address)?);
+    }
+    Ok(PreboundVless::Tcp(listeners))
 }
 
 fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
@@ -1246,13 +1299,14 @@ fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
 
 fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
     match kind {
-        RunningKind::Vless { key, .. } => key
-            .unix
-            .is_none()
-            .then_some(key.address)
-            .into_iter()
-            .collect(),
-        RunningKind::Local { address, .. } => vec![*address],
+        RunningKind::Vless { key, .. } => {
+            if key.unix.is_none() {
+                key.addresses.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        RunningKind::Local { addresses, .. } => addresses.clone(),
         RunningKind::Hysteria { addresses, .. } | RunningKind::WireGuard { addresses } => {
             addresses.clone()
         }
@@ -1273,10 +1327,10 @@ fn will_recreate_running(
             .inbounds
             .iter()
             .any(|i| i.tag == tag && VlessBindKey::from_inbound(i) == *key),
-        RunningKind::Local { address, .. } => !parsed
+        RunningKind::Local { addresses, .. } => !parsed
             .local
             .iter()
-            .any(|i| i.tag == tag && i.address == *address),
+            .any(|i| i.tag == tag && i.addresses == *addresses),
         RunningKind::Shadowsocks { key, .. } => !parsed
             .shadowsocks
             .iter()
@@ -3115,6 +3169,52 @@ mod tests {
                 std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
                 "Shadowsocks UDP listener must survive a reload on port {port}"
             );
+        }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn vless_and_local_port_lists_bind_every_port_across_reload() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let third = free_tcp_port();
+        let fourth = free_tcp_port();
+        let user = uuid::Uuid::new_v4();
+        let cfg = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "vless",
+                    "listen": "127.0.0.1",
+                    "port": format!("{first},{second}"),
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user.to_string(), "email": "u@test"}],
+                    },
+                },
+                {
+                    "tag": "local",
+                    "listen": "127.0.0.1",
+                    "port": format!("{third},{fourth}"),
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"},
+                },
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        for port in [first, second, third, fourth] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("every listener must be up");
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second, third, fourth] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("every listener must survive a reload");
         }
         reloader.stop_all().await;
     }
