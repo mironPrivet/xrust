@@ -1989,12 +1989,14 @@ impl HandlerService for Api {
         &self,
         request: Request<AddInboundRequest>,
     ) -> Result<Response<AddInboundResponse>, Status> {
-        let inbound = request
+        let mut inbound = request
             .into_inner()
             .inbound
             .ok_or_else(|| Status::invalid_argument("inbound config missing"))?;
         if inbound.tag.is_empty() {
-            return Err(Status::invalid_argument("inbound tag is empty"));
+            // Xray keeps untagged handlers in a separate list; here the map
+            // key is private and `display_tag` reports the empty tag.
+            inbound.tag = crate::state::new_untagged_tag();
         }
         let _guard = self.state.mutations.lock().await;
         if self.is_inbound_active(&inbound.tag) || self.is_removed(&inbound.tag) {
@@ -2038,6 +2040,10 @@ impl HandlerService for Api {
         request: Request<RemoveInboundRequest>,
     ) -> Result<Response<RemoveInboundResponse>, Status> {
         let tag = request.into_inner().tag;
+        // Xray's inbound manager cannot address an untagged handler.
+        if tag.is_empty() {
+            return Err(Status::not_found("unknown inbound"));
+        }
         let _guard = self.state.mutations.lock().await;
         let dynamic = self.state.dynamic_inbounds.write().unwrap().remove(&tag);
         let is_dynamic = dynamic.is_some();
@@ -2106,7 +2112,7 @@ impl HandlerService for Api {
         for (tag, dyn_in) in dyn_inbounds.iter() {
             seen.insert(tag.clone());
             inbounds.push(InboundHandlerConfig {
-                tag: tag.clone(),
+                tag: crate::state::display_tag(tag).to_owned(),
                 receiver_settings: if is_only_tags || dyn_in.receiver_type.is_empty() {
                     None
                 } else {
@@ -2128,7 +2134,7 @@ impl HandlerService for Api {
         for tag in self.state.inbounds.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
-                    tag: tag.clone(),
+                    tag: crate::state::display_tag(tag).to_owned(),
                     receiver_settings: None,
                     proxy_settings: if is_only_tags {
                         None
@@ -2151,7 +2157,7 @@ impl HandlerService for Api {
                         "xray.proxy.shadowsocks.ServerConfig"
                     };
                     inbounds.push(InboundHandlerConfig {
-                        tag: tag.clone(),
+                        tag: crate::state::display_tag(tag).to_owned(),
                         receiver_settings: None,
                         proxy_settings: if is_only_tags {
                             None
@@ -2168,7 +2174,7 @@ impl HandlerService for Api {
         for tag in self.state.hysteria.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
-                    tag: tag.clone(),
+                    tag: crate::state::display_tag(tag).to_owned(),
                     receiver_settings: None,
                     proxy_settings: if is_only_tags {
                         None
@@ -3239,6 +3245,61 @@ mod tests {
                 .code(),
             tonic::Code::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn untagged_inbounds_do_not_collide_and_list_as_empty_tags() {
+        let (api, reloader) = listener_api();
+        let user = uuid::Uuid::new_v4();
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            let port = free_tcp_port();
+            ports.push(port);
+            let config = serde_json::json!({
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "u@test"}],
+                },
+            });
+            api.add_inbound(Request::new(inbound_request("", config)))
+                .await
+                .unwrap();
+        }
+        for port in &ports {
+            tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                .await
+                .expect("untagged AddInbound must start a listener");
+        }
+        let list = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.inbounds.len(), 2);
+        assert!(list.inbounds.iter().all(|inbound| inbound.tag.is_empty()));
+        assert_eq!(
+            api.remove_inbound(Request::new(RemoveInboundRequest { tag: String::new() }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+        let keys: Vec<String> = api
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for key in keys {
+            assert!(reloader.stop_inbound(&key).await);
+        }
     }
 
     #[tokio::test]

@@ -224,6 +224,7 @@ pub fn log_inbound_event(
     level: Level,
     detail: &str,
 ) {
+    let tag = crate::state::display_tag(tag);
     let peer_str = match peer {
         Some(addr) => format!(
             "{}:{}",

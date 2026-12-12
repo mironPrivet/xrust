@@ -25,6 +25,29 @@ pub fn user_key(id: Uuid) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Prefix of the internal key of an inbound without a tag. Xray keeps such
+/// handlers in an untagged list while its maps are tag-keyed; this core keeps
+/// one map, so untagged inbounds get a key that cannot be a user tag.
+pub(crate) const INTERNAL_TAG_PREFIX: &str = "\0xrust-";
+
+/// The tag Xray reports for an inbound. Internal untagged keys are empty.
+pub(crate) fn display_tag(tag: &str) -> &str {
+    if tag.starts_with(INTERNAL_TAG_PREFIX) {
+        ""
+    } else {
+        tag
+    }
+}
+
+/// A unique internal key for an inbound added through the API without a tag.
+pub(crate) fn new_untagged_tag() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{INTERNAL_TAG_PREFIX}dynamic-{}",
+        NEXT.fetch_add(1, Relaxed)
+    )
+}
+
 #[derive(Clone)]
 pub struct User {
     /// The account UUID as configured; nil for protocols without one.

@@ -466,6 +466,7 @@ struct Profile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VlessInbound {
+    #[serde(default)]
     tag: String,
     #[serde(default, deserialize_with = "de_port")]
     port: u16,
@@ -2183,6 +2184,36 @@ fn api_inbound_tags(
         .collect()
 }
 
+/// Xray allows inbounds without a tag and keeps them in an untagged list.
+/// This core keys its maps by tag, so an untagged inbound gets a private key
+/// that `state::display_tag` maps back to `""` for the API and logs. Explicit
+/// tags are still unique; only the empty ones may repeat.
+fn name_inbounds<'a>(
+    tags: impl Iterator<Item = &'a mut String>,
+) -> Result<std::collections::HashSet<String>> {
+    let tags: Vec<&mut String> = tags.collect();
+    let mut seen = std::collections::HashSet::new();
+    for tag in &tags {
+        if !tag.is_empty() {
+            ensure!(seen.insert((*tag).clone()), "duplicate inbound tag");
+        }
+    }
+    let mut next = 0usize;
+    for tag in tags {
+        if tag.is_empty() {
+            loop {
+                let candidate = format!("{}untagged-{next}", crate::state::INTERNAL_TAG_PREFIX);
+                next += 1;
+                if seen.insert(candidate.clone()) {
+                    *tag = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(seen)
+}
+
 pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
     refuse_retired(&value)?;
@@ -2249,19 +2280,19 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         (Vec::new(), Vec::new())
     };
     // As Xray, a profile may have no inbounds at all: the core then only idles.
-    let mut tags = std::collections::HashSet::new();
-    for tag in inbounds
-        .iter()
-        .map(|inbound| &inbound.tag)
-        .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
-        .chain(local.iter().map(|inbound| &inbound.tag))
-        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
-        .chain(tun.iter().map(|inbound| &inbound.tag))
-        .chain(hysteria.iter().map(|inbound| &inbound.tag))
-        .chain(wireguard.iter().map(|inbound| &inbound.tag))
-        .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
-    {
-        ensure!(tags.insert(tag), "duplicate inbound tag");
+    let mut tags = name_inbounds(
+        inbounds
+            .iter_mut()
+            .map(|inbound| &mut inbound.tag)
+            .chain(shadowsocks.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(local.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+    )?;
+    for bridge in &reverse_bridges {
+        ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
     let policy = compile_policy(profile.policy.as_ref())?;
     let mut routing_val = profile.routing;
@@ -2426,11 +2457,13 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         "a unix socket inbound carries a cleartext transport"
     );
     ensure!(
-        !existing.iter().any(|old: &Inbound| old.tag == config.tag
-            || unix.is_none() && old.unix.is_none() && old.address == address
+        !existing.iter().any(
+            |old: &Inbound| (!config.tag.is_empty() && old.tag == config.tag)
+                || unix.is_none() && old.unix.is_none() && old.address == address
                 // One port may serve TCP and QUIC at once.
                 && matches!(old.transport, Transport::Http3 { .. })
-                    == matches!(transport, Transport::Http3 { .. })),
+                    == matches!(transport, Transport::Http3 { .. })
+        ),
         "duplicate or invalid inbound"
     );
     let fallbacks = config
@@ -2586,19 +2619,19 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         (Vec::new(), Vec::new())
     };
     // As Xray, a profile may have no inbounds at all: the core then only idles.
-    let mut tags = std::collections::HashSet::new();
-    for tag in inbounds
-        .iter()
-        .map(|inbound| &inbound.tag)
-        .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
-        .chain(local.iter().map(|inbound| &inbound.tag))
-        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
-        .chain(tun.iter().map(|inbound| &inbound.tag))
-        .chain(hysteria.iter().map(|inbound| &inbound.tag))
-        .chain(wireguard.iter().map(|inbound| &inbound.tag))
-        .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
-    {
-        ensure!(tags.insert(tag), "duplicate inbound tag");
+    let mut tags = name_inbounds(
+        inbounds
+            .iter_mut()
+            .map(|inbound| &mut inbound.tag)
+            .chain(shadowsocks.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(local.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+    )?;
+    for bridge in &reverse_bridges {
+        ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
     let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
     let compiled_policy = compile_policy(profile.policy.as_ref())?;
@@ -3631,6 +3664,66 @@ mod client_profile_tests {
 
     // As in Xray: an application on this host may reach the local network through
     // `freedom`; a user of a server inbound may not.
+    #[tokio::test]
+    async fn untagged_inbounds_get_private_keys_and_keep_empty_display_tags() {
+        let value = json!({
+            "inbounds": [
+                {"protocol": "vless", "port": 10001,
+                 "settings": {"decryption": "none", "clients": []}},
+                {"protocol": "vless", "port": 10002,
+                 "settings": {"decryption": "none", "clients": []}},
+                {"protocol": "shadowsocks", "port": 10003,
+                 "settings": {"method": "aes-256-gcm", "password": "pw"}},
+                {"protocol": "socks", "port": 10004, "settings": {"auth": "noauth"}},
+                {"protocol": "dokodemo-door", "port": 10005,
+                 "settings": {"address": "127.0.0.1", "port": 9, "network": "tcp"}},
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let config = super::from_profile(value).await.unwrap();
+        assert_eq!(config.inbounds.len(), 2);
+        assert_eq!(config.shadowsocks.len(), 1);
+        assert_eq!(config.local.len(), 1);
+        assert_eq!(config.dokodemo.len(), 1);
+        let tags: Vec<&str> = config
+            .inbounds
+            .iter()
+            .map(|inbound| inbound.tag.as_str())
+            .chain(
+                config
+                    .shadowsocks
+                    .iter()
+                    .map(|inbound| inbound.tag.as_str()),
+            )
+            .chain(config.local.iter().map(|inbound| inbound.tag.as_str()))
+            .chain(config.dokodemo.iter().map(|inbound| inbound.tag.as_str()))
+            .collect();
+        assert_eq!(
+            tags.iter()
+                .filter(|tag| crate::state::display_tag(tag).is_empty())
+                .count(),
+            tags.len()
+        );
+        let mut unique = tags.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), tags.len());
+    }
+
+    #[tokio::test]
+    async fn duplicate_explicit_inbound_tags_are_still_rejected() {
+        let value = json!({
+            "inbounds": [
+                {"tag": "same", "protocol": "vless", "port": 10011,
+                 "settings": {"decryption": "none", "clients": []}},
+                {"tag": "same", "protocol": "socks", "port": 10012},
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let error = super::from_profile(value).await.err().unwrap();
+        assert!(format!("{error:#}").contains("duplicate inbound tag"));
+    }
+
     #[tokio::test]
     async fn private_destinations_are_open_to_local_inbounds_only() {
         let value = json!({

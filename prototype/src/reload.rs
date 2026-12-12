@@ -2977,6 +2977,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untagged_inbounds_start_and_survive_reload() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let tagged = free_tcp_port();
+        let user = uuid::Uuid::new_v4();
+        let inbound = |port: u16, tag: Option<&str>| {
+            let mut value = serde_json::json!({
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "u@test"}],
+                },
+            });
+            if let Some(tag) = tag {
+                value["tag"] = serde_json::json!(tag);
+            }
+            value
+        };
+        let cfg = serde_json::json!({
+            "inbounds": [
+                inbound(first, None),
+                inbound(second, None),
+                inbound(tagged, Some("tagged")),
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg).await;
+        let empty = state
+            .inbounds
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|tag| crate::state::display_tag(tag).is_empty())
+            .count();
+        assert_eq!(empty, 2);
+        for port in [first, second, tagged] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("untagged listener must be up");
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second, tagged] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("untagged listener must survive a reload");
+        }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn hot_reload_keeps_api_added_vless_user_and_unchanged_dokodemo() {
         let _log = crate::log::test_log_guard();
         let vless_port = free_tcp_port();

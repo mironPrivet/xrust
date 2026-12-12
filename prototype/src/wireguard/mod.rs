@@ -1172,6 +1172,7 @@ async fn handle_outbound_wire_packet(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawInboundProfile {
+    #[serde(default)]
     tag: String,
     port: u16,
     #[serde(default)]

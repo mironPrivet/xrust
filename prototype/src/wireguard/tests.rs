@@ -42,6 +42,23 @@ fn free_udp_port() -> u16 {
     s.local_addr().unwrap().port()
 }
 
+#[test]
+fn an_inbound_without_a_tag_parses() {
+    let (server_priv, _) = generate_keypair().unwrap();
+    let inbound = Inbound::parse(serde_json::json!({
+        "listen": "127.0.0.1",
+        "port": free_udp_port(),
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": b64(&server_priv),
+            "address": ["10.99.0.1/32"],
+            "peers": []
+        }
+    }))
+    .unwrap();
+    assert!(inbound.tag.is_empty());
+}
+
 fn free_tcp_port() -> u16 {
     let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     s.local_addr().unwrap().port()

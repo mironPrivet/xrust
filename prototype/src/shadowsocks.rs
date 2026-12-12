@@ -250,6 +250,7 @@ pub struct ModernAccount {
 #[serde(deny_unknown_fields)]
 struct Profile {
     protocol: String,
+    #[serde(default)]
     tag: String,
     port: u16,
     #[serde(default)]

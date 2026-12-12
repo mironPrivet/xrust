@@ -460,6 +460,8 @@ pub fn access(
     if !access_enabled() {
         return;
     }
+    // Untagged inbounds have a private map key; Xray logs an empty tag.
+    let inbound = crate::state::display_tag(inbound);
     // Only pick the sink under the lock; formatting and I/O happen after it.
     let (sink, mask) = {
         let guard = logger_read();
@@ -506,6 +508,7 @@ pub fn mask_ip_for_inbound(_inbound: &str, ip: IpAddr) -> String {
 }
 
 fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
+    let inbound = inbound.map(crate::state::display_tag);
     let target = {
         let guard = logger_read();
         guard.as_ref().map(|logger| {

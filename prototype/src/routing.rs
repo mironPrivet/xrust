@@ -2021,7 +2021,7 @@ impl Router {
                 Host::Ip(ip) => (String::new(), vec![*ip]),
             };
             let _ = self.routing_events.send(RoutingEvent {
-                inbound_tag: flow.inbound.to_owned(),
+                inbound_tag: crate::state::display_tag(flow.inbound).to_owned(),
                 network: network.to_owned(),
                 source_ips: vec![flow.peer.ip()],
                 target_ips,

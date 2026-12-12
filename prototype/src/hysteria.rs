@@ -71,6 +71,7 @@ impl Client {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
+    #[serde(default)]
     tag: String,
     port: u16,
     #[serde(default)]
@@ -1129,6 +1130,14 @@ mod tests {
         assert_eq!(content.as_ref(), b"hello");
         assert_eq!(headers.get("x-test").map(String::as_str), Some("1"));
         assert_eq!(*status, 204);
+    }
+
+    #[test]
+    fn an_inbound_without_a_tag_gets_an_internal_key() {
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        value.as_object_mut().unwrap().remove("tag");
+        let inbound = Inbound::parse(value).unwrap();
+        assert!(inbound.tag.is_empty());
     }
 
     #[test]
