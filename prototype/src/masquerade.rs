@@ -54,6 +54,56 @@ pub struct Settings {
     status_code: u16,
 }
 
+impl Settings {
+    /// Applies Xray's flat Hysteria `masq*` keys over the `masquerade` object.
+    ///
+    /// Xray reads only the flat keys, so a field present there wins. `None`
+    /// keeps what the object said.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_hysteria_masq(
+        &mut self,
+        kind: Option<&str>,
+        dir: Option<&Path>,
+        url: Option<&str>,
+        rewrite_host: Option<bool>,
+        x_forwarded: Option<bool>,
+        insecure: Option<bool>,
+        content: Option<&str>,
+        headers: Option<&HashMap<String, String>>,
+        status_code: Option<i32>,
+    ) -> Result<()> {
+        if let Some(kind) = kind {
+            self.kind = kind.to_owned();
+        }
+        if let Some(dir) = dir {
+            self.dir = dir.to_owned();
+        }
+        if let Some(url) = url {
+            self.url = url.to_owned();
+        }
+        if let Some(value) = rewrite_host {
+            self.rewrite_host = value;
+        }
+        if let Some(value) = x_forwarded {
+            self.x_forwarded = value;
+        }
+        if let Some(value) = insecure {
+            self.insecure = value;
+        }
+        if let Some(content) = content {
+            self.content = content.to_owned();
+        }
+        if let Some(headers) = headers {
+            self.headers = headers.clone();
+        }
+        if let Some(code) = status_code {
+            self.status_code =
+                u16::try_from(code).map_err(|_| anyhow::anyhow!("invalid masqStringStatusCode"))?;
+        }
+        Ok(())
+    }
+}
+
 pub enum Masquerade {
     NotFound,
     Text {

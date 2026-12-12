@@ -1366,10 +1366,12 @@ mod tests {
             quinn::TransportConfig::default(),
         )
         .unwrap();
-        let server = quic::listen(
+        let server = quic::listen_with(
             "127.0.0.1:0".parse().unwrap(),
             server_cfg,
             &UdpMask::default(),
+            0,
+            "",
         )
         .unwrap();
         let server_addr = server.local_addr().unwrap();

@@ -81,9 +81,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use backend::{Backend, Flow, Tunnel};
-use config::{Inbound, RealityTarget, Transport, VerifyServerName};
+use config::{Inbound, RealityTarget, SocketOptions, Transport, VerifyServerName};
 use rustls::server::RealityClientHelloProbe;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use state::{Meter, Metered, Traffic};
 use subtle::ConstantTimeEq;
 use tls_stream::{DirectWrite, SpliceReader, TlsStream};
@@ -646,10 +646,13 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
-    if address.is_ipv6() && address.ip().is_unspecified() {
-        socket.set_only_v6(false)?;
+    if address.is_ipv6()
+        && let Err(error) = socket.set_only_v6(inbound.socket_options.v6only)
+    {
+        warn_sockopt(error, "v6only");
     }
     socket.set_reuse_address(true)?;
+    apply_listen_sockopt(&socket, &inbound.socket_options);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if inbound.socket_options.tcp_fast_open_enabled() {
         use std::os::fd::AsRawFd;
@@ -673,6 +676,38 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
     socket.listen(LISTEN_BACKLOG)?;
     Ok(TcpListener::from_std(socket.into())?)
 }
+
+/// Listener socket options Xray applies through `sockopt` before binding.
+/// Failures are logged and the listener keeps going, as `getControlFunc` does.
+#[cfg(target_os = "linux")]
+fn apply_listen_sockopt(socket: &Socket, options: &SocketOptions) {
+    let raw = SockRef::from(socket);
+    if options.mark != 0
+        && let Err(error) = raw.set_mark(options.mark as u32)
+    {
+        warn_sockopt(error, "mark");
+    }
+    if !options.interface.is_empty()
+        && let Err(error) = socket.bind_device(Some(options.interface.as_bytes()))
+    {
+        warn_sockopt(error, "interface");
+    }
+    if !options.tcp_congestion().is_empty()
+        && let Err(error) = raw.set_tcp_congestion(options.tcp_congestion().as_bytes())
+    {
+        warn_sockopt(error, "tcpCongestion");
+    }
+}
+
+fn warn_sockopt(error: std::io::Error, what: &str) {
+    crate::log::emit(
+        crate::log::Level::Warning,
+        &format!("inbound sockopt: {what} failed: {error}"),
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_listen_sockopt(_socket: &Socket, _options: &SocketOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
@@ -3069,5 +3104,38 @@ mod vision_prefix_tests {
                     .is_err()
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod listen_sockopt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inbound_sockopt_reaches_the_listener() {
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let parts = crate::config::parse_reload_parts(serde_json::json!({
+            "inbounds": [{
+                "tag": "v", "listen": "0.0.0.0", "port": port, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw", "security": "none",
+                    "sockopt": {"v6only": true, "tcpCongestion": "cubic"}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }))
+        .unwrap();
+        let listener = bind(&parts.inbounds[0]).unwrap();
+        let raw = SockRef::from(&listener);
+        assert!(raw.only_v6().unwrap());
+        let mut congestion = raw.tcp_congestion().unwrap();
+        while congestion.last() == Some(&0) {
+            congestion.pop();
+        }
+        assert_eq!(congestion, b"cubic");
     }
 }

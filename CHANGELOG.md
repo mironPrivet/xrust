@@ -2,6 +2,19 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Исправлено
+- `sockopt.tcpcongestion` (нижний регистр) разбирается как `tcpCongestion`: Go сопоставляет имена JSON-полей без учёта регистра.
+- Hysteria: плоские поля `masqType`, `masqFile`, `masqUrl*`, `masqString*` маппятся в `masquerade`.
+- Пустой или пробельный `tlsSettings.serverName` заменяется адресом сервера, как в Xray.
+- socks/http outbound: `security: tls/reality` применяется к соединению с прокси-сервером (раньше соединение шло plaintext), включая control-соединение SOCKS UDP; `sockopt` сохранён.
+- HTTP outbound: принимается flat-форма `settings.address`/`port`/`user`/`pass`, а `headers` отправляются в CONNECT.
+- inbound `sockopt`: `tcpCongestion`, `mark`, `interface` и `v6only` применяются к listening-сокету до `bind`.
+- Shadowsocks 2022 relay (`clients[].address`/`port`, AES-методы): как в `RelayInbound` Xray, identity header снимается, следующему хопу уходит ещё зашифрованный поток (TCP: соль и остаток handshake одной записью; UDP: пакетный заголовок перешифровывается ключом назначения). Сниффинг на relay отключён, `AddUser`/`RemoveUser` на relay-inbound отвергаются, как у Xray.
+- `sockopt.mark` и `sockopt.tcpCongestion`, которые ОС не принимает (нет `CAP_NET_ADMIN`, нет модуля), больше не рвут соединение и не мешают bind listener'а: предупреждение в лог, как `failed to apply socket options` в Xray. `sockopt.interface` остаётся жёсткой ошибкой, чтобы трафик не ушёл по другому маршруту.
+- HTTP outbound: `Host` в `settings.headers` не подменяет `Host` запроса CONNECT (в Xray он всегда равен цели), `Proxy-Authorization` из `headers` заменяет заголовок, собранный из `users`.
+
 ## [v41] - 2026-12-11
 
 Исправления по issue #12 и PR #13 (совместимость с RemnaNode 3.4.x).

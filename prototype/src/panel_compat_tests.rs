@@ -108,6 +108,59 @@ async fn socks_and_http_outbounds_accept_sockopt() {
 }
 
 #[tokio::test]
+async fn inbound_sockopt_accepts_lowercase_tcp_congestion() {
+    let cfg = load(json!({
+        "inbounds": [vless_in(json!({"network": "raw", "security": "none",
+            "sockopt": {"tcpcongestion": "bbr"}}))],
+        "outbounds": [direct()]
+    }))
+    .await
+    .unwrap();
+    assert_eq!(cfg.inbounds[0].socket_options.tcp_congestion(), "bbr");
+}
+
+#[tokio::test]
+async fn both_tcp_congestion_spellings_load() {
+    let cfg = load(json!({
+        "inbounds": [vless_in(json!({"network": "raw", "security": "none",
+            "sockopt": {"tcpCongestion": "bbr", "tcpcongestion": "cubic"}}))],
+        "outbounds": [direct()]
+    }))
+    .await
+    .unwrap();
+    assert_eq!(cfg.inbounds[0].socket_options.tcp_congestion(), "cubic");
+}
+
+#[tokio::test]
+async fn empty_server_name_falls_back_to_the_server_address() {
+    for name in ["", "   "] {
+        accepts(
+            socks_in(),
+            grpc_out(json!({"tlsSettings": {"serverName": name, "alpn": ["h2"]}})),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_xhttp_settings_are_ignored() {
+    accepts(
+        vless_in(json!({"network": "xhttp", "security": "none",
+            "xhttpSettings": {"path": "/x", "futureOption": 1}})),
+        direct(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unknown_dns_server_fields_are_ignored() {
+    load(json!({"inbounds": [socks_in()], "outbounds": [direct()],
+        "dns": {"servers": [{"address": "8.8.8.8", "future": 1}]}}))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn grpc_outbound_service_name_is_optional() {
     accepts(socks_in(), grpc_out(json!({}))).await;
     accepts(
@@ -290,6 +343,31 @@ async fn shadowsocks_outbound_may_name_its_networks() {
         {"address": "192.0.2.1", "port": 1, "method": "chacha20-ietf-poly1305", "password": "p",
          "network": "tcp,udp", "uot": false, "level": 0}]}});
     accepts(socks_in(), outbound).await;
+}
+
+#[tokio::test]
+async fn shadowsocks_inbound_accepts_users_and_clients_wins() {
+    accepts(
+        json!({"tag": "ss", "port": 18444, "protocol": "shadowsocks",
+            "settings": {"method": "chacha20-ietf-poly1305",
+                "users": [{"method": "chacha20-ietf-poly1305", "password": "p", "email": "legacy"}],
+                "network": "tcp"}}),
+        direct(),
+    )
+    .await;
+    let cfg = load(json!({
+        "inbounds": [{"tag": "ss", "port": 18444, "protocol": "shadowsocks",
+            "settings": {"method": "chacha20-ietf-poly1305",
+                "clients": [{"method": "chacha20-ietf-poly1305", "password": "p", "email": "new"}],
+                "users": [{"method": "chacha20-ietf-poly1305", "password": "q", "email": "old"}],
+                "network": "tcp"}}],
+        "outbounds": [direct()]
+    }))
+    .await
+    .unwrap();
+    let users = cfg.shadowsocks[0].users.read().unwrap();
+    assert_eq!(users.len(), 1);
+    assert!(users.values().any(|user| user.user.email == "new"));
 }
 
 #[tokio::test]

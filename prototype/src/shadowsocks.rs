@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::backend::{Backend, Flow};
 use crate::egress::{put_socks_target, read_socks_target};
 use crate::half_close;
-use crate::routing::Target;
+use crate::routing::{Host, Target};
 use crate::sniff::{Detected, Sniffing};
 use crate::ss2022::{self, Keys, Method};
 use crate::state::{Traffic, User};
@@ -66,6 +66,8 @@ pub struct Modern {
     many: bool,
     /// Without `many`, the one user the server's key stands for.
     single: Option<Uuid>,
+    /// A relay: users are destinations, and connections go on still encrypted.
+    relay: bool,
 }
 
 pub type Users = RwLock<HashMap<Uuid, Client>>;
@@ -80,6 +82,8 @@ pub struct Client {
     salt_scope: [u8; 16],
     /// A 2022 user's key and the hash identity headers refer to it by.
     psk: Option<(Arc<[u8]>, [u8; 16])>,
+    /// Relay inbounds: where this user's connections are passed on to.
+    relay: Option<Target>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -152,6 +156,7 @@ impl Client {
             master,
             salt_scope: hash.as_ref()[..16].try_into()?,
             psk: None,
+            relay: None,
         })
     }
 
@@ -172,7 +177,18 @@ impl Client {
             master: [0; 32],
             salt_scope: hash,
             psk: Some((key.into(), hash)),
+            relay: None,
         })
+    }
+
+    /// Where a relay inbound passes this user's connections on to.
+    pub fn relay_target(&self) -> Option<&Target> {
+        self.relay.as_ref()
+    }
+
+    /// True for users of a relay inbound, which Xray cannot edit at runtime.
+    pub fn is_relay(&self) -> bool {
+        self.relay.is_some()
     }
 
     /// The account as the panel's API describes it.
@@ -247,6 +263,8 @@ struct Settings {
     #[serde(default = "tcp_only")]
     network: Network,
     clients: Option<Vec<ProfileClient>>,
+    /// Legacy Xray spelling; `clients` wins when both are present.
+    users: Option<Vec<ProfileClient>>,
     #[serde(default)]
     method: String,
     #[serde(default)]
@@ -290,6 +308,11 @@ struct ProfileClient {
     level: u32,
     #[serde(default, rename = "ivCheck")]
     _iv_check: bool,
+    /// SS-2022 relay destination (`address`/`port`).
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    port: u16,
 }
 
 impl Inbound {
@@ -309,17 +332,17 @@ impl Inbound {
         );
         let mut users = HashMap::<Uuid, Client>::new();
         let method = Method::parse(&settings.method);
+        // Xray: `clients` takes the place of `users` when both are present.
+        let mut configured = settings.clients.take().or(settings.users.take());
         // As Xray: chacha20 2022 has no user list; an empty one means the server's key.
-        if method.is_some_and(Method::is_chacha)
-            && settings.clients.as_ref().is_some_and(Vec::is_empty)
-        {
-            settings.clients = None;
+        if method.is_some_and(Method::is_chacha) && configured.as_ref().is_some_and(Vec::is_empty) {
+            configured = None;
         }
-        let many = settings.clients.is_some();
+        let many = configured.is_some();
         let mut modern = match method {
             Some(method) => {
                 ensure!(
-                    !method.is_chacha() || settings.clients.is_none(),
+                    !method.is_chacha() || configured.is_none(),
                     "2022-blake3-chacha20-poly1305 does not support multi-user mode"
                 );
                 Some(Modern {
@@ -329,12 +352,13 @@ impl Inbound {
                     // the server's own key alone never admits anyone then.
                     many,
                     single: None,
+                    relay: false,
                 })
             }
             None => None,
         };
         // As Xray: a client list, even an empty one, replaces the account here.
-        let clients = match settings.clients {
+        let clients = match configured {
             Some(clients) => {
                 ensure!(
                     method.is_some()
@@ -355,8 +379,30 @@ impl Inbound {
                 email: settings.email,
                 level: 0,
                 _iv_check: false,
+                address: None,
+                port: 0,
             }],
         };
+        // As Xray: the first user decides whether this is a relay, and then
+        // every user needs a destination and no cipher of its own.
+        let relay = method.is_some()
+            && many
+            && clients
+                .first()
+                .is_some_and(|client| client.address.is_some());
+        if let Some(modern) = &mut modern {
+            modern.relay = relay;
+        }
+        if relay {
+            ensure!(
+                clients.iter().all(|client| client.address.is_some()),
+                "Shadowsocks 2022 (relay): all users must have relay address"
+            );
+            ensure!(
+                clients.iter().all(|client| client.method.is_empty()),
+                "Shadowsocks 2022 (relay): users must have empty method"
+            );
+        }
         for (index, mut config) in clients.into_iter().enumerate() {
             ensure!(config.level == 0, "unsupported Shadowsocks client settings");
             if many && config.email.is_empty() {
@@ -369,7 +415,18 @@ impl Inbound {
                         config.method.is_empty() || Method::parse(&config.method) == Some(method),
                         "Shadowsocks 2022 users share the server's method"
                     );
-                    Client::modern(method, config.email, config.password)?
+                    let mut client = Client::modern(method, config.email, config.password)?;
+                    if relay && let Some(address) = &config.address {
+                        ensure!(config.port != 0, "Shadowsocks 2022 (relay): missing port");
+                        client.relay = Some(Target {
+                            host: match address.parse::<IpAddr>() {
+                                Ok(ip) => Host::Ip(ip),
+                                Err(_) => Host::Name(address.clone()),
+                            },
+                            port: config.port,
+                        });
+                    }
+                    client
                 }
                 None => {
                     let cipher = Cipher::parse_method(&config.method)
@@ -387,6 +444,15 @@ impl Inbound {
             };
             if let Some(id) = config.id {
                 client.id = Uuid::parse_str(&id).context("invalid Shadowsocks user ID")?;
+            }
+            if config.address.is_some() && method.is_none() {
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!(
+                        "Shadowsocks user {:?}: relay address is only used for 2022 methods",
+                        client.user.email
+                    ),
+                );
             }
             ensure!(
                 !users
@@ -414,7 +480,12 @@ impl Inbound {
                 profile.port,
             ),
             users: Arc::new(RwLock::new(users)),
-            sniffing: profile.sniffing.unwrap_or_default(),
+            // A relay only sees ciphertext, so there is nothing to sniff.
+            sniffing: if relay {
+                Sniffing::default()
+            } else {
+                profile.sniffing.unwrap_or_default()
+            },
             tcp: networks.contains("tcp"),
             udp: networks.contains("udp"),
             salts: Arc::new(Mutex::new(Salts::default())),
@@ -729,6 +800,9 @@ async fn tcp_session(
     backend: &Backend,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
+    if inbound.modern.as_ref().is_some_and(|modern| modern.relay) {
+        return relay_tcp(socket, peer, inbound, backend, traffic).await;
+    }
     let listener = canonical_address(socket.local_addr()?);
     let opening = timeout(CONNECT_TIMEOUT, async {
         match &inbound.modern {
@@ -827,6 +901,75 @@ async fn tcp_session(
     let downlink = async {
         half_close::copy_with_capacity(&mut source, &mut ss_writer, BATCH).await?;
         ss_writer.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let relay = half_close::join(uplink, downlink, progress.clone());
+    tokio::select! {
+        result = half_close::until_idle(relay, progress, idle) => result,
+        _ = client.user.revoked() => Ok(()),
+    }
+}
+
+/// A relay inbound's connection: the identity header names the destination,
+/// and the stream goes on still encrypted for that server (Xray `RelayInbound`).
+async fn relay_tcp(
+    mut socket: TcpStream,
+    peer: SocketAddr,
+    inbound: &Inbound,
+    backend: &Backend,
+    traffic: Arc<Traffic>,
+) -> Result<()> {
+    let modern = inbound.modern.as_ref().context("not a 2022 inbound")?;
+    let listener = canonical_address(socket.local_addr()?);
+    let (client, forwarded) = timeout(CONNECT_TIMEOUT, async {
+        // As Xray: everything the first read brings goes on in one write, since
+        // the next hop reads its whole handshake header with a single read.
+        let needed = modern.method.key_length() + 16;
+        let mut head = vec![0; 16 * 1024];
+        let mut size = 0;
+        while size < needed {
+            let read = socket.read(&mut head[size..]).await?;
+            ensure!(read != 0, "short Shadowsocks 2022 relay request");
+            size += read;
+        }
+        head.truncate(size);
+        let (identity, forwarded) = ss2022::relay_request(modern.method, &modern.key, &head)?;
+        Ok::<_, anyhow::Error>((inbound.named(Some(identity))?, forwarded))
+    })
+    .await??;
+    let target = client.relay.clone().context("not a relay destination")?;
+    let flow = Flow {
+        inbound: &inbound.tag,
+        email: &client.user.email,
+        id: client.id,
+        route: 0,
+        peer,
+        listener,
+    };
+    let origin = crate::open_metered_tcp(
+        backend,
+        &target,
+        &inbound.sniffing,
+        flow,
+        traffic,
+        &Detected::default(),
+    )
+    .await?;
+    let progress = half_close::Progress::default();
+    let idle = origin.meter().policy().conn_idle_timeout();
+    let (source, mut destination) = origin.into_split();
+    let (recv, mut send) = socket.into_split();
+    let mut recv = progress.reader(recv);
+    let mut source = progress.reader(source);
+    destination.write_all(&forwarded).await?;
+    let uplink = async {
+        half_close::copy_with_capacity(&mut recv, &mut destination, BATCH).await?;
+        destination.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let downlink = async {
+        half_close::copy_with_capacity(&mut source, &mut send, BATCH).await?;
+        send.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let relay = half_close::join(uplink, downlink, progress.clone());
@@ -1563,13 +1706,15 @@ enum Answers {
     Legacy(SocketAddr),
     /// The client may move; replies follow its latest packet.
     Modern(ss2022::Replies, Arc<Mutex<SocketAddr>>),
+    /// A relay passes the next hop's packets back as they are.
+    Relay(Arc<Mutex<SocketAddr>>),
 }
 
 impl Answers {
     fn peer(&self) -> SocketAddr {
         match self {
             Self::Legacy(peer) => *peer,
-            Self::Modern(_, peer) => *peer.lock().unwrap(),
+            Self::Modern(_, peer) | Self::Relay(peer) => *peer.lock().unwrap(),
         }
     }
 }
@@ -1615,6 +1760,62 @@ async fn serve_modern_udp(
             },
         };
         let packet = &mut data[..size];
+        if modern.relay {
+            let Ok((header, identity)) = ss2022::relay_identity(modern.method, &modern.key, packet)
+            else {
+                continue;
+            };
+            let id = u64::from_be_bytes(header[..8].try_into()?);
+            if sessions
+                .get(&id)
+                .is_some_and(|session| session.sender.is_closed())
+            {
+                sessions.remove(&id);
+            }
+            let Ok(client) = inbound.named(Some(identity)) else {
+                continue;
+            };
+            let (Some(target), Some((psk, _))) = (client.relay.clone(), client.psk.clone()) else {
+                continue;
+            };
+            let Ok(data) = ss2022::relay_packet(modern.method, &psk, &header, packet) else {
+                continue;
+            };
+            if !sessions.contains_key(&id) {
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    continue;
+                }
+                let (sender, input) = mpsc::channel(32);
+                let at = Arc::new(Mutex::new(peer));
+                let answers = Answers::Relay(at.clone());
+                let (socket, inbound, backend, traffic, owner) = (
+                    socket.clone(),
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    client.clone(),
+                );
+                tokio::spawn(async move {
+                    let _ = udp_session(
+                        socket, answers, listener, &inbound, &backend, traffic, owner, input,
+                    )
+                    .await;
+                });
+                sessions.insert(
+                    id,
+                    Session {
+                        sender,
+                        peer: at,
+                        window: Default::default(),
+                        client,
+                    },
+                );
+            }
+            let session = sessions.get_mut(&id).context("session just inserted")?;
+            *session.peer.lock().unwrap() = peer;
+            let _ = session.sender.try_send(Packet { target, data });
+            continue;
+        }
         let (id, number, client, psk, target, payload) = if modern.method.is_chacha() {
             let Ok((id, number, target, payload)) =
                 ss2022::open_chacha_client_packet(&modern.key, packet).await
@@ -1760,6 +1961,7 @@ async fn udp_session(
             let peer = answers.peer();
             let wire = match &mut answers {
                 Answers::Modern(sealer, _) => sealer.seal(&reply.target, &reply.data)?,
+                Answers::Relay(_) => reply.data,
                 Answers::Legacy(_) => {
                     let mut packet = Vec::new();
                     put_socks_target(&mut packet, &reply.target)?;
@@ -2424,5 +2626,153 @@ mod audit_fix_tests {
             "method": METHOD, "password": "p", "network": ["sctp"]}))
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    const SERVER_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    const USER_KEY: &str = "ZmVkY2JhOTg3NjU0MzIxMA==";
+
+    fn profile(clients: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "tag": "ss", "port": 18444, "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": SERVER_KEY,
+                "clients": clients,
+                "network": "tcp"
+            }
+        })
+    }
+
+    fn relay_profile() -> serde_json::Value {
+        profile(serde_json::json!([
+            {"password": USER_KEY, "email": "a@test", "address": "192.0.2.10", "port": 1080}
+        ]))
+    }
+
+    #[test]
+    fn relay_destinations_are_parsed_like_xray() {
+        let inbound = Inbound::parse(relay_profile()).unwrap();
+        assert!(inbound.modern.as_ref().unwrap().relay);
+        let users = inbound.users.read().unwrap();
+        let client = users.values().next().unwrap();
+        assert!(client.is_relay());
+        assert_eq!(
+            client.relay_target().unwrap().authority(),
+            "192.0.2.10:1080"
+        );
+    }
+
+    #[test]
+    fn relay_needs_an_address_for_every_user_and_no_cipher() {
+        for clients in [
+            serde_json::json!([
+                {"password": USER_KEY, "email": "a@test", "address": "192.0.2.10", "port": 1080},
+                {"password": SERVER_KEY, "email": "b@test"}
+            ]),
+            serde_json::json!([
+                {"password": USER_KEY, "email": "a@test", "address": "192.0.2.10", "port": 1080,
+                 "method": "2022-blake3-aes-128-gcm"}
+            ]),
+            serde_json::json!([
+                {"password": USER_KEY, "email": "a@test", "address": "192.0.2.10"}
+            ]),
+        ] {
+            assert!(Inbound::parse(profile(clients)).is_err());
+        }
+    }
+
+    #[test]
+    fn users_without_an_address_are_no_relay() {
+        let inbound = Inbound::parse(profile(serde_json::json!([
+            {"password": USER_KEY, "email": "a@test"}
+        ])))
+        .unwrap();
+        assert!(!inbound.modern.as_ref().unwrap().relay);
+        assert!(
+            !inbound
+                .users
+                .read()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .is_relay()
+        );
+    }
+
+    #[test]
+    fn the_relay_inbound_drops_sniffing() {
+        let mut value = relay_profile();
+        value["sniffing"] = serde_json::json!({"enabled": true, "destOverride": ["tls"]});
+        assert!(!Inbound::parse(value).unwrap().sniffing.enabled);
+    }
+
+    const DESTINATION_KEY: &str = "YWJjZGVmZ2hpamtsbW5vcA==";
+
+    fn chain() -> (Keys, Vec<u8>, Vec<u8>) {
+        let method = Method::Aes128;
+        let keys = Keys::parse(method, &format!("{SERVER_KEY}:{DESTINATION_KEY}")).unwrap();
+        (
+            keys,
+            method.key(SERVER_KEY).unwrap(),
+            method.key(DESTINATION_KEY).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_relayed_tcp_request_reaches_the_next_hop_encrypted_for_it() {
+        let (keys, relay_key, destination_key) = chain();
+        let method = Method::Aes128;
+        let target = Target {
+            host: Host::Name("example.test".into()),
+            port: 443,
+        };
+        let (salt, wire, _) = keys.request(&target, b"hello").unwrap();
+        let (identity, forwarded) = ss2022::relay_request(method, &relay_key, &wire).unwrap();
+        assert_eq!(identity, ss2022::key_hash(&destination_key));
+        // The next hop is a plain single-key server: salt, then its fixed header.
+        assert_eq!(forwarded[..16], salt[..]);
+        let key = method.session(&destination_key, &salt);
+        let mut fixed = forwarded[16..16 + ss2022::FIXED_REQUEST + TAG_SIZE].to_vec();
+        let mut rest = &forwarded[16 + fixed.len()..];
+        let (opened, payload) = ss2022::request_body(&mut rest, &key, &mut fixed)
+            .await
+            .unwrap();
+        assert_eq!(opened, target);
+        assert!(payload.ends_with(b"hello"));
+    }
+
+    #[tokio::test]
+    async fn a_relayed_udp_packet_reaches_the_next_hop_encrypted_for_it() {
+        let (keys, relay_key, destination_key) = chain();
+        let method = Method::Aes128;
+        let target = Target::socket("192.0.2.1:53".parse().unwrap());
+        let wire = keys.seal_datagram(7, 3, &target, b"query").unwrap();
+        let (header, identity) = ss2022::relay_identity(method, &relay_key, &wire).unwrap();
+        assert_eq!(identity, ss2022::key_hash(&destination_key));
+        let forwarded = ss2022::relay_packet(method, &destination_key, &header, &wire).unwrap();
+        // What a single-key server makes of it.
+        let (seen, none) =
+            ss2022::packet_identity(method, &destination_key, &forwarded, false).unwrap();
+        assert!(none.is_none());
+        assert_eq!(seen, header);
+        let mut body = forwarded[16..].to_vec();
+        let (opened, data) = ss2022::packet_payload(method, &destination_key, &seen, &mut body)
+            .await
+            .unwrap();
+        assert_eq!(opened, target);
+        assert_eq!(data, b"query");
+    }
+
+    #[test]
+    fn a_relay_refuses_a_request_naming_nobody() {
+        let inbound = Inbound::parse(relay_profile()).unwrap();
+        let unknown = Method::Aes128.key(DESTINATION_KEY).unwrap();
+        assert!(inbound.named(Some(ss2022::key_hash(&unknown))).is_err());
     }
 }

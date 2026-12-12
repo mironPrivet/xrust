@@ -714,7 +714,13 @@ impl ConfigReloader {
         } else if let Transport::Http3 { server, mask, .. } = &inbound.transport {
             let endpoint = match prebound {
                 Some(PreboundVless::Http3(ep)) => ep,
-                _ => quic::listen(inbound.address, server.clone(), mask)?,
+                _ => quic::listen_with(
+                    inbound.address,
+                    server.clone(),
+                    mask,
+                    inbound.socket_options.mark as u32,
+                    &inbound.socket_options.interface,
+                )?,
             };
             let live: LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
             http3_endpoint = Some(endpoint.clone());
@@ -1121,10 +1127,12 @@ fn prebind_vless(inbound: &Inbound) -> Result<PreboundVless> {
         );
     }
     if let Transport::Http3 { server, mask, .. } = &inbound.transport {
-        return Ok(PreboundVless::Http3(quic::listen(
+        return Ok(PreboundVless::Http3(quic::listen_with(
             inbound.address,
             server.clone(),
             mask,
+            inbound.socket_options.mark as u32,
+            &inbound.socket_options.interface,
         )?));
     }
     Ok(PreboundVless::Tcp(crate::bind(inbound)?))
@@ -1263,7 +1271,9 @@ fn sync_shadowsocks_users(
     });
     for (key, new_client) in next_guard.iter() {
         let unchanged = old_guard.get(key).is_some_and(|old_client| {
-            old_client.user.email == new_client.user.email && old_client.same_key(new_client)
+            old_client.user.email == new_client.user.email
+                && old_client.same_key(new_client)
+                && old_client.relay_target() == new_client.relay_target()
         });
         if !unchanged && let Some(old) = old_guard.insert(*key, new_client.clone()) {
             // The key changed: sessions on the old key must not outlive it.

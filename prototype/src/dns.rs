@@ -123,7 +123,7 @@ enum ServerConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ServerObject {
     address: String,
     port: Option<u16>,
@@ -147,6 +147,9 @@ struct ServerObject {
     client_ip: String,
     #[serde(default)]
     final_query: bool,
+    /// Names Xray ignores; kept to report them.
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -758,6 +761,16 @@ impl Resolver {
                 } else {
                     parse_client_subnet(&obj.client_ip)?
                 };
+                if !obj.extra.is_empty() {
+                    crate::log::emit(
+                        crate::log::Level::Warning,
+                        &format!(
+                            "dns server {}: ignoring unknown fields {:?}",
+                            obj.address,
+                            obj.extra.keys().collect::<Vec<_>>()
+                        ),
+                    );
+                }
                 Ok(Server {
                     address,
                     domains: Domains::compile(obj.domains, geodata)?,

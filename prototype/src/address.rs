@@ -102,18 +102,49 @@ pub async fn connect_tcp_host(host: &str, port: u16) -> std::io::Result<TcpStrea
 
 /// Binds an outbound UDP socket, invoking the FD protector if registered.
 pub async fn bind_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
-    if !has_fd_protector() {
+    bind_udp_with(bind, 0, "").await
+}
+
+/// Binds an outbound UDP socket with `sockopt.mark` and `sockopt.interface`
+/// applied before `bind`, where the kernel still lets them pick the route.
+pub async fn bind_udp_with(
+    bind: SocketAddr,
+    mark: u32,
+    device: &str,
+) -> std::io::Result<UdpSocket> {
+    if mark == 0 && device.is_empty() && !has_fd_protector() {
         return UdpSocket::bind(bind).await;
     }
     let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        protect_raw_fd(socket.as_raw_fd())?;
+        if has_fd_protector() {
+            protect_raw_fd(socket.as_raw_fd())?;
+        }
     }
+    bind_device(SockRef::from(&socket), device)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mark != 0 {
+        tolerate(SockRef::from(&socket).set_mark(mark), "mark");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = mark;
     socket.set_nonblocking(true)?;
     socket.bind(&bind.into())?;
     UdpSocket::from_std(socket.into())
+}
+
+/// Xray logs a socket option it cannot set (`failed to apply socket options`)
+/// and keeps the connection; only `sockopt.interface` is a hard failure, since
+/// traffic must not leave through another device.
+pub fn tolerate(result: std::io::Result<()>, option: &str) {
+    if let Err(error) = result {
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!("failed to apply socket option {option}: {error}"),
+        );
+    }
 }
 
 /// Longest interface name Linux accepts (`IFNAMSIZ` is 16 including the NUL).
@@ -164,19 +195,24 @@ pub fn bind_device(socket: SockRef<'_>, name: &str) -> std::io::Result<()> {
 
 /// Binds an outbound UDP socket pinned to `device` (empty: none).
 pub async fn bind_udp_device(bind: SocketAddr, device: &str) -> std::io::Result<UdpSocket> {
-    if device.is_empty() {
-        return bind_udp(bind).await;
+    bind_udp_with(bind, 0, device).await
+}
+
+/// Applies `mark` and the bound interface to an already opened UDP socket,
+/// such as a QUIC listener before the endpoint starts.
+pub fn apply_socket_options(
+    socket: &std::net::UdpSocket,
+    mark: u32,
+    device: &str,
+) -> std::io::Result<()> {
+    bind_device(SockRef::from(socket), device)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mark != 0 {
+        tolerate(SockRef::from(socket).set_mark(mark), "mark");
     }
-    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        protect_raw_fd(socket.as_raw_fd())?;
-    }
-    bind_device(SockRef::from(&socket), device)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&bind.into())?;
-    UdpSocket::from_std(socket.into())
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = mark;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -373,7 +409,10 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
     }
     #[cfg(target_os = "linux")]
     if !options.congestion.is_empty() {
-        raw.set_tcp_congestion(options.congestion.as_bytes())?;
+        tolerate(
+            raw.set_tcp_congestion(options.congestion.as_bytes()),
+            "tcpCongestion",
+        );
     }
     socket.connect(address).await
 }
@@ -551,6 +590,44 @@ mod tests {
         assert_eq!(
             attempt_budget(Duration::from_secs(16), 0),
             Duration::from_secs(16)
+        );
+    }
+
+    // As Xray (`failed to apply socket options` is logged, the connection goes
+    // on): a mark or congestion control the host refuses must not fail dialing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unusable_mark_or_congestion_control_does_not_fail_the_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let options = Options {
+            congestion: "no-such-algorithm".into(),
+            ..Options::default()
+        };
+        connect(&[address], None, &options).await.unwrap();
+        // 0xffff_fffe needs CAP_NET_ADMIN; unprivileged runs hit the tolerated path.
+        bind_udp_with("127.0.0.1:0".parse().unwrap(), 0xffff_fffe, "")
+            .await
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unusable_interface_still_fails_the_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = Options {
+            device: "nonexist0".into(),
+            ..Options::default()
+        };
+        assert!(
+            connect(&[listener.local_addr().unwrap()], None, &options)
+                .await
+                .is_err()
+        );
+        assert!(
+            bind_udp_with("127.0.0.1:0".parse().unwrap(), 0, "nonexist0")
+                .await
+                .is_err()
         );
     }
 }
