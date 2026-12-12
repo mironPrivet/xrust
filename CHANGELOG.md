@@ -4,17 +4,6 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
-#### Исправлено
-- `sockopt.tcpcongestion` (нижний регистр) разбирается как `tcpCongestion`: Go сопоставляет имена JSON-полей без учёта регистра.
-- Hysteria: плоские поля `masqType`, `masqFile`, `masqUrl*`, `masqString*` маппятся в `masquerade`.
-- Пустой или пробельный `tlsSettings.serverName` заменяется адресом сервера, как в Xray.
-- socks/http outbound: `security: tls/reality` применяется к соединению с прокси-сервером (раньше соединение шло plaintext), включая control-соединение SOCKS UDP; `sockopt` сохранён.
-- HTTP outbound: принимается flat-форма `settings.address`/`port`/`user`/`pass`, а `headers` отправляются в CONNECT.
-- inbound `sockopt`: `tcpCongestion`, `mark`, `interface` и `v6only` применяются к listening-сокету до `bind`.
-- Shadowsocks 2022 relay (`clients[].address`/`port`, AES-методы): как в `RelayInbound` Xray, identity header снимается, следующему хопу уходит ещё зашифрованный поток (TCP: соль и остаток handshake одной записью; UDP: пакетный заголовок перешифровывается ключом назначения). Сниффинг на relay отключён, `AddUser`/`RemoveUser` на relay-inbound отвергаются, как у Xray.
-- `sockopt.mark` и `sockopt.tcpCongestion`, которые ОС не принимает (нет `CAP_NET_ADMIN`, нет модуля), больше не рвут соединение и не мешают bind listener'а: предупреждение в лог, как `failed to apply socket options` в Xray. `sockopt.interface` остаётся жёсткой ошибкой, чтобы трафик не ушёл по другому маршруту.
-- HTTP outbound: `Host` в `settings.headers` не подменяет `Host` запроса CONNECT (в Xray он всегда равен цели), `Proxy-Authorization` из `headers` заменяет заголовок, собранный из `users`.
-
 ## [v41] - 2026-12-11
 
 Исправления по issue #12 и PR #13 (совместимость с RemnaNode 3.4.x).
@@ -29,6 +18,16 @@ All notable user-facing changes to this project are documented in this file.
 - `streamSettings.sockopt.interface` (привязка к устройству, `SO_BINDTODEVICE`) для freedom, VLESS, Hysteria2, socks/http, включая UDP freedom и QUIC/HTTP/3 (в т.ч. при rebind сокета). Узлы с выходом через WARP/WireGuard-интерфейс (Remnawave: `"interface": "warp"`) снова запускаются. Раньше профиль отвергался целиком: `sockopt.interface is not supported` (issue #18).
 - Привязка не отступает на маршрут по умолчанию: если устройства нет или оно не поднято, ошибкой заканчивается только соединение через этот outbound, а не запуск конфига; выходной IP/страна не меняются молча. Длинное (более 15 байт) имя или имя с пробелом, `/` отвергается при разборе конфига. На не-Linux/Android `interface` по-прежнему отвергается.
 - Бинарь релиза v41 пересобран с этим исправлением без смены версии (26.11.10); sha256 в описании релиза.
+- `sockopt.tcpcongestion` (нижний регистр) разбирается как `tcpCongestion`: Go сопоставляет имена JSON-полей без учёта регистра.
+- Hysteria: плоские поля `masqType`, `masqFile`, `masqUrl*`, `masqString*` маппятся в `masquerade`.
+- Пустой или пробельный `tlsSettings.serverName` заменяется адресом сервера, как в Xray.
+- socks/http outbound: `security: tls/reality` применяется к соединению с прокси-сервером (раньше соединение шло plaintext), включая control-соединение SOCKS UDP; `sockopt` сохранён.
+- HTTP outbound: принимается flat-форма `settings.address`/`port`/`user`/`pass`, а `headers` отправляются в CONNECT.
+- inbound `sockopt`: `tcpCongestion`, `mark`, `interface` и `v6only` применяются к listening-сокету до `bind`.
+- Shadowsocks 2022 relay (`clients[].address`/`port`, AES-методы): как в `RelayInbound` Xray, identity header снимается, следующему хопу уходит ещё зашифрованный поток (TCP: соль и остаток handshake одной записью; UDP: пакетный заголовок перешифровывается ключом назначения). Сниффинг на relay отключён, `AddUser`/`RemoveUser` на relay-inbound отвергаются, как у Xray.
+- `sockopt.mark` и `sockopt.tcpCongestion`, которые ОС не принимает (нет `CAP_NET_ADMIN`, нет модуля), больше не рвут соединение и не мешают bind listener'а: предупреждение в лог, как `failed to apply socket options` в Xray. `sockopt.interface` остаётся жёсткой ошибкой, чтобы трафик не ушёл по другому маршруту.
+- HTTP outbound: `Host` в `settings.headers` не подменяет `Host` запроса CONNECT (в Xray он всегда равен цели), `Proxy-Authorization` из `headers` заменяет заголовок, собранный из `users`.
+- Бинарь релиза v41 пересобран повторно без смены версии (26.11.10) с исправлениями PR #19 (issue #18, совместимость конфигов с Xray 26.11.9); актуальный sha256 в описании релиза. Если вы скачивали v41 раньше, перекачайте и сверьте sha256.
 
 ## [v40] - 2026-12-10
 
