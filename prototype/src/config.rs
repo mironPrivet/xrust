@@ -158,6 +158,129 @@ fn de_port<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<u1
     }
 }
 
+/// Upper bound on listeners one inbound may open from a port range/list.
+/// A config with `"port": "1-65535"` must not create 65k sockets.
+pub const MAX_INBOUND_PORTS: usize = 1024;
+
+/// Xray's inbound `port`: a number, `"1000-2000"`, `"443,8443"`, or a list of
+/// those. Ports are normalised to an ascending, duplicate-free list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortSpec {
+    ports: Vec<u16>,
+}
+
+impl PortSpec {
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ports.is_empty()
+    }
+
+    fn push_number(&mut self, port: u64) -> Result<()> {
+        ensure!(
+            (1..=u64::from(u16::MAX)).contains(&port),
+            "invalid inbound port {port}"
+        );
+        ensure!(
+            self.ports.len() < MAX_INBOUND_PORTS,
+            "too many inbound ports (limit {MAX_INBOUND_PORTS})"
+        );
+        self.ports.push(port as u16);
+        Ok(())
+    }
+
+    fn push_text(&mut self, text: &str) -> Result<()> {
+        for part in text.split(',') {
+            let part = part.trim();
+            ensure!(!part.is_empty(), "empty inbound port");
+            if let Some((from, to)) = part.split_once('-') {
+                let from: u64 = from
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid inbound port range {part:?}"))?;
+                let to: u64 = to
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid inbound port range {part:?}"))?;
+                ensure!(from <= to, "reversed inbound port range {part:?}");
+                ensure!(
+                    (1..=u64::from(u16::MAX)).contains(&from)
+                        && (1..=u64::from(u16::MAX)).contains(&to),
+                    "invalid inbound port range {part:?}"
+                );
+                let count = (to - from) as usize + 1;
+                ensure!(
+                    count <= MAX_INBOUND_PORTS && self.ports.len() + count <= MAX_INBOUND_PORTS,
+                    "too many inbound ports (limit {MAX_INBOUND_PORTS})"
+                );
+                for port in from..=to {
+                    self.push_number(port)?;
+                }
+            } else {
+                self.push_number(
+                    part.parse()
+                        .with_context(|| format!("invalid inbound port {part:?}"))?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        ensure!(!self.ports.is_empty(), "inbound port list is empty");
+        self.ports.sort_unstable();
+        self.ports.dedup();
+        ensure!(
+            self.ports.len() <= MAX_INBOUND_PORTS,
+            "too many inbound ports (limit {MAX_INBOUND_PORTS})"
+        );
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for PortSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Item {
+            Number(u64),
+            Text(String),
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(u64),
+            Text(String),
+            List(Vec<Item>),
+        }
+        let raw = Raw::deserialize(input)?;
+        let mut spec = Self::default();
+        let result = match raw {
+            Raw::Number(port) => spec.push_number(port),
+            Raw::Text(text) => spec.push_text(&text),
+            Raw::List(items) => {
+                let mut result = Ok(());
+                for item in items {
+                    result = match item {
+                        Item::Number(port) => spec.push_number(port),
+                        Item::Text(text) => spec.push_text(&text),
+                    };
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                result
+            }
+        };
+        result
+            .and_then(|()| spec.finish())
+            .map(|()| spec)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// An inbound's `listen` as Xray reads it: absent or empty is `default` (every
 /// address), `localhost` is loopback, otherwise an IP literal.
 pub(crate) fn listen_ip(listen: Option<&str>, default: IpAddr) -> Result<IpAddr> {
@@ -4011,5 +4134,50 @@ mod read_and_merge_tests {
             .collect();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(tags, ["h", "a", "z"]);
+    }
+}
+
+#[cfg(test)]
+mod port_spec_tests {
+    use super::PortSpec;
+    use serde_json::json;
+
+    fn spec(value: serde_json::Value) -> PortSpec {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn port_spec_accepts_numbers_ranges_lists_and_mixed_values() {
+        assert_eq!(spec(json!(8080)).ports(), [8080]);
+        assert_eq!(spec(json!("8080")).ports(), [8080]);
+        assert_eq!(
+            spec(json!("1000-1002,1002,2000")).ports(),
+            [1000, 1001, 1002, 2000]
+        );
+        assert_eq!(
+            spec(json!(["443", "8443,9443", 10443])).ports(),
+            [443, 8443, 9443, 10443]
+        );
+        assert_eq!(spec(json!(" 10 , 20-21 ")).ports(), [10, 20, 21]);
+    }
+
+    #[test]
+    fn port_spec_rejects_zero_reversed_empty_and_excessive_lists() {
+        for value in [
+            json!(0),
+            json!("0"),
+            json!("5-3"),
+            json!(""),
+            json!(","),
+            json!([]),
+            json!("65536"),
+            json!("1-1025"),
+        ] {
+            assert!(
+                serde_json::from_value::<PortSpec>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+        assert_eq!(spec(json!("1-1024")).ports().len(), 1024);
     }
 }

@@ -447,7 +447,7 @@ fn the_reload_path_takes_the_same_profiles() {
     assert_eq!(parts.dokodemo.len(), 1);
     dokodemo["listen"] = json!("localhost");
     let parts = crate::config::parse_reload_parts(json!({"inbounds": [dokodemo]})).unwrap();
-    assert!(parts.dokodemo[0].address.ip().is_loopback());
+    assert!(parts.dokodemo[0].addresses[0].ip().is_loopback());
 }
 
 #[tokio::test]
@@ -482,19 +482,19 @@ async fn inbounds_without_listen_bind_every_address() {
     let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     assert_eq!(config.inbounds[0].address.ip(), any);
     assert_eq!(config.shadowsocks[0].address.ip(), any);
-    assert_eq!(config.dokodemo[0].address.ip(), any);
+    assert_eq!(config.dokodemo[0].addresses[0].ip(), any);
     // Empty and `localhost` as Xray reads them.
     let mut empty = json!({"tag": "e", "port": 18447, "protocol": "dokodemo-door",
         "listen": "", "settings": {"address": "127.0.0.1", "port": 80}});
     let config = load(json!({"inbounds": [empty.clone()], "outbounds": [direct()]}))
         .await
         .unwrap();
-    assert_eq!(config.dokodemo[0].address.ip(), any);
+    assert_eq!(config.dokodemo[0].addresses[0].ip(), any);
     empty["listen"] = json!("localhost");
     let config = load(json!({"inbounds": [empty], "outbounds": [direct()]}))
         .await
         .unwrap();
-    assert!(config.dokodemo[0].address.ip().is_loopback());
+    assert!(config.dokodemo[0].addresses[0].ip().is_loopback());
 }
 
 #[tokio::test]

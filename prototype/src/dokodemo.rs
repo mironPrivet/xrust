@@ -26,7 +26,8 @@ const MAX_UDP_SESSIONS: usize = 4096;
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     target_host: Option<Host>,
     target_port: u16,
     tcp: bool,
@@ -90,7 +91,8 @@ fn parse_port_map_value(value: &str) -> Result<(Option<Host>, Option<u16>)> {
 struct Profile {
     #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     #[serde(default)]
@@ -121,7 +123,7 @@ impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let profile: Profile =
             serde_json::from_value(value).context("invalid dokodemo-door/tunnel inbound")?;
-        ensure!(profile.port != 0, "invalid dokodemo-door port");
+        ensure!(!profile.port.is_empty(), "invalid dokodemo-door port");
         let settings = profile.settings.unwrap_or_default();
         let _ = settings.user_level;
         let parts = match settings.network.as_ref() {
@@ -165,9 +167,15 @@ impl Inbound {
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .context("invalid dokodemo-door listen IP")?;
+        let addresses: Vec<SocketAddr> = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(listen, profile.port),
+            addresses,
             target_host,
             target_port: settings.port,
             tcp,
@@ -179,8 +187,8 @@ impl Inbound {
         })
     }
 
-    pub(crate) fn bind_key(&self) -> (SocketAddr, bool, bool) {
-        (self.address, self.tcp, self.udp)
+    pub(crate) fn bind_key(&self) -> (Vec<SocketAddr>, bool, bool) {
+        (self.addresses.clone(), self.tcp, self.udp)
     }
 
     pub fn start_handles(
@@ -190,10 +198,48 @@ impl Inbound {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
         let inbound = Arc::new(self);
-        let mut handles = Vec::new();
+        // Bind every socket before spawning any accept loop: a range that is
+        // only partially free must not leave half its ports listening.
+        let mut tcp_listeners = Vec::new();
         if inbound.tcp {
-            let listener = crate::bind_tcp_listener(inbound.address, &inbound.socket_options)
-                .with_context(|| format!("bind dokodemo-door TCP {}", inbound.address))?;
+            for address in &inbound.addresses {
+                tcp_listeners.push(
+                    crate::bind_tcp_listener(*address, &inbound.socket_options)
+                        .with_context(|| format!("bind dokodemo-door TCP {address}"))?,
+                );
+            }
+        }
+        let udp_enabled =
+            inbound.udp && !(inbound.follow_redirect && inbound.target_host.is_none());
+        if inbound.udp && !udp_enabled {
+            // UDP has no TPROXY/original-destination support: without a fixed target
+            // the socket would swallow datagrams silently, so do not bind it at all.
+            eprintln!(
+                "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
+                inbound.tag
+            );
+        }
+        let mut udp_sockets = Vec::new();
+        if udp_enabled {
+            for address in &inbound.addresses {
+                let sock = socket2::Socket::new(
+                    socket2::Domain::for_address(*address),
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )
+                .with_context(|| format!("bind dokodemo-door UDP {address}"))?;
+                if address.is_ipv6() {
+                    sock.set_only_v6(inbound.socket_options.v6only)?;
+                }
+                crate::address::apply_udp_socket_options(&sock, &inbound.socket_options)?;
+                sock.set_nonblocking(true)?;
+                sock.bind(&(*address).into())
+                    .with_context(|| format!("bind dokodemo-door UDP {address}"))?;
+                udp_sockets.push(Arc::new(UdpSocket::from_std(sock.into())?));
+            }
+        }
+        let mut handles = Vec::new();
+        for listener in tcp_listeners {
             handles.push(tokio::spawn(serve_tcp(
                 listener,
                 inbound.clone(),
@@ -202,30 +248,13 @@ impl Inbound {
                 shutdown.clone(),
             )));
         }
-        if inbound.udp && inbound.follow_redirect && inbound.target_host.is_none() {
-            // UDP has no TPROXY/original-destination support: without a fixed target
-            // the socket would swallow datagrams silently, so do not bind it at all.
-            eprintln!(
-                "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
-                inbound.tag
-            );
-        } else if inbound.udp {
-            let sock = socket2::Socket::new(
-                socket2::Domain::for_address(inbound.address),
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-            .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
-            if inbound.address.is_ipv6() {
-                sock.set_only_v6(inbound.socket_options.v6only)?;
-            }
-            crate::address::apply_udp_socket_options(&sock, &inbound.socket_options)?;
-            sock.set_nonblocking(true)?;
-            sock.bind(&inbound.address.into())
-                .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
-            let socket = Arc::new(UdpSocket::from_std(sock.into())?);
+        for socket in udp_sockets {
             handles.push(tokio::spawn(serve_udp(
-                socket, inbound, backend, traffic, shutdown,
+                socket,
+                inbound.clone(),
+                backend.clone(),
+                traffic.clone(),
+                shutdown.clone(),
             )));
         }
         Ok(handles)
@@ -272,7 +301,11 @@ impl Inbound {
                 });
             }
             let local = canonical_address(socket.local_addr()?);
-            if local != self.address {
+            let is_own_listener = self.addresses.iter().any(|address| {
+                *address == local
+                    || (address.ip().is_unspecified() && address.port() == local.port())
+            });
+            if !is_own_listener {
                 return Ok(Target {
                     host: Host::Ip(local.ip()),
                     port: local.port(),
@@ -659,7 +692,7 @@ mod tests {
         }))
         .unwrap();
         // listener address differs from the socket's local address -> local address wins.
-        i.address = "127.0.0.1:1".parse().unwrap();
+        i.addresses = vec!["127.0.0.1:1".parse().unwrap()];
         let t = i.resolve_target(&server).unwrap();
         assert_eq!(t.port, addr.port());
         assert!(matches!(t.host, Host::Ip(ip) if ip == addr.ip()));

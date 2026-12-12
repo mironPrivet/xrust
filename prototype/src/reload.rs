@@ -62,7 +62,7 @@ enum RunningKind {
         live: crate::client::LiveInbound,
     },
     Dokodemo {
-        key: (SocketAddr, bool, bool),
+        key: (Vec<SocketAddr>, bool, bool),
     },
     Shadowsocks {
         key: (SocketAddr, bool, bool, Option<crate::ss2022::Method>),
@@ -440,8 +440,8 @@ impl ConfigReloader {
         for (tag, running) in &mgr.running {
             let will_stop = !desired_tags.contains(tag)
                 || will_recreate_running(tag, running, &parsed, &unchanged_udp);
-            if will_stop && let Some(addr) = running_addr(&running.kind) {
-                ports_to_be_freed.insert(addr);
+            if will_stop {
+                ports_to_be_freed.extend(running_addrs(&running.kind));
             }
         }
 
@@ -1244,15 +1244,20 @@ fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
     }
 }
 
-fn running_addr(kind: &RunningKind) -> Option<SocketAddr> {
+fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
     match kind {
-        RunningKind::Vless { key, .. } => key.unix.is_none().then_some(key.address),
+        RunningKind::Vless { key, .. } => key
+            .unix
+            .is_none()
+            .then_some(key.address)
+            .into_iter()
+            .collect(),
         RunningKind::Local { address, .. }
         | RunningKind::Hysteria { address, .. }
-        | RunningKind::WireGuard { address } => Some(*address),
-        RunningKind::Dokodemo { key } => Some(key.0),
-        RunningKind::Shadowsocks { key, .. } => Some(key.0),
-        RunningKind::Tun { .. } | RunningKind::ReverseBridge => None,
+        | RunningKind::WireGuard { address } => vec![*address],
+        RunningKind::Dokodemo { key } => key.0.clone(),
+        RunningKind::Shadowsocks { key, .. } => vec![key.0],
+        RunningKind::Tun { .. } | RunningKind::ReverseBridge => Vec::new(),
     }
 }
 
@@ -3028,6 +3033,46 @@ mod tests {
                 .expect("untagged listener must survive a reload");
         }
         reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn dokodemo_port_list_and_port_map_bind_every_port_across_reload() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let target = echo_addr.to_string();
+        let mut port_map = serde_json::Map::new();
+        port_map.insert(first.to_string(), serde_json::json!(target.clone()));
+        port_map.insert(second.to_string(), serde_json::json!(target));
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "doko",
+                "listen": "127.0.0.1",
+                "port": format!("{first},{second}"),
+                "protocol": "dokodemo-door",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": 1,
+                    "network": "tcp",
+                    "portMap": port_map,
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        for port in [first, second] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            assert_echo(&mut stream, b"before-reload").await;
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            assert_echo(&mut stream, b"after-reload").await;
+        }
+        reloader.stop_all().await;
+        echo_task.abort();
     }
 
     #[tokio::test]
