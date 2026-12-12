@@ -392,8 +392,38 @@ struct ApiConfig {
     tag: String,
     #[serde(default)]
     listen: String,
+    /// XRUST extension: the gRPC API has no authentication, so a non-loopback
+    /// `listen` needs this explicit opt-in (or `XRUST_API_ALLOW_REMOTE=1`).
+    #[serde(default, rename = "allowRemote")]
+    allow_remote: bool,
     #[serde(default)]
     _services: Vec<String>,
+}
+
+fn api_remote_allowed(config: bool) -> bool {
+    config
+        || std::env::var("XRUST_API_ALLOW_REMOTE").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn check_api_tcp(address: SocketAddr, allow_remote: bool) -> Result<()> {
+    if address.ip().is_loopback() {
+        return Ok(());
+    }
+    ensure!(
+        allow_remote,
+        "api.listen {address} is not loopback; the gRPC API has no authentication. \
+         Set api.allowRemote=true or XRUST_API_ALLOW_REMOTE=1 to expose it deliberately"
+    );
+    crate::log::emit(
+        crate::log::Level::Warning,
+        &format!("gRPC API is exposed on {address} without authentication"),
+    );
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -1887,18 +1917,21 @@ async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config
 
 async fn load_value(mut value: serde_json::Value) -> Result<Config> {
     strip_nulls(&mut value);
-    if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
-        // Xray's `env` is a map of strings; anything else is refused before it is applied.
+    if let Some(env) = value.get("env") {
+        let env_map = env
+            .as_object()
+            .context("env must be an object of string values")?;
         for (k, v) in env_map {
             ensure!(v.is_string(), "env.{k} must be a string");
         }
-        for (k, v) in env_map {
-            if let Some(s) = v.as_str() {
-                // SAFETY: Xray applies `env` with os.Setenv at the same point; XRUST has
-                // no code reading the environment concurrently during config load.
-                unsafe { std::env::set_var(k, s) };
-            }
-        }
+        // The config is loaded after Tokio has started its worker threads, so
+        // `setenv` would race with any concurrent `getenv` in this process or
+        // its libraries. Refuse the mutation instead of invoking UB; service
+        // environments are the safe place for these variables.
+        ensure!(
+            env_map.is_empty(),
+            "`env` cannot be applied after startup; set these variables in the service environment"
+        );
     }
     refuse_retired(&value)?;
     if is_legacy_fixture(&value) {
@@ -2663,6 +2696,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .map(|a| a.tag.as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let api_allow_remote = profile.api.as_ref().is_some_and(|api| api.allow_remote);
     let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
     if let Some(api_cfg) = &profile.api
         && !api_cfg.listen.is_empty()
@@ -2670,12 +2704,12 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         if api_cfg.listen.starts_with('@') {
             api = Some(api_cfg.listen.clone());
         } else {
-            api_tcp = Some(
-                api_cfg
-                    .listen
-                    .parse::<SocketAddr>()
-                    .with_context(|| format!("invalid api.listen address: {}", api_cfg.listen))?,
-            );
+            let address = api_cfg
+                .listen
+                .parse::<SocketAddr>()
+                .with_context(|| format!("invalid api.listen address: {}", api_cfg.listen))?;
+            check_api_tcp(address, api_remote_allowed(api_cfg.allow_remote))?;
+            api_tcp = Some(address);
         }
     }
     for mut value in profile.inbounds {
@@ -2705,7 +2739,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     .and_then(|p| u16::try_from(p).ok())
                     .filter(|&p| p != 0)
                     .context("invalid API inbound port")?;
-                api_tcp = Some(SocketAddr::new(listen_ip, port));
+                let address = SocketAddr::new(listen_ip, port);
+                check_api_tcp(address, api_remote_allowed(api_allow_remote))?;
+                api_tcp = Some(address);
             }
             Some("vless") => {
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
@@ -4084,6 +4120,8 @@ mod client_profile_tests {
 
 #[cfg(test)]
 mod api_inbound_tests {
+    use serde_json::json;
+
     /// Old-style Xray API: any dokodemo inbound routed to `api.tag` serves the
     /// API, whatever the inbound itself is called.
     #[tokio::test]
@@ -4101,6 +4139,39 @@ mod api_inbound_tests {
         .unwrap();
         assert_eq!(config.api_tcp, Some("127.0.0.1:10090".parse().unwrap()));
         assert!(config.dokodemo.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_loopback_api_tcp_requires_an_explicit_opt_in() {
+        let refused = json!({
+            "api": {"listen": "0.0.0.0:10085"},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        let error = super::load_json(&refused.to_string()).await.err().unwrap();
+        assert!(format!("{error:#}").contains("not loopback"), "{error:#}");
+
+        let allowed = json!({
+            "api": {"listen": "0.0.0.0:10085", "allowRemote": true},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        let config = super::load_json(&allowed.to_string()).await.unwrap();
+        assert_eq!(config.api_tcp, Some("0.0.0.0:10085".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn non_empty_env_is_refused_after_startup() {
+        let refused = json!({
+            "env": {"XRUST_TEST_VALUE": "1"},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        let error = super::load_json(&refused.to_string()).await.err().unwrap();
+        assert!(format!("{error:#}").contains("env"), "{error:#}");
+
+        let empty = json!({
+            "env": {},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        super::load_json(&empty.to_string()).await.unwrap();
     }
 }
 
