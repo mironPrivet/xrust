@@ -1227,6 +1227,14 @@ pub(crate) const SOCKOPT_FIELDS: &[&str] = &[
     "trustedProxyProtocolSources",
 ];
 
+/// The subset of `streamSettings` an inbound other than VLESS needs: only
+/// `sockopt` is applied to its listener.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InboundStreamSettings {
+    #[serde(default)]
+    pub sockopt: SocketOptions,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SocketOptions {

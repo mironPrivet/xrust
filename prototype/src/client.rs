@@ -33,6 +33,7 @@ pub struct Inbound {
     accounts: Vec<Account>,
     udp: bool,
     udp_ip: Option<IpAddr>,
+    pub(crate) socket_options: crate::config::SocketOptions,
     sniffing: Sniffing,
 }
 
@@ -60,6 +61,8 @@ struct Profile {
     listen: Option<String>,
     #[serde(default)]
     settings: Option<Settings>,
+    #[serde(default)]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
@@ -129,6 +132,7 @@ impl Inbound {
             accounts,
             udp: settings.udp,
             udp_ip: settings.ip,
+            socket_options: profile.stream_settings.sockopt,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -759,6 +763,16 @@ mod tests {
 
     fn inbound(json: serde_json::Value) -> Inbound {
         Inbound::parse(json).unwrap()
+    }
+
+    #[test]
+    fn stream_settings_sockopt_is_parsed() {
+        let inbound = inbound(serde_json::json!({
+            "protocol": "socks", "port": 1,
+            "streamSettings": {"sockopt": {"mark": 5, "interface": "lo"}}
+        }));
+        assert_eq!(inbound.socket_options.mark, 5);
+        assert_eq!(inbound.socket_options.interface, "lo");
     }
 
     /// Feeds `sent` to the handshake; returns its result and what it answered.

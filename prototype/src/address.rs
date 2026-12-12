@@ -147,6 +147,45 @@ pub fn tolerate(result: std::io::Result<()>, option: &str) {
     }
 }
 
+/// Applies outbound-style socket options to a `socket2` socket before
+/// `bind`/`connect`. `interface` is fatal; `mark` is warning-only.
+pub fn apply_socket2_options(socket: &Socket, mark: u32, device: &str) -> std::io::Result<()> {
+    bind_device(SockRef::from(socket), device)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mark != 0 {
+        tolerate(SockRef::from(socket).set_mark(mark), "mark");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = mark;
+    Ok(())
+}
+
+/// Applies inbound `sockopt` to a TCP listener socket before `bind`.
+pub fn apply_tcp_listener_options(
+    socket: &Socket,
+    options: &crate::config::SocketOptions,
+) -> std::io::Result<()> {
+    let mark = u32::try_from(options.mark).unwrap_or(0);
+    apply_socket2_options(socket, mark, &options.interface)?;
+    #[cfg(target_os = "linux")]
+    if !options.tcp_congestion().is_empty() {
+        tolerate(
+            SockRef::from(socket).set_tcp_congestion(options.tcp_congestion().as_bytes()),
+            "tcpCongestion",
+        );
+    }
+    Ok(())
+}
+
+/// Applies inbound `sockopt` to a UDP socket before `bind`.
+pub fn apply_udp_socket_options(
+    socket: &Socket,
+    options: &crate::config::SocketOptions,
+) -> std::io::Result<()> {
+    let mark = u32::try_from(options.mark).unwrap_or(0);
+    apply_socket2_options(socket, mark, &options.interface)
+}
+
 /// Longest interface name Linux accepts (`IFNAMSIZ` is 16 including the NUL).
 pub const MAX_DEVICE_NAME: usize = 15;
 
@@ -365,6 +404,8 @@ pub struct Options {
     pub bind: Option<std::net::IpAddr>,
     /// `sockopt.interface`: `SO_BINDTODEVICE` before the socket connects.
     pub device: String,
+    /// `sockopt.mark`: set before the socket connects so policy routing sees it.
+    pub mark: u32,
 }
 
 impl Options {
@@ -374,6 +415,7 @@ impl Options {
             && self.congestion.is_empty()
             && self.bind.is_none()
             && self.device.is_empty()
+            && self.mark == 0
     }
 }
 
@@ -391,8 +433,15 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
         use std::os::fd::AsRawFd;
         protect_raw_fd(socket.as_raw_fd())?;
     }
-    // Before `bind`/`connect`, so the route lookup already sees the device.
+    // Before `bind`/`connect`, so the route lookup already sees the device
+    // and the mark.
     bind_device(SockRef::from(&socket), &options.device)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if options.mark != 0 {
+        tolerate(SockRef::from(&socket).set_mark(options.mark), "mark");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = options.mark;
     if let Some(source) = options.bind {
         socket.bind(SocketAddr::new(source, 0))?;
     }
@@ -629,5 +678,23 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_listener_options_apply_interface_and_tolerate_mark() {
+        let socket = Socket::new(
+            Domain::for_address("127.0.0.1:0".parse().unwrap()),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )
+        .unwrap();
+        let mut options = crate::config::SocketOptions::default();
+        options.interface = "lo".into();
+        options.mark = 1;
+        apply_tcp_listener_options(&socket, &options).unwrap();
+        socket
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
     }
 }

@@ -51,6 +51,7 @@ pub struct Inbound {
     sniffing: Sniffing,
     tcp: bool,
     udp: bool,
+    socket_options: crate::config::SocketOptions,
     salts: Arc<Mutex<Salts>>,
     auth_budget: Mutex<AuthBudget>,
     /// Set for the 2022 methods.
@@ -254,6 +255,8 @@ struct Profile {
     #[serde(default)]
     listen: Option<String>,
     settings: Settings,
+    #[serde(default, rename = "streamSettings")]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
@@ -479,6 +482,7 @@ impl Inbound {
                 )?,
                 profile.port,
             ),
+            socket_options: profile.stream_settings.sockopt,
             users: Arc::new(RwLock::new(users)),
             // A relay only sees ciphertext, so there is nothing to sniff.
             sniffing: if relay {
@@ -518,8 +522,14 @@ impl Inbound {
             };
             let socket =
                 socket2::Socket::new(socket2::Domain::for_address(address), kind, Some(protocol))?;
-            if address.ip().is_unspecified() {
-                socket.set_only_v6(false)?;
+            if address.is_ipv6() {
+                socket.set_only_v6(self.socket_options.v6only)?;
+            }
+            match kind {
+                socket2::Type::STREAM => {
+                    crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
+                }
+                _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
             }
             socket.set_nonblocking(true)?;
             if kind == socket2::Type::STREAM {
@@ -2626,6 +2636,18 @@ mod audit_fix_tests {
             "method": METHOD, "password": "p", "network": ["sctp"]}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn stream_settings_sockopt_is_parsed() {
+        let inbound = Inbound::parse(serde_json::json!({
+            "protocol": "shadowsocks", "tag": "ss", "port": 1,
+            "settings": {"method": METHOD, "password": "p"},
+            "streamSettings": {"sockopt": {"mark": 5, "interface": "lo"}}
+        }))
+        .unwrap();
+        assert_eq!(inbound.socket_options.mark, 5);
+        assert_eq!(inbound.socket_options.interface, "lo");
     }
 }
 

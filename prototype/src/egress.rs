@@ -1909,17 +1909,12 @@ impl OutboundSockopt {
             },
             bind: None,
             device: self.interface.clone(),
+            mark: self.mark,
         }
     }
 
     fn apply_tcp(&self, socket: &TcpStream) -> Result<()> {
         socket.set_nodelay(true)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.mark != 0 {
-            address::tolerate(SockRef::from(socket).set_mark(self.mark), "mark");
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = self.mark;
         if self.tcp_keep_alive_idle != 0 || self.tcp_keep_alive_interval != 0 {
             let mut settings = TcpKeepalive::new();
             if self.tcp_keep_alive_idle != 0 {
@@ -4406,7 +4401,7 @@ mod send_through_tests {
     fn sockopt_interface_is_accepted_and_checked() {
         let compile = |name: &str| {
             let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
-                "streamSettings":{"sockopt":{"interface":name}}}))
+                "streamSettings":{"sockopt":{"interface":name,"mark":7}}}))
             .unwrap();
             Egress::compile(outbound)
         };
@@ -4415,6 +4410,7 @@ mod send_through_tests {
         };
         assert_eq!(direct.sockopt.interface, "warp");
         assert_eq!(direct.sockopt.connect_options().device, "warp");
+        assert_eq!(direct.sockopt.connect_options().mark, 7);
         // A device that does not exist yet is not a config error.
         assert!(compile("nosuchdev0").is_ok());
         assert!(compile("a-name-over-15-bytes").is_err());

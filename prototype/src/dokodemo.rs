@@ -34,6 +34,7 @@ pub struct Inbound {
     follow_redirect: bool,
     /// Local port -> (rewrite host, rewrite port), see Xray `portMap`.
     port_map: HashMap<u16, (Option<Host>, Option<u16>)>,
+    socket_options: crate::config::SocketOptions,
     sniffing: Sniffing,
 }
 
@@ -94,6 +95,8 @@ struct Profile {
     listen: Option<String>,
     #[serde(default)]
     settings: Option<Settings>,
+    #[serde(default)]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
@@ -171,6 +174,7 @@ impl Inbound {
             udp,
             follow_redirect: settings.follow_redirect,
             port_map,
+            socket_options: profile.stream_settings.sockopt,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -188,10 +192,8 @@ impl Inbound {
         let inbound = Arc::new(self);
         let mut handles = Vec::new();
         if inbound.tcp {
-            let std_listener = std::net::TcpListener::bind(inbound.address)
+            let listener = crate::bind_tcp_listener(inbound.address, &inbound.socket_options)
                 .with_context(|| format!("bind dokodemo-door TCP {}", inbound.address))?;
-            std_listener.set_nonblocking(true)?;
-            let listener = TcpListener::from_std(std_listener)?;
             handles.push(tokio::spawn(serve_tcp(
                 listener,
                 inbound.clone(),
@@ -208,10 +210,20 @@ impl Inbound {
                 inbound.tag
             );
         } else if inbound.udp {
-            let std_sock = std::net::UdpSocket::bind(inbound.address)
+            let sock = socket2::Socket::new(
+                socket2::Domain::for_address(inbound.address),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
+            if inbound.address.is_ipv6() {
+                sock.set_only_v6(inbound.socket_options.v6only)?;
+            }
+            crate::address::apply_udp_socket_options(&sock, &inbound.socket_options)?;
+            sock.set_nonblocking(true)?;
+            sock.bind(&inbound.address.into())
                 .with_context(|| format!("bind dokodemo-door UDP {}", inbound.address))?;
-            std_sock.set_nonblocking(true)?;
-            let socket = Arc::new(UdpSocket::from_std(std_sock)?);
+            let socket = Arc::new(UdpSocket::from_std(sock.into())?);
             handles.push(tokio::spawn(serve_udp(
                 socket, inbound, backend, traffic, shutdown,
             )));
@@ -573,6 +585,18 @@ mod tests {
         Inbound::parse(serde_json::json!({
             "tag": "t", "port": 1080, "listen": "127.0.0.1", "settings": settings
         }))
+    }
+
+    #[test]
+    fn stream_settings_sockopt_is_parsed() {
+        let inbound = Inbound::parse(serde_json::json!({
+            "tag": "t", "port": 1080, "listen": "127.0.0.1",
+            "settings": {"address": "1.1.1.1", "port": 53, "network": "udp"},
+            "streamSettings": {"sockopt": {"mark": 5, "interface": "lo"}}
+        }))
+        .unwrap();
+        assert_eq!(inbound.socket_options.mark, 5);
+        assert_eq!(inbound.socket_options.interface, "lo");
     }
 
     #[test]

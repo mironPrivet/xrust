@@ -1177,6 +1177,8 @@ struct RawInboundProfile {
     #[serde(default)]
     listen: Option<String>,
     settings: serde_json::Value,
+    #[serde(default, rename = "streamSettings")]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
@@ -1184,6 +1186,7 @@ pub struct Inbound {
     pub tag: String,
     pub address: SocketAddr,
     pub config: Arc<DeviceConfig>,
+    socket_options: crate::config::SocketOptions,
     pub sniffing: Sniffing,
 }
 
@@ -1199,6 +1202,7 @@ impl Inbound {
             tag: profile.tag,
             address: SocketAddr::new(listen_ip, profile.port),
             config: Arc::new(config),
+            socket_options: profile.stream_settings.sockopt,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -1225,7 +1229,7 @@ impl Inbound {
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let socket = bind_inbound_udp(self.address)?;
+        let socket = bind_inbound_udp(self.address, &self.socket_options)?;
         let local_addr = socket.local_addr()?;
         let inbound = Arc::new(self);
         Ok(tokio::spawn(async move {
@@ -1235,7 +1239,10 @@ impl Inbound {
     }
 }
 
-fn bind_inbound_udp(address: SocketAddr) -> Result<UdpSocket> {
+fn bind_inbound_udp(
+    address: SocketAddr,
+    options: &crate::config::SocketOptions,
+) -> Result<UdpSocket> {
     let mut addr = address;
     if addr.is_ipv4() && addr.ip().is_unspecified() {
         addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, addr.port()));
@@ -1245,9 +1252,10 @@ fn bind_inbound_udp(address: SocketAddr) -> Result<UdpSocket> {
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    if addr.is_ipv6() && addr.ip().is_unspecified() {
-        sock.set_only_v6(false)?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(options.v6only)?;
     }
+    crate::address::apply_udp_socket_options(&sock, options)?;
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;

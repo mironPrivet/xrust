@@ -677,6 +677,30 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into())?)
 }
 
+/// Binds a TCP listener with inbound `sockopt` for protocols whose listener is
+/// created outside the VLESS path.
+pub(crate) fn bind_tcp_listener(
+    address: SocketAddr,
+    options: &SocketOptions,
+) -> Result<TcpListener> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6()
+        && let Err(error) = socket.set_only_v6(options.v6only)
+    {
+        warn_sockopt(error, "v6only");
+    }
+    socket.set_reuse_address(true)?;
+    crate::address::apply_tcp_listener_options(&socket, options)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    Ok(TcpListener::from_std(socket.into())?)
+}
+
 /// Listener socket options Xray applies through `sockopt` before binding.
 /// Failures are logged and the listener keeps going, as `getControlFunc` does.
 #[cfg(target_os = "linux")]
@@ -795,7 +819,7 @@ async fn unix_session(
         )
         .await??;
     }
-    cleartext_session(socket, true, peer, listener, inbound, backend, traffic).await
+    cleartext_session(socket, peer, listener, inbound, backend, traffic).await
 }
 
 /// XHTTP over HTTP/3.
@@ -857,7 +881,13 @@ pub(crate) async fn serve_http3(
                             .await
                     }
                 };
-                xhttp::serve_h3(connection, xhttp, &[], session).await
+                xhttp::serve_h3(
+                    connection,
+                    xhttp,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    session,
+                )
+                .await
             };
             if let Err(error) = served.await {
                 eprintln!("HTTP/3 connection closed: {error:#}");
@@ -870,7 +900,6 @@ pub(crate) async fn serve_http3(
 /// gRPC, XHTTP and WebSocket without TLS of their own.
 async fn cleartext_session(
     socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    trusted_proxy: bool,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -882,7 +911,7 @@ async fn cleartext_session(
             grpc_session(
                 socket,
                 settings,
-                trusted_proxy,
+                &inbound.socket_options.trusted_x_forwarded_for,
                 peer,
                 listener,
                 inbound,
@@ -895,7 +924,7 @@ async fn cleartext_session(
             xhttp_session(
                 socket,
                 settings,
-                trusted_proxy,
+                &inbound.socket_options.trusted_x_forwarded_for,
                 peer,
                 listener,
                 inbound,
@@ -966,14 +995,14 @@ async fn upgrade_session(
 async fn grpc_session(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     settings: &grpc::Settings,
-    trusted_proxy: bool,
+    trusted: &[String],
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    grpc::serve(stream, settings, trusted_proxy, |stream, forwarded| {
+    grpc::serve(stream, settings, trusted, |stream, forwarded| {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
         let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
         async move {
@@ -987,19 +1016,13 @@ async fn grpc_session(
 async fn xhttp_session(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     settings: &Arc<xhttp::Settings>,
-    trusted_proxy: bool,
+    trusted: &[String],
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    // Only a reverse proxy may name the client.
-    let trusted: &[String] = if trusted_proxy {
-        &inbound.socket_options.trusted_x_forwarded_for
-    } else {
-        &[]
-    };
     let (inbound, backend) = (inbound.clone(), backend.clone());
     xhttp::serve(stream, settings, trusted, move |stream, forwarded| {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
@@ -1320,13 +1343,27 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             };
             if let Some(settings) = xhttp {
                 return xhttp_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 )
                 .await;
             }
             if let Some(settings) = grpc {
                 return grpc_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 )
                 .await;
             }
@@ -1339,8 +1376,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         | Transport::Xhttp(_)
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
-            let trusted = peer.ip().is_loopback();
-            cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
+            cleartext_session(socket, peer, listener, inbound, backend, traffic).await
         }
         Transport::WebSocketTls { tls, settings } => {
             let stream = timeout(
@@ -1401,13 +1437,27 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await??;
             if let Some(settings) = xhttp {
                 return xhttp_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 )
                 .await;
             }
             if let Some(settings) = grpc {
                 return grpc_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 )
                 .await;
             }

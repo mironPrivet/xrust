@@ -383,9 +383,9 @@ impl ConfigReloader {
                 Some(RunningKind::Local { address, .. }) if *address == inbound.address
             );
             if !can_live && !ports_to_be_freed.contains(&inbound.address) {
-                let listener = TcpListener::bind(inbound.address)
-                    .await
-                    .with_context(|| format!("bind local inbound {}", inbound.address))?;
+                let listener =
+                    crate::bind_tcp_listener(inbound.address, &inbound.socket_options)
+                        .with_context(|| format!("bind local inbound {}", inbound.address))?;
                 prebound_local.insert(inbound.tag.clone(), listener);
             }
         }
@@ -783,8 +783,7 @@ impl ConfigReloader {
         let address = inbound.address;
         let listener = match prebound {
             Some(l) => l,
-            None => TcpListener::bind(address)
-                .await
+            None => crate::bind_tcp_listener(address, &inbound.socket_options)
                 .with_context(|| format!("bind local inbound {address}"))?,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
