@@ -8,13 +8,17 @@
 #   sh install.sh --dry-run            показать план и будущий override, ничего не менять
 #   sh install.sh --status             состояние ядер и последние строки журнала применения
 #   sh install.sh --uninstall          снять схему (override возвращается к исходному)
-# Параметры: --dir ПУТЬ  --restart no|now|ЧЧ:ММ  --yes  --repo ВЛАДЕЛЕЦ/РЕПО  --pin-tag ТЕГ
-#            --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
+# Параметры: --dir ПУТЬ  --compose ФАЙЛ[,ФАЙЛ...]  --restart no|now|ЧЧ:ММ  --yes  --repo ВЛАДЕЛЕЦ/РЕПО
+#            --pin-tag ТЕГ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
+# --compose нужен, если compose-файл называется нестандартно (stack.yml) или нода собрана из нескольких файлов.
+#            Для уже запущенной ноды набор файлов берётся из меток контейнера сам.
 
 set -u
 XR_VERSION=1
 REPO=mironPrivet/xrust
 DIR=
+COMPOSE=
+CAND_FILE=
 RESTART=
 YES=0
 DRY=0
@@ -32,6 +36,7 @@ die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) DIR=${2:-}; shift ;;
+        --compose|-f) COMPOSE=${2:-}; shift ;;
         --restart) RESTART=${2:-}; shift ;;
         --yes|-y) YES=1 ;;
         --dry-run) DRY=1 ;;
@@ -85,11 +90,12 @@ def compose(d, files, extra):
     return json.loads(r.stdout)
 
 mode = sys.argv[1]
-d, base = sys.argv[2], sys.argv[3]
+d = sys.argv[2]
+files = [x for x in sys.argv[3].split(',') if x]
 extra = os.environ.get('XD_EXTRA', '').split()
 
 if mode == 'service':          # какой сервис compose это remnanode
-    cfg = compose(d, [base], extra)
+    cfg = compose(d, files, extra)
     for name, s in cfg['services'].items():
         if 'remnawave/node' in str(s.get('image', '')) and name != 'xrust-updater':
             print(name); sys.exit(0)
@@ -101,8 +107,8 @@ if mode == 'service':          # какой сервис compose это remnanod
 # mode == 'gen': сформировать override
 service, updater, old = sys.argv[4], sys.argv[5], sys.argv[6]
 mask = os.environ.get('XD_MASK') == '1'
-base_cfg = compose(d, [base], extra)
-eff_cfg = compose(d, [base] + ([old] if old else []), extra)
+base_cfg = compose(d, files, extra)
+eff_cfg = compose(d, files + ([old] if old else []), extra)
 bs, es = base_cfg['services'], eff_cfg['services']
 if service not in bs:
     sys.stderr.write('в compose нет сервиса %s\n' % service); sys.exit(4)
@@ -112,8 +118,6 @@ if others:
                      'перенесите вручную в другой compose-файл и повторите\n' % ', '.join(others))
     sys.exit(5)
 b, e = bs[service], es[service]
-allf = [x for x in os.environ.get('XD_ALLFILES', '').split(',') if x]
-img_cfg = compose(d, allf, extra) if allf else eff_cfg
 OURS = ('/usr/local/bin/xray', '/opt/xrust-auto')
 carry, notes = {}, []
 for k, v in e.items():
@@ -148,7 +152,7 @@ for n in notes:
 def j(v):
     return json.dumps(v, ensure_ascii=False)
 
-img = img_cfg['services'][service].get('image')
+img = e.get('image')
 out = ['# xrust-auto:managed (создан install.sh, не править руками: повторный запуск install.sh перегенерирует файл)',
        '# Всё, что здесь не указано, берётся из основного compose-файла.',
        'services:', '  %s:' % service]
@@ -182,6 +186,8 @@ print('\n'.join(out))
 PYEOF
 
 # ---------------------------------------------------------------- поиск remnanode
+ours() { [ -f "$1" ] && head -n 1 "$1" | grep -q 'xrust-auto:managed'; }
+
 is_compose_with_node() { grep -Eq 'remnawave/node|remnanode' "$1" 2>/dev/null; }
 
 first_compose() { # $1 каталог -> путь основного compose-файла
@@ -205,16 +211,35 @@ find_candidates() { # строки: каталог|источник
         f=$(first_compose "$d") || continue
         is_compose_with_node "$f" && printf '%s|типовой путь\n' "$d"
     done
-    find /opt /root /home /srv /usr/local /etc /var/lib -maxdepth 4 \( -name 'docker-compose.y*ml' -o -name 'compose.y*ml' \) \
-        -not -name '*override*' -not -path '*/xrust-auto/*' -not -path '*/node_modules/*' 2>/dev/null | while read -r f; do
-        is_compose_with_node "$f" && printf '%s|поиск по файлам\n' "$(dirname "$f")"
+    find /opt /root /home /srv /usr/local /etc /var/lib -maxdepth 4 -type f \( -name '*.yml' -o -name '*.yaml' \) -size -512k \
+        -not -name '*override*' -not -path '*/xrust-auto/*' -not -path '*/node_modules/*' -not -path '/var/lib/docker/*' \
+        -not -path '*/.git/*' -not -ipath '*backup*' -not -ipath '*/.cache/*' 2>/dev/null | while read -r f; do
+        is_compose_with_node "$f" && grep -Eq '^[[:space:]]*services:' "$f" 2>/dev/null && printf '%s|поиск по файлам|%s\n' "$(dirname "$f")" "$f"
     done
+}
+
+resolve_compose() { # $1 список через запятую (файлы или каталоги) -> абсолютные пути через пробел
+    out=
+    for f in $(printf '%s' "$1" | tr ',' ' '); do
+        if [ -d "$f" ]; then g=$(first_compose "$(cd "$f" && pwd)") || die "в каталоге $f нет compose-файла со стандартным именем"; f=$g
+        elif [ "${f#/}" != "$f" ]; then :
+        elif [ -n "$DIR" ] && [ -f "$DIR/$f" ]; then f=$DIR/$f
+        else f=$PWD/$f; fi
+        [ -f "$f" ] || die "нет файла $f"
+        case "$f" in *[[:space:]]*) die "пробелы в пути compose-файла не поддерживаются: $f" ;; esac
+        out="$out $f"
+    done
+    printf '%s' "${out# }"
 }
 
 dedup_candidates() { awk -F'|' '!seen[$1]++'; }
 
 # ---------------------------------------------------------------- выбор ноды
 pick_dir() {
+    if [ -n "$DIR" ] && [ -f "$DIR" ]; then COMPOSE=${COMPOSE:-$DIR}; DIR=; fi    # --dir указал на файл
+    if [ -z "$DIR" ] && [ -n "$COMPOSE" ]; then
+        f1=$(resolve_compose "${COMPOSE%%,*}"); DIR=$(dirname "$f1")
+    fi
     if [ -n "$DIR" ]; then
         [ -d "$DIR" ] || die "каталог $DIR не существует"
         DIR=$(cd "$DIR" && pwd); return
@@ -223,23 +248,27 @@ pick_dir() {
     n=$(wc -l < "$TMP/cands")
     if [ "$n" = 0 ]; then
         say "Автоматически remnanode не найдена."
-        ask "Укажите каталог с docker-compose.yml ноды:" ""
-        [ -n "$REPLY" ] && [ -d "$REPLY" ] || die "каталог не указан или не существует"
-        DIR=$(cd "$REPLY" && pwd); return
+        ask "Укажите каталог ноды или путь к её compose-файлу:" ""
+        [ -n "$REPLY" ] || die "путь не указан"
+        if [ -f "$REPLY" ]; then COMPOSE=$REPLY; f1=$(resolve_compose "$REPLY"); DIR=$(dirname "$f1")
+        elif [ -d "$REPLY" ]; then DIR=$(cd "$REPLY" && pwd)
+        else die "нет такого пути: $REPLY"; fi
+        return
     fi
     if [ "$n" = 1 ]; then
-        DIR=$(cut -d'|' -f1 "$TMP/cands"); say "Найдена нода: $DIR ($(cut -d'|' -f2 "$TMP/cands"))"; return
+        DIR=$(cut -d'|' -f1 "$TMP/cands"); CAND_FILE=$(cut -d'|' -f3 "$TMP/cands")
+        say "Найдена нода: $DIR ($(cut -d'|' -f2 "$TMP/cands"))"; return
     fi
     say "Найдено несколько установок remnanode:"
-    i=0; while IFS='|' read -r d src; do i=$((i + 1)); say "  $i) $d ($src)"; done < "$TMP/cands"
+    i=0; while IFS='|' read -r d src fl; do i=$((i + 1)); say "  $i) $d ($src${fl:+, $(basename "$fl")})"; done < "$TMP/cands"
     ask "Номер [1-$n]:" 1
     case "$REPLY" in ''|*[!0-9]*) die "нужен номер" ;; esac
     [ "$REPLY" -ge 1 ] && [ "$REPLY" -le "$n" ] || die "нет такого номера"
-    DIR=$(sed -n "${REPLY}p" "$TMP/cands" | cut -d'|' -f1)
+    DIR=$(sed -n "${REPLY}p" "$TMP/cands" | cut -d'|' -f1); CAND_FILE=$(sed -n "${REPLY}p" "$TMP/cands" | cut -d'|' -f3)
 }
 
 if [ "$ACTION" = find ]; then
-    find_candidates 2>/dev/null | dedup_candidates | while IFS='|' read -r d src; do say "$d  ($src)"; done
+    find_candidates 2>/dev/null | dedup_candidates | while IFS='|' read -r d src fl; do say "$d  ($src${fl:+, $(basename "$fl")})"; done
     exit 0
 fi
 
@@ -252,7 +281,7 @@ installed=0; [ -f "$POL" ] && installed=1
 if [ "$installed" = 1 ]; then
     # shellcheck disable=SC1090
     . "$POL"
-    SERVICE_P=${SERVICE:-}; COMPOSE_ARGS_P=${COMPOSE_ARGS:-}; OURS_P=${OURS_FILE:-}
+    SERVICE_P=${SERVICE:-}; COMPOSE_ARGS_P=${COMPOSE_ARGS:-}; OURS_P=${OURS_FILE:-}; BASEFILES_P=${BASEFILES:-}
 fi
 
 label_of() { docker inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null; }
@@ -262,7 +291,6 @@ node_container() {
     docker ps -a --filter "label=com.docker.compose.project.working_dir=$DIR" --filter "label=com.docker.compose.service=$1" -q 2>/dev/null | head -n 1
 }
 
-BASE=$(first_compose "$DIR") || die "в $DIR нет docker-compose.yml/compose.yml"
 PROJECT=
 EXTRA=
 cid_guess=$(docker ps -a --filter "label=com.docker.compose.project.working_dir=$DIR" -q 2>/dev/null | head -n 1)
@@ -270,40 +298,56 @@ cid_guess=$(docker ps -a --filter "label=com.docker.compose.project.working_dir=
 [ -n "$PROJECT" ] && EXTRA="-p $PROJECT"
 export XD_EXTRA="$EXTRA"
 
+# какие compose-файлы описывают ноду. Приоритет: --compose, метки запущенного контейнера, прежняя установка,
+# найденный поиском файл, стандартное имя. Наши собственные файлы (override с меткой xrust-auto:managed) отбрасываются.
+BASELIST=; BSRC=
+if [ -n "$COMPOSE" ]; then BASELIST=$(resolve_compose "$COMPOSE"); BSRC="параметр --compose"
+elif [ -n "$cid_guess" ] && [ -n "$(label_of "$cid_guess" com.docker.compose.project.config_files)" ]; then
+    for f in $(label_of "$cid_guess" com.docker.compose.project.config_files | tr ',' ' '); do
+        ours "$f" && continue
+        [ -f "$f" ] || die "контейнер создан из $f, но этого файла больше нет; укажите наборы файлов явно: --compose ФАЙЛ[,ФАЙЛ]"
+        BASELIST="$BASELIST $f"
+    done
+    BASELIST=${BASELIST# }; BSRC="метки запущенного контейнера"
+elif [ "$installed" = 1 ] && [ -n "${BASEFILES_P:-}" ]; then BASELIST=$BASEFILES_P; BSRC="прежняя установка"
+elif [ -n "$CAND_FILE" ]; then BASELIST=$CAND_FILE; BSRC="найденный файл"
+else
+    BASELIST=$(first_compose "$DIR") || die "в $DIR нет compose-файла со стандартным именем (docker-compose.yml, compose.yml): укажите его параметром --compose ФАЙЛ[,ФАЙЛ]"
+    BSRC="стандартное имя"
+fi
+[ -n "$BASELIST" ] || die "не удалось определить compose-файлы ноды: укажите --compose ФАЙЛ[,ФАЙЛ]"
+
+# обычная схема: один файл со стандартным именем (+ его стандартный override, который compose подхватывает сам)
+FIRSTF=${BASELIST%% *}
+stdbase=$(first_compose "$DIR" 2>/dev/null)
+STD=0
+if [ -n "$stdbase" ] && [ "$FIRSTF" = "$stdbase" ]; then
+    STD=1
+    for f in ${BASELIST#"$FIRSTF"}; do
+        case "$f" in "$DIR"/docker-compose.override.y*ml|"$DIR"/compose.override.y*ml) ;; *) STD=0 ;; esac
+    done
+fi
+[ "$STD" = 1 ] && BASELIST=$FIRSTF
+BASECSV=$(printf '%s' "$BASELIST" | tr ' ' ',')
+
 if [ "$installed" = 1 ] && [ -n "${SERVICE_P:-}" ]; then SERVICE=$SERVICE_P
 else
-    SERVICE=$(python3 "$TMP/helper.py" service "$DIR" "$BASE") || die "не нашёл в $BASE сервис с образом remnawave/node"
+    SERVICE=$(python3 "$TMP/helper.py" service "$DIR" "$BASECSV") || die "не нашёл в compose-файлах ($BASELIST) сервис с образом remnawave/node"
 fi
 UPDATER=xrust-updater
 
-# какие compose-файлы использует проект (метка config_files), чтобы понять, подхватится ли override автоматически
-cfiles=
-cid=$(node_container "$SERVICE")
-[ -n "$cid" ] && cfiles=$(label_of "$cid" com.docker.compose.project.config_files)
-prefix=docker-compose; case "$(basename "$BASE")" in compose.*) prefix=compose ;; esac
-ext=yml; case "$BASE" in *.yaml) ext=yaml ;; esac
+prefix=docker-compose; case "$(basename "$FIRSTF")" in compose.*) prefix=compose ;; esac
+ext=yml; case "$FIRSTF" in *.yaml) ext=yaml ;; esac
 OVR=
 for e in yml yaml; do [ -f "$DIR/$prefix.override.$e" ] && OVR=$DIR/$prefix.override.$e; done
 STD_OVR=$DIR/$prefix.override.$ext
-nonstd=0
-if [ -n "$cfiles" ]; then
-    for f in $(printf '%s' "$cfiles" | tr ',' ' '); do
-        [ "$f" = "$BASE" ] && continue
-        [ -n "$OVR" ] && [ "$f" = "$OVR" ] && continue
-        case "$f" in */xrust-auto/*|"$DIR/docker-compose.xrust.yml") continue ;; esac
-        nonstd=1
-    done
-fi
 
-MANAGED='# xrust-auto:managed'
-ours() { [ -f "$1" ] && head -n 1 "$1" | grep -q 'xrust-auto:managed'; }
-
-if [ "$nonstd" = 1 ]; then
+if [ "$STD" = 0 ]; then
     OURS_FILE=$DIR/docker-compose.xrust.yml
-    COMPOSE_ARGS="${EXTRA:+$EXTRA }-f $(printf '%s' "$cfiles" | sed 's/,/ -f /g') -f $OURS_FILE"
     OLD=
-    export XD_ALLFILES=$(printf '%s' "$cfiles")
-    MODE_NOTE="нестандартный набор compose-файлов ($cfiles): создаю отдельный $OURS_FILE, подключается явным -f"
+    fargs=; for f in $BASELIST; do fargs="$fargs -f $f"; done
+    COMPOSE_ARGS="${EXTRA:+$EXTRA }--project-directory $DIR$fargs -f $OURS_FILE"
+    MODE_NOTE="нестандартный набор compose-файлов ($BASELIST, источник: $BSRC): создаю отдельный $(basename "$OURS_FILE"), он подключается явным -f"
 else
     OURS_FILE=${OVR:-$STD_OVR}
     COMPOSE_ARGS=${EXTRA}
@@ -315,6 +359,11 @@ else
 fi
 
 # ---------------------------------------------------------------- статус и удаление
+# имя юнита зависит от каталога ноды: несколько нод на одном сервере не мешают друг другу
+UNIT=xrust-apply-$(printf '%s' "$DIR" | cksum | cut -d' ' -f1)
+unit_is_ours() { # $1 имя юнита: его ExecStart (или строка cron) указывает на НАШ xrust-apply.sh
+    grep -qs "$X/xrust-apply.sh" "/etc/systemd/system/$1.service" "/etc/cron.d/$1" 2>/dev/null
+}
 dc() { ( cd "$DIR" && docker compose $COMPOSE_ARGS "$@" ); }
 
 if [ "$ACTION" = status ]; then
@@ -325,17 +374,22 @@ if [ "$ACTION" = status ]; then
     for f in pending good prev running last-failure; do printf '  %-13s %s\n' "$f" "$(cat "$S/$f" 2>/dev/null || echo -)"; done
     say "  bad:          $(ls "$X/data/bad" 2>/dev/null | tr '\n' ' ')"
     say "Последние строки $X/apply.log:"; tail -n 8 "$X/apply.log" 2>/dev/null | sed 's/^/  /'
-    command -v systemctl >/dev/null 2>&1 && systemctl list-timers xrust-apply.timer --no-pager 2>/dev/null | head -n 3
+    for u in "$UNIT" xrust-apply; do unit_is_ours "$u" && { command -v systemctl >/dev/null 2>&1 && systemctl list-timers "$u.timer" --no-pager 2>/dev/null | head -n 3; break; }; done
     exit 0
 fi
 
 unschedule() {
-    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl disable --now xrust-apply.timer >/dev/null 2>&1
-        rm -f /etc/systemd/system/xrust-apply.timer /etc/systemd/system/xrust-apply.service
-        systemctl daemon-reload >/dev/null 2>&1
-    fi
-    rm -f /etc/cron.d/xrust-apply
+    # без root ничего не трогаем: чужие таймеры не наши, а права всё равно не позволят
+    [ "$(id -u)" = 0 ] || return 0
+    for u in "$UNIT" xrust-apply; do   # xrust-apply: имя из первых версий установщика
+        unit_is_ours "$u" || continue
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl disable --now "$u.timer" >/dev/null 2>&1
+            rm -f "/etc/systemd/system/$u.timer" "/etc/systemd/system/$u.service"
+            systemctl daemon-reload >/dev/null 2>&1
+        fi
+        rm -f "/etc/cron.d/$u"
+    done
 }
 
 if [ "$ACTION" = uninstall ]; then
@@ -347,6 +401,7 @@ if [ "$ACTION" = uninstall ]; then
     if [ -n "$OLD" ] && [ -f "$X/orig/override.yml" ]; then cp "$X/orig/override.yml" "$OURS_FILE"; say "override восстановлен из $X/orig/override.yml"
     elif [ -f "$OURS_FILE" ] && ours "$OURS_FILE"; then rm -f "$OURS_FILE"; say "удалён $OURS_FILE"
     elif [ -f "$X/orig/override.yml" ]; then cp "$X/orig/override.yml" "$OURS_FILE"; fi
+    [ "$STD" = 0 ] && COMPOSE_ARGS=$(printf '%s' "$COMPOSE_ARGS" | sed "s# -f $OURS_FILE\$##")
     mounted=0; [ -n "$(node_container "$SERVICE")" ] && docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$(node_container "$SERVICE")" | grep -q '/opt/xrust-auto' && mounted=1
     if [ "$mounted" = 1 ]; then
         if [ "$RECREATE" = 1 ]; then ans=y; else ask "Нода ещё запущена с обёрткой. Пересоздать её сейчас (перезапуск)? [y/N]" n; ans=$REPLY; fi
@@ -362,7 +417,9 @@ if [ "$ACTION" = uninstall ]; then
 fi
 
 # ---------------------------------------------------------------- проверка образа
-image=$(docker compose --project-directory "$DIR" ${EXTRA} -f "$BASE" ${OLD:+-f "$OLD"} config --format json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["services"]["'"$SERVICE"'"].get("image",""))')
+bargs=; for f in $BASELIST; do bargs="$bargs -f $f"; done
+# shellcheck disable=SC2086
+image=$(docker compose --project-directory "$DIR" ${EXTRA} $bargs ${OLD:+-f "$OLD"} config --format json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["services"]["'"$SERVICE"'"].get("image",""))')
 [ -n "$image" ] || die "не определил образ сервиса $SERVICE"
 say "Сервис: $SERVICE, образ: $image"
 if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -414,9 +471,9 @@ fi
 
 # ---------------------------------------------------------------- генерация override
 export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN"
-XD_MASK=0 python3 "$TMP/helper.py" gen "$DIR" "$BASE" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.yml" || die "не удалось сформировать override"
+XD_MASK=0 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.yml" || die "не удалось сформировать override"
 { head -n 1 "$TMP/override.yml" | grep -q 'xrust-auto:managed'; } || die "внутренняя ошибка генерации"
-XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASE" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.masked.yml" 2>/dev/null
+XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.masked.yml" 2>/dev/null
 
 say ""
 say "План:"
@@ -447,7 +504,7 @@ mkdir -p "$X/orig" "$X/data" || die "не создать $X"
 if [ -n "$OLD" ] && [ "$OLD" != "$X/orig/override.yml" ]; then
     cp -p "$OLD" "$X/orig/override.yml"; say "копия прежнего override: $X/orig/override.yml"
 fi
-[ -f "$X/orig/$(basename "$BASE")" ] || cp -p "$BASE" "$X/orig/$(basename "$BASE")"
+n=0; for f in $BASELIST; do n=$((n + 1)); [ -f "$X/orig/base$n-$(basename "$f")" ] || cp -p "$f" "$X/orig/base$n-$(basename "$f")"; done
 cp "$OURS_FILE" "$X/orig/last-ours.bak" 2>/dev/null
 
 write_payloads() {
@@ -955,6 +1012,7 @@ COMPOSE_ARGS="$COMPOSE_ARGS"
 SERVICE=$SERVICE
 UPDATER_SERVICE=$UPDATER
 OURS_FILE=$OURS_FILE
+BASEFILES="$BASELIST"
 MODE=$MODE
 AT=$AT
 EOF
@@ -972,9 +1030,10 @@ say "override записан и проверен: $OURS_FILE"
 # нужен ли пересоздание ноды для подключения обёртки
 cid=$(node_container "$SERVICE")
 mounted=0; [ -n "$cid" ] && docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -q '/opt/xrust-auto' && mounted=1
-if [ -n "$cid" ] && [ "$mounted" = 0 ]; then : > "$X/data/state/recreate" 2>/dev/null || { mkdir -p "$X/data/state"; : > "$X/data/state/recreate"; }
+# каталог состояния создаём ДО записи флага: `: > файл` в несуществующий каталог в dash завершает весь скрипт
+mkdir -p "$X/data/state" "$X/data/bin" "$X/data/bad" "$X/data/stock" "$X/data/tmp" || die "не создать $X/data"
+if [ -n "$cid" ] && [ "$mounted" = 0 ]; then : > "$X/data/state/recreate"
 elif [ -z "$cid" ]; then rm -f "$X/data/state/recreate"; fi
-mkdir -p "$X/data/state"
 
 # updater: только он, нода не трогается
 say "Запускаю $UPDATER (скачивание и проверка ядра)..."
@@ -1006,7 +1065,7 @@ schedule() {
     [ "$MODE" = manual ] && return 0
     [ "$(id -u)" = 0 ] || { warn "для таймера нужен root: расписание не поставлено, запускайте $X/xrust-apply.sh вручную"; return 0; }
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        cat > /etc/systemd/system/xrust-apply.service <<EOF
+        cat > /etc/systemd/system/$UNIT.service <<EOF
 [Unit]
 Description=XRUST: применить проверенное ядро и перезапустить ноду ($DIR)
 After=docker.service
@@ -1016,7 +1075,7 @@ Type=oneshot
 ExecStart=/bin/sh $X/xrust-apply.sh
 EOF
         if [ "$MODE" = now ]; then
-            cat > /etc/systemd/system/xrust-apply.timer <<EOF
+            cat > /etc/systemd/system/$UNIT.timer <<EOF
 [Unit]
 Description=XRUST: проверка очереди ядер раз в минуту
 
@@ -1029,7 +1088,7 @@ AccuracySec=10s
 WantedBy=timers.target
 EOF
         else
-            cat > /etc/systemd/system/xrust-apply.timer <<EOF
+            cat > /etc/systemd/system/$UNIT.timer <<EOF
 [Unit]
 Description=XRUST: применение ядра ежедневно в $AT
 
@@ -1042,12 +1101,12 @@ AccuracySec=10s
 WantedBy=timers.target
 EOF
         fi
-        systemctl daemon-reload && systemctl enable --now xrust-apply.timer >/dev/null 2>&1 \
-            && say "systemd-таймер xrust-apply.timer включён ($( [ "$MODE" = now ] && echo 'раз в минуту' || echo "ежедневно в $AT"))"
+        systemctl daemon-reload && systemctl enable --now $UNIT.timer >/dev/null 2>&1 \
+            && say "systemd-таймер $UNIT.timer включён ($( [ "$MODE" = now ] && echo 'раз в минуту' || echo "ежедневно в $AT"))"
     elif [ -d /etc/cron.d ]; then
         if [ "$MODE" = now ]; then sched='* * * * *'; else sched="${AT#*:} ${AT%%:*} * * *"; fi
-        printf '%s root /bin/sh %s/xrust-apply.sh >/dev/null 2>&1\n' "$sched" "$X" > /etc/cron.d/xrust-apply
-        say "cron-задача /etc/cron.d/xrust-apply ($sched)"
+        printf '%s root /bin/sh %s/xrust-apply.sh >/dev/null 2>&1\n' "$sched" "$X" > /etc/cron.d/$UNIT
+        say "cron-задача /etc/cron.d/$UNIT ($sched)"
     else
         warn "нет ни systemd, ни cron.d: расписание не поставлено"
     fi
