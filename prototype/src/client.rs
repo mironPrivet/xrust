@@ -478,6 +478,15 @@ where
         lines.push(line);
     }
     let (request, headers) = lines.split_first().context("empty HTTP request")?;
+    if let Err(error) = validate_http_framing(headers) {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        stream.flush().await?;
+        return Err(error);
+    }
     let request = std::str::from_utf8(request).context("HTTP request line is not text")?;
     let mut parts = request.split(' ');
     let (Some(method), Some(uri), Some(version)) = (parts.next(), parts.next(), parts.next())
@@ -535,7 +544,9 @@ where
         "connection",
         "keep-alive",
         "te",
+        "trailer",
         "trailers",
+        "transfer-encoding",
         "upgrade",
     ]
     .iter()
@@ -585,6 +596,44 @@ where
         user: authed_user,
         assoc_port: None,
     })
+}
+
+/// Rejects request framing this proxy cannot safely relay. It forwards the
+/// body untouched, so a chunked request would reach the origin with a header
+/// the proxy did not decode; a second Content-Length is the classic smuggling
+/// ambiguity.
+fn validate_http_framing(headers: &[Vec<u8>]) -> Result<()> {
+    let mut transfer_encoding = false;
+    let mut content_length = 0usize;
+    for line in headers {
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        ensure!(
+            !name.is_empty() && !name.iter().any(u8::is_ascii_whitespace),
+            "malformed HTTP header name"
+        );
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            content_length += 1;
+            let value = line[colon + 1..].trim_ascii();
+            ensure!(
+                !value.is_empty() && value.iter().all(u8::is_ascii_digit),
+                "invalid Content-Length"
+            );
+        }
+    }
+    ensure!(
+        !transfer_encoding,
+        "HTTP proxy request uses Transfer-Encoding"
+    );
+    ensure!(
+        content_length <= 1,
+        "HTTP proxy request has duplicate Content-Length"
+    );
+    Ok(())
 }
 
 fn authorized(line: &[u8], inbound: &Inbound) -> Option<String> {
@@ -999,6 +1048,31 @@ mod tests {
         let (request, _) = run(&proxy, b"GET http://a.test:81/ HTTP/1.1\r\n\r\n").await;
         let head = "GET / HTTP/1.1\r\nHost: a.test:81\r\nConnection: close\r\n\r\n";
         assert_eq!(request.unwrap(), connect("a.test", 81, head));
+    }
+
+    #[tokio::test]
+    async fn http_rejects_transfer_encoding_and_ambiguous_content_length() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        for sent in [
+            b"POST http://a.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                .as_slice(),
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length: nope\r\n\r\n",
+        ] {
+            let (request, answer) = run(&proxy, sent).await;
+            assert!(
+                request.is_err(),
+                "{}",
+                String::from_utf8_lossy(sent)
+            );
+            assert!(
+                answer.starts_with(b"HTTP/1.1 400 "),
+                "missing 400 for {}: {:?}",
+                String::from_utf8_lossy(sent),
+                answer
+            );
+        }
     }
 
     #[tokio::test]

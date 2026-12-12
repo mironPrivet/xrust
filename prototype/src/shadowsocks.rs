@@ -674,7 +674,10 @@ struct AuthBudget {
 }
 
 impl AuthBudget {
-    fn take(&mut self, peer: IpAddr, work: usize) -> bool {
+    /// Charges `cost` per candidate and returns how many candidates the peer
+    /// may try now. This bounds the actual AEAD opens, not just their estimated
+    /// total cost.
+    fn take_attempts(&mut self, peer: IpAddr, cost: usize, wanted: usize) -> usize {
         let now = Instant::now();
         let mut peer = peer;
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_AUTH_PEERS {
@@ -689,12 +692,26 @@ impl AuthBudget {
         if now.duration_since(entry.0) >= AUTH_TICK {
             *entry = (now, AUTH_WORK_PER_TICK);
         }
-        let Some(remaining) = entry.1.checked_sub(work) else {
-            return false;
-        };
-        entry.1 = remaining;
-        true
+        let cost = cost.max(1);
+        let allowed = wanted.min(entry.1 / cost);
+        entry.1 -= allowed * cost;
+        allowed
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTH_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_auth_open_attempts() {
+    AUTH_OPEN_ATTEMPTS.with(|attempts| attempts.set(0));
+}
+
+#[cfg(test)]
+fn auth_open_attempts() -> usize {
+    AUTH_OPEN_ATTEMPTS.with(std::cell::Cell::get)
 }
 
 /// Finds the user whose key opens `ciphertext`. TCP (`replay`) records the salt;
@@ -711,6 +728,8 @@ fn authenticate(
     let users = inbound.users.read().unwrap();
     let mut plaintext = ciphertext.to_vec();
     let mut open = |client: &Client| {
+        #[cfg(test)]
+        AUTH_OPEN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         let key = session_key(client, &salt);
         plaintext.copy_from_slice(ciphertext);
         let opened = key
@@ -725,21 +744,31 @@ fn authenticate(
         .filter(|client| client.psk.is_none());
     let mut found = hinted.and_then(|client| open(client).map(|key| (client, key)));
     if found.is_none() {
-        // Budget failed authentication too. Each candidate key processes the packet.
-        let work = (1 + ciphertext.len() / 1024)
-            .saturating_mul(users.len())
-            .min(AUTH_WORK_PER_TICK);
-        ensure!(
-            inbound.auth_budget.lock().unwrap().take(peer, work),
-            "Shadowsocks authentication rate limit reached"
-        );
-        for client in users.values().filter(|client| client.psk.is_none()) {
-            if hinted.is_some_and(|hinted| hinted.id == client.id) {
-                continue;
-            }
-            if let Some(key) = open(client) {
-                found = Some((client, key));
-                break;
+        // Budget failed authentication too. Charge every candidate key and
+        // stop after the budget, so a huge user list cannot multiply the work
+        // one packet causes.
+        let hinted_id = hinted.map(|hinted| hinted.id);
+        let candidates = users
+            .values()
+            .filter(|client| client.psk.is_none() && hinted_id != Some(client.id))
+            .count();
+        if candidates > 0 {
+            let cost = 1 + ciphertext.len() / 1024;
+            let allowed = inbound
+                .auth_budget
+                .lock()
+                .unwrap()
+                .take_attempts(peer, cost, candidates);
+            ensure!(allowed > 0, "Shadowsocks authentication rate limit reached");
+            for client in users
+                .values()
+                .filter(|client| client.psk.is_none() && hinted_id != Some(client.id))
+                .take(allowed)
+            {
+                if let Some(key) = open(client) {
+                    found = Some((client, key));
+                    break;
+                }
             }
         }
     }
@@ -2587,9 +2616,61 @@ mod audit_fix_tests {
     fn the_auth_budget_is_kept_per_source_address() {
         let mut budget = AuthBudget::default();
         let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-        assert!(budget.take(a, AUTH_WORK_PER_TICK));
-        assert!(!budget.take(a, 1));
-        assert!(budget.take(b, 1));
+        assert_eq!(
+            budget.take_attempts(a, 1, AUTH_WORK_PER_TICK),
+            AUTH_WORK_PER_TICK
+        );
+        assert_eq!(budget.take_attempts(a, 1, 1), 0);
+        assert_eq!(budget.take_attempts(b, 1, 1), 1);
+    }
+
+    #[test]
+    fn a_wrong_password_tries_only_the_budgeted_number_of_users() {
+        let mut users = HashMap::new();
+        for index in 0..10_000 {
+            let client = Client::with_cipher(
+                Uuid::new_v4(),
+                format!("u{index}@test"),
+                format!("pw-{index}"),
+                Cipher::Chacha20Poly1305,
+            )
+            .unwrap();
+            users.insert(client.id(), client);
+        }
+        let inbound = Inbound {
+            tag: "ss".into(),
+            addresses: Vec::new(),
+            users: Arc::new(RwLock::new(users)),
+            sniffing: Sniffing::default(),
+            tcp: true,
+            udp: false,
+            socket_options: crate::config::SocketOptions::default(),
+            salts: Arc::new(Mutex::new(Salts::default())),
+            auth_budget: Mutex::new(AuthBudget::default()),
+            modern: None,
+        };
+        reset_auth_open_attempts();
+        // A large packet makes each candidate expensive, so the budget allows
+        // only a few real AEAD opens even with 10k users configured.
+        let ciphertext = vec![0u8; 1024 * 1024];
+        let cost = 1 + ciphertext.len() / 1024;
+        let error = authenticate(
+            &inbound,
+            "192.0.2.9".parse().unwrap(),
+            [9u8; SALT_SIZE],
+            &ciphertext,
+            false,
+            None,
+        )
+        .err()
+        .expect("wrong password must not authenticate");
+        let attempts = auth_open_attempts();
+        assert!(
+            attempts <= AUTH_WORK_PER_TICK / cost,
+            "{attempts} AEAD opens exceed the budget"
+        );
+        assert!(attempts < 10_000, "the whole user list was tried");
+        assert!(format!("{error:#}").contains("authentication failed"));
     }
 
     #[test]
