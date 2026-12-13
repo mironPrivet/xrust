@@ -2433,6 +2433,18 @@ fn split_stream<S: Tunnel>(
     (Box::new(r), Box::new(w))
 }
 
+/// The origin socket for a downlink spliced after Vision: only where the
+/// client socket can be spliced into, that is with `direct.socket`.
+fn splice_source(
+    origin: &Metered<Box<dyn Tunnel>>,
+    direct: Option<&DirectWrite>,
+) -> Option<(TcpStream, Meter)> {
+    direct
+        .is_some_and(|direct| direct.socket.is_some())
+        .then(|| splice_target(origin))
+        .flatten()
+}
+
 fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
     let socket = (&**origin.inner() as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
     Some((splice::clone_socket(socket).ok()?, origin.meter().clone()))
@@ -2713,7 +2725,7 @@ async fn relay_vision_tcp(
     let policy = origin.meter().policy().clone();
     let idle = policy.conn_idle_timeout();
     let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
-    let raw_source = splice_target(&origin);
+    let raw_source = splice_source(&origin, direct_write.as_ref());
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
@@ -3001,7 +3013,7 @@ async fn relay_sniffed_tcp_level(
         let policy = origin.meter().policy().clone();
         let idle = policy.conn_idle_timeout();
         let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
-        let raw_source = splice_target(&origin);
+        let raw_source = splice_source(&origin, direct_write.as_ref());
         let (source, mut destination) = origin.into_split();
         let mut source = progress.reader(source);
         let uplink_progress = progress.clone();

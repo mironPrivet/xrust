@@ -445,7 +445,10 @@ impl<Side: SideData> TlsStream<Side, TcpStream> {
         (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
             DirectWrite {
                 switch: Arc::clone(&self.direct_write),
-                socket: crate::splice::clone_socket(&self.socket).ok(),
+                // Only splice needs its own handle on the socket.
+                socket: crate::splice::enabled()
+                    .then(|| crate::splice::clone_socket(&self.socket).ok())
+                    .flatten(),
             }
         })
     }
