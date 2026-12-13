@@ -479,10 +479,9 @@ pub async fn run_cli() -> Result<()> {
         println!("{}", config::dump_merged(&paths).await?);
         return Ok(());
     }
-    // Read before loading: if a file changes in between, the stored fingerprint is older
-    // than the running inbound, which only costs one spurious recreate on the next reload.
-    let initial_raw = config::read_and_merge(&paths).await.ok();
-    let mut config = config::load_many(&paths).await?;
+    // The fingerprints come from the very tree that is loaded; the tree itself is dropped.
+    let (mut config, initial_prints) =
+        config::load_many_with(&paths, reload::udp_fingerprints).await?;
     if test_only {
         println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -518,9 +517,7 @@ pub async fn run_cli() -> Result<()> {
         config.cert_reloader.clone(),
     ));
     reloader.start_initial(&mut config).await?;
-    if let Some(raw) = &initial_raw {
-        reloader.remember_initial(raw).await;
-    }
+    reloader.remember_initial(initial_prints).await;
     let _reload_watcher = reloader.spawn_watcher(
         Duration::from_secs(30),
         config_watch_interval,
