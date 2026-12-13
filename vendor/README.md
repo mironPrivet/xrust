@@ -4,6 +4,19 @@ Copies of published crates with the smallest change that fixes a problem, each
 marked `PATCHED` in the source. All keep their own licences (MIT, and for
 quinn MIT or Apache-2.0). Drop a copy once upstream has the fix.
 
+## h2 0.4.20 (`src/codec/framed_write.rs`, `src/proto/streams/`)
+
+`FramedWrite` held at most one DATA frame above 256 bytes, so every DATA frame
+was a write of its own, and a peer answered each with WINDOW_UPDATE and ping.
+Frames now queue until 64 KiB wait: DATA payloads as `Bytes` without a copy
+(copied into the buffer when the I/O has no vectored writes), PING, PONG and
+WINDOW_UPDATE between them, all in one vectored write. Tests:
+`framed_write.rs` (`coalesce_tests`, need h2's dev-dependencies).
+
+`FlowControl::grow_window` widens one stream's receive window with a
+WINDOW_UPDATE. Lowering SETTINGS_INITIAL_WINDOW_SIZE on a live connection made
+Go peers overrun the window (FLOW_CONTROL_ERROR); see `prototype/src/bdp.rs`.
+
 ## h3 0.0.8 (`src/frame.rs`)
 
 `poll_next` and `poll_data` read another chunk from QUIC on every call, even

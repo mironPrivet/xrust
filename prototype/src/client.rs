@@ -168,7 +168,15 @@ pub async fn serve_live(
     };
     let mut acceptor =
         crate::inbound_pipeline::TcpAcceptor::new(listener, tag, proto, traffic.clone(), shutdown);
-    println!("local proxy ready on {}", acceptor.local_addr()?);
+    crate::log::info(
+        "transport/internet/tcp",
+        &format!(
+            "listening tcp on {} [{}, {}]",
+            acceptor.local_addr()?,
+            acceptor.tag(),
+            acceptor.protocol(),
+        ),
+    );
     while let Some(accepted) = acceptor.next().await? {
         let inbound = live.read().unwrap().clone();
         let (backend, traffic) = (backend.clone(), traffic.clone());
@@ -905,7 +913,7 @@ mod tests {
             host: Host::Name("example.com".into()),
             port: 443,
         };
-        let (_stream, _bound) = proxy.socks_request(1, &target).await.unwrap();
+        let _stream = proxy.socks_connect(&target).await.unwrap();
         let hs = task.await.unwrap();
         assert_eq!(hs.user, "u1");
         assert_eq!(hs.request, connect("example.com", 443, ""));

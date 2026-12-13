@@ -23,7 +23,7 @@ use crate::quic::{self, Certificate, Certificates, Congestion, Params};
 use crate::routing::{Host, Target};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::{Traffic, User, user_key};
-use crate::udp::{self, ContextInfo, Packet};
+use crate::udp::{self, Activity, ContextInfo, Packet, until_idle};
 use crate::udpmask::UdpMask;
 use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, canonical_address};
 
@@ -43,7 +43,7 @@ const MAX_UDP_SESSIONS: usize = 1024;
 const UDP_HEADER: usize = 8;
 
 /// Accounts by their `auth`; a UUID is found without its route bytes.
-pub type Users = RwLock<HashMap<String, Client>>;
+pub type Users = RwLock<crate::state::UserMap<String, Client>>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -112,8 +112,8 @@ struct Stream {
     hysteria_settings: HysteriaSettings,
     #[serde(default)]
     finalmask: Option<crate::finalmask::FinalMask>,
-    #[serde(default, rename = "sockopt")]
-    _sockopt: Option<serde_json::Value>,
+    #[serde(default)]
+    sockopt: crate::config::SocketOptions,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +146,16 @@ struct HysteriaSettings {
     /// Hysteria's own server option: congestion control ignores the bandwidth the
     /// client declares, so Brutal never starts and BBR carries the connection.
     ignore_client_bandwidth: bool,
+    // Xray's flat masquerade keys; `masquerade` is this core's own spelling.
+    masq_type: Option<String>,
+    masq_file: Option<std::path::PathBuf>,
+    masq_url: Option<String>,
+    masq_url_rewrite_host: Option<bool>,
+    masq_url_x_forwarded: Option<bool>,
+    masq_url_insecure: Option<bool>,
+    masq_string: Option<String>,
+    masq_string_headers: Option<HashMap<String, String>>,
+    masq_string_status_code: Option<i32>,
 }
 
 /// The names `HysteriaSettings` reads.
@@ -155,6 +165,16 @@ const HYSTERIA_SETTINGS: &[&str] = &[
     "udpIdleTimeout",
     "masquerade",
     "ignoreClientBandwidth",
+    // Xray's flat masquerade spelling, mapped in `Inbound::parse`.
+    "masqType",
+    "masqFile",
+    "masqUrl",
+    "masqUrlRewriteHost",
+    "masqUrlXForwarded",
+    "masqUrlInsecure",
+    "masqString",
+    "masqStringHeaders",
+    "masqStringStatusCode",
 ];
 
 /// The names `masquerade` reads, as Xray's `Masquerade`.
@@ -173,6 +193,7 @@ const MASQUERADE_SETTINGS: &[&str] = &[
 pub struct Inbound {
     pub tag: String,
     pub address: SocketAddr,
+    pub socket_options: crate::config::SocketOptions,
     pub users: Arc<Users>,
     /// One password for everybody, used while there are no accounts.
     auth: String,
@@ -205,7 +226,20 @@ impl Inbound {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Hysteria inbound")?;
         let stream = profile.stream_settings;
-        let settings = stream.hysteria_settings;
+        let socket_options = stream.sockopt;
+        let mut settings = stream.hysteria_settings;
+        let mut masquerade = std::mem::take(&mut settings.masquerade);
+        masquerade.apply_hysteria_masq(
+            settings.masq_type.as_deref(),
+            settings.masq_file.as_deref(),
+            settings.masq_url.as_deref(),
+            settings.masq_url_rewrite_host,
+            settings.masq_url_x_forwarded,
+            settings.masq_url_insecure,
+            settings.masq_string.as_deref(),
+            settings.masq_string_headers.as_ref(),
+            settings.masq_string_status_code,
+        )?;
         ensure!(
             profile.settings.version == 2 && matches!(settings.version, 0 | 2),
             "only Hysteria version 2 is supported"
@@ -251,7 +285,8 @@ impl Inbound {
                 .context("invalid Hysteria listen address")?,
                 profile.port,
             ),
-            users: Arc::new(RwLock::new(users)),
+            socket_options,
+            users: Arc::new(RwLock::new(users.into())),
             auth: settings.auth,
             sniffing: profile.sniffing.unwrap_or_default(),
             certificates: Arc::new(certificates),
@@ -259,7 +294,7 @@ impl Inbound {
                 0 => 60,
                 seconds => seconds,
             }),
-            masquerade: Arc::new(Masquerade::compile(settings.masquerade)?),
+            masquerade: Arc::new(Masquerade::compile(masquerade)?),
             congestion,
             ignore_client_bandwidth: settings.ignore_client_bandwidth,
             up,
@@ -341,14 +376,23 @@ impl Inbound {
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let endpoint = quic::listen(
+        let endpoint = quic::listen_with(
             self.address,
             self.server_config(Arc::default())?,
             &self.udp_mask,
+            self.socket_options.mark as u32,
+            &self.socket_options.interface,
         )?;
         let inbound = Arc::new(self);
         Ok(tokio::spawn(async move {
-            println!("Hysteria listener ready on {}", endpoint.local_addr()?);
+            crate::log::info(
+                "proxy/hysteria/inbound",
+                &format!(
+                    "listening UDP on {} [{}]",
+                    endpoint.local_addr()?,
+                    inbound.tag
+                ),
+            );
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
             let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
             let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
@@ -502,7 +546,8 @@ async fn authenticate(
                 if let Err(error) = visit(request, stream, masquerade, peer).await {
                     crate::log::emit(
                         crate::log::session_level(&error),
-                        &format!("Hysteria masquerade request failed: {error:#}"),
+                        "proxy/hysteria/inbound",
+                        &format!("masquerade request failed: {error:#}"),
                     );
                 }
             });
@@ -572,7 +617,8 @@ async fn connection(
                         if let Err(error) = tcp_stream(send, receive, &session).await {
                             crate::log::emit(
                                 crate::log::session_level(&error),
-                                &format!("Hysteria stream closed: {error:#}"),
+                                "proxy/hysteria/inbound",
+                                &format!("stream closed: {error:#}"),
                             );
                         }
                     });
@@ -781,7 +827,18 @@ pub(crate) struct Datagram {
     pub data: Bytes,
 }
 
-impl Datagram {
+/// A datagram whose address is still raw bytes, so that a session can compare
+/// it with the last one before parsing.
+pub(crate) struct RawDatagram {
+    pub session: u32,
+    pub packet: u16,
+    pub fragment: u8,
+    pub count: u8,
+    pub address: Bytes,
+    pub data: Bytes,
+}
+
+impl RawDatagram {
     pub fn parse(mut input: Bytes) -> Option<Self> {
         if input.len() < UDP_HEADER + 1 {
             return None;
@@ -798,7 +855,8 @@ impl Datagram {
         if length == 0 || length > MAX_ADDRESS || input.len() <= length {
             return None;
         }
-        let address = String::from_utf8(input.split_to(length).to_vec()).ok()?;
+        let address = input.split_to(length);
+        std::str::from_utf8(&address).ok()?;
         Some(Self {
             session,
             packet,
@@ -806,6 +864,42 @@ impl Datagram {
             count,
             address,
             data: input,
+        })
+    }
+}
+
+/// Encodes an unfragmented datagram, or None when it does not fit in `limit`.
+pub(crate) fn encode_whole(
+    session: u32,
+    address: &str,
+    data: &[u8],
+    limit: usize,
+) -> Option<Bytes> {
+    let size = UDP_HEADER + varint_len(address.len() as u64) + address.len() + data.len();
+    if size > limit {
+        return None;
+    }
+    let mut out = BytesMut::with_capacity(size);
+    out.put_u32(session);
+    out.put_u16(0);
+    out.put_u8(0);
+    out.put_u8(1);
+    put_varint(&mut out, address.len() as u64);
+    out.put_slice(address.as_bytes());
+    out.put_slice(data);
+    Some(out.freeze())
+}
+
+impl Datagram {
+    pub fn parse(input: Bytes) -> Option<Self> {
+        let raw = RawDatagram::parse(input)?;
+        Some(Self {
+            session: raw.session,
+            packet: raw.packet,
+            fragment: raw.fragment,
+            count: raw.count,
+            address: String::from_utf8(raw.address.to_vec()).ok()?,
+            data: raw.data,
         })
     }
 
@@ -864,17 +958,33 @@ pub(crate) struct Defragmenter {
 
 impl Defragmenter {
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
-        if datagram.count <= 1 {
-            return Some(datagram.data.clone());
+        self.push_part(
+            datagram.packet,
+            datagram.fragment,
+            datagram.count,
+            datagram.data.clone(),
+        )
+    }
+
+    /// Takes one fragment; the whole packet once all its fragments are in.
+    pub fn push_part(
+        &mut self,
+        packet: u16,
+        fragment: u8,
+        count: u8,
+        data: Bytes,
+    ) -> Option<Bytes> {
+        if count <= 1 {
+            return Some(data);
         }
-        if datagram.fragment >= datagram.count {
+        if fragment >= count {
             return None;
         }
-        if datagram.packet != self.packet || self.parts.len() != usize::from(datagram.count) {
-            self.packet = datagram.packet;
-            self.parts = vec![None; usize::from(datagram.count)];
+        if packet != self.packet || self.parts.len() != usize::from(count) {
+            self.packet = packet;
+            self.parts = vec![None; usize::from(count)];
         }
-        self.parts[usize::from(datagram.fragment)] = Some(datagram.data.clone());
+        self.parts[usize::from(fragment)] = Some(data);
         if self.parts.iter().any(Option::is_none) {
             return None;
         }
@@ -887,78 +997,171 @@ impl Defragmenter {
     }
 }
 
+/// Uplink state of one UDP session, kept by the datagram reader.
+struct Uplink {
+    packets: mpsc::Sender<Packet>,
+    fragments: Defragmenter,
+    activity: Arc<Activity>,
+    /// The last destination as sent and as parsed: a session mostly talks to one.
+    last: Option<(Bytes, Target)>,
+}
+
+impl Uplink {
+    /// The destination of `address`, parsed only when it changed.
+    fn target(&mut self, address: Bytes) -> Option<Target> {
+        if let Some((raw, target)) = &self.last
+            && *raw == address
+        {
+            return Some(target.clone());
+        }
+        let target = parse_target(std::str::from_utf8(&address).ok()?).ok()?;
+        self.last = Some((address, target.clone()));
+        Some(target)
+    }
+}
+
 async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) -> Result<()> {
-    let mut sessions = HashMap::<u32, (mpsc::Sender<Packet>, Defragmenter)>::new();
+    let mut sessions = HashMap::<u32, Uplink>::new();
     let mut relays = JoinSet::new();
     loop {
         let data = tokio::select! {
             data = connection.read_datagram() => data?,
             Some(_) = relays.join_next() => {
-                sessions.retain(|_, (sender, _)| !sender.is_closed());
+                sessions.retain(|_, uplink| !uplink.packets.is_closed());
                 continue;
             }
         };
-        let Some(datagram) = Datagram::parse(data) else {
+        let Some(datagram) = RawDatagram::parse(data) else {
             continue;
         };
-        if sessions
-            .get(&datagram.session)
-            .is_some_and(|(sender, _)| sender.is_closed())
-        {
-            sessions.remove(&datagram.session);
-        }
-        if !sessions.contains_key(&datagram.session) {
-            if sessions.len() >= MAX_UDP_SESSIONS {
-                continue;
+        let count = sessions.len();
+        let uplink = match sessions.entry(datagram.session) {
+            std::collections::hash_map::Entry::Occupied(entry)
+                if !entry.get().packets.is_closed() =>
+            {
+                entry.into_mut()
             }
-            let (sender, input) = mpsc::channel(64);
-            let (connection, session, id) = (connection.clone(), session.clone(), datagram.session);
-            relays.spawn(async move {
-                if let Err(error) = udp_session(connection, session, id, input).await {
-                    crate::log::emit(
-                        crate::log::session_level(&error),
-                        &format!("Hysteria UDP session closed: {error:#}"),
-                    );
+            entry => {
+                // A closed session's slot is reused.
+                let fresh = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
+                if count - usize::from(!fresh) >= MAX_UDP_SESSIONS {
+                    continue;
                 }
-            });
-            sessions.insert(datagram.session, (sender, Defragmenter::default()));
-        }
-        let (sender, defragmenter) = sessions.get_mut(&datagram.session).expect("session exists");
-        let Some(data) = defragmenter.push(&datagram) else {
+                // Packets go straight to the relay; the session task only
+                // carries replies and watches the idle time.
+                let (packets, input) = mpsc::channel(64);
+                let activity = Arc::new(Activity::new());
+                let (connection, session, id) =
+                    (connection.clone(), session.clone(), datagram.session);
+                let relay_activity = activity.clone();
+                relays.spawn(async move {
+                    if let Err(error) =
+                        udp_session(connection, session, id, input, relay_activity).await
+                    {
+                        crate::log::emit(
+                            crate::log::session_level(&error),
+                            "proxy/hysteria/inbound",
+                            &format!("UDP session closed: {error:#}"),
+                        );
+                    }
+                });
+                let uplink = Uplink {
+                    packets,
+                    fragments: Defragmenter::default(),
+                    activity,
+                    last: None,
+                };
+                match entry {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.insert(uplink);
+                        entry.into_mut()
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(uplink),
+                }
+            }
+        };
+        let RawDatagram {
+            packet,
+            fragment,
+            count,
+            address,
+            data,
+            ..
+        } = datagram;
+        let Some(data) = uplink.fragments.push_part(packet, fragment, count, data) else {
             continue;
         };
-        let Ok(target) = parse_target(&datagram.address) else {
+        let Some(target) = uplink.target(address) else {
             continue;
         };
-        let _ = sender.try_send(Packet {
+        uplink.activity.touch();
+        // The datagram's own buffer becomes the packet when nothing else holds it.
+        let _ = uplink.packets.try_send(Packet {
             target,
-            data: data.to_vec(),
+            data: data.into(),
         });
     }
 }
 
-/// Last-activity clock of one UDP session, shared by the uplink and downlink halves.
-struct Activity {
-    start: tokio::time::Instant,
-    last_ms: std::sync::atomic::AtomicU64,
+/// The replies of one UDP session, encoded and queued on the connection by
+/// the task that receives them from the destination.
+pub(crate) struct Replies {
+    connection: quinn::Connection,
+    id: u32,
+    activity: Arc<Activity>,
+    /// Packet ids of fragmented replies, and the last source address as
+    /// sent: replies of a session mostly come from one address.
+    state: std::sync::Mutex<(u16, Option<(Target, Arc<str>)>)>,
+    /// Set when a reply could not be queued: the session ends, as it did
+    /// when replies had a task of their own.
+    failed: tokio::sync::Notify,
 }
 
-impl Activity {
-    fn new() -> Self {
-        Self {
-            start: tokio::time::Instant::now(),
-            last_ms: std::sync::atomic::AtomicU64::new(0),
+impl Replies {
+    /// Err ends the session: the connection is gone.
+    pub(crate) async fn send(&self, reply: Packet) -> Result<(), ()> {
+        self.activity.touch();
+        let Some(limit) = self.connection.max_datagram_size() else {
+            return Ok(());
+        };
+        let (next, address) = {
+            let mut state = self.state.lock().unwrap();
+            state.0 = state.0.wrapping_add(1).max(1);
+            if state
+                .1
+                .as_ref()
+                .is_none_or(|(target, _)| *target != reply.target)
+            {
+                state.1 = Some((reply.target.clone(), reply.target.authority().into()));
+            }
+            (state.0, state.1.as_ref().expect("reply address").1.clone())
+        };
+        if let Some(whole) = encode_whole(self.id, &address, &reply.data, limit) {
+            return self.queue(whole).await;
         }
+        let datagram = Datagram {
+            session: self.id,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address: address.to_string(),
+            data: reply.data.into(),
+        };
+        for part in datagram.fragments(limit, next) {
+            self.queue(part.encode()).await?;
+        }
+        Ok(())
     }
 
-    fn touch(&self) {
-        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn deadline(&self, idle: Duration) -> tokio::time::Instant {
-        let last = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
-        self.start + Duration::from_millis(last) + idle
+    /// Queues a datagram, waiting for room; a failure ends the session (a
+    /// lost connection also ends it through `closed()`).
+    async fn queue(&self, datagram: Bytes) -> Result<(), ()> {
+        let result = self.connection.send_datagram_wait(datagram).await;
+        if result.is_err() {
+            // A stored permit: the session sees it even if not waiting yet.
+            self.failed.notify_one();
+        }
+        result.map_err(drop)
     }
 }
 
@@ -966,65 +1169,28 @@ async fn udp_session(
     connection: quinn::Connection,
     session: Arc<Session>,
     id: u32,
-    mut input: mpsc::Receiver<Packet>,
+    input: mpsc::Receiver<Packet>,
+    activity: Arc<Activity>,
 ) -> Result<()> {
-    let (packets, packet_rx) = mpsc::channel(32);
-    let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
     let ctx = ContextInfo {
         backend: &session.backend,
         traffic: session.traffic.clone(),
         sniffing: &session.inbound.sniffing,
         flow: session.flow(),
     };
-    let activity = Activity::new();
+    // Idle time counts traffic in both directions, as Go's InterConn does.
     let idle = session.inbound.udp_idle;
-    let send = async {
-        // Idle time counts traffic in both directions, as Go's InterConn does.
-        loop {
-            let deadline = activity.deadline(idle);
-            tokio::select! {
-                packet = input.recv() => {
-                    let Some(packet) = packet else { break };
-                    activity.touch();
-                    if packets.send(packet).await.is_err() {
-                        break;
-                    }
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    if activity.deadline(idle) <= tokio::time::Instant::now() {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    let receive = async {
-        let mut next: u16 = 0;
-        while let Some(reply) = replies.recv().await {
-            activity.touch();
-            let Some(limit) = connection.max_datagram_size() else {
-                continue;
-            };
-            next = next.wrapping_add(1).max(1);
-            let datagram = Datagram {
-                session: id,
-                packet: 0,
-                fragment: 0,
-                count: 1,
-                address: reply.target.authority(),
-                data: reply.data.into(),
-            };
-            for part in datagram.fragments(limit, next) {
-                connection.send_datagram_wait(part.encode()).await?;
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
+    let replies = Arc::new(Replies {
+        connection,
+        id,
+        activity: activity.clone(),
+        state: Default::default(),
+        failed: tokio::sync::Notify::new(),
+    });
     tokio::select! {
-        result = send => result,
-        result = receive => result,
-        result = udp::relay_packets(packet_rx, reply_tx, &ctx) => result,
+        () = until_idle(&activity, idle) => Ok(()),
+        () = replies.failed.notified() => bail!("Hysteria UDP reply failed"),
+        result = udp::relay_packets(input, udp::Replies::Hysteria(replies.clone()), &ctx) => result,
     }
 }
 
@@ -1066,6 +1232,32 @@ mod tests {
         assert!(inbound.ignore_client_bandwidth);
         assert_eq!(inbound.udp_idle, Duration::from_secs(30));
         assert_eq!(inbound.address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn xray_masq_fields_fill_the_masquerade() {
+        let inbound = Inbound::parse(inbound_json(
+            serde_json::json!({
+                "version": 2,
+                "masqType": "string",
+                "masqString": "hello",
+                "masqStringStatusCode": 204,
+                "masqStringHeaders": {"x-test": "1"}
+            }),
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        let Masquerade::Text {
+            content,
+            headers,
+            status,
+        } = inbound.masquerade.as_ref()
+        else {
+            panic!("expected a text masquerade");
+        };
+        assert_eq!(content.as_ref(), b"hello");
+        assert_eq!(headers.get("x-test").map(String::as_str), Some("1"));
+        assert_eq!(*status, 204);
     }
 
     #[test]
@@ -1184,6 +1376,70 @@ mod tests {
         assert_eq!(varint_len(64), 2);
         assert_eq!(varint_len(16_384), 4);
         assert_eq!(varint_len(1 << 30), 8);
+    }
+
+    #[test]
+    fn whole_datagrams_encode_like_datagram() {
+        let datagram = Datagram {
+            session: 5,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address: "example.com:443".into(),
+            data: Bytes::from_static(b"payload"),
+        };
+        let wire = datagram.encode();
+        assert_eq!(
+            encode_whole(5, "example.com:443", b"payload", wire.len()).unwrap(),
+            wire
+        );
+        assert!(encode_whole(5, "example.com:443", b"payload", wire.len() - 1).is_none());
+        let raw = RawDatagram::parse(wire).unwrap();
+        assert_eq!(&raw.address[..], b"example.com:443");
+        assert_eq!(&raw.data[..], b"payload");
+    }
+
+    #[test]
+    fn uplink_parses_a_destination_once_per_change() {
+        let (packets, _input) = mpsc::channel(1);
+        let mut uplink = Uplink {
+            packets,
+            fragments: Defragmenter::default(),
+            activity: Arc::new(Activity::new()),
+            last: None,
+        };
+        let a = uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap();
+        assert_eq!(a.port, 53);
+        assert_eq!(
+            uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap(),
+            a
+        );
+        let b = uplink.target(Bytes::from_static(b"a.test:443")).unwrap();
+        assert!(matches!(b.host, Host::Name(_)));
+        assert!(uplink.target(Bytes::from_static(b"\xff:1")).is_none());
+        assert!(uplink.target(Bytes::from_static(b"a.test")).is_none());
+        // A bad address does not replace the cached one.
+        assert_eq!(uplink.target(Bytes::from_static(b"a.test:443")).unwrap(), b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_follows_activity() {
+        let activity = Arc::new(Activity::new());
+        let idle = Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+        let toucher = {
+            let activity = activity.clone();
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_secs(40)).await;
+                    activity.touch();
+                }
+            })
+        };
+        until_idle(&activity, idle).await;
+        toucher.await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_secs(180) && elapsed < Duration::from_secs(182));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1348,6 +1604,7 @@ mod tests {
             fingerprint: None,
             mask: UdpMask::default(),
             mark: 0,
+            device: String::new(),
             strategy: crate::address::Strategy::default(),
         })?;
 

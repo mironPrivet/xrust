@@ -89,6 +89,12 @@ impl Api {
         operation: TypedMessage,
     ) -> Result<Response<AlterInboundResponse>, Status> {
         let mut users = users.write().unwrap();
+        // Xray: the 2022 relay server is not a UserManager.
+        if users.values().any(|client| client.is_relay()) {
+            return Err(Status::unimplemented(
+                "Shadowsocks 2022 relay inbound does not support user changes",
+            ));
+        }
         match operation.r#type.as_str() {
             "xray.app.proxyman.command.AddUserOperation" => {
                 let user = decode::<AddUserOperation>(&operation.value)?
@@ -128,16 +134,17 @@ impl Api {
                 .map_err(|_| Status::invalid_argument("invalid Shadowsocks account"))?;
                 let mut client = client;
                 client.user = client.user.with_dynamic();
-                if users
-                    .values()
-                    .any(|old| old.user.email == client.user.email && old.same_key(&client))
-                {
+                let same_email = || users.keys_with_email(&client.user.email, false);
+                if same_email().any(|id| users[id].same_key(&client)) {
                     return Ok(Response::new(AlterInboundResponse {}));
                 }
+                let secret = crate::state::Account::secret(&client).unwrap_or_default();
                 if users.contains_key(&client.id())
+                    || same_email().next().is_some()
                     || users
-                        .values()
-                        .any(|old| old.user.email == client.user.email || old.same_key(&client))
+                        .keys_with_secret(secret)
+                        .iter()
+                        .any(|id| users[id].same_key(&client))
                 {
                     return Err(Status::already_exists("user already exists"));
                 }
@@ -146,10 +153,7 @@ impl Api {
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&operation.value)?.email;
                 // Xray validator.go: emails are matched case-insensitively.
-                let id = users
-                    .values()
-                    .find(|client| client.user.email.eq_ignore_ascii_case(&email))
-                    .map(|client| client.id());
+                let id = users.keys_with_email(&email, true).next().copied();
                 if let Some(id) = id {
                     if let Some(client) = users.remove(&id) {
                         client.user.cancel();
@@ -211,9 +215,7 @@ impl Api {
                     return Ok(Response::new(AlterInboundResponse {}));
                 }
                 if users.contains_key(&key)
-                    || users.values().any(|old| {
-                        old.user.email == client.user.email && !client.user.email.is_empty()
-                    })
+                    || !client.user.email.is_empty() && users.has_email(&client.user.email)
                 {
                     return Err(Status::already_exists("user already exists"));
                 }
@@ -221,13 +223,13 @@ impl Api {
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
-                users.write().unwrap().retain(|_, client| {
-                    let keep = client.user.email != email;
-                    if !keep {
+                let mut users = users.write().unwrap();
+                let keys: Vec<String> = users.keys_with_email(&email, false).cloned().collect();
+                for key in keys {
+                    if let Some(client) = users.remove(&key) {
                         client.user.cancel();
                     }
-                    keep
-                });
+                }
                 self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
@@ -325,7 +327,7 @@ pub async fn serve_tcp_with_reloader(
         backend,
         reloader,
     };
-    println!("gRPC API ready on {address}");
+    crate::log::info("app/commander", &format!("gRPC API listening on {address}"));
     build_server(api).serve(address).await?;
     Ok(())
 }
@@ -1239,7 +1241,7 @@ impl HandlerService for Api {
                             map.insert(user_key(id), client);
                         }
                     }
-                    users = Some(Arc::new(std::sync::RwLock::new(map)));
+                    users = Some(Arc::new(std::sync::RwLock::new(map.into())));
                 }
                 "shadowsocks" => {
                     let method_str = val
@@ -1254,7 +1256,7 @@ impl HandlerService for Api {
                         "xray.proxy.shadowsocks.ServerConfig".to_owned()
                     };
                     ss2022 = parsed_ss2022;
-                    ss_users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                    ss_users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
                 }
                 "dokodemo-door" => {
                     proxy_type = "xray.proxy.dokodemo.Config".to_owned();
@@ -1277,14 +1279,14 @@ impl HandlerService for Api {
                     if proxy_type.is_empty() {
                         proxy_type = "xray.proxy.vless.inbound.Config".to_owned();
                     }
-                    users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                    users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
                 }
                 "xray.proxy.shadowsocks.ServerConfig" => {
-                    ss_users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                    ss_users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
                 }
                 "xray.proxy.shadowsocks_2022.ServerConfig"
                 | "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => {
-                    ss_users = Some(Arc::new(std::sync::RwLock::new(HashMap::new())));
+                    ss_users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
                 }
                 "xray.proxy.dokodemo.Config"
                 | "xray.proxy.socks.ServerConfig"
@@ -1581,7 +1583,10 @@ impl HandlerService for Api {
                 .and_then(|user| user.account)
                 .and_then(|account| crate::retired::named(&account.r#type))
         {
-            eprintln!("inbound {}: {}", request.tag, crate::retired::message(name));
+            crate::log::warn(
+                "app/proxyman/command",
+                &format!("inbound {}: {}", request.tag, crate::retired::message(name)),
+            );
             return Err(Status::unimplemented(crate::retired::message(name)));
         }
         let _guard = self.state.mutations.lock().await;
@@ -1635,9 +1640,7 @@ impl HandlerService for Api {
                         return Ok(Response::new(AlterInboundResponse {}));
                     }
                     if users.contains_key(&key)
-                        || users
-                            .values()
-                            .any(|old| old.email == client.email && !client.email.is_empty())
+                        || !client.email.is_empty() && users.has_email(&client.email)
                     {
                         return Err(Status::already_exists("user already exists"));
                     }
@@ -1657,8 +1660,9 @@ impl HandlerService for Api {
                 let id = users
                     .read()
                     .unwrap()
-                    .iter()
-                    .find_map(|(id, user)| (user.email == email).then_some(*id));
+                    .keys_with_email(&email, false)
+                    .next()
+                    .copied();
                 if let Some(id) = id {
                     self.forward(&request.tag, &op.r#type, op.value).await?;
                     if let Some(user) = users.write().unwrap().remove(&id) {
@@ -2081,16 +2085,13 @@ impl StatsService for Api {
                 .await;
             }
         }
-        let counters = self
+        let value = self
             .state
             .stats
             .counters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let value = counters
             .get(&request.name)
             .ok_or_else(|| Status::not_found(format!("{} not found.", request.name)))?;
-        Ok(make_stat(request.name, read_counter(value, request.reset)))
+        Ok(make_stat(request.name, read_counter(&value, request.reset)))
     }
 
     async fn query_stats(
@@ -2098,22 +2099,16 @@ impl StatsService for Api {
         request: Request<QueryStatsRequest>,
     ) -> Result<Response<QueryStatsResponse>, Status> {
         let request = request.into_inner();
-        let mut stat: Vec<_> = {
-            let counters = self
-                .state
-                .stats
-                .counters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            counters
-                .iter()
-                .filter(|(name, _)| name.contains(&request.pattern))
-                .map(|(name, value)| Stat {
-                    name: name.clone(),
+        // One shard read-locked at a time: new sessions are not held up by the scan.
+        let mut stat = Vec::new();
+        self.state.stats.counters.for_each(|name, value| {
+            if name.contains(&request.pattern) {
+                stat.push(Stat {
+                    name: name.to_owned(),
                     value: read_counter(value, request.reset),
-                })
-                .collect()
-        };
+                });
+            }
+        });
         if let Some(router) = self.backend.go()
             && !request.pattern.starts_with("user")
             && !request.pattern.starts_with("inbound")
@@ -2202,30 +2197,14 @@ impl StatsService for Api {
             );
         }
         if request.include_traffic {
-            let counters = self
-                .state
-                .stats
-                .counters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (name, value) in counters.iter() {
-                let Some((email, direction)) = name
-                    .strip_prefix("user>>>")
-                    .and_then(|name| name.split_once(">>>traffic>>>"))
-                else {
-                    continue;
-                };
-                // Only online users are reported, and only their counters reset.
-                let Some(user) = users.get_mut(email) else {
-                    continue;
-                };
+            // Only online users are reported, and only their counters reset.
+            let counters = &self.state.stats.counters;
+            for (email, user) in &mut users {
                 let traffic = user.traffic.get_or_insert_default();
-                let value = read_counter(value, request.reset);
-                if direction == "uplink" {
-                    traffic.uplink = value;
-                } else {
-                    traffic.downlink = value;
-                }
+                let read =
+                    |direction| counters.read_traffic("user", email, direction, request.reset);
+                traffic.uplink = read("uplink").unwrap_or_default();
+                traffic.downlink = read("downlink").unwrap_or_default();
             }
         }
         Ok(Response::new(GetUsersStatsResponse {
@@ -2386,7 +2365,7 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
-                Arc::new(RwLock::new(users)),
+                Arc::new(RwLock::new(users.into())),
             )])),
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),
@@ -2454,8 +2433,9 @@ mod tests {
         )
         .unwrap();
         let id = account.id();
-        let users: Arc<crate::shadowsocks::Users> =
-            Arc::new(RwLock::new(HashMap::from([(id, account)])));
+        let users: Arc<crate::shadowsocks::Users> = Arc::new(RwLock::new(
+            crate::state::UserMap::from_iter([(id, account)]),
+        ));
         api.state
             .shadowsocks
             .write()
@@ -2469,7 +2449,7 @@ mod tests {
         // chacha20 2022 has no user list: AddUser is unimplemented, as in Xray.
         api.state.shadowsocks.write().unwrap().insert(
             "ss-chacha".to_owned(),
-            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(Default::default())),
         );
         api.state.ss2022.write().unwrap().insert(
             "ss-chacha".to_owned(),
@@ -2570,7 +2550,7 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
-                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(RwLock::new(Default::default())),
             )])),
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),

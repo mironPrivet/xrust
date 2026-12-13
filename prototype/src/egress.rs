@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU64;
@@ -232,9 +233,12 @@ impl Egress {
         let stream = outbound.stream;
         let mux = outbound.mux;
         if outbound.protocol != "vless" && mux.as_ref().is_some_and(|m| m.enabled) {
-            eprintln!(
-                "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
-                outbound.tag
+            crate::log::warn(
+                "infra/conf",
+                &format!(
+                    "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
+                    outbound.tag
+                ),
             );
         }
         let empty = |value: &serde_json::Value| {
@@ -286,8 +290,9 @@ impl Egress {
             "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
-                let stream = proxy_stream(&outbound.tag, stream)?;
-                Self::Http(only(proxy.servers, "HTTP server")?.with_sockopt(stream.sockopt))
+                let server = proxy.into_server()?;
+                let stream = proxy_stream(&outbound.tag, stream, &server.address, true)?;
+                Self::Http(server.with_stream(stream))
             }
             "socks" => {
                 let server = if settings.get("servers").is_some() {
@@ -298,8 +303,8 @@ impl Egress {
                 } else {
                     serde_json::from_value(settings)?
                 };
-                let stream = proxy_stream(&outbound.tag, stream)?;
-                Self::Socks(SocksProxy::from_config(server)?.with_sockopt(stream.sockopt))
+                let stream = proxy_stream(&outbound.tag, stream, &server.address, false)?;
+                Self::Socks(SocksProxy::from_config(server)?.with_stream(stream))
             }
             "vless" => {
                 Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
@@ -313,32 +318,136 @@ impl Egress {
 }
 /// `streamSettings` of a socks/http outbound.
 ///
-/// Xray applies `sockopt` to these outbounds and ignores transport fields they
-/// do not use, so only `sockopt` is read here and unknown keys are not treated
-/// as an error.
+/// Xray applies the security layer and `sockopt` to the connection to the
+/// proxy server. Transport fields beyond raw TCP are reported when they cannot
+/// be applied.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProxyStream {
     #[serde(default)]
     sockopt: OutboundSockopt,
+    #[serde(default)]
+    security: String,
+    #[serde(default)]
+    network: String,
+    // Kept as values: Xray ignores them unless `security` asks for them.
+    tls_settings: Option<serde_json::Value>,
+    reality_settings: Option<serde_json::Value>,
 }
 
-fn proxy_stream(tag: &str, stream: serde_json::Value) -> Result<ProxyStream> {
+struct ProxyConnection {
+    sockopt: OutboundSockopt,
+    security: VlessSecurity,
+}
+
+fn proxy_stream(
+    tag: &str,
+    stream: serde_json::Value,
+    address: &str,
+    http1_only: bool,
+) -> Result<ProxyConnection> {
     if stream.is_null() || stream.as_object().is_some_and(|object| object.is_empty()) {
-        return Ok(ProxyStream::default());
+        return Ok(ProxyConnection {
+            sockopt: OutboundSockopt::default(),
+            security: VlessSecurity::Plain,
+        });
     }
-    let parsed: ProxyStream = serde_json::from_value(stream)
+    let mut parsed: ProxyStream = serde_json::from_value(stream)
         .with_context(|| format!("invalid socks/http stream settings for outbound {tag}"))?;
     parsed.sockopt.validate()?;
+    if !matches!(
+        parsed.network.to_ascii_lowercase().as_str(),
+        "" | "tcp" | "raw"
+    ) {
+        crate::log::warn(
+            "infra/conf",
+            &format!(
+                "outbound {tag}: streamSettings.network={} is not applied to socks/http outbounds",
+                parsed.network
+            ),
+        );
+    }
+    let mut security = match parsed.security.to_ascii_lowercase().as_str() {
+        "" | "none" => VlessSecurity::Plain,
+        "tls" => {
+            let mut tls: CascadeTls = serde_json::from_value(
+                parsed
+                    .tls_settings
+                    .take()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            )
+            .with_context(|| format!("unsupported TLS settings for outbound {tag}"))?;
+            if http1_only {
+                if !tls.alpn.is_empty() && tls.alpn != ["http/1.1"] {
+                    crate::log::warn(
+                        "infra/conf",
+                        &format!(
+                            "outbound {tag}: alpn {:?} is narrowed to http/1.1 for the HTTP proxy",
+                            tls.alpn
+                        ),
+                    );
+                }
+                tls.alpn = vec!["http/1.1".into()];
+            }
+            tls.compile(address)?
+        }
+        "reality" => serde_json::from_value::<CascadeReality>(
+            parsed
+                .reality_settings
+                .take()
+                .context("missing REALITY settings for socks/http outbound")?,
+        )
+        .with_context(|| format!("unsupported REALITY settings for outbound {tag}"))?
+        .compile()?,
+        other => bail!("unsupported socks/http outbound security {other}"),
+    };
+    if let VlessSecurity::Tls { config, alpn, .. } = &mut security
+        && let Some(config) = Arc::get_mut(config)
+    {
+        config.alpn_protocols = alpn
+            .iter()
+            .map(|text| text.as_bytes().to_vec().into())
+            .collect();
+    }
     if parsed.sockopt.domain_strategy.resolves() || !parsed.sockopt.dialer_proxy.is_empty() {
-        crate::log::emit(
-            crate::log::Level::Warning,
+        crate::log::warn(
+            "infra/conf",
             &format!(
                 "outbound {tag}: streamSettings.sockopt domainStrategy/dialerProxy are not applied to socks/http outbounds"
             ),
         );
     }
-    Ok(parsed)
+    Ok(ProxyConnection {
+        sockopt: parsed.sockopt,
+        security,
+    })
+}
+
+/// The connection to a proxy server with its configured security layer.
+async fn connect_proxy(
+    host: &str,
+    port: u16,
+    sockopt: &OutboundSockopt,
+    security: &VlessSecurity,
+) -> Result<(Box<dyn Tunnel>, SocketAddr)> {
+    let tcp = connect_sockopt(host, port, sockopt).await?;
+    let peer = tcp.peer_addr()?;
+    let stream: Box<dyn Tunnel> = match security {
+        VlessSecurity::Plain => Box::new(tcp),
+        VlessSecurity::Tls {
+            config,
+            name,
+            ech_resolver,
+            ..
+        } => {
+            let tls_config = match ech_resolver {
+                Some(resolver) => resolver.resolve_config(config).await?,
+                None => config.clone(),
+            };
+            Box::new(TlsStream::connect_masked(tcp, tls_config, name.clone(), None).await?)
+        }
+    };
+    Ok((stream, peer))
 }
 
 /// Connect to a proxy server, honouring the outbound `sockopt` the same way a
@@ -776,6 +885,39 @@ impl Direct {
         target: &Target,
         allow_private: bool,
     ) -> Result<Vec<SocketAddr>> {
+        self.addresses_prefetched(router, target, allow_private, None)
+            .await
+    }
+
+    /// Whether dialing `target` asks the system resolver for exactly its name,
+    /// the lookup routing does without a `dns` section: no redirect, AsIs.
+    fn dials_by_system_name(&self, target: &Target) -> bool {
+        self.redirect_host.is_none()
+            && self.redirect_port == 0
+            && !self.sockopt.domain_strategy.resolves()
+            && !self.target_strategy.resolves()
+            && matches!(target.host, Host::Name(_))
+    }
+
+    /// Like [`Self::addresses`]; `prefetched` is the system resolver's answer for
+    /// `target` that routing already has, dialed when this outbound would ask the
+    /// same resolver for the same name ([`Self::dials_by_system_name`]).
+    pub async fn addresses_prefetched(
+        &self,
+        router: &Router,
+        target: &Target,
+        allow_private: bool,
+        prefetched: Option<&[IpAddr]>,
+    ) -> Result<Vec<SocketAddr>> {
+        if let Some(ips) = prefetched
+            && self.dials_by_system_name(target)
+        {
+            let addresses = ips
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, target.port))
+                .collect();
+            return self.permitted(addresses, allow_private);
+        }
         let redirected;
         let effective = if self.redirect_host.is_some() || self.redirect_port != 0 {
             redirected = Target {
@@ -798,7 +940,15 @@ impl Direct {
         } else {
             self.target_strategy
         };
-        let mut addresses = router.resolve_as(effective, strategy).await?;
+        let addresses = router.resolve_as(effective, strategy).await?;
+        self.permitted(addresses, allow_private)
+    }
+
+    fn permitted(
+        &self,
+        mut addresses: Vec<SocketAddr>,
+        allow_private: bool,
+    ) -> Result<Vec<SocketAddr>> {
         addresses.retain(|address| {
             let matched = self
                 .final_rules
@@ -845,7 +995,12 @@ impl Direct {
             None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
             None => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
-        let socket = crate::address::bind_udp(SocketAddr::new(source, 0)).await?;
+        let socket = crate::address::bind_udp_with(
+            SocketAddr::new(source, 0),
+            self.sockopt.mark,
+            &self.sockopt.interface,
+        )
+        .await?;
         socket.connect(address).await?;
         for noise in &self.compiled_noises {
             if noise.matches(address) {
@@ -1175,11 +1330,13 @@ pub struct SocksProxy {
     port: u16,
     auth: Option<(String, String)>,
     sockopt: OutboundSockopt,
+    security: VlessSecurity,
 }
 
 impl SocksProxy {
-    fn with_sockopt(mut self, sockopt: OutboundSockopt) -> Self {
-        self.sockopt = sockopt;
+    fn with_stream(mut self, stream: ProxyConnection) -> Self {
+        self.sockopt = stream.sockopt;
+        self.security = stream.security;
         self
     }
 
@@ -1206,11 +1363,14 @@ impl SocksProxy {
             port: config.port,
             auth,
             sockopt: OutboundSockopt::default(),
+            security: VlessSecurity::Plain,
         })
     }
 
-    pub async fn socks_request(&self, command: u8, target: &Target) -> Result<(TcpStream, Target)> {
-        let mut stream = connect_sockopt(&self.address, self.port, &self.sockopt).await?;
+    async fn open(&self, command: u8, target: &Target) -> Result<(Box<dyn Tunnel>, Target)> {
+        let (mut boxed, peer) =
+            connect_proxy(&self.address, self.port, &self.sockopt, &self.security).await?;
+        let stream = &mut *boxed;
         if let Some((user, pass)) = &self.auth {
             stream.write_all(&[5, 2, 0, 2]).await?;
             let mut hello = [0; 2];
@@ -1244,11 +1404,37 @@ impl SocksProxy {
         let mut reply = [0; 3];
         stream.read_exact(&mut reply).await?;
         ensure!(reply == [5, 0, 0], "SOCKS proxy rejected the request");
-        let mut bound = read_socks_target(&mut stream).await?;
+        let mut bound = read_socks_target(stream).await?;
         if matches!(bound.host, Host::Ip(ip) if ip.is_unspecified()) {
-            bound.host = Host::Ip(stream.peer_addr()?.ip());
+            bound.host = Host::Ip(peer.ip());
         }
-        Ok((stream, bound))
+        Ok((boxed, bound))
+    }
+
+    pub async fn socks_connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
+        Ok(self.open(1, target).await?.0)
+    }
+
+    /// The control connection and the relay address for UDP associate.
+    pub async fn socks_udp_associate(&self) -> Result<(Box<dyn Tunnel>, Target)> {
+        let any = Target {
+            host: Host::Ip(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            port: 0,
+        };
+        self.open(3, &any).await
+    }
+
+    /// A UDP socket to the relay, carrying this outbound's `sockopt`.
+    pub async fn udp_socket(&self, address: SocketAddr) -> Result<Arc<UdpSocket>> {
+        let bind = if address.is_ipv4() {
+            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let socket =
+            crate::address::bind_udp_with(bind, self.sockopt.mark, &self.sockopt.interface).await?;
+        socket.connect(address).await?;
+        Ok(Arc::new(socket))
     }
 }
 
@@ -1271,7 +1457,7 @@ pub fn put_socks_target(buf: &mut Vec<u8>, target: &Target) -> Result<()> {
     Ok(())
 }
 
-pub async fn read_socks_target(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
+pub async fn read_socks_target(input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<Target> {
     let host = match input.read_u8().await? {
         1 => Host::Ip(IpAddr::from(input.read_u32().await?.to_be_bytes())),
         4 => Host::Ip(IpAddr::from(input.read_u128().await?.to_be_bytes())),
@@ -1297,8 +1483,12 @@ pub struct HttpProxy {
     port: u16,
     #[serde(default)]
     users: Vec<HttpUser>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
     #[serde(skip)]
     sockopt: OutboundSockopt,
+    #[serde(skip)]
+    security: VlessSecurity,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1308,28 +1498,98 @@ struct HttpUser {
     pass: String,
 }
 
+/// Xray writes one server flat into `settings`; older profiles nest `servers`.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HttpSettings {
+    #[serde(default)]
     servers: Vec<HttpProxy>,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    pass: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default, rename = "level")]
+    _level: u32,
+    #[serde(default, rename = "email")]
+    _email: String,
+}
+
+impl HttpSettings {
+    fn into_server(self) -> Result<HttpProxy> {
+        if !self.servers.is_empty() {
+            let mut server = only(self.servers, "HTTP server")?;
+            if !self.headers.is_empty() {
+                server.headers = self.headers;
+            }
+            return Ok(server);
+        }
+        ensure!(
+            !self.address.is_empty() && self.port != 0,
+            "HTTP server missing"
+        );
+        let users = if self.user.is_empty() && self.pass.is_empty() {
+            Vec::new()
+        } else {
+            vec![HttpUser {
+                user: self.user,
+                pass: self.pass,
+            }]
+        };
+        Ok(HttpProxy {
+            address: self.address,
+            port: self.port,
+            users,
+            headers: self.headers,
+            sockopt: OutboundSockopt::default(),
+            security: VlessSecurity::Plain,
+        })
+    }
 }
 
 impl HttpProxy {
-    fn with_sockopt(mut self, sockopt: OutboundSockopt) -> Self {
-        self.sockopt = sockopt;
+    fn with_stream(mut self, stream: ProxyConnection) -> Self {
+        self.sockopt = stream.sockopt;
+        self.security = stream.security;
         self
     }
 
-    pub async fn connect(&self, target: &Target) -> Result<TcpStream> {
+    pub async fn connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
         if let Host::Name(name) = &target.host {
             validate_domain(name)?;
         }
         let authority = target.authority();
-        let mut stream = connect_sockopt(&self.address, self.port, &self.sockopt).await?;
+        let (mut boxed, _) =
+            connect_proxy(&self.address, self.port, &self.sockopt, &self.security).await?;
+        let stream = &mut *boxed;
+        let has = |name: &str| {
+            self.headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(name))
+        };
+        // As Xray (Go's `Request.Write`): `Host` is always the CONNECT target and
+        // a `Host` entry in `headers` is dropped.
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-        if let Some(user) = self.users.first() {
+        if let Some(user) = self.users.first()
+            && !has("proxy-authorization")
+        {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
             request.push_str(&format!("Proxy-Authorization: Basic {credentials}\r\n"));
+        }
+        for (name, value) in &self.headers {
+            ensure!(
+                !name.contains(['\r', '\n']) && !value.contains(['\r', '\n']),
+                "HTTP proxy header contains a line break"
+            );
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            request.push_str(&format!("{name}: {value}\r\n"));
         }
         stream.write_all((request + "\r\n").as_bytes()).await?;
         let mut headers = Vec::new();
@@ -1342,7 +1602,7 @@ impl HttpProxy {
             .next()
             .and_then(|line| line.split_ascii_whitespace().nth(1));
         ensure!(status == Some("200"), "HTTP proxy rejected CONNECT");
-        Ok(stream)
+        Ok(boxed)
     }
 }
 
@@ -1421,7 +1681,10 @@ fn hysteria(
             host,
             port: settings.port,
         },
-        name: tls.server_name.unwrap_or(settings.address),
+        name: tls
+            .server_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(settings.address),
         auth: stream.hysteria_settings.auth,
         crypto: crate::quic::client_crypto(
             parse_pins(&tls.pinned_peer_cert_sha256)?,
@@ -1432,6 +1695,7 @@ fn hysteria(
         fingerprint: quic_profile,
         mask: crate::udpmask::UdpMask::compile(&finalmask.udp, true)?,
         mark: stream.sockopt.mark,
+        device: stream.sockopt.interface,
         strategy: stream.sockopt.domain_strategy,
     })
 }
@@ -1458,8 +1722,9 @@ pub struct VlessProxy {
     encryption: Option<Arc<crate::vless_enc::ClientInstance>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 enum VlessSecurity {
+    #[default]
     Plain,
     Tls {
         config: Arc<ClientConfig>,
@@ -1648,8 +1913,10 @@ struct OutboundSockopt {
     tcp_max_seg: u32,
     #[serde(default)]
     tcp_user_timeout: u64,
-    #[serde(default, rename = "tcpcongestion", alias = "tcpCongestion")]
+    #[serde(default, rename = "tcpCongestion")]
     tcp_congestion: String,
+    #[serde(default, rename = "tcpcongestion")]
+    tcp_congestion_lower: String,
     #[serde(default)]
     dialer_proxy: String,
     /// These settings are the download's too (XHTTP `downloadSettings`).
@@ -1657,8 +1924,9 @@ struct OutboundSockopt {
     penetrate: bool,
     #[serde(default, rename = "tproxy")]
     _tproxy: String,
-    #[serde(default, rename = "interface")]
-    _interface: String,
+    /// Pins the outbound sockets to a device (`SO_BINDTODEVICE`), e.g. a WARP tunnel.
+    #[serde(default)]
+    interface: String,
     #[serde(default, rename = "v6only")]
     _v6only: bool,
     #[serde(default, rename = "tcpMptcp")]
@@ -1669,20 +1937,22 @@ struct OutboundSockopt {
 
 impl OutboundSockopt {
     fn validate(&self) -> Result<()> {
-        // Binding to a device is not implemented: do not silently use the default route.
-        ensure!(
-            self._interface.is_empty(),
-            "sockopt.interface is not supported"
-        );
-        Ok(())
+        // The device is bound when sockets are made, not here: a tunnel that is
+        // down at start-up fails its own connections, not the whole config.
+        address::check_device(&self.interface)
     }
 
     fn connect_options(&self) -> address::Options {
         address::Options {
             max_segment: self.tcp_max_seg,
             user_timeout_ms: self.tcp_user_timeout,
-            congestion: self.tcp_congestion.clone(),
+            congestion: if self.tcp_congestion_lower.is_empty() {
+                self.tcp_congestion.clone()
+            } else {
+                self.tcp_congestion_lower.clone()
+            },
             bind: None,
+            device: self.interface.clone(),
         }
     }
 
@@ -1690,7 +1960,7 @@ impl OutboundSockopt {
         socket.set_nodelay(true)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.mark != 0 {
-            SockRef::from(socket).set_mark(self.mark)?;
+            address::tolerate(SockRef::from(socket).set_mark(self.mark), "mark");
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = self.mark;
@@ -2134,6 +2404,7 @@ impl VlessProxy {
             .resolve_as(&self.endpoint.target(), self.sockopt.domain_strategy)
             .await?;
         let mark = self.sockopt.mark;
+        let device = self.sockopt.interface.as_str();
         let mut failure = None;
         for address in addresses {
             let attempt = tokio::time::timeout(
@@ -2144,6 +2415,7 @@ impl VlessProxy {
                     quic.clone(),
                     &self.udp_mask,
                     mark,
+                    device,
                 ),
             )
             .await;
@@ -2410,7 +2682,10 @@ impl CascadeTls {
 
     fn compile(self, address: &str) -> Result<VlessSecurity> {
         ensure!(!self.allow_insecure, "allowInsecure is not supported");
-        let server_name_str = self.server_name.unwrap_or_else(|| address.to_owned());
+        let server_name_str = self
+            .server_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| address.to_owned());
         let name = ServerName::try_from(server_name_str.clone())?;
         let pins = parse_pins(&self.pinned_peer_cert_sha256)?;
         let profile = parse_client_hello_profile(&self.fingerprint, false)?;
@@ -3144,6 +3419,144 @@ mod send_through_tests {
         assert!(SockRef::from(&stream).keepalive().unwrap());
     }
 
+    #[tokio::test]
+    async fn socks_outbound_speaks_tls_when_configured() {
+        use rustls::ServerConfig as RustlsServerConfig;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let identity = Arc::new(Identity::from_cert_chain(vec![cert_der.clone()]).unwrap());
+        let server_tls = Arc::new(
+            RustlsServerConfig::builder(provider)
+                .with_no_client_auth()
+                .with_single_cert(identity, key_der)
+                .unwrap(),
+        );
+        let pin: String = digest(&SHA256, cert_der.as_ref())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = TlsStream::accept_masked(socket, server_tls, Vec::new(), None)
+                .await
+                .unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut payload = [0; 4];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "s",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": port},
+            "streamSettings": {"security": "tls",
+                "tlsSettings": {"serverName": "proxy.test", "pinnedPeerCertSha256": pin}}
+        }))
+        .unwrap();
+        let Egress::Socks(proxy) = Egress::compile(outbound).unwrap() else {
+            panic!("expected socks egress");
+        };
+        let target = Target {
+            host: Host::Ip("127.0.0.1".parse().unwrap()),
+            port: 9,
+        };
+        let mut stream = proxy.socks_connect(&target).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn http_outbound_narrows_alpn_to_http1() {
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "h",
+            "protocol": "http",
+            "settings": {"address": "127.0.0.1", "port": 8080},
+            "streamSettings": {"security": "tls",
+                "tlsSettings": {"serverName": "a.test", "alpn": ["h2"]}}
+        }))
+        .unwrap();
+        let Egress::Http(proxy) = Egress::compile(outbound).unwrap() else {
+            panic!("expected http egress");
+        };
+        let VlessSecurity::Tls { config, .. } = &proxy.security else {
+            panic!("expected TLS");
+        };
+        assert_eq!(
+            config
+                .alpn_protocols
+                .iter()
+                .map(|proto| proto.as_ref().to_vec())
+                .collect::<Vec<_>>(),
+            vec![b"http/1.1".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn http_outbound_takes_flat_settings_and_sends_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let text = String::from_utf8(request).unwrap();
+            assert!(text.starts_with("CONNECT "), "{text}");
+            assert!(text.contains("x-test: 1"), "{text}");
+            assert!(text.contains("Proxy-Authorization: Basic "), "{text}");
+            // As Xray: `Host` stays the CONNECT target, a configured one is dropped.
+            assert_eq!(
+                text.to_ascii_lowercase().matches("host:").count(),
+                1,
+                "{text}"
+            );
+            assert!(text.contains("Host: 127.0.0.1:9"), "{text}");
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "h",
+            "protocol": "http",
+            "settings": {"address": "127.0.0.1", "port": port,
+                "user": "u", "pass": "p", "headers": {"x-test": "1", "Host": "other.test"}}
+        }))
+        .unwrap();
+        let Egress::Http(proxy) = Egress::compile(outbound).unwrap() else {
+            panic!("expected http egress");
+        };
+        let target = Target {
+            host: Host::Ip("127.0.0.1".parse().unwrap()),
+            port: 9,
+        };
+        let _stream = proxy.connect(&target).await.unwrap();
+        server.await.unwrap();
+    }
+
     #[test]
     fn socks_outbound_accepts_both_xray_forms_and_auth() {
         for settings in [
@@ -3322,6 +3735,63 @@ mod send_through_tests {
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         assert!(
             direct("192.0.2.254")
+                .udp_socket(listener.local_addr().unwrap())
+                .await
+                .is_err()
+        );
+    }
+
+    fn direct_on(device: &str) -> Direct {
+        Direct::compile(
+            serde_json::Value::Null,
+            json!({"sockopt": {"interface": device, "tcpFastOpen": true}}),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn sockopt_interface_pins_tcp_and_udp_to_the_device() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outbound = direct_on("lo");
+        let stream = outbound
+            .connect(&[listener.local_addr().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(
+            SockRef::from(&stream).device().unwrap().as_deref(),
+            Some(&b"lo"[..])
+        );
+
+        let udp_listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = outbound
+            .udp_socket(udp_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            SockRef::from(&socket).device().unwrap().as_deref(),
+            Some(&b"lo"[..])
+        );
+        socket.send(b"test").await.unwrap();
+        let mut bytes = [0; 4];
+        udp_listener.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"test");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn sockopt_interface_never_falls_back_to_the_default_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outbound = direct_on("nosuchdev0");
+        assert!(
+            outbound
+                .connect(&[listener.local_addr().unwrap()])
+                .await
+                .is_err()
+        );
+        assert!(
+            outbound
                 .udp_socket(listener.local_addr().unwrap())
                 .await
                 .is_err()
@@ -3847,6 +4317,69 @@ mod send_through_tests {
         assert!(direct.addresses(&router, &target, true).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn prefetched_answer_is_dialed_only_where_freedom_would_ask_the_same() {
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        // A name the system resolver cannot answer: only a reused answer dials it.
+        let target = Target {
+            host: Host::Name("prefetch.invalid".into()),
+            port: 443,
+        };
+        let prefetched: [IpAddr; 2] = ["203.0.114.7".parse().unwrap(), "10.0.0.1".parse().unwrap()];
+        let direct = freedom_with(json!({}));
+        let addresses = direct
+            .addresses_prefetched(&router, &target, false, Some(&prefetched))
+            .await
+            .unwrap();
+        // The private-network guard and final rules still apply.
+        assert_eq!(
+            addresses,
+            ["203.0.114.7:443".parse::<SocketAddr>().unwrap()]
+        );
+        let blocked =
+            freedom_with(json!({"finalRules": [{"action": "block", "ip": ["203.0.114.0/24"]}]}));
+        assert!(
+            blocked
+                .addresses_prefetched(&router, &target, false, Some(&prefetched))
+                .await
+                .is_err()
+        );
+        // A redirect or a resolving strategy asks its own question.
+        for settings in [
+            json!({"redirect": "127.0.0.1:9"}),
+            json!({"domainStrategy": "UseIPv4"}),
+        ] {
+            let direct = freedom_with(settings);
+            let addresses = direct
+                .addresses_prefetched(&router, &target, true, Some(&prefetched))
+                .await;
+            assert!(
+                addresses
+                    .as_deref()
+                    .is_ok_and(|a| a.iter().all(|a| a.ip() != prefetched[0]))
+                    || addresses.is_err()
+            );
+        }
+        // An address target is dialed as written.
+        let ip_target = Target {
+            host: Host::Ip("198.51.100.1".parse().unwrap()),
+            port: 80,
+        };
+        assert_eq!(
+            direct
+                .addresses_prefetched(&router, &ip_target, true, Some(&prefetched))
+                .await
+                .unwrap(),
+            ["198.51.100.1:80".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
     #[test]
     fn final_rules_reject_bad_input() {
         for rule in [
@@ -3977,11 +4510,23 @@ mod send_through_tests {
     }
 
     #[test]
-    fn sockopt_interface_is_rejected() {
-        let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
-            "streamSettings":{"sockopt":{"interface":"wg0"}}}))
-        .unwrap();
-        assert!(Egress::compile(outbound).is_err());
+    fn sockopt_interface_is_accepted_and_checked() {
+        let compile = |name: &str| {
+            let outbound: Outbound = serde_json::from_value(json!({"tag":"d","protocol":"freedom",
+                "streamSettings":{"sockopt":{"interface":name}}}))
+            .unwrap();
+            Egress::compile(outbound)
+        };
+        let Egress::Direct(direct) = compile("warp").unwrap() else {
+            panic!("expected freedom egress");
+        };
+        assert_eq!(direct.sockopt.interface, "warp");
+        assert_eq!(direct.sockopt.connect_options().device, "warp");
+        // A device that does not exist yet is not a config error.
+        assert!(compile("nosuchdev0").is_ok());
+        assert!(compile("a-name-over-15-bytes").is_err());
+        assert!(compile("bad name").is_err());
+        assert!(compile("a/b").is_err());
     }
 
     #[test]

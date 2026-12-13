@@ -4,7 +4,7 @@
 //! doubles the window while a sample of bytes received during one ping fills most of it.
 
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -26,8 +26,6 @@ pub const STREAM_WINDOW_LIMIT: u32 = 4 << 20;
 pub const PROCESS_WINDOW_BUDGET: usize = 16 << 20;
 /// Active stream count at which adaptive window growth is disabled in favor of `H2_BASE_WINDOW`.
 pub const GROWTH_STREAM_CUTOFF: usize = 64;
-/// How soon to retry a window update that found the previous one unacknowledged.
-pub const SETTINGS_RETRY: Duration = Duration::from_millis(10);
 const ALPHA: f64 = 0.9;
 const BETA: f64 = 0.66;
 const GAMMA: u64 = 2;
@@ -170,6 +168,9 @@ impl Estimator {
 
 /// Bytes received on a connection, reported by its streams.
 pub struct Received {
+    /// Receive window each stream of the connection should have, 0 while it keeps
+    /// the one it opened with. See [`StreamWindow`].
+    window: AtomicU32,
     bytes: AtomicU64,
     waiting: AtomicBool,
     arrived: Notify,
@@ -199,6 +200,7 @@ impl Drop for StreamGuard {
 impl Received {
     pub fn with_budget(budget: Arc<WindowBudget>) -> Self {
         Self {
+            window: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
             waiting: AtomicBool::new(false),
             arrived: Notify::new(),
@@ -210,6 +212,20 @@ impl Received {
 
     pub fn budget(&self) -> &Arc<WindowBudget> {
         &self.budget
+    }
+
+    /// Sets the receive window the connection's streams move to as they read.
+    pub fn set_window(&self, window: u32) {
+        self.window.store(window, Relaxed);
+    }
+
+    /// The window a stream should move to now, 0 for none: the published one,
+    /// within what the budget allows for the streams open at this moment.
+    pub fn window(&self) -> u32 {
+        match self.window.load(Relaxed) {
+            0 => 0,
+            window => window.min(self.budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT)),
+        }
     }
 
     pub fn add(&self, bytes: usize) {
@@ -230,6 +246,79 @@ impl Received {
     }
 }
 
+/// Moves one stream's receive window to the connection's [`Received::window`].
+///
+/// SETTINGS_INITIAL_WINDOW_SIZE would move every stream at once, but lowering it on
+/// a live connection makes peers (grpc-go, Go's http2) overrun the smaller window,
+/// and the stream is reset with FLOW_CONTROL_ERROR. So the initial window never
+/// changes: a window grows with a WINDOW_UPDATE of the stream (`grow_window`), and
+/// shrinks by holding back the credit of bytes read until it is down to size. An
+/// unread stream keeps the window it opened with.
+#[derive(Default)]
+pub struct StreamWindow {
+    /// What the peer may have in flight once all read bytes are released; `None`
+    /// until first used.
+    target: Option<u32>,
+    /// Read bytes whose credit is held back.
+    withheld: u32,
+}
+
+impl StreamWindow {
+    /// For a stream just opened: gives it the connection's current window, as a
+    /// SETTINGS change would have.
+    pub fn open(flow: &mut h2::FlowControl, received: &Received) -> Self {
+        let mut window = Self::default();
+        let _ = window.release(flow, 0, received.window());
+        window
+    }
+
+    /// Returns the credit of `consumed` bytes the application has read, moving the
+    /// window toward `desired` (0 leaves it alone). With `consumed` 0, as when the
+    /// stream opens, it only moves the window.
+    pub fn release(
+        &mut self,
+        flow: &mut h2::FlowControl,
+        consumed: usize,
+        desired: u32,
+    ) -> Result<(), h2::Error> {
+        let mut release = u32::try_from(consumed).unwrap_or(u32::MAX);
+        if desired != 0 {
+            // Credit left and bytes held add up to the window the stream has.
+            let target = self.target.unwrap_or_else(|| {
+                let available = u32::try_from(flow.available_capacity().max(0)).unwrap_or(0);
+                let used = u32::try_from(flow.used_capacity()).unwrap_or(u32::MAX);
+                available.saturating_add(used)
+            });
+            let (grow, next) = self.plan(target, desired, &mut release);
+            if grow != 0 {
+                flow.grow_window(grow as usize)?;
+            }
+            self.target = Some(next);
+        }
+        if release != 0 {
+            flow.release_capacity(release as usize)?;
+        }
+        Ok(())
+    }
+
+    /// Splits `release` between credit given back and credit held, and returns
+    /// how much to grow the window by and the new target.
+    fn plan(&mut self, target: u32, desired: u32, release: &mut u32) -> (u32, u32) {
+        if target > desired {
+            let hold = (*release).min(target - desired);
+            self.withheld += hold;
+            *release -= hold;
+            return (0, target - hold);
+        }
+        let mut need = desired - target;
+        let returned = self.withheld.min(need);
+        self.withheld -= returned;
+        *release += returned;
+        need -= returned;
+        (need, desired)
+    }
+}
+
 /// When to check a quiet connection, and how long to wait for the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keepalive {
@@ -238,7 +327,8 @@ pub struct Keepalive {
     pub permit_without_stream: bool,
 }
 
-/// Pings while data flows and publishes each larger window when `adaptive` is true.
+/// Pings while data flows and publishes each new window when `adaptive` is true, to
+/// `grown` and as [`Received::window`] for the streams to take up (see [`StreamWindow`]).
 /// The connection must be polled elsewhere for the pings to travel.
 ///
 /// With `keepalive`, returns once a quiet connection stops answering; without it the
@@ -268,6 +358,7 @@ pub async fn run(
         if adaptive && published > cap {
             estimator.cap_window(cap);
             published = cap;
+            received.set_window(cap);
             if grown.send(cap).is_err() {
                 return;
             }
@@ -357,6 +448,7 @@ pub async fn run(
             let cap = received.budget().ceiling(window, limit);
             if let Some(next) = estimator.sample_capped(seen - before, sent.elapsed(), cap) {
                 published = next;
+                received.set_window(next);
                 if grown.send(next).is_err() {
                     return;
                 }
@@ -522,6 +614,138 @@ mod tests {
             () = tokio::time::sleep(Duration::from_secs(5)) => panic!("churn postponed the ping"),
         }
         peer.abort();
+    }
+
+    #[test]
+    fn a_stream_window_shrinks_by_holding_credit_and_grows_by_returning_it() {
+        let mut window = StreamWindow::default();
+        // 1 MiB window, 256 KiB wanted: read bytes are held until it is down to size.
+        let mut release = 600 << 10;
+        assert_eq!(
+            window.plan(1 << 20, 256 << 10, &mut release),
+            (0, 424 << 10)
+        );
+        assert_eq!((release, window.withheld), (0, 600 << 10));
+        let mut release = 300 << 10;
+        assert_eq!(
+            window.plan(424 << 10, 256 << 10, &mut release),
+            (0, 256 << 10)
+        );
+        assert_eq!((release, window.withheld), (132 << 10, 768 << 10));
+        // At size: everything read is given back.
+        let mut release = 64 << 10;
+        assert_eq!(
+            window.plan(256 << 10, 256 << 10, &mut release),
+            (0, 256 << 10)
+        );
+        assert_eq!(release, 64 << 10);
+        // Growing gives back what was held before asking for more.
+        let mut release = 0;
+        assert_eq!(
+            window.plan(256 << 10, 512 << 10, &mut release),
+            (0, 512 << 10)
+        );
+        assert_eq!((release, window.withheld), (256 << 10, 512 << 10));
+        let mut release = 0;
+        assert_eq!(
+            window.plan(512 << 10, 2 << 20, &mut release),
+            (1 << 20, 2 << 20)
+        );
+        assert_eq!((release, window.withheld), (512 << 10, 0));
+    }
+
+    // The window of a live stream follows `Received::window` both ways, without
+    // SETTINGS, and a peer sending all the window allows is never in violation.
+    #[tokio::test]
+    async fn a_live_stream_window_moves_without_settings() {
+        use std::sync::atomic::AtomicUsize;
+        let (client, server) = tokio::io::duplex(1 << 22);
+        let received = Arc::new(Received::with_budget(WindowBudget::new(
+            PROCESS_WINDOW_BUDGET,
+        )));
+        let reader = received.clone();
+        let read_bytes = Arc::new(AtomicUsize::new(0));
+        let read_count = read_bytes.clone();
+        let (gate, mut opened) = watch::channel(0usize);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .initial_window_size(H2_BASE_WINDOW)
+                .initial_connection_window_size(1 << 30)
+                .handshake::<_, bytes::Bytes>(server)
+                .await
+                .unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let _send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(async move { while connection.accept().await.is_some() {} });
+            let mut body = request.into_body();
+            let mut window = StreamWindow::open(body.flow_control(), &reader);
+            loop {
+                // Reads only as far as the test lets it.
+                while read_count.load(Relaxed) >= *opened.borrow_and_update() {
+                    if opened.changed().await.is_err() {
+                        return;
+                    }
+                }
+                let Some(data) = body.data().await else {
+                    return;
+                };
+                let data = data.unwrap();
+                read_count.fetch_add(data.len(), Relaxed);
+                window
+                    .release(body.flow_control(), data.len(), reader.window())
+                    .unwrap();
+            }
+        });
+        let (client, connection) = h2::client::Builder::new()
+            .max_send_buffer_size(32 << 20)
+            .handshake::<_, bytes::Bytes>(client)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+        let request = http::Request::post("http://t/x").body(()).unwrap();
+        let (_response, mut send) = client.send_request(request, false).unwrap();
+        // Sends all it may and reports how much went out in total.
+        let mut sent = 0usize;
+        let mut flood = async |send: &mut h2::SendStream<bytes::Bytes>| {
+            loop {
+                send.reserve_capacity(1 << 20);
+                let capacity = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    poll_fn(|cx| send.poll_capacity(cx)),
+                )
+                .await;
+                let Ok(Some(Ok(capacity))) = capacity else {
+                    break;
+                };
+                send.send_data(vec![0; capacity].into(), false).unwrap();
+                sent += capacity;
+            }
+            sent
+        };
+        let read = |n| {
+            gate.send_modify(|open| *open += n);
+        };
+        assert_eq!(flood(&mut send).await, H2_BASE_WINDOW as usize);
+        // Grown to 1 MiB while reading.
+        received.set_window(1 << 20);
+        read(1);
+        let total = flood(&mut send).await;
+        let held = total - read_bytes.load(Relaxed);
+        assert_eq!(held, 1 << 20);
+        // Down to 128 KiB: what is in flight stays legal, the window closes in.
+        received.set_window(128 << 10);
+        for _ in 0..20 {
+            read(64 << 10);
+            flood(&mut send).await;
+        }
+        let total = flood(&mut send).await;
+        let held = total - read_bytes.load(Relaxed);
+        assert!(held <= 128 << 10, "{held}");
+        assert!(!server.is_finished(), "the server stream failed");
+        server.abort();
     }
 
     #[test]

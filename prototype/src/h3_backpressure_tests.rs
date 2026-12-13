@@ -39,7 +39,14 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
         .stream_receive_window(WINDOW.into())
         .receive_window(WINDOW.into());
     let server = quic::server_config(Arc::new(certificates), b"h3", transport).unwrap();
-    let server = quic::listen("127.0.0.1:0".parse().unwrap(), server, &UdpMask::default()).unwrap();
+    let server = quic::listen_with(
+        "127.0.0.1:0".parse().unwrap(),
+        server,
+        &UdpMask::default(),
+        0,
+        "",
+    )
+    .unwrap();
     let address = server.local_addr().unwrap();
     let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.cert.der());
     let crypto = quic::client_crypto(
@@ -53,7 +60,7 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
     let counted = sent.clone();
     let client = tokio::spawn(async move {
         let config = quinn::ClientConfig::new(crypto);
-        let connection = quic::connect(address, "a.test", config, &UdpMask::default(), 0)
+        let connection = quic::connect(address, "a.test", config, &UdpMask::default(), 0, "")
             .await
             .unwrap();
         let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))

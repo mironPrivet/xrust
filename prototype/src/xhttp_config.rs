@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail, ensure};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -55,8 +55,10 @@ impl<'de> Deserialize<'de> for Range {
     }
 }
 
+/// Xray's JSON decoder ignores names it does not know; a panel may add a
+/// setting before this core learns it, and it must not reject the profile.
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Raw {
     host: String,
     path: String,
@@ -428,18 +430,22 @@ impl Config {
     }
 
     /// The session ID and sequence number of a request, empty when absent.
-    pub fn metadata(&self, uri: &http::Uri, headers: &HeaderMap) -> (String, String) {
+    pub fn metadata<'a>(
+        &self,
+        uri: &'a http::Uri,
+        headers: &'a HeaderMap,
+    ) -> (Cow<'a, str>, Cow<'a, str>) {
         let mut segments = uri
             .path()
             .get(self.path.len()..)
             .unwrap_or_default()
             .split('/');
         let mut read = |place: Place, key: &str| match place {
-            Place::Path => segments.next().unwrap_or_default().to_owned(),
-            Place::Query => query_value(uri.query(), key),
-            Place::Header => header_value(headers, key),
-            Place::Cookie => cookie_value(headers, key),
-            _ => String::new(),
+            Place::Path => Cow::Borrowed(segments.next().unwrap_or_default()),
+            Place::Query => query_value_cow(uri.query(), key),
+            Place::Header => Cow::Borrowed(header_str(headers, key)),
+            Place::Cookie => Cow::Borrowed(cookie_str(headers, key)),
+            _ => Cow::Borrowed(""),
         };
         let session = read(self.session_place, &self.session_key);
         let seq = read(self.seq_place, &self.seq_key);
@@ -484,6 +490,30 @@ impl Config {
         } else {
             (from..=to).contains(&padding.len())
         }
+    }
+
+    /// The response padding header, ready to send. The length is drawn anew for
+    /// every response, as in Xray; the plain `X…` value of the default settings is
+    /// a slice of a static string, so it costs no allocation.
+    pub fn response_padding_header(&self) -> Option<(HeaderName, HeaderValue)> {
+        static XS: [u8; 4096] = [b'X'; 4096];
+        if !self.padding_obfs && !self.tokenish {
+            let length = self.padding.random();
+            if let Some(xs) = XS.get(..length) {
+                // All 'X': valid UTF-8 and a valid header value.
+                let xs: &'static str = std::str::from_utf8(xs).unwrap_or_default();
+                let mut value = HeaderValue::from_static(xs);
+                value.set_sensitive(true);
+                return Some((HeaderName::from_static("x-padding"), value));
+            }
+        }
+        let (name, value) = self.response_padding()?;
+        let (name, mut value) = (
+            name.parse::<HeaderName>().ok()?,
+            HeaderValue::from_str(&value).ok()?,
+        );
+        value.set_sensitive(true);
+        Some((name, value))
     }
 
     /// A response header carrying padding, where the settings put it.
@@ -657,10 +687,6 @@ fn query_value_cow<'a>(query: Option<&'a str>, key: &str) -> Cow<'a, str> {
         .unwrap_or(Cow::Borrowed(""))
 }
 
-fn query_value(query: Option<&str>, key: &str) -> String {
-    query_value_cow(query, key).into_owned()
-}
-
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers
         .get(name)
@@ -748,6 +774,33 @@ mod tests {
         assert_eq!(huffman_length(b"XXXX"), 4);
     }
 
+    #[test]
+    fn response_padding_keeps_a_random_length_and_its_placement() {
+        let config = Config::parse(json!({"path": "/p"})).unwrap();
+        let mut lengths = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let (name, value) = config.response_padding_header().unwrap();
+            assert_eq!(name, "x-padding");
+            assert!(value.as_bytes().iter().all(|&byte| byte == b'X'));
+            assert!((100..=1000).contains(&value.len()));
+            assert!(value.is_sensitive());
+            lengths.insert(value.len());
+        }
+        assert!(lengths.len() > 50, "padding length is not random");
+        let obfs = Config::parse(
+            json!({"xPaddingObfsMode": true, "xPaddingPlacement": "cookie",
+            "xPaddingKey": "k"}),
+        )
+        .unwrap();
+        let (name, value) = obfs.response_padding_header().unwrap();
+        assert_eq!(name, "set-cookie");
+        let value = value.to_str().unwrap();
+        assert!(
+            value.starts_with("k=X") && value.ends_with("; Path=/"),
+            "{value}"
+        );
+    }
+
     // The Go server judges the Huffman length within two bytes of the range.
     #[test]
     fn tokenish_padding_hits_its_target() {
@@ -758,5 +811,11 @@ mod tests {
                 assert!(length.abs_diff(target) <= 2, "{target}: {length}");
             }
         }
+    }
+
+    #[test]
+    fn unknown_settings_are_ignored_like_xray() {
+        let config = Config::parse(json!({"path": "/p", "futureOption": 1})).unwrap();
+        assert_eq!(config.path, "/p/");
     }
 }

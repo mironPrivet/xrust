@@ -39,7 +39,7 @@ pub fn print_help_for(topic: Option<&str>) {
     match topic {
         None | Some("") => {
             println!(
-                "XRUST Core {} (Rust native core)\n\
+                "{} (Rust native core)\n\
                  Usage:\n\
                  \txrust [run] [-c config.json ...] [-confdir dir] [-format json] [-test] [-dump]\n\
                  \txrust version\n\
@@ -55,7 +55,7 @@ pub fn print_help_for(topic: Option<&str>) {
                  \txrust base64 <encode|decode> [arguments]\n\
                  \txrust convert <json|pb|merge> [arguments]\n\
                  \txrust help [command]",
-                env!("CARGO_PKG_VERSION")
+                crate::version::short()
             );
         }
         Some("api") => println!("{}", crate::cli_api::api_help(None)),

@@ -21,6 +21,173 @@ use crate::routing::Domains;
 use crate::tls_stream::TlsStream;
 
 const CACHE_LIMIT: usize = 4096;
+const CACHE_SHARDS: usize = 16;
+
+/// A bounded, sharded map from (lowercase) names to shared answers with expiry.
+///
+/// A hit takes one shard read lock, allocates nothing and clones an `Arc`.
+/// A full shard first drops entries past `expires + grace` and then the entry
+/// closest to expiry, so the bound holds whatever names clients ask for.
+pub(crate) struct AnswerCache {
+    shards: Box<[std::sync::RwLock<HashMap<Box<str>, Cached>>; CACHE_SHARDS]>,
+    per_shard: usize,
+    /// How long an expired answer is still worth keeping; `None` keeps it until
+    /// evicted for room (serve-stale without a limit).
+    grace: Option<Duration>,
+    hasher: std::hash::RandomState,
+}
+
+#[derive(Clone)]
+pub(crate) struct Cached {
+    pub ips: Arc<[IpAddr]>,
+    pub expires: Instant,
+}
+
+impl AnswerCache {
+    pub(crate) fn new(limit: usize, grace: Option<Duration>) -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| Default::default())),
+            per_shard: limit.div_ceil(CACHE_SHARDS).max(1),
+            grace,
+            hasher: std::hash::RandomState::new(),
+        }
+    }
+
+    fn shard(&self, name: &str) -> &std::sync::RwLock<HashMap<Box<str>, Cached>> {
+        use std::hash::BuildHasher;
+        &self.shards[self.hasher.hash_one(name) as usize % CACHE_SHARDS]
+    }
+
+    /// The answer stored for `name`, expired or not.
+    pub(crate) fn get(&self, name: &str) -> Option<Cached> {
+        self.shard(name)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    pub(crate) fn insert(&self, name: &str, ips: Arc<[IpAddr]>, ttl: Duration) {
+        let now = Instant::now();
+        let mut shard = self.shard(name).write().unwrap_or_else(|e| e.into_inner());
+        if shard.len() >= self.per_shard && !shard.contains_key(name) {
+            if let Some(grace) = self.grace {
+                shard.retain(|_, answer| answer.expires + grace > now);
+            }
+            if shard.len() >= self.per_shard
+                && let Some(soonest) = shard
+                    .iter()
+                    .min_by_key(|(_, answer)| answer.expires)
+                    .map(|(name, _)| name.clone())
+            {
+                shard.remove(&soonest);
+            }
+        }
+        let cached = Cached {
+            ips,
+            expires: now + ttl,
+        };
+        match shard.get_mut(name) {
+            Some(slot) => *slot = cached,
+            None => {
+                shard.insert(name.into(), cached);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in self.shards.iter() {
+            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().unwrap().len())
+            .sum()
+    }
+}
+
+/// `name` without a trailing dot, lowercased; borrowed when already so.
+fn normalized_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let name = name.trim_end_matches('.');
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
+/// Positive answers of the system resolver (`getaddrinfo`) are reused this long.
+/// Xray asks the system on every dial; so does glibc unless the host runs a
+/// caching daemon. Short enough to follow DNS-based failover and geo-steering
+/// (CDN records are rarely below 20-30 s), long enough to fold the bursts in
+/// which a client opens many connections to one site into one lookup.
+pub(crate) const SYSTEM_POSITIVE_TTL: Duration = Duration::from_secs(10);
+/// Failed system lookups are remembered briefly so a burst of connections to a
+/// dead name does not tie up the blocking pool, without hiding a recovery.
+pub(crate) const SYSTEM_NEGATIVE_TTL: Duration = Duration::from_secs(2);
+/// Bound on distinct names (anti-DoS: clients choose the names).
+const SYSTEM_CACHE_LIMIT: usize = 4096;
+
+/// A short-lived cache in front of the system resolver; see [`SYSTEM_POSITIVE_TTL`].
+pub(crate) struct SystemCache(AnswerCache);
+
+impl Default for SystemCache {
+    fn default() -> Self {
+        Self(AnswerCache::new(SYSTEM_CACHE_LIMIT, Some(Duration::ZERO)))
+    }
+}
+
+impl SystemCache {
+    /// The addresses of `name` (an empty answer is a cached failure), or `None`
+    /// when they must be asked for.
+    pub(crate) fn get(&self, name: &str) -> Option<Arc<[IpAddr]>> {
+        let name = name.to_ascii_lowercase_cow();
+        self.0
+            .get(&name)
+            .filter(|answer| answer.expires > Instant::now())
+            .map(|answer| answer.ips)
+    }
+
+    pub(crate) fn insert(&self, name: &str, ips: Option<&[IpAddr]>) {
+        let name = name.to_ascii_lowercase_cow();
+        match ips {
+            Some(ips) if !ips.is_empty() => {
+                let mut kept: Vec<IpAddr> = Vec::with_capacity(ips.len().min(MAX_ANSWER_IPS));
+                for ip in ips {
+                    if kept.len() < MAX_ANSWER_IPS && !kept.contains(ip) {
+                        kept.push(*ip);
+                    }
+                }
+                self.0.insert(&name, kept.into(), SYSTEM_POSITIVE_TTL);
+            }
+            _ => self.0.insert(&name, Arc::from([]), SYSTEM_NEGATIVE_TTL),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.clear();
+    }
+}
+
+trait LowercaseCow {
+    fn to_ascii_lowercase_cow(&self) -> std::borrow::Cow<'_, str>;
+}
+
+impl LowercaseCow for str {
+    /// Lowercased, borrowed when already so. The trailing dot is kept: for the
+    /// system resolver `name.` and `name` differ (search domains).
+    fn to_ascii_lowercase_cow(&self) -> std::borrow::Cow<'_, str> {
+        if self.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(self.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+}
 /// Caps concurrent blocking `getaddrinfo` calls so a dead system resolver cannot
 /// exhaust tokio's blocking pool.
 static SYSTEM_LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
@@ -123,7 +290,7 @@ enum ServerConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ServerObject {
     address: String,
     port: Option<u16>,
@@ -147,6 +314,9 @@ struct ServerObject {
     client_ip: String,
     #[serde(default)]
     final_query: bool,
+    /// Names Xray ignores; kept to report them.
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -553,11 +723,6 @@ struct Server {
     final_query: bool,
 }
 
-struct CachedAnswer {
-    ips: Vec<IpAddr>,
-    expires: Instant,
-}
-
 pub struct Resolver {
     hosts: Vec<HostRule>,
     servers: Vec<Server>,
@@ -565,7 +730,8 @@ pub struct Resolver {
     /// Whether unmatched servers are asked at all, and after a domain match.
     fallback: (bool, bool),
     pub tag: String,
-    cache: Option<Mutex<HashMap<(String, bool), CachedAnswer>>>,
+    /// Indexed by `ipv4_only`.
+    cache: Option<[AnswerCache; 2]>,
     serve_stale: bool,
     serve_expired_ttl: Duration,
     tls: Option<Arc<ClientConfig>>,
@@ -758,6 +924,16 @@ impl Resolver {
                 } else {
                     parse_client_subnet(&obj.client_ip)?
                 };
+                if !obj.extra.is_empty() {
+                    crate::log::warn(
+                        "infra/conf",
+                        &format!(
+                            "dns server {}: ignoring unknown fields {:?}",
+                            obj.address,
+                            obj.extra.keys().collect::<Vec<_>>()
+                        ),
+                    );
+                }
                 Ok(Server {
                     address,
                     domains: Domains::compile(obj.domains, geodata)?,
@@ -830,7 +1006,15 @@ impl Resolver {
             strategy: config.query_strategy,
             fallback: (!config.disable_fallback, !config.disable_fallback_if_match),
             tag: config.tag,
-            cache: (!config.disable_cache).then(Mutex::default),
+            cache: (!config.disable_cache).then(|| {
+                // Expired answers are kept as long as serve-stale may still use them.
+                let grace = match (config.serve_stale, config.serve_expired_ttl) {
+                    (false, _) => Some(Duration::ZERO),
+                    (true, 0) => None,
+                    (true, secs) => Some(Duration::from_secs(secs)),
+                };
+                std::array::from_fn(|_| AnswerCache::new(CACHE_LIMIT, grace))
+            }),
             serve_stale: config.serve_stale,
             serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
             tls,
@@ -871,7 +1055,21 @@ impl Resolver {
         allow_udp: impl Fn(&str, SocketAddr) -> bool,
         allow_tcp: impl Fn(&str, SocketAddr) -> bool,
     ) -> Result<Vec<IpAddr>> {
-        let mut name = name.trim_end_matches('.').to_ascii_lowercase();
+        self.lookup_shared(name, ipv4_only, fake, allow_udp, allow_tcp)
+            .await
+            .map(|ips| ips.to_vec())
+    }
+
+    /// Like [`Self::lookup_with`]; a cached answer is shared, not copied.
+    pub async fn lookup_shared(
+        &self,
+        name: &str,
+        ipv4_only: bool,
+        fake: bool,
+        allow_udp: impl Fn(&str, SocketAddr) -> bool,
+        allow_tcp: impl Fn(&str, SocketAddr) -> bool,
+    ) -> Result<Arc<[IpAddr]>> {
+        let mut name = normalized_name(name);
         ensure!(!name.is_empty(), "empty domain name");
         let (v4, v6) = match self.strategy {
             Strategy::UseIP => (true, !ipv4_only),
@@ -907,33 +1105,35 @@ impl Resolver {
                     .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
                     .collect();
                 ensure!(!matched.is_empty(), "DNS host mapping excluded by strategy");
-                return Ok(matched);
+                return Ok(matched.into());
             }
             match alias {
-                Some(alias) if *alias != name => name = alias.clone(),
+                Some(alias) if **alias != *name => name = std::borrow::Cow::Borrowed(alias),
                 _ => break,
             }
         }
-        let key = (name, ipv4_only);
+        let name: &str = &name;
+        let cache = self
+            .cache
+            .as_ref()
+            .map(|caches| &caches[usize::from(ipv4_only)]);
         let mut stale_ips = None;
-        if let Some(cache) = &self.cache {
-            if let Some(answer) = cache.lock().unwrap().get(&key) {
-                let now = Instant::now();
-                if answer.expires > now {
-                    return Ok(answer.ips.clone());
-                }
-                if self.serve_stale
-                    && (self.serve_expired_ttl.is_zero()
-                        || now.duration_since(answer.expires) <= self.serve_expired_ttl)
-                {
-                    stale_ips = Some(answer.ips.clone());
-                }
+        if let Some(answer) = cache.and_then(|cache| cache.get(name)) {
+            let now = Instant::now();
+            if answer.expires > now {
+                return Ok(answer.ips);
+            }
+            if self.serve_stale
+                && (self.serve_expired_ttl.is_zero()
+                    || now.duration_since(answer.expires) <= self.serve_expired_ttl)
+            {
+                stale_ips = Some(answer.ips);
             }
         }
-        let query = Name::from_ascii(format!("{}.", key.0))?;
+        let query = Name::from_ascii(format!("{name}."))?;
         let priority = |server: &&Server| {
-            server.domains.matches(&key.0)
-                || matches!(server.address, ServerAddress::System) && is_local_name(&key.0)
+            server.domains.matches(name)
+                || matches!(server.address, ServerAddress::System) && is_local_name(name)
         };
         for server in self.order(priority) {
             let (sv4, sv6) = match server.query_strategy {
@@ -960,14 +1160,14 @@ impl Resolver {
                     let Some(fakedns) = &self.fakedns else {
                         continue;
                     };
-                    let ips = fakedns.resolve(&key.0, sv4, sv6);
+                    let ips = fakedns.resolve(name, sv4, sv6);
                     if !ips.is_empty() {
-                        return Ok(ips);
+                        return Ok(ips.into());
                     }
                     continue;
                 }
                 ServerAddress::System => {
-                    let Ok(addresses) = system_lookup(&key.0, 0, server.timeout).await else {
+                    let Ok(addresses) = system_lookup(name, 0, server.timeout).await else {
                         continue;
                     };
                     let ips = addresses
@@ -1051,35 +1251,16 @@ impl Resolver {
             let mut seen = std::collections::HashSet::new();
             ips.retain(|ip| seen.insert(*ip));
             ips.truncate(MAX_ANSWER_IPS);
-            if let Some(cache) = &self.cache
+            let ips: Arc<[IpAddr]> = ips.into();
+            if let Some(cache) = cache
                 && !server.disable_cache
+                && ttl != 0
             {
-                if ttl != 0 {
-                    let mut cache = cache.lock().unwrap();
-                    if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
-                        let now = Instant::now();
-                        let grace = if self.serve_stale && !self.serve_expired_ttl.is_zero() {
-                            self.serve_expired_ttl
-                        } else {
-                            Duration::ZERO
-                        };
-                        let keep_all = self.serve_stale && self.serve_expired_ttl.is_zero();
-                        cache.retain(|_, answer| keep_all || answer.expires + grace > now);
-                        if cache.len() >= CACHE_LIMIT {
-                            if let Some(oldest) = cache.keys().next().cloned() {
-                                cache.remove(&oldest);
-                            }
-                        }
-                    }
-                    cache.insert(
-                        key,
-                        CachedAnswer {
-                            ips: ips.clone(),
-                            expires: Instant::now()
-                                + Duration::from_secs(u64::from(ttl.min(86400))),
-                        },
-                    );
-                }
+                cache.insert(
+                    name,
+                    ips.clone(),
+                    Duration::from_secs(u64::from(ttl.min(86400))),
+                );
             }
             return Ok(ips);
         }
@@ -1092,8 +1273,8 @@ impl Resolver {
 
 impl Resolver {
     pub fn reset_pools(&self) {
-        if let Some(cache) = &self.cache {
-            cache.lock().unwrap().clear();
+        for cache in self.cache.iter().flatten() {
+            cache.clear();
         }
         for server in &self.servers {
             match &server.address {
@@ -1123,8 +1304,8 @@ impl Resolver {
     /// and TCP/TLS/DoH pools immediately, and attempts live QUIC socket rebind
     /// on pooled DoQ upstreams (closing & evicting on failure).
     pub fn on_network_changed(&self) {
-        if let Some(cache) = &self.cache {
-            cache.lock().unwrap().clear();
+        for cache in self.cache.iter().flatten() {
+            cache.clear();
         }
         for server in &self.servers {
             match &server.address {
@@ -1954,6 +2135,73 @@ pub async fn handle_dns_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ips(list: &[&str]) -> Arc<[IpAddr]> {
+        list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn answer_cache_is_bounded_and_evicts_the_soonest_expiry() {
+        let cache = AnswerCache::new(CACHE_SHARDS * 2, Some(Duration::ZERO));
+        for n in 0..1000 {
+            cache.insert(
+                &format!("n{n}.test"),
+                ips(&["192.0.2.1"]),
+                Duration::from_secs(60 + n),
+            );
+        }
+        assert!(cache.len() <= CACHE_SHARDS * 2);
+        // The newest names (longest TTL) are the ones kept.
+        assert!(cache.get("n999.test").is_some());
+        assert!(cache.get("n0.test").is_none());
+        // A refresh replaces the answer in place.
+        cache.insert("n999.test", ips(&["192.0.2.2"]), Duration::from_secs(1));
+        assert_eq!(&*cache.get("n999.test").unwrap().ips, &*ips(&["192.0.2.2"]));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn answer_cache_drops_expired_answers_first() {
+        let cache = AnswerCache::new(CACHE_SHARDS, Some(Duration::ZERO));
+        // Fill one shard's slot with an expired answer, then a fresh name in the same shard.
+        let mut names = (0..).map(|n| format!("e{n}.test"));
+        let first = names.next().unwrap();
+        cache.insert(&first, ips(&["192.0.2.1"]), Duration::ZERO);
+        let shard = |name: &str| std::ptr::from_ref(cache.shard(name));
+        let same = names.find(|name| shard(name) == shard(&first)).unwrap();
+        cache.insert(&same, ips(&["192.0.2.3"]), Duration::from_secs(60));
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&same).is_some());
+    }
+
+    #[test]
+    fn system_cache_keeps_answers_briefly_and_failures_shorter() {
+        let cache = SystemCache::default();
+        assert!(cache.get("a.test").is_none());
+        let answer: Vec<IpAddr> = vec!["192.0.2.1".parse().unwrap(); 3];
+        cache.insert("A.Test", Some(&answer));
+        // Case-insensitive, deduplicated.
+        assert_eq!(&*cache.get("a.test").unwrap(), &*ips(&["192.0.2.1"]));
+        cache.insert("dead.test", None);
+        assert!(cache.get("dead.test").unwrap().is_empty());
+        assert!(SYSTEM_NEGATIVE_TTL < SYSTEM_POSITIVE_TTL);
+        assert!(SYSTEM_POSITIVE_TTL <= Duration::from_secs(30));
+        // `name.` is not `name` to the system resolver (search domains).
+        assert!(cache.get("a.test.").is_none());
+        cache.clear();
+        assert!(cache.get("a.test").is_none());
+    }
+
+    #[test]
+    fn system_cache_is_bounded() {
+        let cache = SystemCache::default();
+        let answer: Vec<IpAddr> = vec!["192.0.2.1".parse().unwrap()];
+        for n in 0..(SYSTEM_CACHE_LIMIT * 3) {
+            cache.insert(&format!("r{n}.test"), Some(&answer));
+        }
+        assert!(cache.0.len() <= SYSTEM_CACHE_LIMIT + CACHE_SHARDS);
+    }
     use hickory_proto::rr::{Record, rdata::A};
     use tokio::net::UdpSocket;
 

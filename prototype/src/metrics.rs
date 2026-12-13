@@ -43,13 +43,21 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+/// Stripes of the byte totals: every session adds to one, picked by its meter,
+/// so concurrent connections do not bounce a single cache line.
+pub const BYTE_SHARDS: usize = 8;
+
+/// `[uplink, downlink]` on a cache line of its own.
+#[repr(align(64))]
+#[derive(Default)]
+struct ByteShard([AtomicU64; 2]);
+
 /// Lock-free Prometheus metrics registry for `xrust`.
 pub struct MetricsRegistry {
     inbounds: RwLock<BTreeMap<(String, &'static str), Arc<InboundCounters>>>,
     total_active: AtomicI64,
     zero_active: Notify,
-    uplink_bytes: AtomicU64,
-    downlink_bytes: AtomicU64,
+    bytes: Box<[ByteShard; BYTE_SHARDS]>,
     reality_ok: AtomicU64,
     reality_fallback: AtomicU64,
     reality_error: AtomicU64,
@@ -68,8 +76,7 @@ impl MetricsRegistry {
             inbounds: RwLock::new(BTreeMap::new()),
             total_active: AtomicI64::new(0),
             zero_active: Notify::new(),
-            uplink_bytes: AtomicU64::new(0),
-            downlink_bytes: AtomicU64::new(0),
+            bytes: Box::new(std::array::from_fn(|_| ByteShard::default())),
             reality_ok: AtomicU64::new(0),
             reality_fallback: AtomicU64::new(0),
             reality_error: AtomicU64::new(0),
@@ -105,13 +112,22 @@ impl MetricsRegistry {
     }
 
     /// Records transferred bytes on the hot path with a single lock-free atomic add.
-    #[inline]
+    #[cfg(test)]
     pub fn add_bytes(&self, bytes: u64, uplink: bool) {
-        if uplink {
-            self.uplink_bytes.fetch_add(bytes, Ordering::Relaxed);
-        } else {
-            self.downlink_bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
+        self.add_bytes_sharded(0, bytes, uplink);
+    }
+
+    /// Like [`Self::add_bytes`], on stripe `shard` (any value; reduced modulo the stripes).
+    #[inline]
+    pub fn add_bytes_sharded(&self, shard: usize, bytes: u64, uplink: bool) {
+        self.bytes[shard % BYTE_SHARDS].0[usize::from(!uplink)].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn bytes_in(&self, uplink: bool) -> u64 {
+        self.bytes
+            .iter()
+            .map(|shard| shard.0[usize::from(!uplink)].load(Ordering::Relaxed))
+            .fold(0, u64::wrapping_add)
     }
 
     #[inline]
@@ -136,9 +152,7 @@ impl MetricsRegistry {
     /// Total transferred bytes (uplink + downlink) tracked by this registry.
     #[inline]
     pub fn total_bytes(&self) -> u64 {
-        self.uplink_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(self.downlink_bytes.load(Ordering::Relaxed))
+        self.bytes_in(true).saturating_add(self.bytes_in(false))
     }
 
     /// Waits up to `timeout` for all active connections to finish during graceful drain.
@@ -203,12 +217,12 @@ impl MetricsRegistry {
         let _ = writeln!(
             out,
             "xrust_bytes_total{{direction=\"uplink\"}} {}",
-            self.uplink_bytes.load(Ordering::Relaxed)
+            self.bytes_in(true)
         );
         let _ = writeln!(
             out,
             "xrust_bytes_total{{direction=\"downlink\"}} {}",
-            self.downlink_bytes.load(Ordering::Relaxed)
+            self.bytes_in(false)
         );
 
         out.push_str("# HELP xrust_reality_handshakes_total Total REALITY handshake outcomes.\n");
@@ -297,9 +311,9 @@ pub async fn serve(
     registry: Arc<MetricsRegistry>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    println!(
-        "Prometheus metrics ready on http://{}/metrics",
-        listener.local_addr()?
+    crate::log::info(
+        "app/metrics",
+        &format!("serving http://{}/metrics", listener.local_addr()?),
     );
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_METRICS_CONNECTIONS));
     loop {
@@ -426,6 +440,33 @@ mod tests {
 
         drop(guard2);
         assert_eq!(reg.total_active_connections(), 0);
+    }
+
+    #[test]
+    fn sharded_byte_totals_add_up_across_stripes() {
+        let reg = MetricsRegistry::new();
+        std::thread::scope(|scope| {
+            for shard in 0..BYTE_SHARDS * 2 {
+                let reg = &reg;
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        reg.add_bytes_sharded(shard, 3, true);
+                        reg.add_bytes_sharded(shard, 5, false);
+                    }
+                });
+            }
+        });
+        let n = (BYTE_SHARDS * 2 * 1000) as u64;
+        assert_eq!(reg.total_bytes(), n * 8);
+        let text = reg.render();
+        assert!(text.contains(&format!(
+            "xrust_bytes_total{{direction=\"uplink\"}} {}\n",
+            n * 3
+        )));
+        assert!(text.contains(&format!(
+            "xrust_bytes_total{{direction=\"downlink\"}} {}\n",
+            n * 5
+        )));
     }
 
     #[tokio::test]

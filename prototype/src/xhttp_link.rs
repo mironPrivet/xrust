@@ -270,6 +270,7 @@ pub enum Download {
         Arc<Received>,
         #[expect(dead_code, reason = "held while the stream lives")] Arc<Slot>,
         #[expect(dead_code, reason = "counts this stream in the window budget")] Arc<StreamGuard>,
+        crate::bdp::StreamWindow,
     ),
     H1(Incoming),
     H3(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
@@ -281,7 +282,7 @@ impl Download {
     /// The next bytes; `consumed` tells the peer once they have gone on.
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
         match self {
-            Self::H2(body, received, _, _) => {
+            Self::H2(body, received, ..) => {
                 let data = body.data().await.transpose()?;
                 if let Some(data) = &data {
                     received.add(data.len());
@@ -307,8 +308,8 @@ impl Download {
     }
 
     pub fn consumed(&mut self, length: usize) -> Result<()> {
-        if let Self::H2(body, ..) = self {
-            body.flow_control().release_capacity(length)?;
+        if let Self::H2(body, received, _, _, window) = self {
+            window.release(body.flow_control(), length, received.window())?;
         }
         Ok(())
     }
@@ -368,7 +369,10 @@ async fn h1_connect(dial: &Dial) -> Result<http1::SendRequest<Outgoing>> {
     let (sender, connection) = http1::handshake(TokioIo::new(dial().await?)).await?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {
-            eprintln!("outbound HTTP/1.1 connection closed: {error}");
+            crate::log::warn(
+                "transport/internet/splithttp",
+                &format!("outbound HTTP/1.1 connection closed: {error}"),
+            );
         }
     });
     Ok(sender)
@@ -388,7 +392,9 @@ async fn h2_open(
     let answer = Box::pin(async move {
         let response = response.await?;
         accepted(response.status())?;
-        Ok(Download::H2(response.into_body(), received, slot, guard))
+        let mut body = response.into_body();
+        let window = crate::bdp::StreamWindow::open(body.flow_control(), &received);
+        Ok(Download::H2(body, received, slot, guard, window))
     });
     Ok((answer, upload))
 }
@@ -541,7 +547,10 @@ pub async fn h3_with_endpoint(
     tokio::spawn(async move {
         let error = driver.wait_idle().await;
         if !error.is_h3_no_error() {
-            eprintln!("outbound HTTP/3 connection closed: {error}");
+            crate::log::warn(
+                "transport/internet/splithttp",
+                &format!("outbound HTTP/3 connection closed: {error}"),
+            );
         }
     });
     Ok(Link::H3 {

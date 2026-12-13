@@ -124,7 +124,7 @@ pub unsafe extern "C" fn xrust_abi_parse_sockopt_json(json: *const c_char) -> *m
                 "dialerProxy": opts.dialer_proxy,
                 "tcpKeepAliveInterval": opts.tcp_keep_alive_interval,
                 "tcpKeepAliveIdle": opts.tcp_keep_alive_idle,
-                "tcpCongestion": opts.tcp_congestion,
+                "tcpCongestion": opts.tcp_congestion(),
                 "tcpWindowClamp": opts.tcp_window_clamp,
                 "tcpMaxSeg": opts.tcp_max_seg,
                 "penetrate": opts.penetrate,

@@ -446,23 +446,70 @@ pub fn access(
     sink.write_line(&format!("{} {line}", timestamp()));
 }
 
-pub fn emit(level: Level, message: &str) {
-    emit_for(None, level, message);
+/// Writes one line to the error log in Xray's layout:
+/// `2026/12/12 19:03:35.123456 [Warning] app/observatory: message`.
+///
+/// `module` names the part of the core that speaks, with the same paths Xray
+/// uses where an equivalent exists (`proxy/vless/inbound`, `app/dns`, ...).
+/// Honours `log.loglevel`, `log.error` and `log.maskAddress`.
+pub fn emit(level: Level, module: &str, message: &str) {
+    emit_for(None, level, module, message);
 }
 
-#[allow(dead_code)]
-pub fn emit_inbound(inbound: &str, level: Level, message: &str) {
-    emit_for(Some(inbound), level, message);
+/// Whether a message of `level` for `inbound` would be written anywhere, so
+/// that it need not be formatted otherwise.
+pub fn enabled_for(inbound: &str, level: Level) -> bool {
+    if level == Level::None {
+        return false;
+    }
+    match logger_read().as_ref() {
+        Some(logger) => {
+            let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
+            level <= cfg.level && !matches!(*cfg.error, Sink::Disabled)
+        }
+        None => level <= Level::Warning,
+    }
 }
 
-/// The peer address as it goes into a log message. Addresses are masked when
-/// the line is written (all addresses in the text, per `maskAddress`), so this
-/// stays unmasked to avoid masking twice.
-pub fn mask_ip_for_inbound(_inbound: &str, ip: IpAddr) -> String {
-    ip.to_string()
+pub fn error(module: &str, message: &str) {
+    emit(Level::Error, module, message);
 }
 
-fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
+pub fn warn(module: &str, message: &str) {
+    emit(Level::Warning, module, message);
+}
+
+pub fn info(module: &str, message: &str) {
+    emit(Level::Info, module, message);
+}
+
+pub fn debug(module: &str, message: &str) {
+    emit(Level::Debug, module, message);
+}
+
+/// Same as [`emit`], but the inbound's own `log.inbounds[]` override applies.
+pub fn emit_inbound(inbound: &str, level: Level, module: &str, message: &str) {
+    emit_for(Some(inbound), level, module, message);
+}
+
+fn level_tag(level: Level) -> Option<&'static str> {
+    match level {
+        Level::Error => Some("Error"),
+        Level::Warning => Some("Warning"),
+        Level::Info => Some("Info"),
+        Level::Debug => Some("Debug"),
+        Level::None => None,
+    }
+}
+
+fn format_line(timestamp: &str, tag: &str, module: &str, message: &str) -> String {
+    format!("{timestamp} [{tag}] {module}: {message}")
+}
+
+fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
+    let Some(tag) = level_tag(level) else {
+        return;
+    };
     let target = {
         let guard = logger_read();
         guard.as_ref().map(|logger| {
@@ -474,26 +521,47 @@ fn emit_for(inbound: Option<&str>, level: Level, message: &str) {
     };
     match target {
         Some((enabled, sink, mask)) => {
-            if enabled && level != Level::None {
-                let tag = match level {
-                    Level::Error => "Error",
-                    Level::Warning => "Warning",
-                    Level::Info => "Info",
-                    Level::Debug => "Debug",
-                    Level::None => return,
-                };
-                sink.write_line(&format!(
-                    "{} [{tag}] {}",
-                    timestamp(),
-                    mask_text(message, mask)
+            if enabled {
+                sink.write_line(&format_line(
+                    &timestamp(),
+                    tag,
+                    module,
+                    &mask_text(message, mask),
                 ));
             }
         }
+        // No `log` block in the config: warnings and errors go to stderr, as in Xray's default.
         None => {
-            if level <= Level::Warning && level != Level::None {
-                let _ = writeln!(std::io::stderr().lock(), "{message}");
+            if level <= Level::Warning {
+                Sink::Stderr.write_line(&format_line(&timestamp(), tag, module, message));
             }
         }
+    }
+}
+
+/// The start message, `[Warning] core: XRUST Core 26.11.10 (build v41) started`
+/// next to Xray's `[Warning] core: Xray 26.11.9 started`. It names the Xray version
+/// the core follows and the build of the core itself, so one line says which binary runs.
+///
+/// It goes to the error log when that accepts warnings. Otherwise (no `log`
+/// block, `loglevel` `error` or `none`) it goes to stdout anyway: a panel such as
+/// Remnawave swaps the core without touching the config, and this line is the
+/// only record of which build is running.
+pub fn started() {
+    let message = format!("{} started", crate::version::short());
+    let sink = {
+        let guard = logger_read();
+        guard
+            .as_ref()
+            .filter(|logger| logger.global.level >= Level::Warning)
+            .map(|logger| (logger.global.error.clone(), logger.global.mask))
+    };
+    let line = |message: &str| format_line(&timestamp(), "Warning", "core", message);
+    match sink {
+        Some((sink, mask)) if !matches!(*sink, Sink::Disabled) => {
+            sink.write_line(&line(&mask_text(&message, mask)));
+        }
+        _ => Sink::Stdout.write_line(&line(&message)),
     }
 }
 
@@ -508,6 +576,19 @@ pub fn dns_log_enabled() -> bool {
 /// connection are normal operation and belong to the debug log. Anything else
 /// stays a warning so real failures are not hidden by the configured level.
 pub fn session_level(error: &anyhow::Error) -> Level {
+    // Most closures are I/O errors: judged by kind, nothing is formatted.
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                // The peer hung up: what ends most sessions. Xray logs it as info.
+                std::io::ErrorKind::UnexpectedEof => return Level::Info,
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => return Level::Debug,
+                _ => {}
+            }
+        }
+    }
     let text = format!("{error:#}").to_ascii_lowercase();
     const NORMAL: [&str; 9] = [
         "stream no longer needed",
@@ -531,6 +612,9 @@ pub fn session_level(error: &anyhow::Error) -> Level {
 mod tests {
     use super::*;
 
+    /// The logger is process-global: tests that install one must not overlap.
+    static LOGGER_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn normal_session_closures_are_debug() {
         for text in [
@@ -553,6 +637,19 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_closing_its_stream_is_info_as_in_xray() {
+        let eof =
+            |text: &str| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text.to_owned());
+        assert_eq!(session_level(&eof("early eof").into()), Level::Info);
+        let wrapped = anyhow::Error::from(eof("unexpected end of file")).context("reading request");
+        assert_eq!(session_level(&wrapped), Level::Info);
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(session_level(&reset.into()), Level::Debug);
+        let other = std::io::Error::other("invalid Vision prefix");
+        assert_eq!(session_level(&other.into()), Level::Warning);
+    }
+
+    #[test]
     fn real_session_failures_stay_warnings() {
         for text in [
             "oversized HTTP CONNECT response",
@@ -564,6 +661,69 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn line_layout_follows_xray() {
+        assert_eq!(
+            format_line(
+                "2026/12/12 19:03:35.123456",
+                "Warning",
+                "core",
+                "XRUST Core 26.11.10 (build v41) started"
+            ),
+            "2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10 (build v41) started"
+        );
+    }
+
+    #[test]
+    fn level_tags_match_xray() {
+        assert_eq!(level_tag(Level::Error), Some("Error"));
+        assert_eq!(level_tag(Level::Warning), Some("Warning"));
+        assert_eq!(level_tag(Level::Info), Some("Info"));
+        assert_eq!(level_tag(Level::Debug), Some("Debug"));
+        assert_eq!(level_tag(Level::None), None);
+    }
+
+    #[test]
+    fn module_and_level_reach_the_error_log() {
+        let _serial = LOGGER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let file = std::env::temp_dir().join(format!("xrust-log-fmt-{}.log", uuid::Uuid::new_v4()));
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "error": file.to_str().unwrap(),
+            "loglevel": "info",
+            "maskAddress": "half",
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+        info(
+            "transport/internet/tcp",
+            "listening tcp on 203.0.113.9:443 [in]",
+        );
+        warn("app/observatory", "outbound a failed its probe");
+        debug("proxy/vless/inbound", "below the configured level");
+        started();
+        clear();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0]
+                .ends_with("[Info] transport/internet/tcp: listening tcp on 203.0.*.*:443 [in]"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].ends_with("[Warning] app/observatory: outbound a failed its probe"));
+        assert!(
+            lines[2].ends_with(&format!(
+                "[Warning] core: XRUST Core {} (build {}) started",
+                crate::version::XRAY,
+                crate::version::BUILD
+            )),
+            "{}",
+            lines[2]
+        );
     }
 
     #[test]
@@ -644,6 +804,7 @@ mod tests {
 
     #[test]
     fn parses_xray_log_config_and_per_inbound_overrides() {
+        let _serial = LOGGER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir();
         let file_12 = dir.join(format!("xrust-log-12-{}.log", uuid::Uuid::new_v4()));
         let file_global = dir.join(format!("xrust-log-global-{}.log", uuid::Uuid::new_v4()));

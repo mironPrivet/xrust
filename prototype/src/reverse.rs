@@ -560,6 +560,7 @@ impl PortalWorker {
             let active = active.clone();
             let closed = closed.clone();
             tokio::spawn(async move {
+                let mut batch = Vec::new();
                 let idle = tokio::time::sleep(DRAIN_INACTIVITY);
                 tokio::pin!(idle);
                 loop {
@@ -568,8 +569,9 @@ impl PortalWorker {
                             let Some(frame) = frame else {
                                 break;
                             };
-                            if writer.write_all(&frame).await.is_err()
-                                || writer.flush().await.is_err()
+                            if crate::mux::write_frames(&mut writer, frame, &mut rx, &mut batch)
+                                .await
+                                .is_err()
                             {
                                 break;
                             }
@@ -936,9 +938,12 @@ impl Bridge {
                                 workers.push(worker);
                             }
                             Err(err) => {
-                                eprintln!(
-                                    "reverse bridge {} failed to dial {}: {err:#}",
-                                    self.tag, self.domain
+                                crate::log::warn(
+                                    "app/reverse",
+                                    &format!(
+                                        "bridge {} failed to dial {}: {err:#}",
+                                        self.tag, self.domain
+                                    ),
                                 );
                             }
                         }
@@ -1098,9 +1103,9 @@ async fn run_bridge_worker(
     let (replies, mut output) = mpsc::channel::<Vec<u8>>(64);
 
     let write_task = async {
+        let mut batch = Vec::new();
         while let Some(frame) = output.recv().await {
-            writer.write_all(&frame).await?;
-            writer.flush().await?;
+            crate::mux::write_frames(&mut writer, frame, &mut output, &mut batch).await?;
         }
         Ok::<_, anyhow::Error>(())
     };

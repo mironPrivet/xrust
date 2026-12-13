@@ -203,8 +203,8 @@ pub async fn dial(
                 }
             }
         }
-        Egress::Http(proxy) => Box::new(proxy.connect(target).await?),
-        Egress::Socks(proxy) => Box::new(proxy.socks_request(1, target).await?.0),
+        Egress::Http(proxy) => proxy.connect(target).await?,
+        Egress::Socks(proxy) => proxy.socks_connect(target).await?,
         Egress::Vless(proxy) => {
             if let Some(mux) = proxy.mux() {
                 if mux.tcp_enabled() && !proxy.vision {
