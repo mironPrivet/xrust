@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -214,15 +216,92 @@ fn stream_ip_group(mut group_buf: &[u8], mut visit: impl FnMut(IpNet)) -> Result
 
 #[derive(Default)]
 pub struct Geodata {
-    assets: HashMap<String, IndexedAsset>,
+    assets: HashMap<String, Arc<IndexedAsset>>,
+    /// Share indexed files across instances for a while ([`Geodata::shared`]).
+    shared: bool,
+}
+
+/// How long a read and indexed geodata file is kept after its last use, so that
+/// a burst of API rule changes (or a reload right after start) reads the
+/// 10 MB of geosite/geoip once. Afterwards the memory is given back.
+const ASSET_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedAsset {
+    path: PathBuf,
+    /// The file as it was read: a changed file is read again.
+    stamp: (Option<SystemTime>, u64),
+    asset: Arc<IndexedAsset>,
+    used: Instant,
+}
+
+static ASSET_CACHE: Mutex<Vec<CachedAsset>> = Mutex::new(Vec::new());
+
+fn evict_expired_assets() {
+    let mut cache = ASSET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|entry| entry.used.elapsed() < ASSET_CACHE_TTL);
+}
+
+fn cached_asset(file: &str) -> Result<Arc<IndexedAsset>> {
+    cached_asset_at(locate(file)?)
+}
+
+fn cached_asset_at(path: PathBuf) -> Result<Arc<IndexedAsset>> {
+    let meta = std::fs::metadata(&path).with_context(|| format!("read {}", path.display()))?;
+    let stamp = (meta.modified().ok(), meta.len());
+    {
+        let mut cache = ASSET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|entry| entry.used.elapsed() < ASSET_CACHE_TTL);
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            entry.used = Instant::now();
+            return Ok(entry.asset.clone());
+        }
+    }
+    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let asset = Arc::new(IndexedAsset::from_bytes(bytes)?);
+    let mut cache = ASSET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|entry| entry.path != path);
+    cache.push(CachedAsset {
+        path,
+        stamp,
+        asset: asset.clone(),
+        used: Instant::now(),
+    });
+    drop(cache);
+    // Nothing else may touch geodata for hours: drop it once it has expired.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async {
+            tokio::time::sleep(ASSET_CACHE_TTL + Duration::from_secs(1)).await;
+            evict_expired_assets();
+        });
+    }
+    Ok(asset)
 }
 
 impl Geodata {
+    /// Geodata for repeated small changes (API rule edits): files read by one
+    /// instance are reused by the next for [`ASSET_CACHE_TTL`]. Start and reload
+    /// read them afresh and free them at once, keeping idle memory low.
+    pub fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
     fn indexed_asset(&mut self, file: &str) -> Result<&IndexedAsset> {
         if !self.assets.contains_key(file) {
-            let bytes = asset(file)?;
-            self.assets
-                .insert(file.into(), IndexedAsset::from_bytes(bytes)?);
+            let asset = if self.shared {
+                cached_asset(file)?
+            } else {
+                let path = locate(file)?;
+                let bytes =
+                    std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                Arc::new(IndexedAsset::from_bytes(bytes)?)
+            };
+            self.assets.insert(file.into(), asset);
         }
         Ok(&self.assets[file])
     }
@@ -230,7 +309,7 @@ impl Geodata {
     #[cfg(test)]
     pub(crate) fn insert_raw_for_test(&mut self, file: &str, bytes: Vec<u8>) -> Result<()> {
         self.assets
-            .insert(file.into(), IndexedAsset::from_bytes(bytes)?);
+            .insert(file.into(), Arc::new(IndexedAsset::from_bytes(bytes)?));
         Ok(())
     }
 
@@ -335,7 +414,8 @@ fn reference<'a>(
     }
 }
 
-fn asset(file: &str) -> Result<Vec<u8>> {
+/// The first of Xray's asset directories that has `file`.
+fn locate(file: &str) -> Result<PathBuf> {
     ensure!(
         Path::new(file).file_name().is_some_and(|name| name == file),
         "invalid geodata filename"
@@ -354,8 +434,8 @@ fn asset(file: &str) -> Result<Vec<u8>> {
         ]);
     for dir in candidates {
         let path = dir.join(file);
-        match std::fs::read(&path) {
-            Ok(bytes) => return Ok(bytes),
+        match std::fs::metadata(&path) {
+            Ok(_) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         }
@@ -367,6 +447,35 @@ fn asset(file: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn shared_assets_are_read_once_until_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("xrust-geo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geosite.dat");
+        let list = TestSiteList {
+            entries: vec![TestSite {
+                code: "T".into(),
+                domains: vec![],
+            }],
+        };
+        std::fs::write(&path, list.encode_to_vec()).unwrap();
+        let first = cached_asset_at(path.clone()).unwrap();
+        let again = cached_asset_at(path.clone()).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(first.group_slice("t").is_some());
+        let list = TestSiteList {
+            entries: vec![TestSite {
+                code: "OTHER".into(),
+                domains: vec![],
+            }],
+        };
+        std::fs::write(&path, list.encode_to_vec()).unwrap();
+        let changed = cached_asset_at(path.clone()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(changed.group_slice("other").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[derive(Clone, Message)]
     struct TestSiteList {
