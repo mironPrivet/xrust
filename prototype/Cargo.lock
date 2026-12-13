@@ -2611,6 +2611,7 @@ dependencies = [
  "rustls-ring",
  "serde",
  "serde_json",
+ "sha1",
  "smoltcp",
  "socket2",
  "subtle",
