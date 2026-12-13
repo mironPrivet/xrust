@@ -77,10 +77,14 @@ pub const COPY_BUFFER: usize = 32 * 1024;
 const COPY_POOL_LIMIT: usize = 8;
 const LARGE_COPY_POOL_LIMIT: usize = 4;
 const LARGE_COPY_MAX: usize = 64 * 1024;
+/// Size of a buffer from [`take_buffer`].
+pub const RELAY_BUFFER_LEN: usize = 64 * 1024;
 
 thread_local! {
     static COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
     static LARGE_COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
+    /// Initialised buffers of [`RELAY_BUFFER_LEN`], kept so as not to zero them per read.
+    static PLAIN_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take_copy_buf(cap: usize) -> BytesMut {
@@ -123,6 +127,26 @@ fn release_copy_buf(slot: &mut Option<BytesMut>) {
                 }
             });
         }
+    }
+}
+
+/// A [`RELAY_BUFFER_LEN`]-byte buffer for a caller that reads into a plain
+/// slice; return it with [`give_buffer`] whenever it would sit idle.
+pub fn take_buffer() -> Vec<u8> {
+    PLAIN_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| vec![0; RELAY_BUFFER_LEN])
+}
+
+/// Returns a buffer from [`take_buffer`] to its pool.
+pub fn give_buffer(buffer: Vec<u8>) {
+    if buffer.len() == RELAY_BUFFER_LEN {
+        let _ = PLAIN_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < LARGE_COPY_POOL_LIMIT {
+                pool.push(buffer);
+            }
+        });
     }
 }
 
