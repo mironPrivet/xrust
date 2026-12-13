@@ -781,7 +781,18 @@ pub(crate) struct Datagram {
     pub data: Bytes,
 }
 
-impl Datagram {
+/// A datagram whose address is still raw bytes, so that a session can compare
+/// it with the last one before parsing.
+pub(crate) struct RawDatagram {
+    pub session: u32,
+    pub packet: u16,
+    pub fragment: u8,
+    pub count: u8,
+    pub address: Bytes,
+    pub data: Bytes,
+}
+
+impl RawDatagram {
     pub fn parse(mut input: Bytes) -> Option<Self> {
         if input.len() < UDP_HEADER + 1 {
             return None;
@@ -798,7 +809,8 @@ impl Datagram {
         if length == 0 || length > MAX_ADDRESS || input.len() <= length {
             return None;
         }
-        let address = String::from_utf8(input.split_to(length).to_vec()).ok()?;
+        let address = input.split_to(length);
+        std::str::from_utf8(&address).ok()?;
         Some(Self {
             session,
             packet,
@@ -806,6 +818,42 @@ impl Datagram {
             count,
             address,
             data: input,
+        })
+    }
+}
+
+/// Encodes an unfragmented datagram, or None when it does not fit in `limit`.
+pub(crate) fn encode_whole(
+    session: u32,
+    address: &str,
+    data: &[u8],
+    limit: usize,
+) -> Option<Bytes> {
+    let size = UDP_HEADER + varint_len(address.len() as u64) + address.len() + data.len();
+    if size > limit {
+        return None;
+    }
+    let mut out = BytesMut::with_capacity(size);
+    out.put_u32(session);
+    out.put_u16(0);
+    out.put_u8(0);
+    out.put_u8(1);
+    put_varint(&mut out, address.len() as u64);
+    out.put_slice(address.as_bytes());
+    out.put_slice(data);
+    Some(out.freeze())
+}
+
+impl Datagram {
+    pub fn parse(input: Bytes) -> Option<Self> {
+        let raw = RawDatagram::parse(input)?;
+        Some(Self {
+            session: raw.session,
+            packet: raw.packet,
+            fragment: raw.fragment,
+            count: raw.count,
+            address: String::from_utf8(raw.address.to_vec()).ok()?,
+            data: raw.data,
         })
     }
 
@@ -864,17 +912,33 @@ pub(crate) struct Defragmenter {
 
 impl Defragmenter {
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
-        if datagram.count <= 1 {
-            return Some(datagram.data.clone());
+        self.push_part(
+            datagram.packet,
+            datagram.fragment,
+            datagram.count,
+            datagram.data.clone(),
+        )
+    }
+
+    /// Takes one fragment; the whole packet once all its fragments are in.
+    pub fn push_part(
+        &mut self,
+        packet: u16,
+        fragment: u8,
+        count: u8,
+        data: Bytes,
+    ) -> Option<Bytes> {
+        if count <= 1 {
+            return Some(data);
         }
-        if datagram.fragment >= datagram.count {
+        if fragment >= count {
             return None;
         }
-        if datagram.packet != self.packet || self.parts.len() != usize::from(datagram.count) {
-            self.packet = datagram.packet;
-            self.parts = vec![None; usize::from(datagram.count)];
+        if packet != self.packet || self.parts.len() != usize::from(count) {
+            self.packet = packet;
+            self.parts = vec![None; usize::from(count)];
         }
-        self.parts[usize::from(datagram.fragment)] = Some(datagram.data.clone());
+        self.parts[usize::from(fragment)] = Some(data);
         if self.parts.iter().any(Option::is_none) {
             return None;
         }
@@ -887,52 +951,107 @@ impl Defragmenter {
     }
 }
 
+/// Uplink state of one UDP session, kept by the datagram reader.
+struct Uplink {
+    packets: mpsc::Sender<Packet>,
+    fragments: Defragmenter,
+    activity: Arc<Activity>,
+    /// The last destination as sent and as parsed: a session mostly talks to one.
+    last: Option<(Bytes, Target)>,
+}
+
+impl Uplink {
+    /// The destination of `address`, parsed only when it changed.
+    fn target(&mut self, address: Bytes) -> Option<Target> {
+        if let Some((raw, target)) = &self.last
+            && *raw == address
+        {
+            return Some(target.clone());
+        }
+        let target = parse_target(std::str::from_utf8(&address).ok()?).ok()?;
+        self.last = Some((address, target.clone()));
+        Some(target)
+    }
+}
+
 async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) -> Result<()> {
-    let mut sessions = HashMap::<u32, (mpsc::Sender<Packet>, Defragmenter)>::new();
+    let mut sessions = HashMap::<u32, Uplink>::new();
     let mut relays = JoinSet::new();
     loop {
         let data = tokio::select! {
             data = connection.read_datagram() => data?,
             Some(_) = relays.join_next() => {
-                sessions.retain(|_, (sender, _)| !sender.is_closed());
+                sessions.retain(|_, uplink| !uplink.packets.is_closed());
                 continue;
             }
         };
-        let Some(datagram) = Datagram::parse(data) else {
+        let Some(datagram) = RawDatagram::parse(data) else {
             continue;
         };
-        if sessions
-            .get(&datagram.session)
-            .is_some_and(|(sender, _)| sender.is_closed())
-        {
-            sessions.remove(&datagram.session);
-        }
-        if !sessions.contains_key(&datagram.session) {
-            if sessions.len() >= MAX_UDP_SESSIONS {
-                continue;
+        let count = sessions.len();
+        let uplink = match sessions.entry(datagram.session) {
+            std::collections::hash_map::Entry::Occupied(entry)
+                if !entry.get().packets.is_closed() =>
+            {
+                entry.into_mut()
             }
-            let (sender, input) = mpsc::channel(64);
-            let (connection, session, id) = (connection.clone(), session.clone(), datagram.session);
-            relays.spawn(async move {
-                if let Err(error) = udp_session(connection, session, id, input).await {
-                    crate::log::emit(
-                        crate::log::session_level(&error),
-                        &format!("Hysteria UDP session closed: {error:#}"),
-                    );
+            entry => {
+                // A closed session's slot is reused.
+                let fresh = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
+                if count - usize::from(!fresh) >= MAX_UDP_SESSIONS {
+                    continue;
                 }
-            });
-            sessions.insert(datagram.session, (sender, Defragmenter::default()));
-        }
-        let (sender, defragmenter) = sessions.get_mut(&datagram.session).expect("session exists");
-        let Some(data) = defragmenter.push(&datagram) else {
+                // Packets go straight to the relay; the session task only
+                // carries replies and watches the idle time.
+                let (packets, input) = mpsc::channel(64);
+                let activity = Arc::new(Activity::new());
+                let (connection, session, id) =
+                    (connection.clone(), session.clone(), datagram.session);
+                let relay_activity = activity.clone();
+                relays.spawn(async move {
+                    if let Err(error) =
+                        udp_session(connection, session, id, input, relay_activity).await
+                    {
+                        crate::log::emit(
+                            crate::log::session_level(&error),
+                            &format!("Hysteria UDP session closed: {error:#}"),
+                        );
+                    }
+                });
+                let uplink = Uplink {
+                    packets,
+                    fragments: Defragmenter::default(),
+                    activity,
+                    last: None,
+                };
+                match entry {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.insert(uplink);
+                        entry.into_mut()
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(uplink),
+                }
+            }
+        };
+        let RawDatagram {
+            packet,
+            fragment,
+            count,
+            address,
+            data,
+            ..
+        } = datagram;
+        let Some(data) = uplink.fragments.push_part(packet, fragment, count, data) else {
             continue;
         };
-        let Ok(target) = parse_target(&datagram.address) else {
+        let Some(target) = uplink.target(address) else {
             continue;
         };
-        let _ = sender.try_send(Packet {
+        uplink.activity.touch();
+        // The datagram's own buffer becomes the packet when nothing else holds it.
+        let _ = uplink.packets.try_send(Packet {
             target,
-            data: data.to_vec(),
+            data: data.into(),
         });
     }
 }
@@ -962,13 +1081,27 @@ impl Activity {
     }
 }
 
+/// Resolves once no traffic moved for `idle`. One timer, re-armed only when it fires.
+async fn until_idle(activity: &Activity, idle: Duration) {
+    let sleep = tokio::time::sleep_until(activity.deadline(idle));
+    tokio::pin!(sleep);
+    loop {
+        (&mut sleep).await;
+        let deadline = activity.deadline(idle);
+        if deadline <= tokio::time::Instant::now() {
+            return;
+        }
+        sleep.as_mut().reset(deadline);
+    }
+}
+
 async fn udp_session(
     connection: quinn::Connection,
     session: Arc<Session>,
     id: u32,
-    mut input: mpsc::Receiver<Packet>,
+    input: mpsc::Receiver<Packet>,
+    activity: Arc<Activity>,
 ) -> Result<()> {
-    let (packets, packet_rx) = mpsc::channel(32);
     let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
     let ctx = ContextInfo {
         backend: &session.backend,
@@ -976,43 +1109,35 @@ async fn udp_session(
         sniffing: &session.inbound.sniffing,
         flow: session.flow(),
     };
-    let activity = Activity::new();
+    // Idle time counts traffic in both directions, as Go's InterConn does.
     let idle = session.inbound.udp_idle;
-    let send = async {
-        // Idle time counts traffic in both directions, as Go's InterConn does.
-        loop {
-            let deadline = activity.deadline(idle);
-            tokio::select! {
-                packet = input.recv() => {
-                    let Some(packet) = packet else { break };
-                    activity.touch();
-                    if packets.send(packet).await.is_err() {
-                        break;
-                    }
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    if activity.deadline(idle) <= tokio::time::Instant::now() {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
     let receive = async {
         let mut next: u16 = 0;
+        // Replies of a session mostly come from one address.
+        let mut last: Option<(Target, String)> = None;
         while let Some(reply) = replies.recv().await {
             activity.touch();
             let Some(limit) = connection.max_datagram_size() else {
                 continue;
             };
             next = next.wrapping_add(1).max(1);
+            if last
+                .as_ref()
+                .is_none_or(|(target, _)| *target != reply.target)
+            {
+                last = Some((reply.target.clone(), reply.target.authority()));
+            }
+            let address = &last.as_ref().expect("reply address cached").1;
+            if let Some(whole) = encode_whole(id, address, &reply.data, limit) {
+                connection.send_datagram_wait(whole).await?;
+                continue;
+            }
             let datagram = Datagram {
                 session: id,
                 packet: 0,
                 fragment: 0,
                 count: 1,
-                address: reply.target.authority(),
+                address: address.clone(),
                 data: reply.data.into(),
             };
             for part in datagram.fragments(limit, next) {
@@ -1022,9 +1147,9 @@ async fn udp_session(
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
-        result = send => result,
+        () = until_idle(&activity, idle) => Ok(()),
         result = receive => result,
-        result = udp::relay_packets(packet_rx, reply_tx, &ctx) => result,
+        result = udp::relay_packets(input, reply_tx, &ctx) => result,
     }
 }
 
@@ -1184,6 +1309,70 @@ mod tests {
         assert_eq!(varint_len(64), 2);
         assert_eq!(varint_len(16_384), 4);
         assert_eq!(varint_len(1 << 30), 8);
+    }
+
+    #[test]
+    fn whole_datagrams_encode_like_datagram() {
+        let datagram = Datagram {
+            session: 5,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address: "example.com:443".into(),
+            data: Bytes::from_static(b"payload"),
+        };
+        let wire = datagram.encode();
+        assert_eq!(
+            encode_whole(5, "example.com:443", b"payload", wire.len()).unwrap(),
+            wire
+        );
+        assert!(encode_whole(5, "example.com:443", b"payload", wire.len() - 1).is_none());
+        let raw = RawDatagram::parse(wire).unwrap();
+        assert_eq!(&raw.address[..], b"example.com:443");
+        assert_eq!(&raw.data[..], b"payload");
+    }
+
+    #[test]
+    fn uplink_parses_a_destination_once_per_change() {
+        let (packets, _input) = mpsc::channel(1);
+        let mut uplink = Uplink {
+            packets,
+            fragments: Defragmenter::default(),
+            activity: Arc::new(Activity::new()),
+            last: None,
+        };
+        let a = uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap();
+        assert_eq!(a.port, 53);
+        assert_eq!(
+            uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap(),
+            a
+        );
+        let b = uplink.target(Bytes::from_static(b"a.test:443")).unwrap();
+        assert!(matches!(b.host, Host::Name(_)));
+        assert!(uplink.target(Bytes::from_static(b"\xff:1")).is_none());
+        assert!(uplink.target(Bytes::from_static(b"a.test")).is_none());
+        // A bad address does not replace the cached one.
+        assert_eq!(uplink.target(Bytes::from_static(b"a.test:443")).unwrap(), b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_follows_activity() {
+        let activity = Arc::new(Activity::new());
+        let idle = Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+        let toucher = {
+            let activity = activity.clone();
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_secs(40)).await;
+                    activity.touch();
+                }
+            })
+        };
+        until_idle(&activity, idle).await;
+        toucher.await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_secs(180) && elapsed < Duration::from_secs(182));
     }
 
     #[tokio::test(start_paused = true)]
