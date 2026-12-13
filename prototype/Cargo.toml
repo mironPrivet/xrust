@@ -46,6 +46,8 @@ rustls-aws-lc-rs = { git = "https://github.com/mironPrivet/reality-rs", rev = "2
 rustls-ring = { git = "https://github.com/mironPrivet/reality-rs", rev = "2f9e5e2d8a97a8308513428d8a22489255883b79" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Shadowsocks subkeys: HKDF-SHA1 on the compression function (see shadowsocks.rs).
+sha1 = { version = "0.10", features = ["compress"] }
 smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 socket2 = "0.6"
 subtle = "2"
