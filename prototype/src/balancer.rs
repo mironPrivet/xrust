@@ -816,7 +816,7 @@ impl Balancer {
             }
             Strategy::Random | Strategy::RoundRobin => {
                 // Dead outbounds are skipped only when there is somewhere to fall back.
-                let alive: Vec<&String> = self
+                let mut pool: Vec<&str> = self
                     .tags
                     .iter()
                     .filter(|tag| !is_excluded(tag))
@@ -824,47 +824,23 @@ impl Balancer {
                         self.fallback.is_none()
                             || !matches!(status(tag), Some(health) if !health.alive)
                     })
+                    .map(String::as_str)
                     .collect();
+                // Each preference narrows the pool only when someone is left in it.
+                let mut prefer = |keep: &dyn Fn(&str) -> bool| {
+                    if pool.iter().any(|tag| keep(tag)) {
+                        pool.retain(|tag| keep(tag));
+                    }
+                };
                 // Prefer non-evicted and non-spiking nodes when healthy alternatives exist.
-                let reactive_pool: Vec<&String> = if let Some(obs) = observer {
-                    let non_evicted: Vec<&String> = alive
-                        .iter()
-                        .copied()
-                        .filter(|tag| !obs.is_evicted(tag))
-                        .collect();
-                    let base = if non_evicted.is_empty() {
-                        alive
-                    } else {
-                        non_evicted
-                    };
-                    let non_spiking: Vec<&String> = base
-                        .iter()
-                        .copied()
-                        .filter(|tag| obs.spike_penalty(tag).is_zero())
-                        .collect();
-                    if non_spiking.is_empty() {
-                        base
-                    } else {
-                        non_spiking
-                    }
-                } else {
-                    alive
-                };
+                if let Some(obs) = observer {
+                    prefer(&|tag| !obs.is_evicted(tag));
+                    prefer(&|tag| obs.spike_penalty(tag).is_zero());
+                }
                 // Prefer non-overloaded, non-draining nodes when healthy alternatives exist.
-                let pool: Vec<&String> = if let Some(hints) = hints {
-                    let healthy: Vec<&String> = reactive_pool
-                        .iter()
-                        .copied()
-                        .filter(|tag| !hints.is_overloaded_or_draining(tag))
-                        .collect();
-                    if healthy.is_empty() {
-                        reactive_pool
-                    } else {
-                        healthy
-                    }
-                } else {
-                    reactive_pool
-                };
+                if let Some(hints) = hints {
+                    prefer(&|tag| !hints.is_overloaded_or_draining(tag));
+                }
                 let index = match &self.strategy {
                     Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
                     _ => {
@@ -873,9 +849,7 @@ impl Balancer {
                         usize::from_ne_bytes(random)
                     }
                 };
-                pool.get(index.checked_rem(pool.len())?)
-                    .copied()
-                    .map(String::as_str)
+                pool.get(index.checked_rem(pool.len())?).copied()
             }
         };
         picked.or_else(|| self.fallback.as_deref().filter(|fb| !is_excluded(fb)))
