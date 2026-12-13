@@ -3,7 +3,7 @@ mod imp {
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
@@ -304,10 +304,26 @@ mod imp {
         }
     }
 
-    pub fn clone_socket(socket: &TcpStream) -> io::Result<TcpStream> {
+    /// Registers a descriptor shared by both directions of a relay: the last
+    /// one to take it gets that very descriptor, whoever comes first a new one.
+    /// A flow that never splices so holds one spare descriptor per socket, and
+    /// one that does ends up with the two it needs.
+    pub fn register_shared(socket: Arc<std::net::TcpStream>) -> io::Result<TcpStream> {
+        match Arc::try_unwrap(socket) {
+            Ok(socket) => TcpStream::from_std(socket),
+            Err(shared) => TcpStream::from_std(shared.try_clone()?),
+        }
+    }
+
+    /// A second descriptor for `socket`, not yet registered with the reactor:
+    /// a flow that never splices then pays one `dup` and one `close`, not the
+    /// registration (two `epoll_ctl` and its bookkeeping). The descriptor shares
+    /// the socket's non-blocking mode, as `TcpStream::from_std` requires.
+    pub fn dup_socket(socket: &TcpStream) -> io::Result<std::net::TcpStream> {
         use std::os::fd::AsFd;
-        let fd = socket.as_fd().try_clone_to_owned()?;
-        TcpStream::from_std(std::net::TcpStream::from(fd))
+        Ok(std::net::TcpStream::from(
+            socket.as_fd().try_clone_to_owned()?,
+        ))
     }
 
     pub async fn copy_tcp(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<()> {
@@ -354,6 +370,34 @@ mod imp {
             assert_eq!(capacity(&lease), 1 << 20);
             assert!(lease.pipe.as_mut().unwrap().shrink());
             assert_eq!(capacity(&lease), 64 * 1024);
+            Ok(())
+        }
+
+        /// One spare descriptor serves both directions: the first to splice
+        /// gets a copy, the last that very descriptor, and both reach the socket.
+        #[tokio::test]
+        async fn a_shared_descriptor_is_registered_only_when_taken() -> io::Result<()> {
+            use std::os::fd::AsRawFd;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (mut peer, (socket, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let spare = Arc::new(dup_socket(&socket)?);
+            let spare_fd = spare.as_raw_fd();
+            let (first, last) = (Arc::clone(&spare), spare);
+            let first = register_shared(first)?;
+            assert_ne!(first.as_raw_fd(), spare_fd, "still shared: a copy");
+            let mut last = register_shared(last)?;
+            assert_eq!(last.as_raw_fd(), spare_fd, "the last owner: no copy");
+            last.write_all(b"via the spare").await?;
+            let mut got = [0; 13];
+            peer.read_exact(&mut got).await?;
+            assert_eq!(&got, b"via the spare");
+            peer.write_all(b"back").await?;
+            let mut back = [0; 4];
+            first.readable().await?;
+            assert_eq!(first.try_read(&mut back)?, 4);
+            assert_eq!(&back, b"back");
             Ok(())
         }
 
@@ -575,7 +619,7 @@ mod imp {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use imp::{Transfer, clone_socket, copy_shaped, copy_tcp, enabled};
+pub use imp::{Transfer, copy_shaped, copy_tcp, dup_socket, enabled, register_shared};
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod imp {
@@ -609,7 +653,11 @@ mod imp {
         Ok(Transfer::Buffered(Vec::new()))
     }
 
-    pub fn clone_socket(_socket: &TcpStream) -> io::Result<TcpStream> {
+    pub fn register_shared(socket: std::sync::Arc<std::net::TcpStream>) -> io::Result<TcpStream> {
+        TcpStream::from_std(socket.try_clone()?)
+    }
+
+    pub fn dup_socket(_socket: &TcpStream) -> io::Result<std::net::TcpStream> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "splice socket clone requires Linux or Android",
@@ -623,4 +671,4 @@ mod imp {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub use imp::{Transfer, clone_socket, copy_shaped, copy_tcp, enabled};
+pub use imp::{Transfer, copy_shaped, copy_tcp, dup_socket, enabled, register_shared};

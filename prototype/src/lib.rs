@@ -1976,7 +1976,9 @@ async fn vless_session_inner(
                 .then(|| {
                     (&stream as &dyn std::any::Any)
                         .downcast_ref::<TlsStream>()
-                        .and_then(TlsStream::direct_write)
+                        .and_then(|tls| {
+                            tls.direct_write(raw_reader.as_ref().map(SpliceReader::shared_socket))
+                        })
                 })
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
@@ -2442,22 +2444,32 @@ fn split_stream<S: Tunnel>(
     (Box::new(r), Box::new(w))
 }
 
-/// The origin socket for a downlink spliced after Vision: only where the
-/// client socket can be spliced into, that is with `direct.socket`.
-fn splice_source(
+/// The origin socket's descriptor for each direction that may splice after
+/// Vision: the uplink if the client socket can be read raw (`raw`), the
+/// downlink if it can be written raw (`direct.socket`). One descriptor serves
+/// both, registered with the reactor only when used ([`splice::register_shared`]).
+fn splice_targets(
     origin: &Metered<Box<dyn Tunnel>>,
+    raw: bool,
     direct: Option<&DirectWrite>,
-) -> Option<(TcpStream, Meter)> {
-    direct
-        .is_some_and(|direct| direct.socket.is_some())
-        .then(|| splice_target(origin))
-        .flatten()
+) -> (Option<SharedSocket>, Option<SharedSocket>) {
+    let downlink = direct.is_some_and(|direct| direct.socket.is_some());
+    if !raw && !downlink {
+        return (None, None);
+    }
+    let Some(socket) = (&**origin.inner() as &dyn std::any::Any)
+        .downcast_ref::<TcpStream>()
+        .and_then(|socket| splice::dup_socket(socket).ok())
+        .map(Arc::new)
+    else {
+        return (None, None);
+    };
+    let shared = || (Arc::clone(&socket), origin.meter().clone());
+    (raw.then(shared), downlink.then(shared))
 }
 
-fn splice_target(origin: &Metered<Box<dyn Tunnel>>) -> Option<(TcpStream, Meter)> {
-    let socket = (&**origin.inner() as &dyn std::any::Any).downcast_ref::<TcpStream>()?;
-    Some((splice::clone_socket(socket).ok()?, origin.meter().clone()))
-}
+/// A descriptor of a socket that either direction may splice, and its meter.
+type SharedSocket = (Arc<std::net::TcpStream>, Meter);
 
 /// Forwards what the TLS layer had already read before the socket is spliced.
 async fn drain_read_ahead(
@@ -2481,10 +2493,12 @@ async fn drain_read_ahead(
 async fn relay_raw_uplink(
     read: TcpStream,
     write: &mut (impl AsyncWrite + Unpin),
-    target: Option<(TcpStream, Meter)>,
+    target: Option<SharedSocket>,
     progress: &half_close::Progress,
 ) -> Result<()> {
-    if let Some((socket, meter)) = target {
+    if let Some((socket, meter)) =
+        target.and_then(|(socket, meter)| Some((splice::register_shared(socket).ok()?, meter)))
+    {
         if splice::enabled() {
             progress.spliced();
         }
@@ -2640,7 +2654,7 @@ async fn relay_vision_downlink(
     write: &mut (impl AsyncWrite + Unpin),
     user: Uuid,
     direct: Option<DirectWrite>,
-    origin: Option<(TcpStream, Meter)>,
+    origin: Option<SharedSocket>,
     progress: &half_close::Progress,
 ) -> Result<()> {
     let encoder = std::sync::Mutex::new(vision::Encoder::new(user, direct.is_some()));
@@ -2652,8 +2666,8 @@ async fn relay_vision_padded(
     source: &mut (impl AsyncRead + Unpin),
     write: &mut (impl AsyncWrite + Unpin),
     encoder: &std::sync::Mutex<vision::Encoder>,
-    direct: Option<DirectWrite>,
-    origin: Option<(TcpStream, Meter)>,
+    mut direct: Option<DirectWrite>,
+    mut origin: Option<SharedSocket>,
     progress: &half_close::Progress,
 ) -> Result<()> {
     // Held only while a read returns data: a flow idle in its padded phase,
@@ -2683,7 +2697,7 @@ async fn relay_vision_padded(
         let output = encoder.lock().unwrap().encode(&buffer[..length]);
         write.write_all(&output.bytes).await?;
         write.flush().await?;
-        if let Some(direct) = direct.as_ref().filter(|_| output.switch_to_direct) {
+        if let Some(direct) = direct.take_if(|_| output.switch_to_direct) {
             direct.switch.store(true, Ordering::Relaxed);
             crate::log::emit(
                 crate::log::Level::Debug,
@@ -2694,9 +2708,14 @@ async fn relay_vision_padded(
                     .write_all(&buffer[output.raw_tail_start..length])
                     .await?;
             }
-            if let (true, Some(client), Some((origin, meter))) =
-                (splice::enabled(), &direct.socket, &origin)
-            {
+            // Both descriptors join the reactor only now, as this flow splices.
+            let spliced = match (splice::enabled(), direct.socket, origin.take()) {
+                (true, Some(client), Some((origin, meter))) => splice::register_shared(client)
+                    .and_then(|client| Ok((client, splice::register_shared(origin)?, meter)))
+                    .ok(),
+                _ => None,
+            };
+            if let Some((client, origin, meter)) = &spliced {
                 progress.spliced();
                 match splice::copy_shaped(origin, client, Some((meter, false)), |size| {
                     meter.add(size, false);
@@ -2736,8 +2755,8 @@ async fn relay_vision_tcp(
     let progress = half_close::Progress::default();
     let policy = origin.meter().policy().clone();
     let idle = policy.conn_idle_timeout();
-    let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
-    let raw_source = splice_source(&origin, direct_write.as_ref());
+    let (raw_target, raw_source) =
+        splice_targets(&origin, raw_reader.is_some(), direct_write.as_ref());
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
@@ -3024,8 +3043,8 @@ async fn relay_sniffed_tcp_level(
         }
         let policy = origin.meter().policy().clone();
         let idle = policy.conn_idle_timeout();
-        let raw_target = raw_reader.as_ref().and_then(|_| splice_target(&origin));
-        let raw_source = splice_source(&origin, direct_write.as_ref());
+        let (raw_target, raw_source) =
+            splice_targets(&origin, raw_reader.is_some(), direct_write.as_ref());
         let (source, mut destination) = origin.into_split();
         let mut source = progress.reader(source);
         let uplink_progress = progress.clone();
@@ -3040,6 +3059,12 @@ async fn relay_sniffed_tcp_level(
                 drain_read_ahead(&mut read, &mut destination, &reader).await?;
                 if let Some(socket) = reader.into_socket() {
                     relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress)
+                        .await?;
+                } else {
+                    // No socket of its own (it could not be registered): the stream,
+                    // switched to direct, reads the raw socket just as well.
+                    let mut read = uplink_progress.reader(read);
+                    half_close::copy_with_capacity(&mut read, &mut destination, RELAY_BUFFER)
                         .await?;
                 }
             }
