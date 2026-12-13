@@ -2076,16 +2076,13 @@ impl StatsService for Api {
                 .await;
             }
         }
-        let counters = self
+        let value = self
             .state
             .stats
             .counters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let value = counters
             .get(&request.name)
             .ok_or_else(|| Status::not_found(format!("{} not found.", request.name)))?;
-        Ok(make_stat(request.name, read_counter(value, request.reset)))
+        Ok(make_stat(request.name, read_counter(&value, request.reset)))
     }
 
     async fn query_stats(
@@ -2093,22 +2090,16 @@ impl StatsService for Api {
         request: Request<QueryStatsRequest>,
     ) -> Result<Response<QueryStatsResponse>, Status> {
         let request = request.into_inner();
-        let mut stat: Vec<_> = {
-            let counters = self
-                .state
-                .stats
-                .counters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            counters
-                .iter()
-                .filter(|(name, _)| name.contains(&request.pattern))
-                .map(|(name, value)| Stat {
-                    name: name.clone(),
+        // One shard read-locked at a time: new sessions are not held up by the scan.
+        let mut stat = Vec::new();
+        self.state.stats.counters.for_each(|name, value| {
+            if name.contains(&request.pattern) {
+                stat.push(Stat {
+                    name: name.to_owned(),
                     value: read_counter(value, request.reset),
-                })
-                .collect()
-        };
+                });
+            }
+        });
         if let Some(router) = self.backend.go()
             && !request.pattern.starts_with("user")
             && !request.pattern.starts_with("inbound")
@@ -2197,30 +2188,14 @@ impl StatsService for Api {
             );
         }
         if request.include_traffic {
-            let counters = self
-                .state
-                .stats
-                .counters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (name, value) in counters.iter() {
-                let Some((email, direction)) = name
-                    .strip_prefix("user>>>")
-                    .and_then(|name| name.split_once(">>>traffic>>>"))
-                else {
-                    continue;
-                };
-                // Only online users are reported, and only their counters reset.
-                let Some(user) = users.get_mut(email) else {
-                    continue;
-                };
+            // Only online users are reported, and only their counters reset.
+            let counters = &self.state.stats.counters;
+            for (email, user) in &mut users {
                 let traffic = user.traffic.get_or_insert_default();
-                let value = read_counter(value, request.reset);
-                if direction == "uplink" {
-                    traffic.uplink = value;
-                } else {
-                    traffic.downlink = value;
-                }
+                let read =
+                    |direction| counters.read_traffic("user", email, direction, request.reset);
+                traffic.uplink = read("uplink").unwrap_or_default();
+                traffic.downlink = read("downlink").unwrap_or_default();
             }
         }
         Ok(Response::new(GetUsersStatsResponse {
