@@ -20,7 +20,7 @@ use h2::{RecvStream, SendStream, server::SendResponse};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, REFERER};
 use http::request::Parts;
 use http::uri::Authority;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -88,11 +88,15 @@ struct BudgetedBytes {
     session: Arc<AtomicUsize>,
 }
 
+/// Woken whenever queued packet bytes are released, for uploads waiting on the budget.
+static BUDGET_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 impl Drop for BudgetedBytes {
     fn drop(&mut self) {
         if self.len > 0 {
             self.session.fetch_sub(self.len, Relaxed);
             self.global.fetch_sub(self.len, Relaxed);
+            BUDGET_FREED.notify_waiters();
         }
     }
 }
@@ -265,7 +269,7 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     };
     let uplink = request.method != Method::GET || !seq.is_empty();
     if !uplink {
-        return Download(Some((id, session)));
+        return Download(Some((id.into_owned(), session)));
     }
     if seq.is_empty() {
         if !config.stream_up {
@@ -319,13 +323,8 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
                 asked("access-control-request-headers"),
             );
     }
-    if let Some((name, value)) = config.response_padding() {
-        if let (Ok(name), Ok(mut value)) =
-            (name.parse::<HeaderName>(), HeaderValue::from_str(&value))
-        {
-            value.set_sensitive(true);
-            response = response.header(name, value);
-        }
+    if let Some((name, value)) = config.response_padding_header() {
+        response = response.header(name, value);
     }
     response
 }
@@ -353,6 +352,7 @@ enum Reader {
         Arc<bdp::Received>,
         #[expect(dead_code, reason = "counts this stream in the window budget")]
         Arc<bdp::StreamGuard>,
+        bdp::StreamWindow,
     ),
     H1(Incoming),
     H3(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
@@ -361,11 +361,11 @@ enum Reader {
 impl Reader {
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         match self {
-            Self::H2(body, received, _) => match ready!(body.poll_data(cx)) {
+            Self::H2(body, received, _, window) => match ready!(body.poll_data(cx)) {
                 Some(Ok(data)) => {
                     received.add(data.len());
                     // The caller holds one such chunk at a time.
-                    let _ = body.flow_control().release_capacity(data.len());
+                    let _ = window.release(body.flow_control(), data.len(), received.window());
                     Poll::Ready(Some(Ok(data)))
                 }
                 Some(Err(error)) => Poll::Ready(Some(Err(io::Error::other(error)))),
@@ -467,6 +467,9 @@ pub struct Stream {
     /// A write waits for capacity, and owns h2's one wakeup slot of the stream.
     writing: bool,
     closed: bool,
+    /// How the upload ended, met while filling a read that already had data; the
+    /// next read reports it.
+    ended: Option<io::Result<()>>,
 }
 
 impl Stream {
@@ -478,6 +481,14 @@ impl Stream {
             outgoing: BytesMut::new(),
             writing: false,
             closed: false,
+            ended: None,
+        }
+    }
+
+    fn poll_source(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        match &mut self.source {
+            Source::Body(body) => body.poll_data(cx),
+            Source::Queue(queue) => queue.poll_data(cx),
         }
     }
 
@@ -514,12 +525,14 @@ impl AsyncRead for Stream {
         if self.closed && self.pending.is_empty() && matches!(self.source, Source::Queue(_)) {
             return Poll::Ready(Ok(()));
         }
+        if self.pending.is_empty() {
+            if let Some(ended) = &mut self.ended {
+                // EOF stays; an error is reported once, then reads see EOF.
+                return Poll::Ready(std::mem::replace(ended, Ok(())));
+            }
+        }
         while self.pending.is_empty() {
-            let polled = match &mut self.source {
-                Source::Body(body) => body.poll_data(cx),
-                Source::Queue(queue) => queue.poll_data(cx),
-            };
-            match polled {
+            match self.poll_source(cx) {
                 Poll::Ready(Some(data)) => self.pending = data?,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 // Nothing else ends an upload queue whose client has left.
@@ -529,9 +542,28 @@ impl AsyncRead for Stream {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let length = self.pending.len().min(buffer.remaining());
-        buffer.put_slice(&self.pending[..length]);
-        self.pending.advance(length);
+        loop {
+            let length = self.pending.len().min(buffer.remaining());
+            buffer.put_slice(&self.pending[..length]);
+            self.pending.advance(length);
+            // Fill the rest from chunks that have already arrived, so the target
+            // gets one large write instead of one per DATA frame.
+            if buffer.remaining() == 0 {
+                break;
+            }
+            match self.poll_source(cx) {
+                Poll::Ready(Some(Ok(data))) => self.pending = data,
+                Poll::Ready(Some(Err(error))) => {
+                    self.ended = Some(Err(error));
+                    break;
+                }
+                Poll::Ready(None) => {
+                    self.ended = Some(Ok(()));
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -665,16 +697,19 @@ async fn receive_packet(
     let session_limit = session_buffer_limit(config);
     let deadline = tokio::time::Instant::now() + PACKET_READ_TIMEOUT;
     loop {
+        // Registered before the check, so a release in between is not missed.
+        let freed = BUDGET_FREED.notified();
+        let mut freed = std::pin::pin!(freed);
+        freed.as_mut().enable();
         if try_reserve_budget(&session.buffered_bytes, len, session_limit) {
             if try_reserve_budget(&session.global_buffered_bytes, len, MAX_BUFFERED_BYTES) {
                 break;
             }
             session.buffered_bytes.fetch_sub(len, Relaxed);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::timeout_at(deadline, freed).await.is_err() {
             return Ok((StatusCode::TOO_MANY_REQUESTS, false));
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let packet = BudgetedBytes {
         bytes: data.into(),
@@ -739,7 +774,8 @@ pub fn server_builder() -> h2::server::Builder {
         .max_concurrent_streams(250)
         .max_header_list_size(16 * 1024)
         .max_frame_size(64 * 1024)
-        .max_send_buffer_size(32 * 1024);
+        // A 64 KiB DATA frame per write; 128 KiB cost memory for no gain.
+        .max_send_buffer_size(64 * 1024);
     builder
 }
 
@@ -855,7 +891,8 @@ where
     let mut connection = timeout(crate::CONNECT_TIMEOUT, builder.handshake(stream)).await??;
     let mut requests = JoinSet::new();
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(H2_WINDOW);
+    // Streams take up a new window as they read (`bdp::StreamWindow`).
+    let (grown, _window) = watch::channel(H2_WINDOW);
     let mut estimator = JoinSet::new();
     if let Some(ping_pong) = connection.ping_pong() {
         estimator.spawn(bdp::run(
@@ -868,23 +905,9 @@ where
             true,
         ));
     }
-    let mut growing = true;
-    let mut unsent = None;
     loop {
-        if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
-            unsent = None;
-        }
         let request = tokio::select! {
             request = connection.accept() => request,
-            changed = window.changed(), if growing => {
-                if changed.is_ok() {
-                    unsent = Some(*window.borrow_and_update());
-                } else {
-                    growing = false;
-                }
-                continue;
-            }
-            _ = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => continue,
             _ = requests.join_next(), if !requests.is_empty() => continue,
             _ = tokio::time::sleep(IDLE), if requests.is_empty() => return Ok(()),
         };
@@ -896,13 +919,15 @@ where
         let (settings, handle) = (settings.clone(), handle.clone());
         let received = received.clone();
         let guard = received.track_stream();
+        let mut body = body;
+        let window = bdp::StreamWindow::open(body.flow_control(), &received);
         requests.spawn(async move {
             let tunnel = |stream| handle(stream, forwarded);
             // A peer can cancel a single stream while the HTTP/2 connection stays open.
             if let Err(error) = h2_request(
                 settings,
                 parts,
-                Reader::H2(body, received, guard),
+                Reader::H2(body, received, guard, window),
                 reply,
                 action,
                 tunnel,
@@ -949,8 +974,17 @@ async fn h2_request<R: Future<Output = Result<()>>>(
                 .headers
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok()?.parse().ok());
-            let (code, uncached) =
-                receive_packet(config, &parts.headers, declared, body, &session, seq).await?;
+            // Boxed, as the other cold branch below: the task of every download
+            // would otherwise be as large as the largest branch.
+            let (code, uncached) = Box::pin(receive_packet(
+                config,
+                &parts.headers,
+                declared,
+                body,
+                &session,
+                seq,
+            ))
+            .await?;
             let mut response = status(code);
             if uncached {
                 response = response.header(CACHE_CONTROL, "no-store");
@@ -959,14 +993,14 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             Ok(())
         }
         Action::StreamUp(session, keepalive) => {
-            let Some(finished) = offer_stream(body, &session).await else {
+            let Some(finished) = Box::pin(offer_stream(body, &session)).await else {
                 return refuse(StatusCode::CONFLICT);
             };
             let response = unbuffered(status(StatusCode::OK)).body(())?;
             let mut send = reply.send_response(response, false)?;
-            keep_answering(config, finished, keepalive, |padding| {
+            Box::pin(keep_answering(config, finished, keepalive, |padding| {
                 std::future::ready(send.send_data(padding, false).is_ok())
-            })
+            }))
             .await;
             let _ = send.send_data(Bytes::new(), true);
             Ok(())
@@ -1428,6 +1462,44 @@ mod window_tests {
         let read = timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
         assert_eq!(read.unwrap().unwrap(), 0);
         drop(packets);
+    }
+
+    // Packets that have already arrived fill one read; the end of the upload is
+    // reported by the next read, after the data.
+    #[tokio::test]
+    async fn a_read_takes_every_packet_that_has_arrived() {
+        use tokio::io::AsyncReadExt;
+        let (packets, queue) = mpsc::channel(8);
+        let queue = Queue {
+            packets: queue,
+            early: BTreeMap::new(),
+            next: 0,
+            limit: 8,
+            stream: None,
+        };
+        let global = Arc::new(AtomicUsize::new(0));
+        let session = Arc::new(AtomicUsize::new(0));
+        for seq in 0..3u64 {
+            let data = BudgetedBytes {
+                bytes: Bytes::from(vec![seq as u8; 1000]),
+                len: 0,
+                global: global.clone(),
+                session: session.clone(),
+            };
+            packets.send(Packet::Data(seq, data)).await.unwrap();
+        }
+        drop(packets);
+        let (pipe, _far) = tokio::io::duplex(1024);
+        let (_dropped, gone) = oneshot::channel();
+        let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
+        let mut buffer = [0u8; 2500];
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 2500);
+        assert!(buffer[..1000].iter().all(|&b| b == 0));
+        assert!(buffer[1000..2000].iter().all(|&b| b == 1));
+        assert!(buffer[2000..].iter().all(|&b| b == 2));
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 500);
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
     }
 
     #[test]
