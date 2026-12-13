@@ -2239,24 +2239,18 @@ async fn read_vision_prefix(
     // Shared by consecutive frames, since an upload may stay framed for its whole
     // life, and released whenever the peer has nothing more to say.
     let mut buffer = Vec::new();
-    let mut dirty = false;
+    let mut batch = VisionBatch::default();
     loop {
-        let command = next_command(reader, writer, &mut buffer, &mut dirty).await?;
+        let command = next_command(reader, writer, &mut buffer, &mut batch).await?;
         let mut head = [0u8; 4];
         reader.read_exact(&mut head).await?;
         let content = usize::from(u16::from_be_bytes([head[0], head[1]]));
         let padding = usize::from(u16::from_be_bytes([head[2], head[3]]));
         ensure!(command <= 2, "invalid Vision command");
         if content != 0 {
-            forward(
-                reader,
-                writer,
-                content,
-                &mut buffer,
-                "incomplete Vision payload",
-            )
-            .await?;
-            dirty = true;
+            batch
+                .forward(reader, writer, content, "incomplete Vision payload")
+                .await?;
         }
         skip_exact(reader, padding, &mut buffer, "incomplete Vision padding").await?;
         if command == 2 {
@@ -2266,20 +2260,18 @@ async fn read_vision_prefix(
             crate::log::emit(crate::log::Level::Debug, "Vision uplink switched to direct");
         }
         if command != 0 {
-            if dirty {
-                writer.flush().await?;
-            }
+            batch.flush(writer).await?;
             return Ok(command == 2);
         }
     }
 }
 
-/// Reads the next frame's command, flushing and freeing the scratch buffer when idle.
+/// Reads the next frame's command, flushing and freeing the buffers when idle.
 async fn next_command(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     buffer: &mut Vec<u8>,
-    dirty: &mut bool,
+    batch: &mut VisionBatch,
 ) -> std::io::Result<u8> {
     let mut byte = [0];
     let poll = std::future::poll_fn(|context| {
@@ -2301,34 +2293,75 @@ async fn next_command(
     if let Some(cmd) = poll {
         return Ok(cmd);
     }
-    if *dirty {
-        writer.flush().await?;
-        *dirty = false;
-    }
+    batch.flush(writer).await?;
     reader.read_exact(&mut byte).await?;
     Ok(byte[0])
 }
 
-/// Moves exactly `length` bytes through a caller-owned buffer.
-async fn forward(
-    reader: &mut (impl AsyncRead + Unpin),
-    writer: &mut (impl AsyncWrite + Unpin),
-    mut length: usize,
-    buffer: &mut Vec<u8>,
-    truncated: &'static str,
-) -> Result<()> {
-    if length != 0 && buffer.len() < 8192 {
-        // Xray's buffer size, which bounds a Vision frame.
-        buffer.resize(8192, 0);
+/// Most unpadded Vision content held back for one write.
+const VISION_BATCH: usize = half_close::RELAY_BUFFER_LEN;
+
+/// Unpadded Vision content on its way out: frames carry at most 8 KiB each,
+/// and a write per frame would cost a syscall per TLS record. Content leaves
+/// once the batch is full, at the end of the framed phase, or when the peer
+/// goes quiet; the buffer is then freed, so an idle flow holds none.
+#[derive(Default)]
+struct VisionBatch {
+    bytes: Vec<u8>,
+    len: usize,
+    /// Written but not yet flushed.
+    dirty: bool,
+}
+
+impl VisionBatch {
+    /// Moves exactly `length` content bytes from `reader` into the batch.
+    ///
+    /// No read asks for more than is left of the frame: the reader may sit on
+    /// a TLS stream whose wire turns raw right after a frame.
+    async fn forward(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        writer: &mut (impl AsyncWrite + Unpin),
+        mut length: usize,
+        truncated: &'static str,
+    ) -> Result<()> {
+        while length != 0 {
+            if self.len == VISION_BATCH {
+                self.write(writer).await?;
+            }
+            if self.bytes.is_empty() {
+                self.bytes = half_close::take_buffer();
+            }
+            let limit = length.min(VISION_BATCH - self.len);
+            let read = reader
+                .read(&mut self.bytes[self.len..self.len + limit])
+                .await?;
+            ensure!(read != 0, truncated);
+            self.len += read;
+            length -= read;
+        }
+        Ok(())
     }
-    while length != 0 {
-        let limit = length.min(buffer.len());
-        let read = reader.read(&mut buffer[..limit]).await?;
-        ensure!(read != 0, truncated);
-        writer.write_all(&buffer[..read]).await?;
-        length -= read;
+
+    async fn write(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        if self.len != 0 {
+            writer.write_all(&self.bytes[..self.len]).await?;
+            self.len = 0;
+            self.dirty = true;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Writes and flushes everything held, and frees the buffer.
+    async fn flush(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        self.write(writer).await?;
+        half_close::give_buffer(std::mem::take(&mut self.bytes));
+        if self.dirty {
+            writer.flush().await?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
 }
 
 /// Discards `length` padding bytes without calling `write` or `flush` on a sink.
@@ -2452,6 +2485,10 @@ async fn relay_raw_uplink(
     Ok(())
 }
 
+/// Copy buffer of a relay: one 64 KiB socket read carries several TLS records
+/// or a whole HTTP/2 frame. Taken from a pool only while data flows.
+const RELAY_BUFFER: usize = half_close::RELAY_BUFFER_LEN;
+
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
@@ -2471,14 +2508,14 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
         grpc::HUNK_DATA
     } else {
-        half_close::COPY_BUFFER
+        RELAY_BUFFER
     };
     let (read, mut write) = split_stream(stream);
     let (source, mut destination) = origin.into_split();
     let mut read = progress.reader(read);
     let mut source = progress.reader(source);
     let uplink = async {
-        half_close::copy(&mut read, &mut destination).await?;
+        half_close::copy_with_capacity(&mut read, &mut destination, RELAY_BUFFER).await?;
         destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -2595,10 +2632,28 @@ async fn relay_vision_padded(
     origin: Option<(TcpStream, Meter)>,
     progress: &half_close::Progress,
 ) -> Result<()> {
-    let mut buffer = vec![0; 64 * 1024];
+    // Held only while a read returns data: a flow idle in its padded phase,
+    // which may be its whole life, holds no buffer.
+    let mut buffer = Vec::new();
     while !encoder.lock().unwrap().finished() {
-        let length = source.read(&mut buffer).await?;
+        let length = std::future::poll_fn(|cx| {
+            if buffer.is_empty() {
+                buffer = half_close::take_buffer();
+            }
+            let mut read = tokio::io::ReadBuf::new(&mut buffer);
+            match std::pin::Pin::new(&mut *source).poll_read(cx, &mut read) {
+                std::task::Poll::Pending => {
+                    half_close::give_buffer(std::mem::take(&mut buffer));
+                    std::task::Poll::Pending
+                }
+                std::task::Poll::Ready(result) => {
+                    std::task::Poll::Ready(result.map(|()| read.filled().len()))
+                }
+            }
+        })
+        .await?;
         if length == 0 {
+            half_close::give_buffer(buffer);
             return Ok(write.shutdown().await?);
         }
         let output = encoder.lock().unwrap().encode(&buffer[..length]);
@@ -2640,8 +2695,8 @@ async fn relay_vision_padded(
             break;
         }
     }
-    drop(buffer);
-    half_close::copy(source, write).await?;
+    half_close::give_buffer(buffer);
+    half_close::copy_with_capacity(source, write, RELAY_BUFFER).await?;
     write.shutdown().await?;
     Ok(())
 }
@@ -2673,7 +2728,7 @@ async fn relay_vision_tcp(
         if let Some(socket) = raw_reader.and_then(SpliceReader::into_socket) {
             relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress).await?;
         } else {
-            half_close::copy(&mut read, &mut destination).await?;
+            half_close::copy_with_capacity(&mut read, &mut destination, RELAY_BUFFER).await?;
         }
         destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())

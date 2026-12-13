@@ -619,7 +619,8 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
             self.write_offset += size;
         }
-        self.outgoing.clear();
+        // A quiet flow then holds no write buffer, as it holds no receive one.
+        release_tls_buf(&mut self.outgoing);
         self.write_offset = 0;
         Poll::Ready(Ok(()))
     }
@@ -1002,6 +1003,46 @@ mod receive_tests {
         assert_eq!(got, raw);
     }
 
+    /// Vision content leaves in one write per burst, not one per record.
+    #[tokio::test]
+    async fn framed_content_is_written_in_bursts() {
+        struct Writes(Vec<usize>);
+        impl AsyncWrite for Writes {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.push(data.len());
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let (mut server, mut client, _) = pair().await;
+        let user = uuid::Uuid::from_u128(78);
+        let mut wire = user.as_bytes().to_vec();
+        for _ in 0..6 {
+            wire.extend(vision_frame(0, &[9; 8000], 0));
+        }
+        wire.extend(vision_frame(1, &[], 0));
+        client.write_all(&wire).await.unwrap();
+        client.flush().await.unwrap();
+        delivered().await;
+        let mut origin = Writes(Vec::new());
+        assert!(
+            !crate::read_vision_prefix(&mut server, &mut origin, user, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(origin.0.iter().sum::<usize>(), 48_000);
+        assert_eq!(origin.0.len(), 1, "{:?}", origin.0);
+    }
+
     #[tokio::test]
     async fn bulk_writes_leave_as_records_of_xrays_size() {
         let (mut server, mut client, _) = pair().await;
@@ -1108,6 +1149,14 @@ mod receive_tests {
         })
         .await;
         assert_eq!(server.input.bytes.capacity(), 0);
+        server.write_all(&[8; 20_000]).await.unwrap();
+        server.flush().await.unwrap();
+        assert_eq!(
+            server.outgoing.capacity(),
+            0,
+            "flushed: no write buffer either"
+        );
+        client.read_exact(&mut [0; 20_000]).await.unwrap();
     }
 
     #[tokio::test]
