@@ -516,7 +516,9 @@ impl ConfigReloader {
                         {
                             let mut users = users.write().unwrap();
                             for (key, user) in dynamic {
-                                users.entry(key).or_insert(user);
+                                if !users.contains_key(&key) {
+                                    users.insert(key, user);
+                                }
                             }
                         }
                         summary.inbounds_added += 1;
@@ -1215,14 +1217,16 @@ fn sync_vless_users(
         }
     });
     for (key, new_user) in next_guard.iter() {
-        if let Some(old_user) = old_guard.get_mut(key)
+        if let Some(old_user) = old_guard.get(key)
             && old_user.id == new_user.id
             && old_user.email == new_user.email
             && old_user.vision == new_user.vision
         {
             if old_user.level != new_user.level || old_user.speed_limit != new_user.speed_limit {
-                old_user.level = new_user.level;
-                old_user.speed_limit = new_user.speed_limit;
+                old_guard.update(key, |old_user| {
+                    old_user.level = new_user.level;
+                    old_user.speed_limit = new_user.speed_limit;
+                });
                 let shaper_key = if new_user.email.is_empty() {
                     new_user.id.to_string()
                 } else {
@@ -2805,7 +2809,7 @@ mod tests {
                     .with_id(id),
             );
         }
-        RwLock::new(map)
+        RwLock::new(map.into())
     }
 
     #[tokio::test]
@@ -2851,8 +2855,8 @@ mod tests {
 
     #[test]
     fn sync_hysteria_and_shadowsocks_keep_api_users_marker_logic() {
-        let existing: crate::hysteria::Users = RwLock::new(HashMap::new());
-        let next: crate::hysteria::Users = RwLock::new(HashMap::new());
+        let existing: crate::hysteria::Users = RwLock::new(Default::default());
+        let next: crate::hysteria::Users = RwLock::new(Default::default());
         existing.write().unwrap().insert(
             "api-auth".into(),
             crate::hysteria::Client::new("api-auth".into(), "api@test".into()).unwrap(),

@@ -10,11 +10,284 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::watch;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const VISION: &str = "xtls-rprx-vision";
-pub type Users = RwLock<HashMap<Uuid, User>>;
+pub type Users = RwLock<UserMap<Uuid, User>>;
+
+/// An account with an email, as the user maps index it.
+pub trait Account {
+    fn email(&self) -> &str;
+
+    /// A digest of the account's secret when accounts must not share one
+    /// (equal secrets give equal digests); indexed like the email.
+    fn secret(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl Account for User {
+    fn email(&self) -> &str {
+        &self.email
+    }
+}
+
+impl Account for crate::shadowsocks::Client {
+    fn email(&self) -> &str {
+        &self.user.email
+    }
+
+    fn secret(&self) -> Option<u64> {
+        let scope = self.key_scope();
+        Some(u64::from_le_bytes(scope[..8].try_into().expect("8 bytes")))
+    }
+}
+
+impl Account for crate::hysteria::Client {
+    fn email(&self) -> &str {
+        &self.user.email
+    }
+}
+
+/// The keys of the accounts whose emails (or secrets) share one hash.
+#[derive(Clone)]
+enum Bucket<K> {
+    One(K),
+    Many(Vec<K>),
+}
+
+impl<K> Bucket<K> {
+    fn keys(&self) -> &[K] {
+        match self {
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        }
+    }
+}
+
+type Index<K> = HashMap<u64, Bucket<K>>;
+
+fn index_add<K: Clone + PartialEq>(index: &mut Index<K>, hash: u64, key: &K) {
+    use std::collections::hash_map::Entry;
+    match index.entry(hash) {
+        Entry::Vacant(slot) => {
+            slot.insert(Bucket::One(key.clone()));
+        }
+        Entry::Occupied(mut slot) => match slot.get_mut() {
+            Bucket::One(old) if old == key => {}
+            Bucket::One(old) => {
+                let old = old.clone();
+                *slot.get_mut() = Bucket::Many(vec![old, key.clone()]);
+            }
+            Bucket::Many(keys) => {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        },
+    }
+}
+
+fn index_remove<K: PartialEq>(index: &mut Index<K>, hash: u64, key: &K) {
+    use std::collections::hash_map::Entry;
+    let Entry::Occupied(mut slot) = index.entry(hash) else {
+        return;
+    };
+    match slot.get_mut() {
+        Bucket::One(old) => {
+            if old == key {
+                slot.remove();
+            }
+        }
+        Bucket::Many(keys) => {
+            keys.retain(|old| old != key);
+            match keys.len() {
+                0 => {
+                    slot.remove();
+                }
+                1 => {
+                    let last = keys.pop().expect("one key");
+                    *slot.get_mut() = Bucket::One(last);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The accounts of one inbound and an index from email to account, so that the
+/// panel's AddUser/RemoveUser cost the same with 10 and with 100 000 users.
+///
+/// Reads go straight to the map (`Deref`); every change goes through the methods
+/// below, which keep the index. The index holds a 64-bit hash of the lowercased
+/// email, not the email itself: candidates are checked against the account.
+pub struct UserMap<K, V> {
+    map: HashMap<K, V>,
+    by_email: Index<K>,
+    by_secret: Index<K>,
+    hasher: std::hash::RandomState,
+}
+
+impl<K, V> Default for UserMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            by_email: HashMap::new(),
+            by_secret: HashMap::new(),
+            hasher: std::hash::RandomState::new(),
+        }
+    }
+}
+
+impl<K, V> std::ops::Deref for UserMap<K, V> {
+    type Target = HashMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Account> From<HashMap<K, V>> for UserMap<K, V> {
+    fn from(map: HashMap<K, V>) -> Self {
+        let mut users = Self::default();
+        users.by_email.reserve(map.len());
+        for (key, value) in &map {
+            users.index(key, value);
+        }
+        users.map = map;
+        users
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Account> FromIterator<(K, V)> for UserMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        Self::from(iter.into_iter().collect::<HashMap<_, _>>())
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
+    fn email_hash(&self, email: &str) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = self.hasher.build_hasher();
+        for byte in email.bytes() {
+            hasher.write_u8(byte.to_ascii_lowercase());
+        }
+        hasher.write_usize(email.len());
+        hasher.finish()
+    }
+
+    fn index(&mut self, key: &K, value: &V) {
+        if !value.email().is_empty() {
+            let hash = self.email_hash(value.email());
+            index_add(&mut self.by_email, hash, key);
+        }
+        if let Some(secret) = value.secret() {
+            index_add(&mut self.by_secret, secret, key);
+        }
+    }
+
+    fn unindex(&mut self, key: &K, email: &str, secret: Option<u64>) {
+        if !email.is_empty() {
+            let hash = self.email_hash(email);
+            index_remove(&mut self.by_email, hash, key);
+        }
+        if let Some(secret) = secret {
+            index_remove(&mut self.by_secret, secret, key);
+        }
+    }
+
+    /// Adds or replaces the account at `key`, returning the replaced one.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let old = self.map.remove(&key);
+        if let Some(old) = &old {
+            self.unindex(&key, old.email(), old.secret());
+        }
+        self.index(&key, &value);
+        self.map.insert(key, value);
+        old
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let old = self.map.remove(key)?;
+        self.unindex(key, old.email(), old.secret());
+        Some(old)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        let mut dropped = Vec::new();
+        self.map.retain(|key, value| {
+            let kept = keep(key, value);
+            if !kept {
+                dropped.push((key.clone(), value.email().to_owned(), value.secret()));
+            }
+            kept
+        });
+        for (key, email, secret) in dropped {
+            self.unindex(&key, &email, secret);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.by_email.clear();
+        self.by_secret.clear();
+    }
+
+    /// Changes the account at `key` in place, keeping the index.
+    pub fn update<R>(&mut self, key: &K, change: impl FnOnce(&mut V) -> R) -> Option<R> {
+        let mut value = self.map.remove(key)?;
+        self.unindex(key, value.email(), value.secret());
+        let result = change(&mut value);
+        self.index(key, &value);
+        self.map.insert(key.clone(), value);
+        Some(result)
+    }
+
+    /// The keys of the accounts whose secret digest is `secret` (candidates:
+    /// the caller compares the secrets themselves).
+    pub fn keys_with_secret(&self, secret: u64) -> &[K] {
+        self.by_secret.get(&secret).map_or(&[], Bucket::keys)
+    }
+
+    /// The keys of the accounts called `email`: compared exactly, or ignoring
+    /// ASCII case as Xray's validators do. Without an email the map is scanned.
+    pub fn keys_with_email<'a>(
+        &'a self,
+        email: &'a str,
+        ignore_case: bool,
+    ) -> impl Iterator<Item = &'a K> + 'a {
+        let matches = move |value: &V| {
+            if ignore_case {
+                value.email().eq_ignore_ascii_case(email)
+            } else {
+                value.email() == email
+            }
+        };
+        let indexed: &[K] = if email.is_empty() {
+            &[]
+        } else {
+            self.by_email
+                .get(&self.email_hash(email))
+                .map_or(&[], Bucket::keys)
+        };
+        let scanned = email.is_empty().then(|| {
+            self.map
+                .iter()
+                .filter(move |(_, v)| matches(v))
+                .map(|(k, _)| k)
+        });
+        indexed
+            .iter()
+            .filter(move |key| self.map.get(*key).is_some_and(matches))
+            .chain(scanned.into_iter().flatten())
+    }
+
+    /// Whether an account is called `email` (exact comparison).
+    pub fn has_email(&self, email: &str) -> bool {
+        self.keys_with_email(email, false).next().is_some()
+    }
+}
 
 /// VLESS accounts are found without the 7th and 8th bytes, which a client may
 /// set to pick a route (`vlessRoute`).
@@ -35,8 +308,8 @@ pub struct User {
     pub level: u32,
     /// Optional per-user speed limit override (overrides `policy.levels[level]`).
     pub speed_limit: Option<crate::shaper::SpeedLimit>,
-    /// Generation counter: `u64::MAX` means permanently revoked, incrementing kicks active sessions.
-    generation: watch::Sender<u64>,
+    /// Shared by every clone of the account (the map entry and its live sessions).
+    signal: Arc<UserSignal>,
     /// Added at runtime through the API (not from the config file); a reload
     /// must keep such accounts, as Xray does.
     dynamic: bool,
@@ -52,7 +325,7 @@ impl User {
             vision: flow == VISION,
             level: 0,
             speed_limit: None,
-            generation: watch::channel(0).0,
+            signal: Arc::default(),
             dynamic: false,
         })
     }
@@ -85,23 +358,49 @@ impl User {
     }
 
     pub fn cancel(&self) {
-        self.generation.send_replace(u64::MAX);
+        self.signal.generation.store(REVOKED, Ordering::Release);
+        self.signal.notify.notify_waiters();
     }
 
     /// Terminates all currently-active sessions for this user without permanently revoking the account.
     pub fn kick(&self) {
-        self.generation.send_modify(|epoch| {
-            if *epoch < u64::MAX - 1 {
-                *epoch += 1;
-            }
-        });
+        let _ = self
+            .signal
+            .generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                (epoch < REVOKED - 1).then(|| epoch + 1)
+            });
+        self.signal.notify.notify_waiters();
     }
 
+    /// Resolves once the account is revoked or its sessions are kicked after the
+    /// first poll (the generation is snapshotted then).
     pub async fn revoked(&self) {
-        let mut rx = self.generation.subscribe();
-        let initial = *rx.borrow();
-        let _ = rx.wait_for(|val| *val == u64::MAX || *val != initial).await;
+        let signal = &*self.signal;
+        let initial = signal.generation.load(Ordering::Acquire);
+        loop {
+            let notified = signal.notify.notified();
+            tokio::pin!(notified);
+            // Registered before the check, so a change in between still wakes us.
+            notified.as_mut().enable();
+            let now = signal.generation.load(Ordering::Acquire);
+            if now == REVOKED || now != initial {
+                return;
+            }
+            notified.await;
+        }
     }
+}
+
+/// `u64::MAX`: the account is permanently revoked.
+const REVOKED: u64 = u64::MAX;
+
+/// Kick/revoke signal of one account: a generation counter and the sessions
+/// waiting on it. 64 bytes in one allocation, where a `watch` channel took ~470.
+#[derive(Default)]
+struct UserSignal {
+    generation: AtomicU64,
+    notify: Notify,
 }
 
 pub struct DynamicInbound {
@@ -1249,6 +1548,126 @@ mod tests {
         stats.remove_user("a@test");
         assert!(stats.user_limiter.acquire("a@test").is_none());
         drop(guard);
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        future.poll(&mut Context::from_waker(waker))
+    }
+
+    #[tokio::test]
+    async fn kick_and_cancel_reach_every_clone_and_only_later_sessions_survive() {
+        let user = User::new("k@test".into(), "").unwrap();
+        let session = user.clone();
+        let mut armed = Box::pin(session.revoked());
+        assert!(poll_once(armed.as_mut()).is_pending());
+        user.kick();
+        tokio::time::timeout(Duration::from_secs(1), armed)
+            .await
+            .expect("a kick ends sessions armed before it");
+        // A session that starts after the kick is not ended by it.
+        let mut later = Box::pin(session.revoked());
+        assert!(poll_once(later.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+        assert!(poll_once(later.as_mut()).is_pending());
+        user.cancel();
+        tokio::time::timeout(Duration::from_secs(1), later)
+            .await
+            .expect("revocation ends live sessions");
+        // Revoked for good: new sessions end at once, and a kick does not undo it.
+        user.kick();
+        let mut after = Box::pin(user.revoked());
+        assert!(poll_once(after.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn many_sessions_wait_on_one_signal() {
+        let user = User::new("m@test".into(), "").unwrap();
+        let tasks: Vec<_> = (0..64)
+            .map(|_| {
+                let user = user.clone();
+                tokio::spawn(async move { user.revoked().await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        user.kick();
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    fn named(email: &str) -> User {
+        User::new(email.into(), "").unwrap()
+    }
+
+    fn emails(map: &UserMap<u32, User>, email: &str, ignore_case: bool) -> Vec<u32> {
+        let mut keys: Vec<u32> = map.keys_with_email(email, ignore_case).copied().collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn user_map_index_follows_every_change() {
+        let mut map: UserMap<u32, User> =
+            UserMap::from_iter([(1, named("A@x")), (2, named("b@x")), (3, named(""))]);
+        assert_eq!(emails(&map, "A@x", false), [1]);
+        assert!(emails(&map, "a@x", false).is_empty());
+        assert_eq!(emails(&map, "a@X", true), [1]);
+        assert_eq!(emails(&map, "", false), [3]);
+        assert!(map.has_email("b@x") && !map.has_email("c@x"));
+
+        // Same email, different case: both found when case is ignored.
+        map.insert(4, named("a@x"));
+        assert_eq!(emails(&map, "A@X", true), [1, 4]);
+        assert_eq!(emails(&map, "a@x", false), [4]);
+
+        // Replacing the account at a key moves its index entry.
+        assert!(map.insert(1, named("c@x")).is_some());
+        assert_eq!(emails(&map, "a@x", true), [4]);
+        assert_eq!(emails(&map, "c@x", false), [1]);
+
+        map.update(&2, |user| user.email = "d@x".into());
+        assert!(!map.has_email("b@x"));
+        assert_eq!(emails(&map, "d@x", false), [2]);
+
+        map.remove(&4);
+        assert!(emails(&map, "a@x", true).is_empty());
+        map.retain(|key, _| *key != 1);
+        assert!(!map.has_email("c@x"));
+        assert_eq!(emails(&map, "d@x", false), [2]);
+        map.clear();
+        assert!(!map.has_email("d@x") && map.is_empty());
+    }
+
+    #[test]
+    fn user_map_matches_a_linear_scan() {
+        let mut map: UserMap<u32, User> = UserMap::default();
+        let mut seed = 7_u32;
+        for step in 0..5_000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let key = seed % 97;
+            let email = format!("U{}@x", (seed >> 8) % 31);
+            match step % 3 {
+                0 | 1 => {
+                    map.insert(key, named(&email));
+                }
+                _ => {
+                    map.remove(&key);
+                }
+            }
+            let probe = format!("u{}@X", (seed >> 16) % 31);
+            let mut scan: Vec<u32> = map
+                .iter()
+                .filter(|(_, user)| user.email.eq_ignore_ascii_case(&probe))
+                .map(|(key, _)| *key)
+                .collect();
+            scan.sort();
+            assert_eq!(emails(&map, &probe, true), scan);
+        }
     }
 
     #[test]

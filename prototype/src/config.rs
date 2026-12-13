@@ -2011,7 +2011,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
     )?;
     // The original isolated test fixture runs both flows with the same UUID.
     let id = Uuid::parse_str(&config.uuid)?;
-    let users = Arc::new(RwLock::new(HashMap::from([(
+    let users = Arc::new(RwLock::new(crate::state::UserMap::from_iter([(
         id,
         User::new("".into(), "")?,
     )])));
@@ -2404,7 +2404,7 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         fallbacks,
         fragment,
         transport,
-        users: Arc::new(RwLock::new(users)),
+        users: Arc::new(RwLock::new(users.into())),
         socket_options: stream.sockopt,
         sniffing: config.sniffing.unwrap_or_default(),
         decryption,
