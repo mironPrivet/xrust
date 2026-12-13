@@ -2246,6 +2246,8 @@ pub(crate) struct ReloadConfig {
     pub tun: Vec<crate::tun::Inbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
+    /// Handlers as written in the profile, for `HandlerService.ListInbounds`.
+    pub inbound_views: HashMap<String, crate::state::InboundView>,
     pub routing: RoutingConfig,
     pub outbounds: Vec<Outbound>,
     pub dns: Option<crate::dns::Config>,
@@ -2370,6 +2372,63 @@ fn name_inbounds<'a>(
     Ok(seen)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RawInboundKind {
+    Vless,
+    Shadowsocks,
+    Hysteria,
+    Wireguard,
+    Local,
+    Dokodemo,
+    Tun,
+}
+
+/// The profile's own JSON for every inbound, keyed by the tag the runtime
+/// assigned. `ListInbounds` returns it as the `json` proxy settings, so a
+/// panel sees the handler it configured rather than an empty typed message.
+#[allow(clippy::too_many_arguments)]
+fn configured_inbound_views(
+    raw: Vec<(serde_json::Value, RawInboundKind)>,
+    inbounds: &[Inbound],
+    shadowsocks: &[crate::shadowsocks::Inbound],
+    hysteria: &[crate::hysteria::Inbound],
+    wireguard: &[crate::wireguard::Inbound],
+    local: &[crate::client::Inbound],
+    dokodemo: &[crate::dokodemo::Inbound],
+    tun: &[crate::tun::Inbound],
+) -> Result<HashMap<String, crate::state::InboundView>> {
+    let mut next: HashMap<RawInboundKind, usize> = HashMap::new();
+    let mut views = HashMap::new();
+    for (mut value, kind) in raw {
+        let index = next.entry(kind).or_default();
+        let tag = match kind {
+            RawInboundKind::Vless => &inbounds[*index].tag,
+            RawInboundKind::Shadowsocks => &shadowsocks[*index].tag,
+            RawInboundKind::Hysteria => &hysteria[*index].tag,
+            RawInboundKind::Wireguard => &wireguard[*index].tag,
+            RawInboundKind::Local => &local[*index].tag,
+            RawInboundKind::Dokodemo => &dokodemo[*index].tag,
+            RawInboundKind::Tun => &tun[*index].tag,
+        };
+        *index += 1;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "tag".to_owned(),
+                serde_json::Value::String(crate::state::display_tag(tag).to_owned()),
+            );
+        }
+        views.insert(
+            tag.clone(),
+            crate::state::InboundView {
+                proxy_type: "json".to_owned(),
+                proxy_value: serde_json::to_vec(&value)?,
+                ..Default::default()
+            },
+        );
+    }
+    Ok(views)
+}
+
 pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
     refuse_retired(&value)?;
@@ -2385,6 +2444,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
+    let mut raw_kinds = Vec::new();
     let api_tag = profile
         .api
         .as_ref()
@@ -2401,18 +2461,33 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
                     .as_str()
                     .is_some_and(|tag| api_inbounds.contains(tag)) => {}
             Some("vless") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Vless));
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
             Some("hysteria" | "hysteria2") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Hysteria));
                 hysteria.push(crate::hysteria::Inbound::parse(value)?)
             }
-            Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
-            Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
-            Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("wireguard") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Wireguard));
+                wireguard.push(crate::wireguard::Inbound::parse(value)?)
+            }
+            Some("shadowsocks") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Shadowsocks));
+                shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?)
+            }
+            Some("socks" | "http" | "mixed") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Local));
+                local.push(crate::client::Inbound::parse(value)?)
+            }
             Some("dokodemo-door" | "tunnel") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Dokodemo));
                 dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
             }
-            Some("tun") => tun.push(crate::tun::Inbound::parse(value)?),
+            Some("tun") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Tun));
+                tun.push(crate::tun::Inbound::parse(value)?)
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -2450,6 +2525,16 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     for bridge in &reverse_bridges {
         ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
+    let inbound_views = configured_inbound_views(
+        raw_kinds,
+        &inbounds,
+        &shadowsocks,
+        &hysteria,
+        &wireguard,
+        &local,
+        &dokodemo,
+        &tun,
+    )?;
     let policy = compile_policy(profile.policy.as_ref())?;
     let mut routing_val = profile.routing;
     if let Some(tag) = api_tag.as_deref()
@@ -2484,6 +2569,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         tun,
         reverse_bridges,
         reverse_portals,
+        inbound_views,
         routing,
         outbounds,
         dns,
@@ -2696,6 +2782,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
+    let mut raw_kinds = Vec::new();
     let mut api = None;
     let mut api_tcp: Option<SocketAddr> = None;
     let api_tag = profile
@@ -2752,18 +2839,33 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 api_tcp = Some(address);
             }
             Some("vless") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Vless));
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
             Some("hysteria" | "hysteria2") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Hysteria));
                 hysteria.push(crate::hysteria::Inbound::parse(value)?)
             }
-            Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
-            Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
-            Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("wireguard") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Wireguard));
+                wireguard.push(crate::wireguard::Inbound::parse(value)?)
+            }
+            Some("shadowsocks") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Shadowsocks));
+                shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?)
+            }
+            Some("socks" | "http" | "mixed") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Local));
+                local.push(crate::client::Inbound::parse(value)?)
+            }
             Some("dokodemo-door" | "tunnel") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Dokodemo));
                 dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
             }
-            Some("tun") => tun.push(crate::tun::Inbound::parse(value)?),
+            Some("tun") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Tun));
+                tun.push(crate::tun::Inbound::parse(value)?)
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -2801,6 +2903,16 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     for bridge in &reverse_bridges {
         ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
+    let inbound_views = configured_inbound_views(
+        raw_kinds,
+        &inbounds,
+        &shadowsocks,
+        &hysteria,
+        &wireguard,
+        &local,
+        &dokodemo,
+        &tun,
+    )?;
     let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
     let compiled_policy = compile_policy(profile.policy.as_ref())?;
     if let Some(path) = companion_path {
@@ -2826,6 +2938,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some(child),
         );
         config.metrics_listen = metrics_listen;
+        *config.state.configured_inbounds.write().unwrap() = inbound_views;
         compiled_policy.apply(&config.state.stats);
         Ok(config)
     } else {
@@ -2898,6 +3011,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         }
         config.hysteria = hysteria;
         config.wireguard = wireguard;
+        *config.state.configured_inbounds.write().unwrap() = inbound_views;
         Ok(config)
     }
 }
@@ -3556,6 +3670,7 @@ fn assemble(
                 .collect(),
         ),
         hysteria: RwLock::new(HashMap::new()),
+        configured_inbounds: std::sync::RwLock::new(HashMap::new()),
         dynamic_inbounds: std::sync::RwLock::new(HashMap::new()),
         removed_inbounds: std::sync::RwLock::new(std::collections::HashSet::new()),
         mutations: tokio::sync::Mutex::new(()),
@@ -4267,5 +4382,90 @@ mod port_spec_tests {
             );
         }
         assert_eq!(spec(json!("1-1024")).ports().len(), 1024);
+    }
+}
+
+#[cfg(test)]
+mod inbound_view_tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::json;
+
+    #[test]
+    fn every_inbound_kind_gets_the_profile_json_as_its_view() {
+        let (wireguard_key, _) = crate::wireguard::noise::generate_keypair().unwrap();
+        let key = rcgen::generate_simple_self_signed(vec!["hy2.test".into()]).unwrap();
+        let pem = |text: String| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let hysteria = json!({
+            "tag": "hy2", "port": 18443, "protocol": "hysteria",
+            "settings": {"version": 2, "clients": [{"auth": "pw", "email": "a@b"}]},
+            "streamSettings": {"network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [{
+                    "certificate": pem(key.cert.pem()),
+                    "key": pem(key.signing_key.serialize_pem()),
+                    "usage": "encipherment"}]},
+                "hysteriaSettings": {"version": 2}},
+        });
+        let profile = json!({"inbounds": [
+            {"tag": "vless", "port": 18441, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []}},
+            {"tag": "ss", "port": 18442, "protocol": "shadowsocks",
+                "settings": {"method": "chacha20-poly1305", "password": "pw", "network": "tcp"}},
+            {"tag": "socks", "port": 18444, "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": false}},
+            {"tag": "dk", "port": 18445, "protocol": "dokodemo-door",
+                "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"}},
+            {"tag": "wg", "port": 18446, "protocol": "wireguard",
+                "settings": {"secretKey": STANDARD.encode(wireguard_key),
+                    "address": ["10.99.0.1/32"], "peers": []}},
+            {"tag": "tun0", "protocol": "tun",
+                "settings": {"name": "xrust0", "address": ["10.98.0.1/24"]}},
+            {"port": 18447, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []}},
+            hysteria,
+        ]});
+        let parts = parse_reload_parts(profile).unwrap();
+        let expected = ["vless", "ss", "socks", "dk", "wg", "tun0", "hy2"];
+        assert_eq!(parts.inbound_views.len(), expected.len() + 1);
+        let (internal, untagged) = parts
+            .inbound_views
+            .iter()
+            .find(|(tag, _)| tag.starts_with('\0'))
+            .expect("an untagged handler is kept under an internal key");
+        assert!(internal.starts_with(crate::state::INTERNAL_TAG_PREFIX));
+        let untagged: serde_json::Value = serde_json::from_slice(&untagged.proxy_value).unwrap();
+        assert_eq!(untagged["tag"], "");
+        for tag in expected {
+            let view = parts
+                .inbound_views
+                .get(tag)
+                .unwrap_or_else(|| panic!("missing {tag}"));
+            assert_eq!(view.proxy_type, "json", "{tag}");
+            let value: serde_json::Value = serde_json::from_slice(&view.proxy_value).unwrap();
+            assert_eq!(value["tag"], tag);
+        }
+        let dokodemo: serde_json::Value =
+            serde_json::from_slice(&parts.inbound_views["dk"].proxy_value).unwrap();
+        assert_eq!(dokodemo["protocol"], "dokodemo-door");
+    }
+
+    #[tokio::test]
+    async fn the_startup_loader_publishes_the_same_views() {
+        let profile = json!({"inbounds": [
+            {"tag": "v", "port": 18451, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []}},
+            {"tag": "dk", "port": 18452, "protocol": "dokodemo-door",
+                "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"}},
+        ]});
+        let config = load_json(&profile.to_string()).await.unwrap();
+        let views = config.state.configured_inbounds.read().unwrap();
+        assert_eq!(views.len(), 2);
+        for tag in ["v", "dk"] {
+            let view = views.get(tag).unwrap_or_else(|| panic!("missing {tag}"));
+            assert_eq!(view.proxy_type, "json", "{tag}");
+            let value: serde_json::Value = serde_json::from_slice(&view.proxy_value).unwrap();
+            assert_eq!(value["tag"], tag);
+        }
     }
 }

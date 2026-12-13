@@ -214,9 +214,13 @@ impl Inbound {
         if inbound.udp && !udp_enabled {
             // UDP has no TPROXY/original-destination support: without a fixed target
             // the socket would swallow datagrams silently, so do not bind it at all.
-            eprintln!(
-                "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
-                inbound.tag
+            crate::log::emit_inbound(
+                &inbound.tag,
+                crate::log::Level::Warning,
+                &format!(
+                    "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
+                    inbound.tag
+                ),
             );
         }
         let mut udp_sockets = Vec::new();

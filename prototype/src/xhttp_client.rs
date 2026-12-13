@@ -305,7 +305,10 @@ pub async fn tunnel(
 
 fn report(result: Result<()>) {
     if let Err(error) = result {
-        eprintln!("outbound XHTTP stream closed: {error:#}");
+        crate::log::emit(
+            crate::log::session_level(&error),
+            &format!("outbound XHTTP stream closed: {error:#}"),
+        );
     }
 }
 
@@ -405,7 +408,10 @@ impl Packets {
                             moved = Some(next);
                         }
                         // The old connection may still take it.
-                        Some(Err(error)) => eprintln!("XHTTP upload stays put: {error:#}"),
+                        Some(Err(error)) => crate::log::emit(
+                            crate::log::Level::Debug,
+                            &format!("XHTTP upload stays put: {error:#}"),
+                        ),
                         None => {}
                     }
                 }

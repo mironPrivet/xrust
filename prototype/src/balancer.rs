@@ -1282,7 +1282,10 @@ impl Observatory {
         match &result {
             Ok(rtt) => self.reactive.record_probe_success_at(&tag, *rtt, now),
             Err(error) => {
-                eprintln!("outbound {tag} failed its probe: {error:#}");
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!("outbound {tag} failed its probe: {error:#}"),
+                );
                 self.reactive.record_failure_at(&tag, now, self.interval);
             }
         }
@@ -1320,7 +1323,10 @@ pub async fn observe_supervise(
                 }
                 res = run_observer_loop(backend.clone(), observer, traffic.clone(), refresh.clone()) => {
                     if let Err(err) = res {
-                        eprintln!("observatory loop ended: {err:#}");
+                        crate::log::emit(
+                            crate::log::Level::Warning,
+                            &format!("observatory loop ended: {err:#}"),
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -1405,7 +1411,10 @@ async fn probe_reactive_tags(
                 };
                 if network_up {
                     for (tag, error) in failures {
-                        eprintln!("outbound {tag} failed its recovery health ping: {error:#}");
+                        crate::log::emit(
+                            crate::log::Level::Warning,
+                            &format!("outbound {tag} failed its recovery health ping: {error:#}"),
+                        );
                         burst.record(tag, None);
                     }
                 }
@@ -1505,7 +1514,10 @@ async fn run_observer_loop(
         bail!("observatory needs native routing");
     };
     if observer.tags().is_empty() {
-        eprintln!("observatory: no outbound matches subjectSelector");
+        crate::log::emit(
+            crate::log::Level::Warning,
+            "observatory: no outbound matches subjectSelector",
+        );
         std::future::pending::<()>().await;
     }
     let mut last_bytes = traffic.as_ref().map_or(0, |t| t.total_bytes());
@@ -1605,12 +1617,16 @@ async fn run_observer_loop(
                 };
                 if network_up {
                     for (tag, error) in failures {
-                        eprintln!("outbound {tag} failed its health ping: {error:#}");
+                        crate::log::emit(
+                            crate::log::Level::Warning,
+                            &format!("outbound {tag} failed its health ping: {error:#}"),
+                        );
                         burst.record(tag, None);
                     }
                 } else {
-                    eprintln!(
-                        "burstObservatory: connectivity check failed, skipping failure record"
+                    crate::log::emit(
+                        crate::log::Level::Debug,
+                        "burstObservatory: connectivity check failed, skipping failure record",
                     );
                 }
             }

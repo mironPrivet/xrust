@@ -595,7 +595,10 @@ impl Outbound {
                     )
                     .await
                     {
-                        eprintln!("WireGuard outbound actor stopped: {err:#}");
+                        crate::log::emit(
+                            crate::log::Level::Error,
+                            &format!("WireGuard outbound actor stopped: {err:#}"),
+                        );
                     }
                 });
                 Ok(OutboundHandle {
@@ -1041,7 +1044,10 @@ async fn handle_outbound_cmd(
                     rebind_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(err) => {
-                    eprintln!("WireGuard outbound UDP rebind failed: {err:#}");
+                    crate::log::emit(
+                        crate::log::Level::Warning,
+                        &format!("WireGuard outbound UDP rebind failed: {err:#}"),
+                    );
                 }
             }
             for (peer_idx, peer) in peers.iter_mut().enumerate() {

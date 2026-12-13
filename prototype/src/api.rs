@@ -1964,7 +1964,7 @@ fn dynamic_inbound_json(config: InboundHandlerConfig) -> Result<DynamicInboundCo
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let proxy_type = match protocol.as_str() {
+        let _proxy_type = match protocol.as_str() {
             "vless" => VLESS_INBOUND_TYPE.to_owned(),
             "shadowsocks" => {
                 let method = value
@@ -1997,7 +1997,9 @@ fn dynamic_inbound_json(config: InboundHandlerConfig) -> Result<DynamicInboundCo
                 )));
             }
         };
-        (value, proxy_type)
+        // The value is still JSON, so keep the type honest for ListInbounds
+        // instead of labelling JSON bytes with a protobuf type.
+        (value, "json".to_owned())
     } else {
         let value = typed_inbound_json(&proxy_type, &proxy_value)?;
         (value, proxy_type)
@@ -2229,6 +2231,33 @@ impl HandlerService for Api {
                 },
             });
         }
+        {
+            let configured = self.state.configured_inbounds.read().unwrap();
+            for (tag, view) in configured.iter() {
+                if removed.contains(tag) || !seen.insert(tag.clone()) {
+                    continue;
+                }
+                inbounds.push(InboundHandlerConfig {
+                    tag: crate::state::display_tag(tag).to_owned(),
+                    receiver_settings: if is_only_tags || view.receiver_type.is_empty() {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: view.receiver_type.clone(),
+                            value: view.receiver_value.clone(),
+                        })
+                    },
+                    proxy_settings: if is_only_tags {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: view.proxy_type.clone(),
+                            value: view.proxy_value.clone(),
+                        })
+                    },
+                });
+            }
+        }
         for tag in self.state.inbounds.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
@@ -2426,7 +2455,11 @@ impl HandlerService for Api {
                 .and_then(|user| user.account)
                 .and_then(|account| crate::retired::named(&account.r#type))
         {
-            eprintln!("inbound {}: {}", request.tag, crate::retired::message(name));
+            crate::log::emit_inbound(
+                &request.tag,
+                crate::log::Level::Warning,
+                &format!("inbound {}: {}", request.tag, crate::retired::message(name)),
+            );
             return Err(Status::unimplemented(crate::retired::message(name)));
         }
         let _guard = self.state.mutations.lock().await;
@@ -3276,6 +3309,7 @@ mod tests {
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),
             hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -3299,6 +3333,7 @@ mod tests {
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),
             hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -3460,18 +3495,28 @@ mod tests {
     async fn remove_inbound_stops_a_configured_listener_and_reload_restores_it() {
         let (api, reloader) = listener_api();
         let port = free_tcp_port();
+        let dokodemo_port = free_tcp_port();
         let id = uuid::Uuid::new_v4();
         let config = serde_json::json!({
-            "inbounds": [{
-                "tag": "configured",
-                "protocol": "vless",
-                "listen": "127.0.0.1",
-                "port": port,
-                "settings": {
-                    "decryption": "none",
-                    "clients": [{"id": id.to_string(), "email": "cfg@test"}],
+            "inbounds": [
+                {
+                    "tag": "configured",
+                    "protocol": "vless",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": id.to_string(), "email": "cfg@test"}],
+                    },
                 },
-            }],
+                {
+                    "tag": "dokodemo",
+                    "protocol": "dokodemo-door",
+                    "listen": "127.0.0.1",
+                    "port": dokodemo_port,
+                    "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"},
+                },
+            ],
             "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
         });
         reloader
@@ -3482,12 +3527,50 @@ mod tests {
             .await
             .expect("configured listener must be up");
 
+        let listed = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        for tag in ["configured", "dokodemo"] {
+            let handler = listed
+                .inbounds
+                .iter()
+                .find(|inbound| inbound.tag == tag)
+                .unwrap_or_else(|| panic!("{tag} missing from ListInbounds"));
+            let proxy = handler.proxy_settings.as_ref().expect("proxy settings");
+            assert_eq!(proxy.r#type, "json", "{tag}");
+            let value: serde_json::Value = serde_json::from_slice(&proxy.value).unwrap();
+            assert_eq!(value["tag"], tag);
+        }
+        let dokodemo = listed
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == "dokodemo")
+            .and_then(|inbound| inbound.proxy_settings.as_ref())
+            .map(|proxy| serde_json::from_slice::<serde_json::Value>(&proxy.value).unwrap())
+            .unwrap();
+        assert_eq!(dokodemo["protocol"], "dokodemo-door");
+
         api.remove_inbound(Request::new(RemoveInboundRequest {
             tag: "configured".into(),
         }))
         .await
         .unwrap();
         assert_refused(port).await;
+        let listed = api
+            .list_inbounds(Request::new(ListInboundsRequest { is_only_tags: true }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !listed
+                .inbounds
+                .iter()
+                .any(|inbound| inbound.tag == "configured")
+        );
 
         reloader
             .reload_from_json(&config.to_string())
@@ -3948,6 +4031,7 @@ mod tests {
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),
             hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -4056,6 +4140,15 @@ mod tests {
                 .iter()
                 .all(|i| i.proxy_settings.is_some())
         );
+        let dynamic = full_list
+            .inbounds
+            .iter()
+            .find(|i| i.tag == "dyn-vless")
+            .and_then(|i| i.proxy_settings.as_ref())
+            .unwrap();
+        assert_eq!(dynamic.r#type, "json");
+        let dynamic_json: serde_json::Value = serde_json::from_slice(&dynamic.value).unwrap();
+        assert_eq!(dynamic_json["protocol"], "vless");
 
         let cnt = h_client
             .get_inbound_users_count(GetInboundUserRequest {

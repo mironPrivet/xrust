@@ -268,7 +268,10 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
     tokio::spawn(async move {
         let error = driver.wait_idle().await;
         if !error.is_h3_no_error() {
-            eprintln!("Hysteria connection to the server closed: {error}");
+            crate::log::emit(
+                crate::log::Level::Debug,
+                &format!("Hysteria connection to the server closed: {error}"),
+            );
         }
     });
     let down = settings.params.down()?;

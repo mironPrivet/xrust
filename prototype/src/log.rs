@@ -677,6 +677,48 @@ mod tests {
     }
 
     #[test]
+    fn emitted_messages_follow_level_mask_and_inbound_override() {
+        let _log = crate::log::test_log_guard();
+        let dir = std::env::temp_dir();
+        let global = dir.join(format!("xrust-emit-global-{}.log", uuid::Uuid::new_v4()));
+        let inbound = dir.join(format!("xrust-emit-inbound-{}.log", uuid::Uuid::new_v4()));
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": global.to_str().unwrap(),
+            "loglevel": "warning",
+            "maskAddress": "half",
+            "inbounds": [{
+                "inboundTag": ["edge"],
+                "error": inbound.to_str().unwrap(),
+                "loglevel": "debug"
+            }]
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+        emit(Level::Warning, "peer 203.0.113.42 closed");
+        emit(Level::Info, "info is filtered out");
+        emit_inbound("edge", Level::Debug, "debug for 203.0.113.42");
+        emit_inbound("missing", Level::Debug, "debug without a matching override");
+        clear();
+
+        let global_log = std::fs::read_to_string(&global).unwrap();
+        let inbound_log = std::fs::read_to_string(&inbound).unwrap();
+        let _ = std::fs::remove_file(&global);
+        let _ = std::fs::remove_file(&inbound);
+
+        assert!(
+            global_log.contains("[Warning] peer 203.0.*.* closed"),
+            "{global_log}"
+        );
+        assert!(!global_log.contains("info is filtered out"), "{global_log}");
+        assert!(
+            inbound_log.contains("[Debug] debug for 203.0.*.*"),
+            "{inbound_log}"
+        );
+        assert!(!inbound_log.contains("debug without a matching override"));
+    }
+
+    #[test]
     fn log_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let path =

@@ -74,11 +74,14 @@ pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> 
     match std::panic::catch_unwind(|| Instance::start_json(json)) {
         Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
         Ok(Err(err)) => {
-            eprintln!("xrust_start_json failed: {err:#}");
+            crate::log::emit(
+                crate::log::Level::Error,
+                &format!("xrust_start_json failed: {err:#}"),
+            );
             std::ptr::null_mut()
         }
         Err(_) => {
-            eprintln!("xrust_start_json panicked");
+            crate::log::emit(crate::log::Level::Error, "xrust_start_json panicked");
             std::ptr::null_mut()
         }
     }
@@ -105,11 +108,14 @@ pub unsafe extern "C" fn xrust_start_with_tun_fd(
     match std::panic::catch_unwind(|| Instance::start_json_with_tun_fd(json, tun_fd)) {
         Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
         Ok(Err(err)) => {
-            eprintln!("xrust_start_with_tun_fd failed: {err:#}");
+            crate::log::emit(
+                crate::log::Level::Error,
+                &format!("xrust_start_with_tun_fd failed: {err:#}"),
+            );
             std::ptr::null_mut()
         }
         Err(_) => {
-            eprintln!("xrust_start_with_tun_fd panicked");
+            crate::log::emit(crate::log::Level::Error, "xrust_start_with_tun_fd panicked");
             std::ptr::null_mut()
         }
     }
@@ -136,11 +142,14 @@ pub unsafe extern "C" fn xrust_reload_json(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inst.reload_json(json))) {
         Ok(Ok(())) => 0,
         Ok(Err(err)) => {
-            eprintln!("xrust_reload_json failed: {err:#}");
+            crate::log::emit(
+                crate::log::Level::Error,
+                &format!("xrust_reload_json failed: {err:#}"),
+            );
             -1
         }
         Err(_) => {
-            eprintln!("xrust_reload_json panicked");
+            crate::log::emit(crate::log::Level::Error, "xrust_reload_json panicked");
             -1
         }
     }

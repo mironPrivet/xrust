@@ -420,7 +420,10 @@ impl Certificates {
                 loaded
             }
             Err(error) => {
-                eprintln!("certificate reload failed: {error:#}");
+                crate::log::emit(
+                    crate::log::Level::Error,
+                    &format!("certificate reload failed: {error:#}"),
+                );
                 *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + RELOAD_RETRY);
                 key

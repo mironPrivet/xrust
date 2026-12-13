@@ -310,7 +310,10 @@ impl UdpMask {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
                     let Some(masked) = weak.upgrade() else { break };
                     if let Err(error) = masked.hop(&hop, &reopen) {
-                        eprintln!("udphop failed: {error:#}");
+                        crate::log::emit(
+                            crate::log::Level::Warning,
+                            &format!("udphop failed: {error:#}"),
+                        );
                     }
                 }
             });

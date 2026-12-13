@@ -233,9 +233,12 @@ impl Egress {
         let stream = outbound.stream;
         let mux = outbound.mux;
         if outbound.protocol != "vless" && mux.as_ref().is_some_and(|m| m.enabled) {
-            eprintln!(
-                "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
-                outbound.tag
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!(
+                    "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
+                    outbound.tag
+                ),
             );
         }
         let empty = |value: &serde_json::Value| {

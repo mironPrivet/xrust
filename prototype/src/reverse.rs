@@ -936,9 +936,12 @@ impl Bridge {
                                 workers.push(worker);
                             }
                             Err(err) => {
-                                eprintln!(
-                                    "reverse bridge {} failed to dial {}: {err:#}",
-                                    self.tag, self.domain
+                                crate::log::emit(
+                                    crate::log::Level::Warning,
+                                    &format!(
+                                        "reverse bridge {} failed to dial {}: {err:#}",
+                                        self.tag, self.domain
+                                    ),
                                 );
                             }
                         }

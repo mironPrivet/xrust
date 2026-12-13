@@ -638,7 +638,10 @@ where
                 () = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => {}
                 result = &mut connection => {
                     if let Err(error) = result {
-                        eprintln!("outbound gRPC connection closed: {error}");
+                        crate::log::emit(
+                            crate::log::Level::Debug,
+                            &format!("outbound gRPC connection closed: {error}"),
+                        );
                     }
                     break;
                 }

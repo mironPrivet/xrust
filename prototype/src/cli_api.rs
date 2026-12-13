@@ -1425,8 +1425,11 @@ async fn cmd_add_rules(args: &[String]) -> Result<String> {
         if let Some(routing) = doc.get("routing").and_then(Value::as_object) {
             for key in ["balancers", "domainStrategy", "domainMatcher"] {
                 if routing.contains_key(key) {
-                    eprintln!(
-                        "warning: routing.{key} in {file} is ignored by adrules (only rules are sent)"
+                    crate::log::emit(
+                        crate::log::Level::Warning,
+                        &format!(
+                            "routing.{key} in {file} is ignored by adrules (only rules are sent)"
+                        ),
                     );
                 }
             }
@@ -1778,6 +1781,7 @@ mod tests {
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),
             hysteria: RwLock::default(),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -2062,6 +2066,7 @@ mod tests {
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),
             hysteria: RwLock::default(),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),

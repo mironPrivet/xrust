@@ -368,7 +368,10 @@ async fn h1_connect(dial: &Dial) -> Result<http1::SendRequest<Outgoing>> {
     let (sender, connection) = http1::handshake(TokioIo::new(dial().await?)).await?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {
-            eprintln!("outbound HTTP/1.1 connection closed: {error}");
+            crate::log::emit(
+                crate::log::Level::Debug,
+                &format!("outbound HTTP/1.1 connection closed: {error}"),
+            );
         }
     });
     Ok(sender)
@@ -541,7 +544,10 @@ pub async fn h3_with_endpoint(
     tokio::spawn(async move {
         let error = driver.wait_idle().await;
         if !error.is_h3_no_error() {
-            eprintln!("outbound HTTP/3 connection closed: {error}");
+            crate::log::emit(
+                crate::log::Level::Debug,
+                &format!("outbound HTTP/3 connection closed: {error}"),
+            );
         }
     });
     Ok(Link::H3 {

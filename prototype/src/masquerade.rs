@@ -235,7 +235,10 @@ impl Masquerade {
             Self::Proxy(proxy) => match proxy.forward(request, body, peer).await {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!("masquerade proxy failed: {error:#}");
+                    crate::log::emit(
+                        crate::log::Level::Warning,
+                        &format!("masquerade proxy failed: {error:#}"),
+                    );
                     // Go answers with the bare status.
                     Response::builder()
                         .status(StatusCode::BAD_GATEWAY)

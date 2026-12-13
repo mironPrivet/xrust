@@ -411,6 +411,9 @@ impl ConfigReloader {
             })
             .await
             .context("reload preparation task failed")??;
+        // The profile's own JSON for each configured handler, published after
+        // the listeners are up. Dynamic inbounds keep their typed view.
+        let inbound_views = parsed.inbound_views.clone();
 
         // Determine which tags are kept/live-updated vs removed/recreated vs added.
         let mut desired_tags = HashSet::new();
@@ -749,6 +752,24 @@ impl ConfigReloader {
             if mgr.running.contains_key(tag) {
                 mgr.fingerprints
                     .insert(tag.clone(), new_prints[tag].clone());
+            }
+        }
+
+        {
+            let dynamic_tags: HashSet<String> = self
+                .state
+                .dynamic_inbounds
+                .read()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let mut views = self.state.configured_inbounds.write().unwrap();
+            views.clear();
+            for (tag, view) in inbound_views {
+                if mgr.running.contains_key(&tag) && !dynamic_tags.contains(&tag) {
+                    views.insert(tag, view);
+                }
             }
         }
 
@@ -1164,7 +1185,12 @@ impl ConfigReloader {
                                 .await
                                 .unwrap_or(0);
                             if n > 0 {
-                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
+                                crate::log::emit(
+                                    crate::log::Level::Info,
+                                    &format!(
+                                        "TLS certificate hot-reload: refreshed {n} inbound(s) after file change"
+                                    ),
+                                );
                             }
                         }
                         _ = async {
@@ -1175,12 +1201,18 @@ impl ConfigReloader {
                         } => {
                             if let Some(res) = reloader.check_config_mtime_and_reload().await {
                                 match res {
-                                    Ok(s) => eprintln!(
-                                        "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
-                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                    Ok(s) => crate::log::emit(
+                                        crate::log::Level::Info,
+                                        &format!(
+                                            "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
+                                            s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                        ),
                                     ),
-                                    Err(err) => eprintln!(
-                                        "WARNING: config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
+                                    Err(err) => crate::log::emit(
+                                        crate::log::Level::Error,
+                                        &format!(
+                                            "config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
+                                        ),
                                     ),
                                 }
                             }
@@ -1192,13 +1224,19 @@ impl ConfigReloader {
                             }
                         } => {
                             match reloader.reload_from_disk().await {
-                                Ok(s) => eprintln!(
-                                    "Config hot-reload (SIGHUP): added={} updated={} removed={} certs={}",
-                                    s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                Ok(s) => crate::log::emit(
+                                    crate::log::Level::Info,
+                                    &format!(
+                                        "Config hot-reload (SIGHUP): added={} updated={} removed={} certs={}",
+                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                    ),
                                 ),
                                 Err(err) => {
-                                    eprintln!(
-                                        "WARNING: config hot-reload (SIGHUP) failed (new routing/policy may already be active; see error): {err:#}"
+                                    crate::log::emit(
+                                        crate::log::Level::Error,
+                                        &format!(
+                                            "config hot-reload (SIGHUP) failed (new routing/policy may already be active; see error): {err:#}"
+                                        ),
                                     );
                                     // Still refresh file-backed certs and reopen logs on SIGHUP.
                                     let cert_reloader = reloader.cert_reloader.clone();
@@ -1228,7 +1266,12 @@ impl ConfigReloader {
                                 .await
                                 .unwrap_or(0);
                             if n > 0 {
-                                eprintln!("TLS certificate hot-reload: refreshed {n} inbound(s) after file change");
+                                crate::log::emit(
+                                    crate::log::Level::Info,
+                                    &format!(
+                                        "TLS certificate hot-reload: refreshed {n} inbound(s) after file change"
+                                    ),
+                                );
                             }
                         }
                         _ = async {
@@ -1239,12 +1282,18 @@ impl ConfigReloader {
                         } => {
                             if let Some(res) = reloader.check_config_mtime_and_reload().await {
                                 match res {
-                                    Ok(s) => eprintln!(
-                                        "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
-                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                    Ok(s) => crate::log::emit(
+                                        crate::log::Level::Info,
+                                        &format!(
+                                            "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
+                                            s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+                                        ),
                                     ),
-                                    Err(err) => eprintln!(
-                                        "WARNING: config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
+                                    Err(err) => crate::log::emit(
+                                        crate::log::Level::Error,
+                                        &format!(
+                                            "config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
+                                        ),
                                     ),
                                 }
                             }

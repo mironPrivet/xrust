@@ -594,8 +594,11 @@ pub async fn run_cli() -> Result<()> {
             .unwrap_or(5);
         let active = config.state.stats.metrics.total_active_connections();
         if active > 0 {
-            eprintln!(
-                "Graceful shutdown: stopped accepting new connections, draining {active} active connection(s) (timeout {drain_secs}s)"
+            crate::log::emit(
+                crate::log::Level::Info,
+                &format!(
+                    "Graceful shutdown: stopped accepting new connections, draining {active} active connection(s) (timeout {drain_secs}s)"
+                ),
             );
             let drained = config
                 .state
@@ -605,8 +608,11 @@ pub async fn run_cli() -> Result<()> {
                 .await;
             if !drained {
                 let remaining = config.state.stats.metrics.total_active_connections();
-                eprintln!(
-                    "Graceful shutdown: drain timeout reached with {remaining} connection(s) still active"
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!(
+                        "Graceful shutdown: drain timeout reached with {remaining} connection(s) still active"
+                    ),
                 );
             }
         }
@@ -796,7 +802,10 @@ pub(crate) async fn serve_unix(
             let _slot = slot;
             let _active = traffic.metrics.track_connection(&counters);
             if let Err(error) = unix_session(socket, &inbound, &backend, traffic).await {
-                eprintln!("Session rejected or closed: {error:#}");
+                crate::log::emit(
+                    crate::log::session_level(&error),
+                    &format!("Session rejected or closed: {error:#}"),
+                );
             }
         });
     }
@@ -890,7 +899,10 @@ pub(crate) async fn serve_http3(
                 .await
             };
             if let Err(error) = served.await {
-                eprintln!("HTTP/3 connection closed: {error:#}");
+                crate::log::emit(
+                    crate::log::session_level(&error),
+                    &format!("HTTP/3 connection closed: {error:#}"),
+                );
             }
         });
     }
@@ -1062,7 +1074,10 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             });
         if retired::opens_as_trojan(&head) {
             // Logged only: the client is answered like any stranger.
-            eprintln!("client {peer}: {}", retired::short_message("Trojan"));
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!("client {peer}: {}", retired::short_message("Trojan")),
+            );
         }
         if !ours {
             let fallback = fallback::select(
@@ -1752,11 +1767,17 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
     match timeout(mimic::PROBE_TIMEOUT, probe).await {
         Ok(Ok(lengths)) => lengths,
         Ok(Err(error)) => {
-            eprintln!("REALITY target probe failed for {name}: {error:#}");
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!("REALITY target probe failed for {name}: {error:#}"),
+            );
             Vec::new()
         }
         Err(_) => {
-            eprintln!("REALITY target probe timed out for {name}");
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!("REALITY target probe timed out for {name}"),
+            );
             Vec::new()
         }
     }
@@ -1990,9 +2011,12 @@ async fn vless_session_inner(
         user.email.clone()
     };
     let Some(_user_conn_guard) = traffic.user_limiter.acquire(&user_limit_key) else {
-        eprintln!(
-            "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
-            traffic.user_limiter.max_per_user()
+        crate::log::emit(
+            crate::log::Level::Warning,
+            &format!(
+                "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
+                traffic.user_limiter.max_per_user()
+            ),
         );
         bail!("user connection limit exceeded");
     };

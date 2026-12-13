@@ -246,7 +246,10 @@ mod platform {
         let owned = match open_netlink_socket() {
             Ok(fd) => fd,
             Err(err) => {
-                eprintln!("net_monitor: failed to open NETLINK_ROUTE socket: {err}");
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!("net_monitor: failed to open NETLINK_ROUTE socket: {err}"),
+                );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
             }
@@ -255,7 +258,10 @@ mod platform {
         let async_fd = match unsafe { AsyncFd::register(owned) } {
             Ok(fd) => fd,
             Err(err) => {
-                eprintln!("net_monitor: failed to register netlink fd with Tokio: {err}");
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!("net_monitor: failed to register netlink fd with Tokio: {err}"),
+                );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
             }
@@ -314,12 +320,18 @@ mod platform {
                         let _ = tx.try_send(ChangeKind::Overflow);
                     }
                     _ => {
-                        eprintln!("net_monitor: recv failed, Fast Rebind stopped: {err}");
+                        crate::log::emit(
+                            crate::log::Level::Warning,
+                            &format!("net_monitor: recv failed, Fast Rebind stopped: {err}"),
+                        );
                         break;
                     }
                 }
             } else {
-                eprintln!("net_monitor: socket closed, Fast Rebind stopped");
+                crate::log::emit(
+                    crate::log::Level::Debug,
+                    "net_monitor: socket closed, Fast Rebind stopped",
+                );
                 break;
             }
         }
@@ -506,7 +518,10 @@ mod platform {
             )
         };
         if rc_iface != NO_ERROR {
-            eprintln!("net_monitor: NotifyIpInterfaceChange failed with error {rc_iface}");
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!("net_monitor: NotifyIpInterfaceChange failed with error {rc_iface}"),
+            );
         }
 
         let rc_route = unsafe {
@@ -519,7 +534,10 @@ mod platform {
             )
         };
         if rc_route != NO_ERROR {
-            eprintln!("net_monitor: NotifyRouteChange2 failed with error {rc_route}");
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!("net_monitor: NotifyRouteChange2 failed with error {rc_route}"),
+            );
         }
 
         if guard.iface_handle.is_null() && guard.route_handle.is_null() {
@@ -582,7 +600,10 @@ mod platform {
         let owned = match open_route_socket() {
             Ok(fd) => fd,
             Err(err) => {
-                eprintln!("net_monitor: failed to open PF_ROUTE socket: {err}");
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!("net_monitor: failed to open PF_ROUTE socket: {err}"),
+                );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
             }
@@ -591,7 +612,10 @@ mod platform {
         let async_fd = match unsafe { AsyncFd::register(owned) } {
             Ok(fd) => fd,
             Err(err) => {
-                eprintln!("net_monitor: failed to register PF_ROUTE fd with Tokio: {err}");
+                crate::log::emit(
+                    crate::log::Level::Warning,
+                    &format!("net_monitor: failed to register PF_ROUTE fd with Tokio: {err}"),
+                );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
             }
@@ -649,12 +673,18 @@ mod platform {
                         let _ = tx.try_send(ChangeKind::Overflow);
                     }
                     _ => {
-                        eprintln!("net_monitor: recv failed, Fast Rebind stopped: {err}");
+                        crate::log::emit(
+                            crate::log::Level::Warning,
+                            &format!("net_monitor: recv failed, Fast Rebind stopped: {err}"),
+                        );
                         break;
                     }
                 }
             } else {
-                eprintln!("net_monitor: socket closed, Fast Rebind stopped");
+                crate::log::emit(
+                    crate::log::Level::Debug,
+                    "net_monitor: socket closed, Fast Rebind stopped",
+                );
                 break;
             }
         }
