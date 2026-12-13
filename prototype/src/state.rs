@@ -594,17 +594,143 @@ impl RuntimePolicy {
 const ONLINE_SHARDS: usize = 16;
 
 fn online_shard(email: &str) -> usize {
+    (fnv1a(email.as_bytes()) as usize) & (ONLINE_SHARDS - 1)
+}
+
+const COUNTER_SHARDS: usize = 16;
+
+/// Xray's stats manager: named traffic counters, sharded by name so that new
+/// sessions registering their counters and the panel reading them do not
+/// serialise on one lock. Names are shared `Arc<str>`s; a lookup allocates nothing.
+#[derive(Default)]
+pub struct CounterRegistry {
+    shards: [RwLock<HashMap<Arc<str>, Arc<Counter>>>; COUNTER_SHARDS],
+}
+
+impl CounterRegistry {
+    fn shard(&self, name: &str) -> &RwLock<HashMap<Arc<str>, Arc<Counter>>> {
+        &self.shards[fnv1a(name.as_bytes()) as usize & (COUNTER_SHARDS - 1)]
+    }
+
+    /// The counter called `name`, if registered.
+    pub fn get(&self, name: &str) -> Option<Arc<Counter>> {
+        self.shard(name)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// The counter called `name`, registered on first use. `shared` counters are
+    /// striped across cache lines (inbound/outbound totals touched by every session).
+    pub fn get_or_create(&self, name: &str, shared: bool) -> Arc<Counter> {
+        let shard = self.shard(name);
+        if let Some(counter) = shard.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+            return counter.clone();
+        }
+        shard
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(Arc::from(name))
+            .or_insert_with(|| Arc::new(Counter::new(shared)))
+            .clone()
+    }
+
+    /// Calls `visit` for every counter, shard by shard under that shard's read
+    /// lock: sessions keep registering counters in the other shards, and reading
+    /// or resetting a value (an atomic swap) needs no write lock.
+    pub fn for_each(&self, mut visit: impl FnMut(&str, &Counter)) {
+        for shard in &self.shards {
+            for (name, counter) in shard.read().unwrap_or_else(|e| e.into_inner()).iter() {
+                visit(name, counter);
+            }
+        }
+    }
+
+    fn retain(&self, mut keep: impl FnMut(&str, &Arc<Counter>) -> bool) {
+        for shard in &self.shards {
+            shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|name, counter| keep(name, counter));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub fn names(&self) -> HashSet<String> {
+        let mut names = HashSet::new();
+        self.for_each(|name, _| {
+            names.insert(name.to_owned());
+        });
+        names
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in email.as_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    (hash as usize) & (ONLINE_SHARDS - 1)
+    hash
+}
+
+thread_local! {
+    /// Scratch space for counter names, so registering a session allocates nothing.
+    static COUNTER_NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Calls `with` on `{kind}>>>{tag}>>>traffic>>>{direction}`, Xray's counter
+/// name, built in a reused buffer.
+fn with_traffic_name<R>(kind: &str, tag: &str, direction: &str, with: impl FnOnce(&str) -> R) -> R {
+    COUNTER_NAME.with(|name| {
+        let mut name = name.borrow_mut();
+        name.clear();
+        for part in [kind, ">>>", tag, ">>>traffic>>>", direction] {
+            name.push_str(part);
+        }
+        with(&name)
+    })
+}
+
+/// The traffic counter of `kind`/`tag`, looked up (or registered) without
+/// allocating once it exists.
+fn traffic_counter(
+    registry: &CounterRegistry,
+    kind: &str,
+    tag: &str,
+    direction: &str,
+) -> Arc<Counter> {
+    with_traffic_name(kind, tag, direction, |name| {
+        registry.get_or_create(name, kind != "user")
+    })
+}
+
+impl CounterRegistry {
+    /// Reads (and with `reset` zeroes) the traffic counter of `kind`/`tag`;
+    /// `None` when it is not registered.
+    pub fn read_traffic(&self, kind: &str, tag: &str, direction: &str, reset: bool) -> Option<i64> {
+        with_traffic_name(kind, tag, direction, |name| {
+            self.shard(name)
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .map(|counter| read_counter(counter, reset))
+        })
+    }
 }
 
 #[derive(Default)]
 pub struct Traffic {
-    pub counters: Mutex<HashMap<String, Arc<Counter>>>,
+    pub counters: CounterRegistry,
     /// Addresses with at least one live session, per user email, sharded by email
     /// to avoid cross-user lock contention on connect/disconnect bursts.
     online: [Mutex<HashMap<String, HashMap<IpAddr, OnlineIp>>>; ONLINE_SHARDS],
@@ -776,8 +902,10 @@ fn now() -> i64 {
 
 impl Traffic {
     pub fn total_bytes(&self) -> i64 {
-        let guard = self.counters.lock().unwrap_or_else(|e| e.into_inner());
-        guard.values().map(|c| read_counter(c, false)).sum()
+        let mut total = 0_i64;
+        self.counters
+            .for_each(|_, counter| total = total.wrapping_add(read_counter(counter, false)));
+        total
     }
 
     /// Starts the load sampler and forgets shaper buckets nobody uses.
@@ -845,14 +973,11 @@ impl Traffic {
     /// Drops user counters that are zero and held by no live session; they are
     /// re-created on the next byte. Counters with unread traffic are kept.
     pub fn prune_user_counters(&self) {
-        self.counters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|name, counter| {
-                !name.starts_with("user>>>")
-                    || Arc::strong_count(counter) > 1
-                    || read_counter(counter, false) != 0
-            });
+        self.counters.retain(|name, counter| {
+            !name.starts_with("user>>>")
+                || Arc::strong_count(counter) > 1
+                || read_counter(counter, false) != 0
+        });
     }
 
     /// The addresses of one user, `None` when it has no live session.
@@ -890,17 +1015,44 @@ pub struct Meter(Arc<MeterInner>);
 
 struct MeterInner {
     stats: Arc<Traffic>,
-    email: String,
-    shaper_key: String,
+    /// The user's email, inbound tag and outbound tag in one allocation.
+    names: Box<str>,
+    email_end: usize,
+    inbound_end: usize,
+    has_outbound: bool,
+    /// The shaper/limiter key when the user has no email: its UUID.
+    id_key: Option<Box<str>>,
     /// Keeps the user online for as long as any clone of the meter lives.
     _online: Option<OnlineGuard>,
-    inbound: String,
-    outbound: Option<String>,
-    up: OnceLock<Vec<Arc<Counter>>>,
-    down: OnceLock<Vec<Arc<Counter>>>,
+    up: OnceLock<Handles>,
+    down: OnceLock<Handles>,
     bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
     shard: usize,
     level: u32,
+}
+
+/// The counters one direction of a session adds to: inbound, outbound, user.
+type Handles = [Option<Arc<Counter>>; 3];
+
+impl MeterInner {
+    fn email(&self) -> &str {
+        &self.names[..self.email_end]
+    }
+
+    fn inbound(&self) -> &str {
+        &self.names[self.email_end..self.inbound_end]
+    }
+
+    fn outbound(&self) -> Option<&str> {
+        self.has_outbound.then(|| &self.names[self.inbound_end..])
+    }
+
+    fn shaper_key(&self) -> &str {
+        match &self.id_key {
+            Some(id) => id,
+            None => self.email(),
+        }
+    }
 }
 
 const SHARDS: usize = 8;
@@ -971,20 +1123,20 @@ impl Meter {
         ip: IpAddr,
     ) -> Self {
         let online = stats.track_online(email, ip);
-        let shaper_key = if !email.is_empty() {
-            email.to_owned()
-        } else if !id.is_nil() {
-            id.to_string()
-        } else {
-            String::new()
-        };
+        let id_key = (email.is_empty() && !id.is_nil()).then(|| id.to_string().into_boxed_str());
+        let outbound_len = outbound.map_or(0, str::len);
+        let mut names = String::with_capacity(email.len() + inbound.len() + outbound_len);
+        names.push_str(email);
+        names.push_str(inbound);
+        names.push_str(outbound.unwrap_or_default());
         Self(Arc::new(MeterInner {
             stats,
-            email: email.to_owned(),
-            shaper_key,
+            names: names.into_boxed_str(),
+            email_end: email.len(),
+            inbound_end: email.len() + inbound.len(),
+            has_outbound: outbound.is_some(),
+            id_key,
             _online: online,
-            inbound: inbound.to_owned(),
-            outbound: outbound.map(str::to_owned),
             up: OnceLock::new(),
             down: OnceLock::new(),
             bucket: OnceLock::new(),
@@ -1009,7 +1161,7 @@ impl Meter {
     #[inline]
     fn bucket(&self) -> Option<&Arc<crate::shaper::UserBucket>> {
         let inner = &self.0;
-        if inner.shaper_key.is_empty() {
+        if inner.shaper_key().is_empty() {
             return None;
         }
         if let Some(bucket) = inner.bucket.get() {
@@ -1018,7 +1170,7 @@ impl Meter {
         if !inner.stats.shaper.is_enabled() {
             return None;
         }
-        let bucket = inner.stats.shaper.bucket_for(&inner.shaper_key)?;
+        let bucket = inner.stats.shaper.bucket_for(inner.shaper_key())?;
         let _ = inner.bucket.set(bucket);
         inner.bucket.get()
     }
@@ -1074,36 +1226,31 @@ impl Meter {
             } else {
                 (true, true, true)
             };
-            let mut registry = inner
-                .stats
-                .counters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut handles = Vec::with_capacity(3);
-            let mut register = |kind, tag| {
-                let name = format!("{kind}>>>{tag}>>>traffic>>>{direction}");
-                handles.push(
-                    registry
-                        .entry(name)
-                        .or_insert_with(|| Arc::new(Counter::new(kind != "user")))
-                        .clone(),
-                );
-            };
+            let registry = &inner.stats.counters;
+            let mut handles: Handles = Default::default();
             if inbound_on {
-                register("inbound", inner.inbound.as_str());
+                handles[0] = Some(traffic_counter(
+                    registry,
+                    "inbound",
+                    inner.inbound(),
+                    direction,
+                ));
             }
-            if outbound_on && let Some(tag) = inner.outbound.as_deref() {
-                register("outbound", tag);
+            if outbound_on && let Some(tag) = inner.outbound() {
+                handles[1] = Some(traffic_counter(registry, "outbound", tag, direction));
             }
-            if user_on && !inner.email.is_empty() {
-                register("user", inner.email.as_str());
+            if user_on && !inner.email().is_empty() {
+                handles[2] = Some(traffic_counter(registry, "user", inner.email(), direction));
             }
             handles
         });
-        for counter in handles {
+        for counter in handles.iter().flatten() {
             counter.add(inner.shard, size as i64);
         }
-        inner.stats.metrics.add_bytes(size as u64, uplink);
+        inner
+            .stats
+            .metrics
+            .add_bytes_sharded(inner.shard, size as u64, uplink);
     }
 }
 
@@ -1374,16 +1521,21 @@ mod tests {
         old.add(1024, false);
         stats.remove_user("user@test");
         {
-            let counters = stats.counters.lock().unwrap();
-            let up = &counters["user>>>user@test>>>traffic>>>uplink"];
-            assert_eq!(read_counter(up, false), 512);
+            let up = stats
+                .counters
+                .get("user>>>user@test>>>traffic>>>uplink")
+                .unwrap();
+            assert_eq!(read_counter(&up, false), 512);
         }
         // The new session shares the same counter, so nothing is lost.
         let new_meter = session(&stats, "user@test", "198.51.100.2");
         new_meter.add(100, true);
         assert_eq!(
             read_counter(
-                &stats.counters.lock().unwrap()["user>>>user@test>>>traffic>>>uplink"],
+                &stats
+                    .counters
+                    .get("user>>>user@test>>>traffic>>>uplink")
+                    .unwrap(),
                 false
             ),
             612
@@ -1487,23 +1639,22 @@ mod tests {
         drop(gone);
         stats.prune_user_counters();
         {
-            let counters = stats.counters.lock().unwrap();
-            assert!(counters.contains_key("user>>>live@test>>>traffic>>>uplink"));
+            let counters = stats.counters.names();
+            assert!(counters.contains("user>>>live@test>>>traffic>>>uplink"));
             // Unread bytes survive the prune.
-            assert!(counters.contains_key("user>>>gone@test>>>traffic>>>uplink"));
+            assert!(counters.contains("user>>>gone@test>>>traffic>>>uplink"));
         }
         let name = "user>>>gone@test>>>traffic>>>uplink";
-        let counter = stats.counters.lock().unwrap()[name].clone();
+        let counter = stats.counters.get(name).unwrap();
         assert_eq!(read_counter(&counter, true), 5);
         drop(counter);
         stats.prune_user_counters();
-        assert!(!stats.counters.lock().unwrap().contains_key(name));
+        assert!(stats.counters.get(name).is_none());
         assert!(
             stats
                 .counters
-                .lock()
-                .unwrap()
-                .contains_key("user>>>live@test>>>traffic>>>uplink")
+                .get("user>>>live@test>>>traffic>>>uplink")
+                .is_some()
         );
     }
 
@@ -1522,7 +1673,7 @@ mod tests {
         let meter = session(&stats, "u@test", "198.51.100.1");
         meter.add(10, true);
         meter.add(20, false);
-        let names: HashSet<String> = stats.counters.lock().unwrap().keys().cloned().collect();
+        let names = stats.counters.names();
         assert_eq!(
             names,
             HashSet::from([
@@ -1537,7 +1688,7 @@ mod tests {
         let stats = Arc::new(Traffic::default());
         let meter = session(&stats, "u@test", "198.51.100.1");
         meter.add(10, true);
-        assert_eq!(stats.counters.lock().unwrap().len(), 3);
+        assert_eq!(stats.counters.len(), 3);
     }
 
     #[test]
@@ -1668,6 +1819,62 @@ mod tests {
             scan.sort();
             assert_eq!(emails(&map, &probe, true), scan);
         }
+    }
+
+    #[test]
+    fn counter_registry_reuses_counters_and_snapshots_by_pattern() {
+        let stats = Arc::new(Traffic::default());
+        let a = session(&stats, "a@test", "198.51.100.1");
+        let b = session(&stats, "a@test", "198.51.100.2");
+        a.add(10, true);
+        b.add(5, true);
+        b.add(7, false);
+        let up = stats
+            .counters
+            .get("user>>>a@test>>>traffic>>>uplink")
+            .unwrap();
+        assert_eq!(read_counter(&up, false), 15);
+        let mut total = 0;
+        let mut seen = 0;
+        stats.counters.for_each(|name, counter| {
+            if name.contains("inbound>>>") {
+                seen += 1;
+                total += read_counter(counter, true);
+            }
+        });
+        assert_eq!((seen, total), (2, 22));
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "a@test", "downlink", true),
+            Some(7)
+        );
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "a@test", "downlink", false),
+            Some(0)
+        );
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "nobody", "uplink", false),
+            None
+        );
+        assert_eq!(
+            read_counter(
+                &stats
+                    .counters
+                    .get("inbound>>>in>>>traffic>>>uplink")
+                    .unwrap(),
+                false
+            ),
+            0
+        );
+        // Bytes that arrive after a reset are counted from zero, on the same counter.
+        a.add(3, true);
+        assert_eq!(read_counter(&up, false), 18);
+        assert_eq!(stats.counters.len(), 6);
     }
 
     #[test]

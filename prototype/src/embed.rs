@@ -486,11 +486,11 @@ impl Instance {
 
     /// Returns `(name, value)` traffic counters (e.g. `inbound>>>tag>>>traffic>>>uplink`).
     pub fn query_stats(&self, reset: bool) -> Vec<(String, i64)> {
-        let guard = self.stats.counters.lock().unwrap();
-        guard
-            .iter()
-            .map(|(name, counter)| (name.clone(), state::read_counter(counter, reset)))
-            .collect()
+        let mut stats = Vec::new();
+        self.stats.counters.for_each(|name, counter| {
+            stats.push((name.to_owned(), state::read_counter(counter, reset)));
+        });
+        stats
     }
 
     /// Stops the embedded runtime and waits for its thread to exit.
