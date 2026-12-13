@@ -2952,12 +2952,15 @@ pub(crate) fn tls_provider(
         "1.2" | "1.3" | "1.0" | "1.1" => max_version,
         _ => "",
     };
-    match (min_version, max_version) {
-        ("" | "1.2", "" | "1.3") => Ok(DEFAULT_PROVIDER),
-        ("" | "1.2", "1.2") => Ok(DEFAULT_TLS12_PROVIDER),
-        ("1.3", "" | "1.3") => Ok(DEFAULT_TLS13_PROVIDER),
+    let mut provider = match (min_version, max_version) {
+        ("" | "1.2", "" | "1.3") => DEFAULT_PROVIDER,
+        ("" | "1.2", "1.2") => return Ok(DEFAULT_TLS12_PROVIDER),
+        ("1.3", "" | "1.3") => DEFAULT_TLS13_PROVIDER,
         _ => bail!("unsupported TLS version range"),
-    }
+    };
+    provider.tls13_cipher_suites =
+        std::borrow::Cow::Borrowed(crate::tls_stream::tls13_cipher_suites());
+    Ok(provider)
 }
 
 fn version(value: &str, default: [u8; 3]) -> Result<[u8; 3]> {
@@ -3035,6 +3038,8 @@ pub(crate) fn reality_tls(
         .map(|id| parse_id(id))
         .collect::<Result<Vec<_>>>()?;
     let mut provider = default_x25519_tls13_reality_provider();
+    provider.tls13_cipher_suites =
+        std::borrow::Cow::Borrowed(crate::tls_stream::tls13_cipher_suites());
     if require_mlkem {
         provider.kx_groups = std::borrow::Cow::Owned(vec![
             rustls_aws_lc_rs::kx_group::X25519MLKEM768,
