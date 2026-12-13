@@ -595,7 +595,10 @@ impl Outbound {
                     )
                     .await
                     {
-                        eprintln!("WireGuard outbound actor stopped: {err:#}");
+                        crate::log::warn(
+                            "proxy/wireguard/outbound",
+                            &format!("actor stopped: {err:#}"),
+                        );
                     }
                 });
                 Ok(OutboundHandle {
@@ -1041,7 +1044,10 @@ async fn handle_outbound_cmd(
                     rebind_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(err) => {
-                    eprintln!("WireGuard outbound UDP rebind failed: {err:#}");
+                    crate::log::warn(
+                        "proxy/wireguard/outbound",
+                        &format!("UDP rebind failed: {err:#}"),
+                    );
                 }
             }
             for (peer_idx, peer) in peers.iter_mut().enumerate() {
@@ -1229,7 +1235,10 @@ impl Inbound {
         let local_addr = socket.local_addr()?;
         let inbound = Arc::new(self);
         Ok(tokio::spawn(async move {
-            println!("WireGuard listener ready on {local_addr}");
+            crate::log::info(
+                "proxy/wireguard/inbound",
+                &format!("listening udp on {local_addr} [{}]", inbound.tag),
+            );
             run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
         }))
     }

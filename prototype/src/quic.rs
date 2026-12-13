@@ -420,7 +420,10 @@ impl Certificates {
                 loaded
             }
             Err(error) => {
-                eprintln!("certificate reload failed: {error:#}");
+                crate::log::warn(
+                    "transport/internet/tls",
+                    &format!("certificate reload failed: {error:#}"),
+                );
                 *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + RELOAD_RETRY);
                 key
@@ -566,12 +569,17 @@ pub fn socket(mut address: SocketAddr) -> Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
-pub fn listen(
+/// `quic::listen` with the inbound `sockopt` applied to the UDP socket.
+pub fn listen_with(
     address: SocketAddr,
     config: quinn::ServerConfig,
     mask: &UdpMask,
+    mark: u32,
+    device: &str,
 ) -> Result<quinn::Endpoint> {
-    let socket = mask.wrap(socket(address)?, None, || bail!("a listener does not hop"))?;
+    let socket = socket(address)?;
+    crate::address::apply_socket_options(&socket, mark, device)?;
+    let socket = mask.wrap(socket, None, || bail!("a listener does not hop"))?;
     Ok(quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(config),
@@ -588,6 +596,7 @@ pub struct RebindableEndpoint {
     remote: SocketAddr,
     mask: UdpMask,
     mark: u32,
+    device: String,
 }
 
 impl RebindableEndpoint {
@@ -596,22 +605,19 @@ impl RebindableEndpoint {
         self.endpoint.local_addr()
     }
 
-    /// Binds a fresh UDP socket (preserving `SO_MARK`, `fd_protector`, and any
-    /// configured `UdpMask`) and switches the QUIC endpoint onto it.
+    /// Binds a fresh UDP socket (preserving `SO_MARK`, the bound interface,
+    /// `fd_protector`, and any configured `UdpMask`) and switches the QUIC
+    /// endpoint onto it.
     pub fn rebind(&self) -> Result<()> {
         let local = match self.remote {
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
         let mark = self.mark;
+        let device = self.device.clone();
         let open = move || {
             let socket = socket(local)?;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if mark != 0 {
-                socket2::SockRef::from(&socket).set_mark(mark)?;
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let _ = mark;
+            crate::address::apply_socket_options(&socket, mark, &device)?;
             Ok(socket)
         };
         let wrapped = self.mask.wrap(open()?, Some(self.remote), open)?;
@@ -628,19 +634,17 @@ pub async fn connect_with_endpoint(
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
+    device: &str,
 ) -> Result<(quinn::Connection, RebindableEndpoint)> {
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
+    let bound_device = device.to_owned();
+    let open_device = bound_device.clone();
     let open = move || {
         let socket = socket(local)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if mark != 0 {
-            socket2::SockRef::from(&socket).set_mark(mark)?;
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = mark;
+        crate::address::apply_socket_options(&socket, mark, &open_device)?;
         Ok(socket)
     };
     let socket = mask.wrap(open()?, Some(address), open)?;
@@ -656,6 +660,7 @@ pub async fn connect_with_endpoint(
         remote: address,
         mask: mask.clone(),
         mark,
+        device: bound_device,
     };
     Ok((connection, handle))
 }
@@ -668,8 +673,10 @@ pub async fn connect(
     config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
+    device: &str,
 ) -> Result<quinn::Connection> {
-    let (connection, _endpoint) = connect_with_endpoint(address, name, config, mask, mark).await?;
+    let (connection, _endpoint) =
+        connect_with_endpoint(address, name, config, mask, mark, device).await?;
     Ok(connection)
 }
 

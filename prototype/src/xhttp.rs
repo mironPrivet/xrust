@@ -936,7 +936,8 @@ where
             {
                 crate::log::emit(
                     crate::log::session_level(&error),
-                    &format!("XHTTP request failed: {error:#}"),
+                    "transport/internet/splithttp",
+                    &format!("request failed: {error:#}"),
                 );
             }
         });
@@ -1017,7 +1018,8 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             if let Err(error) = tunnel(Stream::new(source, Sink::H2(send))).await {
                 crate::log::emit(
                     crate::log::session_level(&error),
-                    &format!("XHTTP session rejected or closed: {error:#}"),
+                    "transport/internet/splithttp",
+                    &format!("session rejected or closed: {error:#}"),
                 );
             }
             Ok(())
@@ -1198,7 +1200,8 @@ where
                 if let Err(error) = run.await {
                     crate::log::emit(
                         crate::log::session_level(&error),
-                        &format!("XHTTP session rejected or closed: {error:#}"),
+                        "transport/internet/splithttp",
+                        &format!("session rejected or closed: {error:#}"),
                     );
                 }
             });
@@ -1263,7 +1266,8 @@ where
             if let Err(error) = served {
                 crate::log::emit(
                     crate::log::session_level(&error),
-                    &format!("XHTTP request failed: {error:#}"),
+                    "transport/internet/splithttp",
+                    &format!("request failed: {error:#}"),
                 );
             }
         });

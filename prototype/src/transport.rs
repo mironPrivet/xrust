@@ -635,7 +635,7 @@ where
             tokio::select! {
                 result = &mut connection => {
                     if let Err(error) = result {
-                        eprintln!("outbound gRPC connection closed: {error}");
+                        crate::log::warn("transport/internet/grpc", &format!("outbound connection closed: {error}"));
                     }
                     break;
                 }
@@ -1356,10 +1356,12 @@ mod tests {
             quinn::TransportConfig::default(),
         )
         .unwrap();
-        let server = quic::listen(
+        let server = quic::listen_with(
             "127.0.0.1:0".parse().unwrap(),
             server_cfg,
             &UdpMask::default(),
+            0,
+            "",
         )
         .unwrap();
         let server_addr = server.local_addr().unwrap();
@@ -1406,6 +1408,7 @@ mod tests {
                         client_cfg,
                         &UdpMask::default(),
                         0,
+                        "",
                     )
                     .await?;
                     *ep_slot_dial.lock().unwrap() = Some(ep.clone());

@@ -89,6 +89,12 @@ impl Api {
         operation: TypedMessage,
     ) -> Result<Response<AlterInboundResponse>, Status> {
         let mut users = users.write().unwrap();
+        // Xray: the 2022 relay server is not a UserManager.
+        if users.values().any(|client| client.is_relay()) {
+            return Err(Status::unimplemented(
+                "Shadowsocks 2022 relay inbound does not support user changes",
+            ));
+        }
         match operation.r#type.as_str() {
             "xray.app.proxyman.command.AddUserOperation" => {
                 let user = decode::<AddUserOperation>(&operation.value)?
@@ -321,7 +327,7 @@ pub async fn serve_tcp_with_reloader(
         backend,
         reloader,
     };
-    println!("gRPC API ready on {address}");
+    crate::log::info("app/commander", &format!("gRPC API listening on {address}"));
     build_server(api).serve(address).await?;
     Ok(())
 }
@@ -1577,7 +1583,10 @@ impl HandlerService for Api {
                 .and_then(|user| user.account)
                 .and_then(|account| crate::retired::named(&account.r#type))
         {
-            eprintln!("inbound {}: {}", request.tag, crate::retired::message(name));
+            crate::log::warn(
+                "app/proxyman/command",
+                &format!("inbound {}: {}", request.tag, crate::retired::message(name)),
+            );
             return Err(Status::unimplemented(crate::retired::message(name)));
         }
         let _guard = self.state.mutations.lock().await;
