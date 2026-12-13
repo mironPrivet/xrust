@@ -260,12 +260,15 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
 pub struct DirectWrite {
     /// Set only after everything written so far has been flushed.
     pub switch: Arc<AtomicBool>,
-    /// The client socket, for splice.
-    pub socket: Option<TcpStream>,
+    /// The client socket, for splice: a second descriptor, shared with the
+    /// [`SpliceReader`] and registered with the reactor only once a splice
+    /// starts ([`crate::splice::register_shared`]).
+    pub socket: Option<Arc<std::net::TcpStream>>,
 }
 
 pub struct SpliceReader {
-    socket: TcpStream,
+    /// Registered only when the uplink really turns raw.
+    socket: Arc<std::net::TcpStream>,
     at_boundary: Arc<AtomicBool>,
 }
 
@@ -276,9 +279,15 @@ impl SpliceReader {
     }
 
     pub fn into_socket(self) -> Option<TcpStream> {
-        self.at_boundary
-            .load(Ordering::Relaxed)
-            .then_some(self.socket)
+        if !self.at_boundary.load(Ordering::Relaxed) {
+            return None;
+        }
+        crate::splice::register_shared(self.socket).ok()
+    }
+
+    /// The descriptor, for the writer of the other direction to share.
+    pub fn shared_socket(&self) -> Arc<std::net::TcpStream> {
+        Arc::clone(&self.socket)
     }
 }
 
@@ -362,7 +371,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
 
 impl TlsStream<ServerSide, TcpStream> {
     pub fn prepare_splice(&mut self) -> Option<SpliceReader> {
-        let socket = crate::splice::clone_socket(&self.socket).ok()?;
+        let socket = Arc::new(crate::splice::dup_socket(&self.socket).ok()?);
         let at_boundary = Arc::new(AtomicBool::new(self.read_boundary()));
         self.splice_boundary = Some(Arc::clone(&at_boundary));
         Some(SpliceReader {
@@ -456,13 +465,17 @@ impl<Side: SideData, Io> TlsStream<Side, Io> {
 
 impl<Side: SideData> TlsStream<Side, TcpStream> {
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
-    pub fn direct_write(&self) -> Option<DirectWrite> {
+    /// `shared` is the descriptor a [`SpliceReader`] already has, if any.
+    pub fn direct_write(&self, shared: Option<Arc<std::net::TcpStream>>) -> Option<DirectWrite> {
         (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
             DirectWrite {
                 switch: Arc::clone(&self.direct_write),
                 // Only splice needs its own handle on the socket.
                 socket: crate::splice::enabled()
-                    .then(|| crate::splice::clone_socket(&self.socket).ok())
+                    .then(|| {
+                        shared
+                            .or_else(|| crate::splice::dup_socket(&self.socket).ok().map(Arc::new))
+                    })
                     .flatten(),
             }
         })
