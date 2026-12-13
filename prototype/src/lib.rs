@@ -1287,28 +1287,34 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             };
             if let Some(settings) = xhttp {
-                return xhttp_session(
+                return Box::pin(xhttp_session(
                     stream, settings, false, peer, listener, inbound, backend, traffic,
-                )
+                ))
                 .await;
             }
             if let Some(settings) = grpc {
-                return grpc_session(
+                return Box::pin(grpc_session(
                     stream, settings, false, peer, listener, inbound, backend, traffic,
-                )
+                ))
                 .await;
             }
             raw_session(stream, peer, listener, inbound, backend, traffic).await
         }
         Transport::Raw => {
-            vless_session(socket, peer, listener, inbound, backend, traffic, None).await
+            Box::pin(vless_session(
+                socket, peer, listener, inbound, backend, traffic, None,
+            ))
+            .await
         }
         Transport::Grpc(_)
         | Transport::Xhttp(_)
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
             let trusted = peer.ip().is_loopback();
-            cleartext_session(socket, trusted, peer, listener, inbound, backend, traffic).await
+            Box::pin(cleartext_session(
+                socket, trusted, peer, listener, inbound, backend, traffic,
+            ))
+            .await
         }
         Transport::WebSocketTls { tls, settings } => {
             let stream = timeout(
@@ -1331,7 +1337,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await??;
             let peer = forwarded_ip.map_or(peer, |ip| SocketAddr::new(ip, 0));
-            vless_session(
+            Box::pin(vless_session(
                 stream,
                 canonical_address(peer),
                 canonical_address(listener),
@@ -1339,7 +1345,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 backend,
                 traffic,
                 None,
-            )
+            ))
             .await
         }
         Transport::HttpUpgradeTls { tls, settings } => {
@@ -1353,7 +1359,10 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
-            upgrade_session(stream, settings, peer, listener, inbound, backend, traffic).await
+            Box::pin(upgrade_session(
+                stream, settings, peer, listener, inbound, backend, traffic,
+            ))
+            .await
         }
         Transport::Http3 { .. } => bail!("an HTTP/3 inbound takes no TCP connections"),
         Transport::Tls { tls, xhttp, grpc } => {
@@ -1368,15 +1377,15 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await??;
             if let Some(settings) = xhttp {
-                return xhttp_session(
+                return Box::pin(xhttp_session(
                     stream, settings, false, peer, listener, inbound, backend, traffic,
-                )
+                ))
                 .await;
             }
             if let Some(settings) = grpc {
-                return grpc_session(
+                return Box::pin(grpc_session(
                     stream, settings, false, peer, listener, inbound, backend, traffic,
-                )
+                ))
                 .await;
             }
             raw_session(stream, peer, listener, inbound, backend, traffic).await
@@ -1469,7 +1478,7 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     drop(target);
     let class = mimic::alpn_class(hello.first_alpn());
     let lengths = post_handshake
-        .lengths(name, class, probe_post_handshake(site, name, class))
+        .lengths(name, class, || probe_post_handshake(site, name, class))
         .await;
     timeout(CONNECT_TIMEOUT, stream.send_padding(&lengths)).await??;
     Ok(Some(stream))
@@ -1713,7 +1722,7 @@ pub(crate) fn start_probes(inbound: &Arc<Inbound>) {
                     listener: unknown,
                 };
                 post_handshake
-                    .lengths(&name, class, probe_post_handshake(&site, &name, class))
+                    .lengths(&name, class, || probe_post_handshake(&site, &name, class))
                     .await;
             });
         }
@@ -2008,7 +2017,7 @@ async fn vless_session_inner(
                 ))
                 .await
             } else {
-                relay_plain_tcp(stream, origin).await
+                Box::pin(relay_plain_tcp(stream, origin)).await
             }
         } else if command == 2 {
             reply(&mut stream, server_hint).await?;
@@ -2135,13 +2144,14 @@ async fn client_hello<Io: AsyncRead + Unpin>(
     bytes: &mut Vec<u8>,
     verifier: &VerifyServerName,
 ) -> Result<Option<RealityClientHelloProbe>> {
-    let mut buffer = [0; 4096];
+    // Read straight into `bytes`: a buffer on the stack would sit in every
+    // handshake's future.
     while bytes.len() < 128 * 1024 {
-        let size = socket.read(&mut buffer).await?;
+        bytes.reserve(4096);
+        let size = socket.read_buf(bytes).await?;
         if size == 0 {
             break;
         }
-        bytes.extend_from_slice(&buffer[..size]);
         if bytes[0] != 22 {
             break;
         }
@@ -2368,8 +2378,10 @@ async fn skip_exact(
     buffer: &mut Vec<u8>,
     truncated: &'static str,
 ) -> Result<()> {
-    if length != 0 && buffer.len() < 8192 {
-        buffer.resize(8192, 0);
+    // Vision padding is a few hundred bytes: no more room than that.
+    let room = length.min(8192);
+    if buffer.len() < room {
+        buffer.resize(room, 0);
     }
     while length != 0 {
         let limit = length.min(buffer.len());

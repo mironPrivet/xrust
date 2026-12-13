@@ -93,6 +93,21 @@ fn take_tls_buf(min_cap: usize) -> Vec<u8> {
     Vec::with_capacity(min_cap)
 }
 
+/// Room for what is left of a record once the caller's buffer is full: a
+/// pooled buffer if one is free, else just enough. That rest waits for the
+/// caller's next read, which on a new flow comes only after its target has been
+/// dialled; a full-size buffer per flow then adds up across a burst of
+/// handshakes, and the heap keeps that peak.
+fn take_plaintext_buf(size: usize) -> Vec<u8> {
+    TLS_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .map(|mut buf| {
+            buf.clear();
+            buf
+        })
+        .unwrap_or_else(|| Vec::with_capacity(size))
+}
+
 fn release_tls_buf(buf: &mut Vec<u8>) {
     let mut old = std::mem::take(buf);
     if old.capacity() >= 16 * 1024 && old.capacity() <= TLS_BUF_MAX_CAP {
@@ -599,7 +614,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
             if !bytes.is_empty() {
                 if self.plaintext.capacity() == 0 {
-                    self.plaintext = take_tls_buf(16 * 1024);
+                    self.plaintext = take_plaintext_buf(bytes.len());
                 }
                 self.plaintext.extend_from_slice(bytes);
             }

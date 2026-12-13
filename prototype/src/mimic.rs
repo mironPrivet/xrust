@@ -36,13 +36,14 @@ pub async fn read_flight(
     target: &mut (impl AsyncRead + Unpin + ?Sized),
     raw: &mut Vec<u8>,
 ) -> std::io::Result<Option<Flight>> {
-    let mut buffer = [0; 4096];
+    // Straight into `raw`, not through a stack buffer that every handshake's
+    // future would have to make room for.
     while raw.len() <= MAX_FLIGHT {
-        let size = target.read(&mut buffer).await?;
+        raw.reserve(4096);
+        let size = target.read_buf(raw).await?;
         if size == 0 {
             return Ok(None);
         }
-        raw.extend_from_slice(&buffer[..size]);
         match parse_flight(raw) {
             Parsed::Incomplete => {}
             Parsed::Unusable => return Ok(None),
@@ -159,23 +160,38 @@ const MAX_POST_HANDSHAKE_ENTRIES: usize = 1024;
 
 impl PostHandshake {
     /// Waits for the probe of this key, starting it if nobody has yet.
-    pub async fn lengths<F>(&self, name: &str, class: u8, probe: F) -> Vec<usize>
+    ///
+    /// `probe` makes the probe only when it is needed: a probe future is large
+    /// (a whole TLS client), and every handshake would otherwise carry one
+    /// although nearly all of them find the answer cached.
+    pub async fn lengths<F>(&self, name: &str, class: u8, probe: impl FnOnce() -> F) -> Vec<usize>
     where
         F: Future<Output = Vec<usize>>,
     {
+        if let Some(cached) = self.cached(name, class) {
+            return cached;
+        }
+        let cell = self.cell(name, class);
+        cell.get_or_init(|| Box::pin(probe())).await.clone()
+    }
+
+    fn cached(&self, name: &str, class: u8) -> Option<Vec<usize>> {
+        let cells = self.cells.lock().unwrap();
         let key = (name.to_ascii_lowercase(), class);
-        let cell = {
-            let mut cells = self.cells.lock().unwrap();
-            if let Some(cell) = cells.get(&key) {
-                cell.clone()
-            } else {
-                if cells.len() >= MAX_POST_HANDSHAKE_ENTRIES {
-                    cells.clear();
-                }
-                cells.entry(key).or_default().clone()
+        cells.get(&key)?.get().cloned()
+    }
+
+    fn cell(&self, name: &str, class: u8) -> Arc<OnceCell<Vec<usize>>> {
+        let key = (name.to_ascii_lowercase(), class);
+        let mut cells = self.cells.lock().unwrap();
+        if let Some(cell) = cells.get(&key) {
+            cell.clone()
+        } else {
+            if cells.len() >= MAX_POST_HANDSHAKE_ENTRIES {
+                cells.clear();
             }
-        };
-        cell.get_or_init(|| probe).await.clone()
+            cells.entry(key).or_default().clone()
+        }
     }
 }
 
@@ -298,9 +314,17 @@ mod tests {
     #[tokio::test]
     async fn a_probe_runs_once_per_key() {
         let cache = PostHandshake::default();
-        assert_eq!(cache.lengths("a.test", 2, async { vec![1] }).await, [1]);
-        assert_eq!(cache.lengths("A.test", 2, async { vec![2] }).await, [1]);
-        assert_eq!(cache.lengths("a.test", 0, async { vec![3] }).await, [3]);
+        assert_eq!(cache.lengths("a.test", 2, || async { vec![1] }).await, [1]);
+        assert_eq!(cache.lengths("A.test", 2, || async { vec![2] }).await, [1]);
+        assert_eq!(cache.lengths("a.test", 0, || async { vec![3] }).await, [3]);
+        // A cached key does not even build its probe.
+        let built = std::cell::Cell::new(false);
+        let probe = || {
+            built.set(true);
+            async { vec![4] }
+        };
+        assert_eq!(cache.lengths("a.test", 2, probe).await, [1]);
+        assert!(!built.get());
         assert_eq!(alpn_class(Some(b"h2")), 2);
         assert_eq!(alpn_class(Some(b"http/1.1")), 1);
     }
