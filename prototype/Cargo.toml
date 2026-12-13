@@ -72,6 +72,7 @@ strip = "symbols"
 
 # Two small changes, each marked PATCHED in the source; see ../vendor/README.md.
 [patch.crates-io]
+h2 = { path = "../vendor/h2" }
 h3 = { path = "../vendor/h3" }
 quinn = { path = "../vendor/quinn" }
 quinn-proto = { path = "../vendor/quinn-proto" }
