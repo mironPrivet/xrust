@@ -672,39 +672,47 @@ impl Replies {
         })
     }
 
+    /// The reply datagram, built and sealed in one buffer.
     pub fn seal(&mut self, from: &Target, data: &[u8]) -> Result<Vec<u8>> {
         let packet_id = self.packet;
         self.packet = self.packet.checked_add(1).context("packet numbers spent")?;
-        if self.method.is_chacha() {
+        // Nonce or encrypted header, then the body sealed in place.
+        let (prefix, mut wire) = if self.method.is_chacha() {
+            let mut wire = Vec::with_capacity(CHACHA_UDP_NONCE + 16 + 19 + 260 + data.len() + TAG);
             let mut nonce = [0u8; CHACHA_UDP_NONCE];
             random(&mut nonce)?;
-            let mut body = Vec::with_capacity(16 + 19 + 32 + data.len() + TAG);
-            body.extend_from_slice(&self.session.to_be_bytes());
-            body.extend_from_slice(&packet_id.to_be_bytes());
-            body.push(SERVER);
-            body.extend_from_slice(&now().to_be_bytes());
-            body.extend_from_slice(&self.client_session.to_be_bytes());
-            body.extend_from_slice(&[0, 0]);
-            put_socks_target(&mut body, from)?;
-            body.extend_from_slice(data);
-            xchacha20_poly1305_seal(&self.user, &nonce, &mut body)?;
-            let mut wire = Vec::with_capacity(CHACHA_UDP_NONCE + body.len());
             wire.extend_from_slice(&nonce);
-            wire.extend_from_slice(&body);
-            return Ok(wire);
-        }
-        let header = udp_header(self.session, packet_id);
-        let mut wire = header;
-        self.method.encrypt_block(&self.user, &mut wire)?;
-        let mut body = vec![SERVER];
-        body.extend_from_slice(&now().to_be_bytes());
-        body.extend_from_slice(&self.client_session.to_be_bytes());
-        body.extend_from_slice(&[0, 0]);
-        put_socks_target(&mut body, from)?;
-        body.extend_from_slice(data);
-        seal_packet(&self.key, &header, &mut body)?;
-        let mut wire = wire.to_vec();
-        wire.extend_from_slice(&body);
+            wire.extend_from_slice(&self.session.to_be_bytes());
+            wire.extend_from_slice(&packet_id.to_be_bytes());
+            (CHACHA_UDP_NONCE, wire)
+        } else {
+            let mut wire = Vec::with_capacity(BLOCK + 19 + 260 + data.len() + TAG);
+            let mut header = udp_header(self.session, packet_id);
+            self.method.encrypt_block(&self.user, &mut header)?;
+            wire.extend_from_slice(&header);
+            (BLOCK, wire)
+        };
+        wire.push(SERVER);
+        wire.extend_from_slice(&now().to_be_bytes());
+        wire.extend_from_slice(&self.client_session.to_be_bytes());
+        wire.extend_from_slice(&[0, 0]);
+        put_socks_target(&mut wire, from)?;
+        wire.extend_from_slice(data);
+        let (head, body) = wire.split_at_mut(prefix);
+        let tag = if self.method.is_chacha() {
+            let nonce: &[u8; CHACHA_UDP_NONCE] = (&*head).try_into().expect("nonce prefix");
+            let (key, nonce) = xchacha20_subkey_and_nonce(&self.user, nonce)?;
+            key.seal_in_place_separate_tag(nonce, aead::Aad::empty(), body)
+                .map_err(|_| {
+                    anyhow::anyhow!("Shadowsocks 2022 XChaCha20-Poly1305 encryption failed")
+                })?
+        } else {
+            let header = udp_header(self.session, packet_id);
+            self.key
+                .seal_in_place_separate_tag(packet_nonce(&header), aead::Aad::empty(), body)
+                .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 encryption failed"))?
+        };
+        wire.extend_from_slice(tag.as_ref());
         Ok(wire)
     }
 }
