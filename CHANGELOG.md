@@ -2,7 +2,7 @@
 
 All notable user-facing changes to this project are documented in this file.
 
-## [Unreleased]
+## [v42] - 2026-12-13
 
 Оптимизация CPU и памяти ядра на всех транспортах.
 
@@ -19,6 +19,26 @@ All notable user-facing changes to this project are documented in this file.
 - HTTP/2 (XHTTP/gRPC): окно потока больше не уменьшается через SETTINGS на живом соединении — Go-клиенты получали FLOW_CONTROL_ERROR (`Connection reset by peer`) на многих потоках.
 - Нормальное закрытие Vision-сессии пиром больше не пишется как `[Warning] early eof`.
 
+#### Изменено
+- Логи ядра приведены к формату Xray: `2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10 (build v41) started`,
+  то есть дата, `[Уровень]`, модуль, сообщение. Модули названы как в Xray, где есть аналог: `proxy/vless/inbound`,
+  `transport/internet/tcp`, `app/observatory`, `app/reload`, `transport/internet/splithttp`.
+- Всё, что демон раньше писал мимо логгера через `println!`/`eprintln!` («VLESS listener ready on …», «Session rejected or closed»,
+  «Config hot-reload …», сообщения observatory, webhook, WireGuard, XHTTP/gRPC-аутбаундов и др.), теперь идёт через логгер:
+  подчиняется `log.loglevel`, пишется в `log.error` и проходит через `maskAddress`.
+- Запуск слушателей пишется как у Xray: `[Info] transport/internet/tcp: listening tcp on 127.0.0.1:443 [reality-in, reality]`
+  (виден при `loglevel: info` и ниже; раньше печатался в stdout всегда).
+- События inbound: `inbound reality-in from 203.0.113.7:51234: session: broken pipe` вместо `inbound=… proto=… peer=… stage=… error=…`.
+- Перезагрузка конфига: `[Info] app/reload: configuration reloaded (SIGHUP): 0 inbound(s) added, 2 updated, …`.
+- Сообщения об ошибках сессий сохраняют уровень по `session_level`: обрыв пира и `broken pipe` идут в `debug`, остальное в `warning`.
+
+#### Добавлено
+- Номер билда ядра. Версия крейта следует за Xray и с v36 по v41 не менялась (26.11.10), поэтому в стартовом сообщении и в `xrust version`
+  теперь указан и билд: `XRUST Core 26.11.10 (build v41-20-g37cc219)`. Источник: `XRUST_BUILD` или `git describe` по тегам `vN`
+  (см. README, раздел «Версия и номер билда»). Стартовая строка выводится при любом `loglevel`, включая `none`, а без `log` в конфиге идёт в stdout.
+- `xrust version`: к первой строке добавлены короткий хеш коммита и версия компилятора, как у Xray (`xrust version | head -n 1`
+  по-прежнему отдаёт версию Xray первым числом, Remnawave Node разбирает её через `semver.coerce`).
+
 ## [v41] - 2026-12-11
 
 Исправления по issue #12 и PR #13 (совместимость с RemnaNode 3.4.x).
@@ -30,6 +50,19 @@ All notable user-facing changes to this project are documented in this file.
 - Закрытия XHTTP/Hysteria-сессий и ошибки inbound-пайплайна пишутся через логгер и подчиняются `log.loglevel`: нормальные закрытия (пир закрыл поток, блокировка маршрутом, обрыв/сброс соединения) уходят в `debug`, реальные ошибки остаются в `warning`.
 - `xrust version | head -n 1` больше не падает с паникой `failed printing to stdout`, когда читатель закрыл stdout: короткие CLI-команды завершаются по `SIGPIPE`, как Xray, а демон сохраняет игнорирование сигнала.
 - Установщик принимает `remnawave/node:3.4.x` и `latest` и проверяет совместимость по работающему контейнеру (`rw-core` → `xray`, ответ `version`), а не по точному тегу.
+- `streamSettings.sockopt.interface` (привязка к устройству, `SO_BINDTODEVICE`) для freedom, VLESS, Hysteria2, socks/http, включая UDP freedom и QUIC/HTTP/3 (в т.ч. при rebind сокета). Узлы с выходом через WARP/WireGuard-интерфейс (Remnawave: `"interface": "warp"`) снова запускаются. Раньше профиль отвергался целиком: `sockopt.interface is not supported` (issue #18).
+- Привязка не отступает на маршрут по умолчанию: если устройства нет или оно не поднято, ошибкой заканчивается только соединение через этот outbound, а не запуск конфига; выходной IP/страна не меняются молча. Длинное (более 15 байт) имя или имя с пробелом, `/` отвергается при разборе конфига. На не-Linux/Android `interface` по-прежнему отвергается.
+- Бинарь релиза v41 пересобран с этим исправлением без смены версии (26.11.10); sha256 в описании релиза.
+- `sockopt.tcpcongestion` (нижний регистр) разбирается как `tcpCongestion`: Go сопоставляет имена JSON-полей без учёта регистра.
+- Hysteria: плоские поля `masqType`, `masqFile`, `masqUrl*`, `masqString*` маппятся в `masquerade`.
+- Пустой или пробельный `tlsSettings.serverName` заменяется адресом сервера, как в Xray.
+- socks/http outbound: `security: tls/reality` применяется к соединению с прокси-сервером (раньше соединение шло plaintext), включая control-соединение SOCKS UDP; `sockopt` сохранён.
+- HTTP outbound: принимается flat-форма `settings.address`/`port`/`user`/`pass`, а `headers` отправляются в CONNECT.
+- inbound `sockopt`: `tcpCongestion`, `mark`, `interface` и `v6only` применяются к listening-сокету до `bind`.
+- Shadowsocks 2022 relay (`clients[].address`/`port`, AES-методы): как в `RelayInbound` Xray, identity header снимается, следующему хопу уходит ещё зашифрованный поток (TCP: соль и остаток handshake одной записью; UDP: пакетный заголовок перешифровывается ключом назначения). Сниффинг на relay отключён, `AddUser`/`RemoveUser` на relay-inbound отвергаются, как у Xray.
+- `sockopt.mark` и `sockopt.tcpCongestion`, которые ОС не принимает (нет `CAP_NET_ADMIN`, нет модуля), больше не рвут соединение и не мешают bind listener'а: предупреждение в лог, как `failed to apply socket options` в Xray. `sockopt.interface` остаётся жёсткой ошибкой, чтобы трафик не ушёл по другому маршруту.
+- HTTP outbound: `Host` в `settings.headers` не подменяет `Host` запроса CONNECT (в Xray он всегда равен цели), `Proxy-Authorization` из `headers` заменяет заголовок, собранный из `users`.
+- Бинарь релиза v41 пересобран повторно без смены версии (26.11.10) с исправлениями PR #19 (issue #18, совместимость конфигов с Xray 26.11.9); актуальный sha256 в описании релиза. Если вы скачивали v41 раньше, перекачайте и сверьте sha256.
 
 ## [v40] - 2026-12-10
 

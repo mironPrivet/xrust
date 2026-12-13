@@ -112,8 +112,8 @@ pub(crate) fn warn_unknown_fields(value: Option<&serde_json::Value>, known: &[&s
         return;
     };
     for name in object.keys().filter(|name| !known.contains(&name.as_str())) {
-        crate::log::emit(
-            crate::log::Level::Warning,
+        crate::log::warn(
+            "infra/conf",
             &format!("{what}: ignoring unknown field {name:?}"),
         );
     }
@@ -1247,8 +1247,11 @@ pub struct SocketOptions {
     pub domain_strategy: SockoptDomainStrategy,
     #[serde(default)]
     pub dialer_proxy: String,
-    #[serde(default)]
+    // Go matches JSON keys case-insensitively; both spellings occur in profiles.
+    #[serde(default, rename = "tcpCongestion")]
     pub tcp_congestion: String,
+    #[serde(default, rename = "tcpcongestion")]
+    tcp_congestion_lower: String,
     #[serde(default)]
     pub tcp_window_clamp: i32,
     #[serde(default)]
@@ -1279,6 +1282,15 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// The congestion control name, whichever spelling the profile used.
+    pub fn tcp_congestion(&self) -> &str {
+        if self.tcp_congestion_lower.is_empty() {
+            &self.tcp_congestion
+        } else {
+            &self.tcp_congestion_lower
+        }
+    }
+
     #[inline]
     pub fn tcp_fast_open_enabled(&self) -> bool {
         self.tcp_fast_open > 0
@@ -2317,8 +2329,8 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         } else {
             // Xray loads this and the flow simply never works there; one default flow
             // for every client of a panel inbound must not stop the whole profile.
-            crate::log::emit(
-                crate::log::Level::Warning,
+            crate::log::warn(
+                "infra/conf",
                 &format!(
                     "VLESS client {:?}: ignoring flow {flow:?}, Vision needs a TLS or REALITY TCP inbound",
                     client.email
@@ -2642,8 +2654,8 @@ impl StreamSettings {
     fn drop_foreign_settings(&mut self, network: &str) {
         fn drop_block<T>(block: &mut Option<T>, name: &str, network: &str) {
             if block.take().is_some() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "infra/conf",
                     &format!("streamSettings: ignoring {name} on a {network} inbound"),
                 );
             }
@@ -2721,16 +2733,16 @@ impl StreamSettings {
         self.drop_foreign_settings(&network);
         if security != "tls" {
             if self.tls_settings.take().is_some() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "infra/conf",
                     "streamSettings: ignoring tlsSettings without security \"tls\"",
                 );
             }
         }
         if security != "reality" {
             if self.reality_settings.take().is_some() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "infra/conf",
                     "streamSettings: ignoring realitySettings without security \"reality\"",
                 );
             }

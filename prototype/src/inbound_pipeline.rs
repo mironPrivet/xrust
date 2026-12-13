@@ -131,6 +131,14 @@ impl TcpAcceptor {
         self.listener.local_addr()
     }
 
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    pub fn protocol(&self) -> &'static str {
+        self.protocol
+    }
+
     /// Accepts the next admitted TCP connection, or returns `Ok(None)` when
     /// graceful shutdown is triggered.
     pub async fn next(&mut self) -> Result<Option<AcceptedTcp>> {
@@ -224,20 +232,38 @@ pub fn log_inbound_event(
     level: Level,
     detail: &str,
 ) {
-    let peer_str = match peer {
-        Some(addr) => format!(
-            "{}:{}",
-            log::mask_ip_for_inbound(tag, addr.ip()),
-            addr.port()
-        ),
-        None => "-".to_owned(),
-    };
-    let tag_display = if tag.is_empty() { "-" } else { tag };
     log::emit_inbound(
         tag,
         level,
-        &format!("inbound={tag_display} proto={protocol} peer={peer_str} stage={stage} {detail}"),
+        module_for(protocol),
+        &inbound_message(tag, peer, stage, detail),
     );
+}
+
+/// Xray-style module path of the code that handles `protocol`. Transport labels
+/// (`reality`, `grpc`, `xhttp`, ...) all carry VLESS sessions.
+fn module_for(protocol: &str) -> &'static str {
+    match protocol {
+        "socks" => "proxy/socks",
+        "http" => "proxy/http",
+        "shadowsocks" | "ss2022" => "proxy/shadowsocks/inbound",
+        "dokodemo" => "proxy/dokodemo",
+        "hysteria2" => "proxy/hysteria/inbound",
+        "tun" => "proxy/tun",
+        "reality" => "transport/internet/reality",
+        _ => "proxy/vless/inbound",
+    }
+}
+
+/// `inbound reality-in from 203.0.113.7:51234: session: broken pipe`; listener-level
+/// events have no peer: `inbound tun0: ready (name=tun0, ...)`.
+fn inbound_message(tag: &str, peer: Option<SocketAddr>, stage: &str, detail: &str) -> String {
+    let tag = if tag.is_empty() { "-" } else { tag };
+    let from = match peer {
+        Some(addr) => format!(" from {addr}"),
+        None => String::new(),
+    };
+    format!("inbound {tag}{from}: {stage}: {detail}")
 }
 
 /// Emits a structured inbound error diagnostic.
@@ -252,14 +278,7 @@ pub fn log_inbound_error(
     if !crate::log::enabled_for(tag, level) {
         return;
     }
-    log_inbound_event(
-        tag,
-        protocol,
-        peer,
-        stage,
-        level,
-        &format!("error={error:#}"),
-    );
+    log_inbound_event(tag, protocol, peer, stage, level, &format!("{error:#}"));
 }
 
 #[cfg(test)]

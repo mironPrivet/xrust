@@ -628,6 +628,64 @@ pub fn packet_identity(
     Ok((header, Some(identity)))
 }
 
+/// A relay server's view of a client's first TCP bytes (`salt | identity
+/// header | ...`): the user the identity header names, and the bytes the next
+/// hop receives. As Xray's `RelayInbound`, the next hop gets the salt and what
+/// follows the identity header, still encrypted for its own key.
+pub fn relay_request(method: Method, server: &[u8], head: &[u8]) -> Result<([u8; BLOCK], Vec<u8>)> {
+    let salt_length = method.key_length();
+    ensure!(
+        head.len() >= salt_length + BLOCK,
+        "short Shadowsocks 2022 relay request"
+    );
+    ensure!(
+        !method.is_chacha(),
+        "Shadowsocks 2022 relay needs an AES method"
+    );
+    let (salt, rest) = head.split_at(salt_length);
+    let identity = method.identify(server, salt, rest[..BLOCK].try_into()?)?;
+    let mut forwarded = salt.to_vec();
+    forwarded.extend_from_slice(&rest[BLOCK..]);
+    Ok((identity, forwarded))
+}
+
+/// A relay server's view of a client UDP packet: the session and the user it
+/// names. `relay_packet` turns it into the packet for that user's server.
+pub fn relay_identity(
+    method: Method,
+    server: &[u8],
+    packet: &[u8],
+) -> Result<([u8; BLOCK], [u8; BLOCK])> {
+    ensure!(
+        !method.is_chacha(),
+        "Shadowsocks 2022 relay needs an AES method"
+    );
+    let (header, identity) = packet_identity(method, server, packet, true)?;
+    Ok((
+        header,
+        identity.context("relay packet without identity header")?,
+    ))
+}
+
+/// The packet the destination server expects: its own encrypted packet header
+/// in place of the relay's two blocks, the body untouched.
+pub fn relay_packet(
+    method: Method,
+    destination: &[u8],
+    header: &[u8; BLOCK],
+    packet: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(
+        packet.len() > 2 * BLOCK,
+        "short Shadowsocks 2022 relay packet"
+    );
+    let mut sealed = *header;
+    method.encrypt_block(destination, &mut sealed)?;
+    let mut forwarded = sealed.to_vec();
+    forwarded.extend_from_slice(&packet[2 * BLOCK..]);
+    Ok(forwarded)
+}
+
 /// The target and payload of a client packet, once its user is known.
 pub async fn packet_payload(
     method: Method,

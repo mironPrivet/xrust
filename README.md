@@ -196,6 +196,21 @@ cd prototype && cargo build --locked --release
 
 Бинарник появится в `prototype/target/release/xrust`.
 
+### Версия и номер билда
+
+Версия крейта следует за Xray (`26.11.10`) и между релизами не меняется, поэтому ядро
+дополнительно несёт номер билда. `build.rs` берёт его из `XRUST_BUILD`, а если переменной нет, то из
+`git describe --tags --match 'v[0-9]*' --dirty`: `v41` на теге, `v41-20-g37cc219` через 20 коммитов после него,
+`-dirty` при незакоммиченных правках. Для сборки из архива без `.git` задайте `XRUST_BUILD=v42` явно, иначе
+билд будет `unknown`. В CI нужны теги: `actions/checkout` с `fetch-depth: 0`.
+
+```text
+$ xrust version
+XRUST Core 26.11.10 (build v41) (Xray-core compatible, Rust native core) 37cc219 (rustc 1.99.1 linux/amd64)
+```
+
+Первая строка нужна Remnawave Node: он выделяет из неё `26.11.10` и показывает как версию ядра.
+
 ## Запуск
 
 ### Standalone

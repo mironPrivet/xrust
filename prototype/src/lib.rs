@@ -63,6 +63,7 @@ mod transport;
 mod tun;
 mod udp;
 mod udpmask;
+mod version;
 mod vision;
 mod vless;
 pub mod vless_enc;
@@ -81,9 +82,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use backend::{Backend, Flow, Tunnel};
-use config::{Inbound, RealityTarget, Transport, VerifyServerName};
+use config::{Inbound, RealityTarget, SocketOptions, Transport, VerifyServerName};
 use rustls::server::RealityClientHelloProbe;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use state::{Meter, Metered, Traffic};
 use subtle::ConstantTimeEq;
 use tls_stream::{DirectWrite, SpliceReader, TlsStream};
@@ -447,10 +448,7 @@ pub async fn run_cli() -> Result<()> {
     }
     let (paths, test_only, dump, watch_secs) = match action {
         CliAction::Version => {
-            println!(
-                "XRUST Core {} (Xray-core compatible, Rust native core)",
-                env!("CARGO_PKG_VERSION")
-            );
+            println!("{}", version::banner());
             println!("A native Rust implementation of Xray-core.");
             return Ok(());
         }
@@ -483,13 +481,10 @@ pub async fn run_cli() -> Result<()> {
     let (mut config, initial_prints) =
         config::load_many_with(&paths, reload::udp_fingerprints).await?;
     if test_only {
-        println!("XRUST Core {}: Configuration OK", env!("CARGO_PKG_VERSION"));
+        println!("{}: Configuration OK", version::short());
         return Ok(());
     }
-    println!(
-        "XRUST Core {} (Rust native core) started",
-        env!("CARGO_PKG_VERSION")
-    );
+    log::started();
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -591,8 +586,11 @@ pub async fn run_cli() -> Result<()> {
             .unwrap_or(5);
         let active = config.state.stats.metrics.total_active_connections();
         if active > 0 {
-            eprintln!(
-                "Graceful shutdown: stopped accepting new connections, draining {active} active connection(s) (timeout {drain_secs}s)"
+            log::warn(
+                "core",
+                &format!(
+                    "graceful shutdown: stopped accepting new connections, draining {active} active connection(s) (timeout {drain_secs}s)"
+                ),
             );
             let drained = config
                 .state
@@ -602,8 +600,11 @@ pub async fn run_cli() -> Result<()> {
                 .await;
             if !drained {
                 let remaining = config.state.stats.metrics.total_active_connections();
-                eprintln!(
-                    "Graceful shutdown: drain timeout reached with {remaining} connection(s) still active"
+                log::warn(
+                    "core",
+                    &format!(
+                        "graceful shutdown: drain timeout reached with {remaining} connection(s) still active"
+                    ),
                 );
             }
         }
@@ -643,10 +644,13 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
-    if address.is_ipv6() && address.ip().is_unspecified() {
-        socket.set_only_v6(false)?;
+    if address.is_ipv6()
+        && let Err(error) = socket.set_only_v6(inbound.socket_options.v6only)
+    {
+        warn_sockopt(error, "v6only");
     }
     socket.set_reuse_address(true)?;
+    apply_listen_sockopt(&socket, &inbound.socket_options);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if inbound.socket_options.tcp_fast_open_enabled() {
         use std::os::fd::AsRawFd;
@@ -670,6 +674,38 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
     socket.listen(LISTEN_BACKLOG)?;
     Ok(TcpListener::from_std(socket.into())?)
 }
+
+/// Listener socket options Xray applies through `sockopt` before binding.
+/// Failures are logged and the listener keeps going, as `getControlFunc` does.
+#[cfg(target_os = "linux")]
+fn apply_listen_sockopt(socket: &Socket, options: &SocketOptions) {
+    let raw = SockRef::from(socket);
+    if options.mark != 0
+        && let Err(error) = raw.set_mark(options.mark as u32)
+    {
+        warn_sockopt(error, "mark");
+    }
+    if !options.interface.is_empty()
+        && let Err(error) = socket.bind_device(Some(options.interface.as_bytes()))
+    {
+        warn_sockopt(error, "interface");
+    }
+    if !options.tcp_congestion().is_empty()
+        && let Err(error) = raw.set_tcp_congestion(options.tcp_congestion().as_bytes())
+    {
+        warn_sockopt(error, "tcpCongestion");
+    }
+}
+
+fn warn_sockopt(error: std::io::Error, what: &str) {
+    crate::log::warn(
+        "transport/internet",
+        &format!("inbound sockopt: {what} failed: {error}"),
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_listen_sockopt(_socket: &Socket, _options: &SocketOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
@@ -704,7 +740,10 @@ pub(crate) async fn serve_unix(
         (cur.tag.clone(), cur.transport.label())
     };
     let counters = traffic.metrics.inbound_counters(&tag, label);
-    println!("VLESS listener ready on {:?}", listener.local_addr()?);
+    log::info(
+        "proxy/vless/inbound",
+        &format!("listening unix on {:?} [{tag}]", listener.local_addr()?),
+    );
     loop {
         let socket = tokio::select! {
             changed = shutdown.changed() => {
@@ -734,7 +773,11 @@ pub(crate) async fn serve_unix(
             let _slot = slot;
             let _active = traffic.metrics.track_connection(&counters);
             if let Err(error) = unix_session(socket, &inbound, &backend, traffic).await {
-                eprintln!("Session rejected or closed: {error:#}");
+                log::emit(
+                    log::session_level(&error),
+                    "proxy/vless/inbound",
+                    &format!("session rejected or closed: {error:#}"),
+                );
             }
         });
     }
@@ -768,7 +811,10 @@ pub(crate) async fn serve_http3(
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    println!("HTTP/3 listener ready on {}", endpoint.local_addr()?);
+    log::info(
+        "transport/internet/splithttp",
+        &format!("listening udp (HTTP/3) on {}", endpoint.local_addr()?),
+    );
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
     let (tag, label) = {
         let cur = live.read().unwrap();
@@ -822,7 +868,11 @@ pub(crate) async fn serve_http3(
                 xhttp::serve_h3(connection, xhttp, &[], session).await
             };
             if let Err(error) = served.await {
-                eprintln!("HTTP/3 connection closed: {error:#}");
+                log::emit(
+                    log::session_level(&error),
+                    "transport/internet/splithttp",
+                    &format!("HTTP/3 connection closed: {error:#}"),
+                );
             }
         });
     }
@@ -1001,7 +1051,10 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             });
         if retired::opens_as_trojan(&head) {
             // Logged only: the client is answered like any stranger.
-            eprintln!("client {peer}: {}", retired::short_message("Trojan"));
+            log::warn(
+                "proxy/vless/inbound",
+                &format!("from {peer}: {}", retired::short_message("Trojan")),
+            );
         }
         if !ours {
             let fallback = fallback::select(
@@ -1065,7 +1118,15 @@ pub(crate) async fn serve(
     };
     let mut acceptor =
         inbound_pipeline::TcpAcceptor::new(listener, tag, label, traffic.clone(), shutdown);
-    println!("VLESS listener ready on {}", acceptor.local_addr()?);
+    log::info(
+        "transport/internet/tcp",
+        &format!(
+            "listening tcp on {} [{}, {}]",
+            acceptor.local_addr()?,
+            acceptor.tag(),
+            acceptor.protocol(),
+        ),
+    );
     while let Some(accepted) = acceptor.next().await? {
         let inbound = live.read().unwrap().clone();
         let backend = backend.clone();
@@ -1697,11 +1758,17 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
     match timeout(mimic::PROBE_TIMEOUT, probe).await {
         Ok(Ok(lengths)) => lengths,
         Ok(Err(error)) => {
-            eprintln!("REALITY target probe failed for {name}: {error:#}");
+            log::warn(
+                "transport/internet/reality",
+                &format!("target probe failed for {name}: {error:#}"),
+            );
             Vec::new()
         }
         Err(_) => {
-            eprintln!("REALITY target probe timed out for {name}");
+            log::warn(
+                "transport/internet/reality",
+                &format!("target probe timed out for {name}"),
+            );
             Vec::new()
         }
     }
@@ -1994,9 +2061,12 @@ async fn vless_session_inner(
         user.email.clone()
     };
     let Some(_user_conn_guard) = traffic.user_limiter.acquire(&user_limit_key) else {
-        eprintln!(
-            "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
-            traffic.user_limiter.max_per_user()
+        log::warn(
+            "proxy/vless/inbound",
+            &format!(
+                "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
+                traffic.user_limiter.max_per_user()
+            ),
         );
         bail!("user connection limit exceeded");
     };
@@ -2341,7 +2411,7 @@ async fn read_vision_prefix(
             direct
                 .context("direct Vision is only supported for TCP")?
                 .store(true, Ordering::Relaxed);
-            crate::log::emit(crate::log::Level::Debug, "Vision uplink switched to direct");
+            crate::log::debug("proxy/proxy", "Vision uplink switched to direct");
         }
         if command != 0 {
             batch.flush(writer).await?;
@@ -2774,10 +2844,7 @@ async fn relay_vision_padded(
         write.flush().await?;
         if let Some(direct) = direct.take_if(|_| output.switch_to_direct) {
             direct.switch.store(true, Ordering::Relaxed);
-            crate::log::emit(
-                crate::log::Level::Debug,
-                "Vision padded stream switched to direct",
-            );
+            crate::log::debug("proxy/proxy", "Vision padded stream switched to direct");
             if output.raw_tail_start < length {
                 write
                     .write_all(&buffer[output.raw_tail_start..length])
@@ -2924,7 +2991,7 @@ impl<R> VisionStreamReader<R> {
     fn finish_frame(&mut self, cmd: u8) {
         if cmd == 2 {
             self.direct.store(true, Ordering::Relaxed);
-            crate::log::emit(crate::log::Level::Debug, "Vision uplink switched to direct");
+            crate::log::debug("proxy/proxy", "Vision uplink switched to direct");
             self.switched_direct = true;
             self.state = if self.stop_on_direct {
                 VisionReadState::Stopped
@@ -3258,5 +3325,38 @@ mod vision_prefix_tests {
                     .is_err()
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod listen_sockopt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inbound_sockopt_reaches_the_listener() {
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let parts = crate::config::parse_reload_parts(serde_json::json!({
+            "inbounds": [{
+                "tag": "v", "listen": "0.0.0.0", "port": port, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw", "security": "none",
+                    "sockopt": {"v6only": true, "tcpCongestion": "cubic"}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }))
+        .unwrap();
+        let listener = bind(&parts.inbounds[0]).unwrap();
+        let raw = SockRef::from(&listener);
+        assert!(raw.only_v6().unwrap());
+        let mut congestion = raw.tcp_congestion().unwrap();
+        while congestion.last() == Some(&0) {
+            congestion.pop();
+        }
+        assert_eq!(congestion, b"cubic");
     }
 }

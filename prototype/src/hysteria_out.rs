@@ -35,6 +35,8 @@ pub struct Settings {
     pub fingerprint: Option<xcommon::quic_fingerprint::QuicProfile>,
     pub mask: UdpMask,
     pub mark: u32,
+    /// `sockopt.interface` (empty: none).
+    pub device: String,
     pub strategy: crate::address::Strategy,
 }
 
@@ -253,6 +255,7 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
         config,
         &settings.mask,
         settings.mark,
+        &settings.device,
     )
     .await?;
     // Close the QUIC connection on any early return, as Go's dialer does.
@@ -265,7 +268,10 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
     tokio::spawn(async move {
         let error = driver.wait_idle().await;
         if !error.is_h3_no_error() {
-            eprintln!("Hysteria connection to the server closed: {error}");
+            crate::log::warn(
+                "proxy/hysteria/outbound",
+                &format!("connection to the server closed: {error}"),
+            );
         }
     });
     let down = settings.params.down()?;
@@ -615,6 +621,7 @@ mod tests {
             fingerprint: None,
             mask: UdpMask::default(),
             mark: 0,
+            device: String::new(),
             strategy: crate::address::Strategy::default(),
         })?;
 
