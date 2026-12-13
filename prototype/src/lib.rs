@@ -1189,7 +1189,10 @@ async fn session(
         .filter(|m| m.needs_stream_wrapper())
     {
         let masked = Arc::new(mask.clone()).wrap(socket, true);
-        serve_transport(masked, peer, listener, inbound, backend, traffic).await
+        Box::pin(serve_transport(
+            masked, peer, listener, inbound, backend, traffic,
+        ))
+        .await
     } else {
         serve_transport(socket, peer, listener, inbound, backend, traffic).await
     }
@@ -1224,8 +1227,11 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         peer,
                         listener,
                     };
+                    // Boxed, as every one-off phase below: a future is as large as its
+                    // largest state, and the session task keeps that size for life.
                     let accepted =
-                        accept_reality(socket, &site, tls, verifier, post_handshake).await;
+                        Box::pin(accept_reality(socket, &site, tls, verifier, post_handshake))
+                            .await;
                     match accepted {
                         Ok(Some(stream)) => {
                             traffic.metrics.inc_reality_ok();
@@ -1863,9 +1869,11 @@ pub(crate) async fn vless_session(
     if let Some(decryption) = &inbound.decryption {
         let deadline = request_timeout(&inbound.transport, &traffic.policy)
             .map(|limit| Instant::now() + limit);
-        let encrypted = before(deadline, decryption.handshake(stream)).await??;
-        return vless_session_inner(encrypted, peer, listener, inbound, backend, traffic, None)
-            .await;
+        let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
+        return Box::pin(vless_session_inner(
+            encrypted, peer, listener, inbound, backend, traffic, None,
+        ))
+        .await;
     }
     vless_session_inner(stream, peer, listener, inbound, backend, traffic, direct).await
 }
@@ -1967,7 +1975,7 @@ async fn vless_session_inner(
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
                 reply(&mut stream, server_hint).await?;
-                return relay_sniffed_tcp_level(
+                return Box::pin(relay_sniffed_tcp_level(
                     stream,
                     backend,
                     &target,
@@ -1978,7 +1986,7 @@ async fn vless_session_inner(
                     raw_reader,
                     direct_write,
                     user.level,
-                )
+                ))
                 .await;
             }
             let origin = open_metered_tcp_level(
@@ -1993,14 +2001,14 @@ async fn vless_session_inner(
             .await?;
             reply(&mut stream, server_hint).await?;
             if vision {
-                relay_vision_tcp(
+                Box::pin(relay_vision_tcp(
                     stream,
                     origin,
                     id,
                     direct.as_deref(),
                     raw_reader,
                     direct_write,
-                )
+                ))
                 .await
             } else {
                 relay_plain_tcp(stream, origin).await
@@ -2014,8 +2022,7 @@ async fn vless_session_inner(
                 sniffing: &inbound.sniffing,
             };
             let (read, write) = split_stream(stream);
-            udp::USER_LEVEL
-                .scope(user.level, udp::relay(read, write, target, ctx, None))
+            Box::pin(udp::USER_LEVEL.scope(user.level, udp::relay(read, write, target, ctx, None)))
                 .await
         } else {
             reply(&mut stream, server_hint).await?;
@@ -2029,15 +2036,18 @@ async fn vless_session_inner(
                 listener,
             };
             let (mut read, write) = split_stream(stream);
-            if vision {
-                let (mut unpacked, mut input) = tokio::io::duplex(128 * 1024);
-                tokio::select! {
-                    result = strip_vision(&mut read, &mut unpacked, id, None) => result,
-                    result = mux::relay(&mut input, write, context, Some(id)) => result,
+            Box::pin(async move {
+                if vision {
+                    let (mut unpacked, mut input) = tokio::io::duplex(128 * 1024);
+                    tokio::select! {
+                        result = strip_vision(&mut read, &mut unpacked, id, None) => result,
+                        result = mux::relay(&mut input, write, context, Some(id)) => result,
+                    }
+                } else {
+                    mux::relay(read, write, context, None).await
                 }
-            } else {
-                mux::relay(read, write, context, None).await
-            }
+            })
+            .await
         }
     };
     tokio::select! {
@@ -2079,7 +2089,7 @@ async fn open_metered_tcp_level(
     detected: &sniff::Detected,
     level: u32,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
-    let (origin, tag) = backend.open_tcp(flow, target, sniffing, detected).await?;
+    let (origin, tag) = Box::pin(backend.open_tcp(flow, target, sniffing, detected)).await?;
     Ok(Metered::new(
         origin,
         Meter::new_with_id(
@@ -2114,7 +2124,7 @@ async fn open_sniffed_tcp_level(
     traffic: Arc<Traffic>,
     level: u32,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
-    let (prefix, protocol) = sniffing.tcp(read).await?;
+    let (prefix, protocol) = Box::pin(sniffing.tcp(read)).await?;
     let mut origin =
         open_metered_tcp_level(backend, target, sniffing, flow, traffic, &protocol, level).await?;
     origin.write_all(&prefix).await?;
@@ -2456,7 +2466,7 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
         let remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
             .downcast::<TcpStream>()
             .unwrap();
-        return relay_spliced_tcp(client, remote, meter, policy, progress).await;
+        return Box::pin(relay_spliced_tcp(client, remote, meter, policy, progress)).await;
     }
     let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
         grpc::HUNK_DATA

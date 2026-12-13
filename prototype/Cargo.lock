@@ -2589,6 +2589,7 @@ dependencies = [
  "libc",
  "md5",
  "pem",
+ "pin-project-lite",
  "prost",
  "protoc-bin-vendored",
  "quinn",
