@@ -458,6 +458,17 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         }
     }
 
+    fn take_plaintext(&mut self, dst: &mut ReadBuf<'_>) {
+        let avail = self.plaintext.len() - self.plaintext_offset;
+        let size = dst.remaining().min(avail);
+        dst.put_slice(&self.plaintext[self.plaintext_offset..self.plaintext_offset + size]);
+        self.plaintext_offset += size;
+        if self.plaintext_offset == self.plaintext.len() {
+            self.plaintext.clear();
+            self.plaintext_offset = 0;
+        }
+    }
+
     fn read_boundary(&self) -> bool {
         self.plaintext_offset == self.plaintext.len() && self.input.pending() == 0
     }
@@ -479,6 +490,26 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
     // Process at most one outer TLS record. What follows it in the buffer may
     // already be raw Vision data.
     fn poll_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        self.poll_record_into(cx, None)
+    }
+
+    /// Whether the next record is already read ahead in full.
+    fn record_buffered(&self) -> bool {
+        let have = self.input.pending();
+        if have < HEADER_SIZE {
+            return false;
+        }
+        let header = &self.input.bytes[self.input.record..];
+        have >= HEADER_SIZE + usize::from(u16::from_be_bytes([header[3], header[4]]))
+    }
+
+    /// [`Self::poll_record`], decrypting straight into `dst` what fits there;
+    /// only the rest of the record waits in `plaintext`.
+    fn poll_record_into(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut dst: Option<&mut ReadBuf<'_>>,
+    ) -> Poll<io::Result<bool>> {
         if self.input.closed {
             return Poll::Ready(Ok(false));
         }
@@ -508,17 +539,29 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 return Poll::Ready(Ok(false));
             }
         };
-        if self.plaintext.capacity() == 0 {
-            self.plaintext = take_tls_buf(16 * 1024);
-        }
         self.plaintext.clear();
         self.plaintext_offset = 0;
         input.end = input.record + size;
-        self.conn
-            .read_tls(input, &mut self.outgoing)
-            .handle_all(&mut self.plaintext)
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-        input.record = input.end;
+        let end = input.end;
+        let mut handler = self.conn.read_tls(input, &mut self.outgoing);
+        while let Some(payload) = handler.next_payload() {
+            let payload = payload.map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            let mut bytes = payload.bytes();
+            if let Some(dst) = dst.as_deref_mut() {
+                let size = dst.remaining().min(bytes.len());
+                dst.put_slice(&bytes[..size]);
+                bytes = &bytes[size..];
+            }
+            if !bytes.is_empty() {
+                if self.plaintext.capacity() == 0 {
+                    self.plaintext = take_tls_buf(16 * 1024);
+                }
+                self.plaintext.extend_from_slice(bytes);
+            }
+        }
+        drop(handler);
+        let input = &mut self.input;
+        input.record = end;
         if input.record - input.start > MAX_HELD {
             return Poll::Ready(Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -564,51 +607,65 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        while self.plaintext_offset == self.plaintext.len() {
-            if self.direct_read.load(Ordering::Relaxed) {
-                if self.input.pending() == 0 {
-                    if self.input.bytes.capacity() > 0 {
-                        self.input.start = self.input.filled;
-                        self.input.release();
+        let this = &mut *self;
+        let start = dst.filled().len();
+        if this.plaintext_offset != this.plaintext.len() {
+            this.take_plaintext(dst);
+        }
+        while this.plaintext_offset == this.plaintext.len() && dst.filled().len() == start {
+            if this.direct_read.load(Ordering::Relaxed) {
+                if this.input.pending() == 0 {
+                    if this.input.bytes.capacity() > 0 {
+                        this.input.start = this.input.filled;
+                        this.input.release();
                     }
-                    if self.plaintext.capacity() > 0 {
-                        self.plaintext = Vec::new();
-                        self.plaintext_offset = 0;
+                    if this.plaintext.capacity() > 0 {
+                        this.plaintext = Vec::new();
+                        this.plaintext_offset = 0;
                     }
-                    return Pin::new(&mut self.socket).poll_read(cx, dst);
+                    return Pin::new(&mut this.socket).poll_read(cx, dst);
                 }
-                self.input.take(dst);
-                self.note_boundary();
+                this.input.take(dst);
+                this.note_boundary();
                 return Poll::Ready(Ok(()));
             }
             // Reading must not wait for a full write queue (both ends would stall
             // each other); only a large backlog of protocol replies holds it back.
-            if self.poll_flush_pending(cx)?.is_pending()
-                && self.outgoing.len() - self.write_offset > MAX_READ_BACKLOG
+            if this.poll_flush_pending(cx)?.is_pending()
+                && this.outgoing.len() - this.write_offset > MAX_READ_BACKLOG
             {
                 return Poll::Pending;
             }
-            match self.poll_record(cx)? {
+            match this.poll_record_into(cx, Some(dst))? {
                 Poll::Pending => {
-                    self.release_idle_buffers();
+                    this.release_idle_buffers();
                     return Poll::Pending;
                 }
                 Poll::Ready(false) => {
-                    self.release_idle_buffers();
+                    this.release_idle_buffers();
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(true) => {}
             }
         }
-        let avail = self.plaintext.len() - self.plaintext_offset;
-        let size = dst.remaining().min(avail);
-        dst.put_slice(&self.plaintext[self.plaintext_offset..self.plaintext_offset + size]);
-        self.plaintext_offset += size;
-        if self.plaintext_offset == self.plaintext.len() {
-            self.plaintext.clear();
-            self.plaintext_offset = 0;
+        // Hand over every record already read ahead, as far as `dst` has room, so
+        // that one socket read leaves as one write. Safe across a Vision switch to
+        // direct: while Vision frames are parsed, every read is bounded by what is
+        // left of the current frame, so room in `dst` means the next bytes still
+        // belong to that frame and so to a TLS record; the frame that switches
+        // fills `dst` exactly, and `direct_read` is set before the next read.
+        while dst.remaining() != 0
+            && this.plaintext_offset == this.plaintext.len()
+            && !this.direct_read.load(Ordering::Relaxed)
+            && this.record_buffered()
+        {
+            match this.poll_record_into(cx, Some(dst)) {
+                Poll::Ready(Ok(true)) => {}
+                // Reported by the next call, after what was decrypted is taken.
+                Poll::Ready(Err(_) | Ok(false)) | Poll::Pending => break,
+            }
         }
-        self.note_boundary();
+        this.note_boundary();
         Poll::Ready(Ok(()))
     }
 }
@@ -852,6 +909,94 @@ mod receive_tests {
         server.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, b"raw inner stream, and more");
         assert!(server.read_boundary());
+    }
+
+    #[tokio::test]
+    async fn one_read_takes_every_record_read_ahead() {
+        let (mut server, mut client, _) = pair().await;
+        // Within the first socket read, which starts at MIN_READ.
+        for index in 0..8u8 {
+            client.write_all(&[index; 400]).await.unwrap();
+            client.flush().await.unwrap();
+        }
+        delivered().await;
+        let mut got = vec![0; 64 * 1024];
+        let size = server.read(&mut got).await.unwrap();
+        assert_eq!(size, 3200);
+        assert!(
+            got[..size]
+                .chunks(400)
+                .enumerate()
+                .all(|(i, c)| c == [i as u8; 400])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_stops_where_the_callers_buffer_ends() {
+        let (mut server, mut client, _) = pair().await;
+        for index in 0..3u8 {
+            client.write_all(&[index; 1000]).await.unwrap();
+            client.flush().await.unwrap();
+        }
+        delivered().await;
+        let mut got = [0; 1500];
+        assert_eq!(server.read(&mut got).await.unwrap(), 1500);
+        assert_eq!(&got[..1000], [0; 1000]);
+        assert_eq!(&got[1000..], [1; 500]);
+        let mut rest = [0; 4000];
+        assert_eq!(server.read(&mut rest).await.unwrap(), 1500);
+        assert_eq!(&rest[..500], [1; 500]);
+        assert_eq!(&rest[500..1500], [2; 1000]);
+    }
+
+    fn vision_frame(command: u8, content: &[u8], padding: usize) -> Vec<u8> {
+        let mut bytes = vec![command];
+        bytes.extend((content.len() as u16).to_be_bytes());
+        bytes.extend((padding as u16).to_be_bytes());
+        bytes.extend(content);
+        bytes.resize(bytes.len() + padding, 0);
+        bytes
+    }
+
+    /// Records are gathered per read, yet nothing behind the frame that
+    /// switches to direct is taken for TLS, even raw bytes that look like a
+    /// record and arrive with it in one socket read.
+    #[tokio::test]
+    async fn gathered_reads_stop_exactly_at_the_switch_to_direct() {
+        let (mut server, mut client, _) = pair().await;
+        let user = uuid::Uuid::from_u128(77);
+        let mut first = user.as_bytes().to_vec();
+        let content: Vec<u8> = (0..30_000u32).map(|i| i as u8).collect();
+        let mut expected: Vec<u8> = Vec::new();
+        for (index, piece) in content.chunks(7_000).enumerate() {
+            first.extend(vision_frame(0, piece, 13 * index));
+            expected.extend(piece);
+        }
+        client.write_all(&first).await.unwrap();
+        client.flush().await.unwrap();
+        // The switching frame fills its own record.
+        client
+            .write_all(&vision_frame(2, b"last framed", 40))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        expected.extend(b"last framed");
+        let mut raw = vec![23, 3, 3, 0, 40];
+        raw.extend([0xAB; 40]);
+        raw.extend(b"inner stream");
+        client.socket.write_all(&raw).await.unwrap();
+        delivered().await;
+
+        let direct = server.direct_read_control();
+        let mut origin = Vec::new();
+        let switched = crate::read_vision_prefix(&mut server, &mut origin, user, Some(&direct))
+            .await
+            .unwrap();
+        assert!(switched);
+        assert_eq!(origin, expected);
+        let mut got = vec![0; raw.len()];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, raw);
     }
 
     #[tokio::test]
