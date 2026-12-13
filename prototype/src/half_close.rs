@@ -246,98 +246,192 @@ where
     }
 }
 
-pub async fn join<E, U, D>(uplink: U, downlink: D, progress: Progress) -> Result<(), E>
+pub fn join<E, U, D>(uplink: U, downlink: D, progress: Progress) -> JoinWithTimeouts<U, D>
 where
     E: From<io::Error>,
     U: Future<Output = Result<(), E>>,
     D: Future<Output = Result<(), E>>,
 {
-    join_with_timeouts(uplink, downlink, progress, IDLE_AFTER_FIN, IDLE_AFTER_FIN).await
+    join_with_timeouts(uplink, downlink, progress, IDLE_AFTER_FIN, IDLE_AFTER_FIN)
 }
 
-pub async fn join_with_timeouts<E, U, D>(
+/// Runs both halves of a relay; once one finishes, the other may go on only
+/// while it keeps making progress within its timeout.
+///
+/// A plain future rather than an `async fn`: an `async fn` keeps a second copy of
+/// each half once it pins them (rust#62958), and these halves hold whole relays.
+pub fn join_with_timeouts<E, U, D>(
     uplink: U,
     downlink: D,
     progress: Progress,
     downlink_only_timeout: Duration,
     uplink_only_timeout: Duration,
-) -> Result<(), E>
+) -> JoinWithTimeouts<U, D>
 where
     E: From<io::Error>,
     U: Future<Output = Result<(), E>>,
     D: Future<Output = Result<(), E>>,
 {
-    tokio::pin!(uplink);
-    tokio::pin!(downlink);
-    tokio::select! {
-        result = &mut uplink => { result?; wait_for_remaining(downlink.as_mut(), progress, downlink_only_timeout).await }
-        result = &mut downlink => { result?; wait_for_remaining(uplink.as_mut(), progress, uplink_only_timeout).await }
+    JoinWithTimeouts {
+        uplink,
+        downlink,
+        timer: None,
+        progress,
+        downlink_only_timeout,
+        uplink_only_timeout,
+        state: JoinState::Both,
+        observed: 0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinState {
+    Both,
+    /// The uplink has finished; the downlink remains.
+    Downlink,
+    /// The downlink has finished; the uplink remains.
+    Uplink,
+}
+
+pin_project_lite::pin_project! {
+    pub struct JoinWithTimeouts<U, D> {
+        #[pin]
+        uplink: U,
+        #[pin]
+        downlink: D,
+        #[pin]
+        timer: Option<tokio::time::Sleep>,
+        progress: Progress,
+        downlink_only_timeout: Duration,
+        uplink_only_timeout: Duration,
+        state: JoinState,
+        observed: u64,
+    }
+}
+
+impl<E, U, D> Future for JoinWithTimeouts<U, D>
+where
+    E: From<io::Error>,
+    U: Future<Output = Result<(), E>>,
+    D: Future<Output = Result<(), E>>,
+{
+    type Output = Result<(), E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        if *this.state == JoinState::Both {
+            let limit = if let Poll::Ready(result) = this.uplink.as_mut().poll(cx) {
+                result?;
+                *this.state = JoinState::Downlink;
+                *this.downlink_only_timeout
+            } else if let Poll::Ready(result) = this.downlink.as_mut().poll(cx) {
+                result?;
+                *this.state = JoinState::Uplink;
+                *this.uplink_only_timeout
+            } else {
+                return Poll::Pending;
+            };
+            *this.observed = this.progress.load();
+            this.timer
+                .as_mut()
+                .set(Some(tokio::time::sleep_until(Instant::now() + limit)));
+        }
+        let (remaining, limit) = match *this.state {
+            JoinState::Downlink => (this.downlink.poll(cx), *this.downlink_only_timeout),
+            _ => (this.uplink.poll(cx), *this.uplink_only_timeout),
+        };
+        if let Poll::Ready(result) = remaining {
+            return Poll::Ready(result);
+        }
+        let mut timer = this.timer.as_pin_mut().expect("armed once a half finished");
+        while timer.as_mut().poll(cx).is_ready() {
+            let current = this.progress.load();
+            if current == *this.observed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "remaining TCP direction was idle for {} seconds after FIN",
+                        limit.as_secs()
+                    ),
+                )
+                .into()));
+            }
+            *this.observed = current;
+            timer.as_mut().reset(Instant::now() + limit);
+        }
+        Poll::Pending
     }
 }
 
 /// Ends `relay` once `progress` has not moved for `idle_limit` (Xray's `connIdle`),
 /// so that a peer which vanished without closing cannot hold its session open.
-pub async fn until_idle<E, F>(relay: F, progress: Progress, idle_limit: Duration) -> Result<(), E>
+///
+/// A plain future for the same reason as [`join_with_timeouts`].
+pub fn until_idle<E, F>(relay: F, progress: Progress, idle_limit: Duration) -> UntilIdle<F>
 where
     E: From<io::Error>,
     F: Future<Output = Result<(), E>>,
 {
-    tokio::pin!(relay);
-    let mut observed = progress.load();
-    let mut quiet = Duration::ZERO;
-    loop {
-        tokio::select! {
-            result = &mut relay => return result,
-            _ = tokio::time::sleep(idle_limit) => {}
-        }
-        let current = progress.load();
-        if current != observed {
-            observed = current;
-            quiet = Duration::ZERO;
-            continue;
-        }
-        quiet += idle_limit;
-        if progress.0.spliced.load(Ordering::Relaxed) && quiet < SPLICED_IDLE {
-            continue;
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("TCP relay was idle for {} seconds", quiet.as_secs()),
-        )
-        .into());
+    UntilIdle {
+        relay,
+        timer: None,
+        observed: progress.load(),
+        progress,
+        idle_limit,
+        quiet: Duration::ZERO,
     }
 }
 
-async fn wait_for_remaining<E, F>(
-    mut remaining: Pin<&mut F>,
-    progress: Progress,
-    idle_limit: Duration,
-) -> Result<(), E>
+pin_project_lite::pin_project! {
+    pub struct UntilIdle<F> {
+        #[pin]
+        relay: F,
+        #[pin]
+        timer: Option<tokio::time::Sleep>,
+        progress: Progress,
+        idle_limit: Duration,
+        observed: u64,
+        quiet: Duration,
+    }
+}
+
+impl<E, F> Future for UntilIdle<F>
 where
     E: From<io::Error>,
     F: Future<Output = Result<(), E>>,
 {
-    let mut observed = progress.load();
-    let mut deadline = Instant::now() + idle_limit;
-    loop {
-        tokio::select! {
-            result = &mut remaining => return result,
-            _ = tokio::time::sleep_until(deadline) => {
-                let current = progress.load();
-                if current != observed {
-                    observed = current;
-                    deadline = Instant::now() + idle_limit;
-                } else {
-                    return Err(io::Error::new(
+    type Output = Result<(), E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        if let Poll::Ready(result) = this.relay.poll(cx) {
+            return Poll::Ready(result);
+        }
+        if this.timer.is_none() {
+            this.timer
+                .as_mut()
+                .set(Some(tokio::time::sleep(*this.idle_limit)));
+        }
+        let mut timer = this.timer.as_pin_mut().expect("armed above");
+        while timer.as_mut().poll(cx).is_ready() {
+            let current = this.progress.load();
+            if current != *this.observed {
+                *this.observed = current;
+                *this.quiet = Duration::ZERO;
+            } else {
+                *this.quiet += *this.idle_limit;
+                if !(this.progress.0.spliced.load(Ordering::Relaxed) && *this.quiet < SPLICED_IDLE)
+                {
+                    return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!(
-                            "remaining TCP direction was idle for {} seconds after FIN",
-                            idle_limit.as_secs()
-                        ),
-                    ).into());
+                        format!("TCP relay was idle for {} seconds", this.quiet.as_secs()),
+                    )
+                    .into()));
                 }
             }
+            timer.as_mut().reset(Instant::now() + *this.idle_limit);
         }
+        Poll::Pending
     }
 }
 
@@ -477,6 +571,51 @@ mod tests {
             .unwrap();
         assert_eq!(&got, b"hello");
         relay.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remaining_uplink_gets_its_own_timeout() {
+        let progress = Progress::default();
+        let started = Instant::now();
+        let error = join_with_timeouts::<io::Error, _, _>(
+            std::future::pending(),
+            async { Ok(()) },
+            progress,
+            Duration::from_secs(100),
+            Duration::from_secs(7),
+        )
+        .await
+        .expect_err("silent uplink must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn a_failed_half_ends_the_join_at_once() {
+        let result = join::<io::Error, _, _>(
+            async { Err(io::Error::other("boom")) },
+            std::future::pending(),
+            Progress::default(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "boom");
+    }
+
+    /// Each half is stored once, not once as an argument and again pinned.
+    #[test]
+    fn joined_halves_are_not_stored_twice() {
+        async fn half(byte: u8) -> io::Result<()> {
+            let buffer = [byte; 4096];
+            tokio::task::yield_now().await;
+            std::hint::black_box(&buffer);
+            Ok(())
+        }
+        let (up, down) = (half(1), half(2));
+        let halves = std::mem::size_of_val(&up) + std::mem::size_of_val(&down);
+        let joined = join(up, down, Progress::default());
+        assert!(std::mem::size_of_val(&joined) < halves + 1024);
+        let idle = until_idle(joined, Progress::default(), IDLE_AFTER_FIN);
+        assert!(std::mem::size_of_val(&idle) < halves + 2048);
     }
 
     #[tokio::test]
