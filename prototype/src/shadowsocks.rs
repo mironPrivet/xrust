@@ -68,7 +68,7 @@ pub struct Modern {
     single: Option<Uuid>,
 }
 
-pub type Users = RwLock<HashMap<Uuid, Client>>;
+pub type Users = RwLock<crate::state::UserMap<Uuid, Client>>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -211,6 +211,11 @@ impl Client {
 
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// A digest of the key: equal keys give equal scopes (indexed by `UserMap`).
+    pub(crate) fn key_scope(&self) -> &[u8; 16] {
+        &self.salt_scope
     }
 
     pub fn same_key(&self, other: &Self) -> bool {
@@ -413,7 +418,7 @@ impl Inbound {
                 )?,
                 profile.port,
             ),
-            users: Arc::new(RwLock::new(users)),
+            users: Arc::new(RwLock::new(users.into())),
             sniffing: profile.sniffing.unwrap_or_default(),
             tcp: networks.contains("tcp"),
             udp: networks.contains("udp"),
