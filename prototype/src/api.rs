@@ -2118,7 +2118,14 @@ impl HandlerService for Api {
             inbound.tag = crate::state::new_untagged_tag();
         }
         let _guard = self.state.mutations.lock().await;
-        if self.is_inbound_active(&inbound.tag) || self.is_removed(&inbound.tag) {
+        if self.is_removed(&inbound.tag) {
+            // The profile still defines this tag. Adding a dynamic inbound on
+            // top would make the next reload see the tag twice.
+            return Err(Status::failed_precondition(
+                "inbound is defined in the profile; reload the config to restore it",
+            ));
+        }
+        if self.is_inbound_active(&inbound.tag) {
             return Err(Status::already_exists("inbound already exists"));
         }
         let reloader = self
@@ -3461,6 +3468,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_dynamic_shadowsocks_is_not_recreated_by_its_first_reload() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        // Nulls and a capitalised protocol used to make the first reload see a
+        // different fingerprint and recreate a listener that had not changed.
+        let config = serde_json::json!({
+            "protocol": "Shadowsocks",
+            "listen": "127.0.0.1",
+            "port": port,
+            "settings": {
+                "method": "chacha20-ietf-poly1305",
+                "password": "test-password",
+                "clients": serde_json::Value::Null,
+            },
+        });
+        api.add_inbound(Request::new(inbound_request("", config)))
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("AddInbound must start the Shadowsocks listener");
+
+        let summary = reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.inbounds_added, 0,
+            "an unchanged dynamic inbound was recreated: {summary:?}"
+        );
+        assert_eq!(summary.inbounds_updated, 1, "{summary:?}");
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the dynamic Shadowsocks listener must survive its first reload");
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn untagged_inbounds_do_not_collide_and_list_as_empty_tags() {
         let (api, reloader) = listener_api();
         let user = uuid::Uuid::new_v4();
@@ -3485,6 +3530,15 @@ mod tests {
             tokio::net::TcpStream::connect(("127.0.0.1", *port))
                 .await
                 .expect("untagged AddInbound must start a listener");
+        }
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .expect("the private tags of untagged dynamic inbounds must survive replay");
+        for port in &ports {
+            tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                .await
+                .expect("an untagged API inbound must survive a reload");
         }
         let list = api
             .list_inbounds(Request::new(ListInboundsRequest {
@@ -3687,6 +3741,18 @@ mod tests {
         .await
         .unwrap();
         assert_refused(port).await;
+        let error = api
+            .add_inbound(Request::new(inbound_request(
+                "configured",
+                config["inbounds"][0].clone(),
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "a tag still present in the profile must not be re-added through the API"
+        );
         let listed = api
             .list_inbounds(Request::new(ListInboundsRequest { is_only_tags: true }))
             .await
@@ -4095,6 +4161,79 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_api_user_is_not_carried_across_a_method_change() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let cfg = |method: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": method,
+                        "password": "config-password",
+                        "email": "cfg@test",
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        reloader
+            .reload_from_json(&cfg("chacha20-ietf-poly1305").to_string())
+            .await
+            .unwrap();
+
+        let account = crate::shadowsocks::Account {
+            password: "api-password".into(),
+            cipher_type: 7,
+            iv_check: false,
+        };
+        let operation = AddUserOperation {
+            user: Some(User {
+                level: 0,
+                email: "api@test".into(),
+                account: Some(TypedMessage {
+                    r#type: crate::shadowsocks::ACCOUNT_TYPE.into(),
+                    value: account.encode_to_vec(),
+                }),
+            }),
+        };
+        api.alter_inbound(Request::new(AlterInboundRequest {
+            tag: "ss".into(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: operation.encode_to_vec(),
+            }),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            api.state.shadowsocks.read().unwrap()["ss"]
+                .read()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        reloader
+            .reload_from_json(&cfg("aes-256-gcm").to_string())
+            .await
+            .unwrap();
+        let users = api.state.shadowsocks.read().unwrap()["ss"].clone();
+        let users = users.read().unwrap();
+        assert_eq!(
+            users.len(),
+            1,
+            "an API user with the old cipher must not be carried into the new method"
+        );
+        assert!(users.values().any(|client| client.user.email == "cfg@test"));
+        drop(users);
+        reloader.stop_all().await;
     }
 
     #[tokio::test]

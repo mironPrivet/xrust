@@ -587,7 +587,7 @@ pub async fn run_cli() -> Result<()> {
     {
         config.state.stats.load_sampler.set_draining(true);
         let _ = shutdown_tx.send(true);
-        reloader.stop_all().await;
+        let quic_endpoints = reloader.stop_all().await;
         let drain_secs = std::env::var("XRUST_DRAIN_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -615,6 +615,9 @@ pub async fn run_cli() -> Result<()> {
                     ),
                 );
             }
+        }
+        for endpoint in quic_endpoints {
+            endpoint.close(0u32.into(), b"shutdown");
         }
         services.abort_all();
     }

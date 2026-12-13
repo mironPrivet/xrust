@@ -942,7 +942,8 @@ impl Defragmenter {
 
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
         if datagram.count <= 1 {
-            self.reset();
+            // A whole datagram is not part of the packet being assembled;
+            // dropping the partial packet here would lose it for good.
             return Some(datagram.data.clone());
         }
         if datagram.fragment >= datagram.count {
@@ -1366,6 +1367,42 @@ mod tests {
         // The accumulated fragments exceeded the cap and were dropped.
         assert!(defragmenter.parts.is_empty());
         assert_eq!(defragmenter.bytes, 0);
+    }
+
+    #[test]
+    fn a_whole_datagram_between_fragments_does_not_drop_the_partial_packet() {
+        let mut defragmenter = Defragmenter::default();
+        let first = Datagram {
+            session: 1,
+            packet: 7,
+            fragment: 0,
+            count: 2,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(b"a"),
+        };
+        let whole = Datagram {
+            session: 1,
+            packet: 8,
+            fragment: 0,
+            count: 1,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(b"whole"),
+        };
+        let second = Datagram {
+            fragment: 1,
+            data: Bytes::from_static(b"b"),
+            ..first.clone()
+        };
+        assert_eq!(defragmenter.push(&first), None);
+        assert_eq!(
+            defragmenter.push(&whole),
+            Some(Bytes::from_static(b"whole"))
+        );
+        assert_eq!(
+            defragmenter.push(&second),
+            Some(Bytes::from_static(b"ab")),
+            "the whole datagram must not reset the fragments of another packet"
+        );
     }
 
     #[tokio::test(start_paused = true)]

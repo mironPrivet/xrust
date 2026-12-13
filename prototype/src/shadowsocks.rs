@@ -46,6 +46,9 @@ type Salt = [u8; SALT_SIZE];
 
 pub struct Inbound {
     pub tag: String,
+    /// The configured method/cipher string, used to decide whether API-added
+    /// users still have usable credentials after a reload.
+    pub(crate) method: String,
     /// Every listener, in ascending port order.
     pub addresses: Vec<SocketAddr>,
     pub users: Arc<Users>,
@@ -70,6 +73,32 @@ pub struct Modern {
     single: Option<Uuid>,
     /// A relay: users are destinations, and connections go on still encrypted.
     relay: bool,
+    /// Replay windows shared by every UDP port of this inbound. A user's
+    /// session id names one window; keeping them per listener would let a
+    /// packet replayed to a sibling port through.
+    replay: Arc<Mutex<HashMap<(Uuid, u64), (ss2022::Window, Instant)>>>,
+}
+
+impl Modern {
+    fn accept_udp_packet(&self, user: Uuid, session: u64, packet: u64) -> bool {
+        let now = Instant::now();
+        let key = (user, session);
+        let mut windows = self.replay.lock().unwrap();
+        if windows.len() >= MAX_UDP_SESSIONS && !windows.contains_key(&key) {
+            windows.retain(|_, (_, seen)| now.duration_since(*seen) < UDP_IDLE);
+            if windows.len() >= MAX_UDP_SESSIONS {
+                return false;
+            }
+        }
+        let (window, seen) = windows
+            .entry(key)
+            .or_insert_with(|| (ss2022::Window::default(), now));
+        if !window.fresh(packet) {
+            return false;
+        }
+        *seen = now;
+        window.take(packet).is_ok()
+    }
 }
 
 pub type Users = RwLock<HashMap<Uuid, Client>>;
@@ -330,6 +359,7 @@ impl Inbound {
             "invalid Shadowsocks inbound"
         );
         let mut settings = profile.settings;
+        let method_name = settings.method.clone();
         let network = settings.network.joined();
         let networks: HashSet<_> = network.split(',').map(str::trim).collect();
         ensure!(
@@ -359,6 +389,7 @@ impl Inbound {
                     many,
                     single: None,
                     relay: false,
+                    replay: Arc::new(Mutex::new(HashMap::new())),
                 })
             }
             None => None,
@@ -495,6 +526,7 @@ impl Inbound {
         socket_options.warn_unimplemented_inbound("Shadowsocks inbound");
         Ok(Self {
             tag: profile.tag,
+            method: method_name,
             addresses,
             socket_options,
             users: Arc::new(RwLock::new(users)),
@@ -1807,7 +1839,6 @@ impl Answers {
 struct Session {
     sender: mpsc::Sender<Packet>,
     peer: Arc<Mutex<SocketAddr>>,
-    window: ss2022::Window,
     client: Client,
 }
 
@@ -1850,6 +1881,7 @@ async fn serve_modern_udp(
                 continue;
             };
             let id = u64::from_be_bytes(header[..8].try_into()?);
+            let number = u64::from_be_bytes(header[8..].try_into()?);
             if sessions
                 .get(&id)
                 .is_some_and(|session| session.sender.is_closed())
@@ -1865,6 +1897,9 @@ async fn serve_modern_udp(
             let Ok(data) = ss2022::relay_packet(modern.method, &psk, &header, packet) else {
                 continue;
             };
+            if !modern.accept_udp_packet(client.id(), id, number) {
+                continue;
+            }
             if !sessions.contains_key(&id) {
                 if sessions.len() >= MAX_UDP_SESSIONS {
                     continue;
@@ -1890,7 +1925,6 @@ async fn serve_modern_udp(
                     Session {
                         sender,
                         peer: at,
-                        window: Default::default(),
                         client,
                     },
                 );
@@ -1913,9 +1947,6 @@ async fn serve_modern_udp(
                 sessions.remove(&id);
             }
             let known = sessions.get(&id);
-            if known.is_some_and(|session| !session.window.fresh(number)) {
-                continue;
-            }
             let client = match known {
                 Some(session) => session.client.clone(),
                 None => match inbound.named(None) {
@@ -1942,9 +1973,6 @@ async fn serve_modern_udp(
                 sessions.remove(&id);
             }
             let known = sessions.get(&id);
-            if known.is_some_and(|session| !session.window.fresh(number)) {
-                continue;
-            }
             let client = match known {
                 Some(session) => session.client.clone(),
                 None => match inbound.named(identity) {
@@ -1963,6 +1991,9 @@ async fn serve_modern_udp(
             };
             (id, number, client, psk, target, payload)
         };
+        if !modern.accept_udp_packet(client.id(), id, number) {
+            continue;
+        }
         if !sessions.contains_key(&id) {
             if sessions.len() >= MAX_UDP_SESSIONS {
                 continue;
@@ -1991,19 +2022,16 @@ async fn serve_modern_udp(
                 Session {
                     sender,
                     peer: at,
-                    window: Default::default(),
                     client,
                 },
             );
         }
         let session = sessions.get_mut(&id).context("session just inserted")?;
-        if session.window.take(number).is_ok() {
-            *session.peer.lock().unwrap() = peer;
-            let _ = session.sender.try_send(Packet {
-                target,
-                data: payload,
-            });
-        }
+        *session.peer.lock().unwrap() = peer;
+        let _ = session.sender.try_send(Packet {
+            target,
+            data: payload,
+        });
     }
 }
 
@@ -2579,6 +2607,26 @@ mod audit_fix_tests {
     }
 
     #[test]
+    fn udp_replay_windows_are_shared_by_every_port_task() {
+        let modern = Modern {
+            method: Method::Aes128,
+            key: Arc::from(vec![0u8; 16]),
+            many: true,
+            single: None,
+            relay: false,
+            replay: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let sibling_port = modern.clone();
+        let user = Uuid::new_v4();
+        assert!(modern.accept_udp_packet(user, 42, 7));
+        assert!(
+            !sibling_port.accept_udp_packet(user, 42, 7),
+            "the same packet must not pass through a second listener"
+        );
+        assert!(sibling_port.accept_udp_packet(user, 42, 8));
+    }
+
+    #[test]
     fn replies_do_not_fill_the_replay_cache() {
         let client = Client::new(Uuid::nil(), "u".into(), "p".into()).unwrap();
         let salts = Mutex::new(Salts::default());
@@ -2660,6 +2708,7 @@ mod audit_fix_tests {
         }
         let inbound = Inbound {
             tag: "ss".into(),
+            method: METHOD.to_owned(),
             addresses: Vec::new(),
             users: Arc::new(RwLock::new(users)),
             sniffing: Sniffing::default(),
@@ -2713,6 +2762,7 @@ mod audit_fix_tests {
         }
         let inbound = Inbound {
             tag: "ss".into(),
+            method: METHOD.to_owned(),
             addresses: Vec::new(),
             users: Arc::new(RwLock::new(users)),
             sniffing: Sniffing::default(),

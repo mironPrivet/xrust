@@ -1913,6 +1913,13 @@ pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::V
     Ok(merged.expect("non-empty arguments"))
 }
 
+/// Applies the same normalisation a profile gets before its fingerprints are
+/// compared: nulls are not settings, and Xray lower-cases `protocol`.
+pub(crate) fn normalize_inbound(value: &mut serde_json::Value) {
+    strip_nulls(value);
+    lowercase_protocol(value);
+}
+
 fn strip_nulls(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
@@ -2294,6 +2301,7 @@ pub(crate) enum ParsedInbound {
 }
 
 impl ParsedInbound {
+    #[cfg(test)]
     pub(crate) fn tag(&self) -> &str {
         match self {
             Self::Vless(inbound) => &inbound.tag,
@@ -2371,13 +2379,17 @@ fn api_inbound_tags(
 /// tags are still unique; only the empty ones may repeat.
 fn name_inbounds<'a>(
     tags: impl Iterator<Item = &'a mut String>,
+    allowed_internal: &std::collections::HashSet<String>,
 ) -> Result<std::collections::HashSet<String>> {
     let tags: Vec<&mut String> = tags.collect();
     let mut seen = std::collections::HashSet::new();
     for tag in &tags {
         if !tag.is_empty() {
+            // Dynamic inbounds keep the private key they were added under, so
+            // replaying their JSON must not fail the reserved-prefix check.
             ensure!(
-                !tag.starts_with(crate::state::INTERNAL_TAG_PREFIX),
+                !tag.starts_with(crate::state::INTERNAL_TAG_PREFIX)
+                    || allowed_internal.contains(tag.as_str()),
                 "inbound tag uses a reserved prefix"
             );
             ensure!(seen.insert((*tag).clone()), "duplicate inbound tag");
@@ -2456,7 +2468,18 @@ fn configured_inbound_views(
     Ok(views)
 }
 
-pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
+#[cfg(test)]
+pub(crate) fn parse_reload_parts(value: serde_json::Value) -> Result<ReloadConfig> {
+    parse_reload_parts_allowing(value, &std::collections::HashSet::new())
+}
+
+/// Parses a reload profile, allowing the private tags of dynamic inbounds that
+/// `ConfigReloader` replayed into it. Every other tag still may not use the
+/// reserved prefix.
+pub(crate) fn parse_reload_parts_allowing(
+    mut value: serde_json::Value,
+    allowed_internal: &std::collections::HashSet<String>,
+) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
     reject_env(&value)?;
     refuse_retired(&value)?;
@@ -2549,6 +2572,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+        allowed_internal,
     )?;
     for bridge in &reverse_bridges {
         ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
@@ -2934,6 +2958,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+        &std::collections::HashSet::new(),
     )?;
     for bridge in &reverse_bridges {
         ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
