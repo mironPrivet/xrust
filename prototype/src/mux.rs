@@ -183,6 +183,11 @@ impl Reply {
 const BATCH_LIMIT: usize = 32 * 1024;
 /// A batch buffer that grew beyond this is not kept for the next write.
 const BATCH_KEEP: usize = 64 * 1024;
+/// Read buffer of a server Mux connection.
+const READ_BUFFER: usize = 8 * 1024;
+/// The reader sends a datagram of a direct UDP route itself while no more
+/// than this many frames of its size wait in the read buffer.
+const INLINE_FRAMES: usize = 4;
 
 /// Writes `first` and whatever is already queued behind it (up to
 /// [`BATCH_LIMIT`]) with one write and one flush. Frame order and boundaries
@@ -249,11 +254,14 @@ enum Input {
     Udp {
         packets: mpsc::Sender<Packet>,
         target: Target,
+        direct: Arc<udp::Direct>,
     },
 }
 
 impl Input {
-    async fn send(&mut self, target: Option<Target>, data: Vec<u8>) -> Result<()> {
+    /// `inline`: the datagram may go out from the reader itself (nothing
+    /// else is waiting to be read).
+    async fn send(&mut self, target: Option<Target>, data: Vec<u8>, inline: bool) -> Result<()> {
         match self {
             Self::Tcp(stream) => {
                 ensure!(target.is_none(), "UDP target on a TCP Mux stream");
@@ -262,13 +270,26 @@ impl Input {
             Self::Udp {
                 packets,
                 target: default,
+                direct,
             } => {
                 ensure!(data.len() <= 65_507, "oversized UDP packet");
+                // A datagram to the sub-stream's direct route goes out from
+                // here, without waking its task.
+                if inline && direct.try_send(target.as_ref().unwrap_or(default), &data) {
+                    return Ok(());
+                }
                 let packet = Packet {
                     target: target.unwrap_or_else(|| default.clone()),
                     data,
                 };
-                timeout(WRITE_TIMEOUT, packets.send(packet)).await??;
+                // Counted before it is queued, so that the shortcut waits
+                // until the relay has dealt with it.
+                direct.queue();
+                let sent = timeout(WRITE_TIMEOUT, packets.send(packet)).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    direct.unqueue();
+                }
+                sent??;
             }
         }
         Ok(())
@@ -335,6 +356,7 @@ async fn udp(
     packets: mpsc::Receiver<Packet>,
     context: &Context,
     replies: &mpsc::Sender<Reply>,
+    direct: &udp::Direct,
 ) -> Result<()> {
     let info = ContextInfo {
         backend: &context.backend,
@@ -342,15 +364,9 @@ async fn udp(
         flow: context.flow(),
         sniffing: &context.inbound.sniffing,
     };
-    let (sender, mut receiver) = mpsc::channel::<Packet>(16);
-    let read = async {
-        while let Some(packet) = receiver.recv().await {
-            replies.send(Reply::Udp(id, packet)).await?;
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::try_join!(read, udp::relay_packets(packets, sender, &info))?;
-    Ok(())
+    // Replies go straight into the connection's writer queue.
+    let replies = udp::Replies::Mux(replies.clone(), id);
+    udp::relay_packets_with(packets, replies, &info, Some(direct)).await
 }
 
 fn start(
@@ -375,8 +391,10 @@ fn start(
         (Input::Tcp(write), worker)
     } else {
         let (sender, receiver) = mpsc::channel(16);
+        let direct = Arc::new(udp::Direct::default());
+        let shortcut = direct.clone();
         let worker = workers.spawn(async move {
-            let result = udp(id, receiver, &context, &replies).await;
+            let result = udp(id, receiver, &context, &replies, &shortcut).await;
             let _ = replies
                 .send(Reply::Frame(response(id, None, None, result.is_err())))
                 .await;
@@ -386,6 +404,7 @@ fn start(
             Input::Udp {
                 packets: sender,
                 target,
+                direct,
             },
             worker,
         )
@@ -396,8 +415,8 @@ fn start(
     }
 }
 
-async fn dispatch(
-    mut reader: impl AsyncRead + Unpin,
+async fn dispatch<R: AsyncRead + Unpin>(
+    mut reader: tokio::io::BufReader<R>,
     replies: mpsc::Sender<Reply>,
     context: Arc<Context>,
 ) -> Result<()> {
@@ -413,8 +432,6 @@ async fn dispatch(
     // when it fires early.
     let mut last;
     loop {
-        let read = Frame::read(&mut reader);
-        tokio::pin!(read);
         last = tokio::time::Instant::now();
         let Frame {
             id,
@@ -423,33 +440,37 @@ async fn dispatch(
             network,
             mut target,
             payload,
-        } = loop {
-            tokio::select! {
-                frame = &mut read => match frame? {
-                    Some(frame) => break frame,
-                    None => return Ok(()),
-                },
-                finished = workers.join_next_with_id(), if !workers.is_empty() => {
-                    match finished {
-                        Some(Ok((task, id))) => {
-                            if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
-                                sessions.remove(&id);
+        } = {
+            let read = Frame::read(&mut reader);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    frame = &mut read => match frame? {
+                        Some(frame) => break frame,
+                        None => return Ok(()),
+                    },
+                    finished = workers.join_next_with_id(), if !workers.is_empty() => {
+                        match finished {
+                            Some(Ok((task, id))) => {
+                                if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
+                                    sessions.remove(&id);
+                                }
                             }
+                            // A panicked worker must not hold its slot forever.
+                            Some(Err(error)) if !error.is_cancelled() => {
+                                let task = error.id();
+                                sessions.retain(|_, entry| entry.worker.id() != task);
+                            }
+                            _ => {}
                         }
-                        // A panicked worker must not hold its slot forever.
-                        Some(Err(error)) if !error.is_cancelled() => {
-                            let task = error.id();
-                            sessions.retain(|_, entry| entry.worker.id() != task);
+                        last = tokio::time::Instant::now();
+                    }
+                    _ = &mut idle, if workers.is_empty() => {
+                        if last.elapsed() >= mux_idle {
+                            return Ok(());
                         }
-                        _ => {}
+                        idle.as_mut().reset(last + mux_idle);
                     }
-                    last = tokio::time::Instant::now();
-                }
-                _ = &mut idle, if workers.is_empty() => {
-                    if last.elapsed() >= mux_idle {
-                        return Ok(());
-                    }
-                    idle.as_mut().reset(last + mux_idle);
                 }
             }
         };
@@ -513,7 +534,11 @@ async fn dispatch(
                 Some(Session {
                     input: Some(input), ..
                 }) => {
-                    if input.send(target, data).await.is_ok() {
+                    // With a backlog already read, the sub-stream's task
+                    // sends, so that reading goes on in parallel; without
+                    // one, the reader sends itself and saves a task wakeup.
+                    let inline = reader.buffer().len() <= INLINE_FRAMES * (data.len() + 16);
+                    if input.send(target, data, inline).await.is_ok() {
                         continue;
                     }
                 }
@@ -556,6 +581,9 @@ pub async fn relay(
         }
         Ok::<_, anyhow::Error>(())
     };
+    // Frames are read a few bytes at a time; a small buffer saves a pass
+    // through the transport (WebSocket, TLS, split lock) for each of them.
+    let reader = tokio::io::BufReader::with_capacity(READ_BUFFER, reader);
     tokio::select! {
         result = dispatch(reader, replies, Arc::new(context)) => result,
         result = write => result,
@@ -1698,5 +1726,69 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(p2.data, b"ping-2");
+    }
+
+    /// Datagrams of a sub-stream reach the destination in order, whether the
+    /// connection's reader sends them itself or the sub-stream's task does
+    /// (first packets while the route opens, bursts, packets after a pause).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn server_mux_udp_keeps_datagram_order_across_the_shortcut() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+        let (sr, sw) = tokio::io::split(server_end);
+        let ctx = test_mux_context(sink_addr);
+        tokio::spawn(async move {
+            let _ = relay(sr, sw, ctx, None).await;
+        });
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        tokio::spawn(async move {
+            let mut sink = [0; 4096];
+            while client_read.read(&mut sink).await.unwrap_or(0) != 0 {}
+        });
+        let target = Target::socket(sink_addr);
+        let gid = xudp_global_id("udp:127.0.0.1:50001");
+        const COUNT: u32 = 3000;
+        let mut wire = Vec::new();
+        let mut sent = 0u32;
+        let frame = |wire: &mut Vec<u8>, n: u32| {
+            let data = n.to_be_bytes();
+            wire.extend(if n == 0 {
+                encode_new_udp(5, &target, &gid, Some(&data))
+            } else {
+                encode_keep_udp(5, &target, &data)
+            });
+        };
+        // A burst, then single frames with pauses, then a burst again.
+        for round in 0..3 {
+            let burst = if round == 1 { 1 } else { COUNT / 3 };
+            let singles = if round == 1 { COUNT / 3 } else { 0 };
+            for _ in 0..burst {
+                frame(&mut wire, sent);
+                sent += 1;
+            }
+            client_write.write_all(&wire).await.unwrap();
+            wire.clear();
+            for _ in 0..singles.saturating_sub(1) {
+                frame(&mut wire, sent);
+                sent += 1;
+                client_write.write_all(&wire).await.unwrap();
+                wire.clear();
+                if sent % 7 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        let mut next = 0u32;
+        let mut buf = [0u8; 64];
+        // Loopback may drop under a burst, but never reorders: what arrives
+        // must ascend.
+        while let Ok(Ok(size)) = timeout(Duration::from_millis(500), sink.recv(&mut buf)).await {
+            assert_eq!(size, 4);
+            let n = u32::from_be_bytes(buf[..4].try_into().unwrap());
+            assert!(n >= next, "datagram {n} after {}", next - 1);
+            next = n + 1;
+        }
+        assert_eq!(next, sent, "the last datagram arrives");
     }
 }

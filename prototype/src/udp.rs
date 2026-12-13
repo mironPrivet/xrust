@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -124,6 +128,234 @@ pub(crate) struct Packet {
     pub data: Vec<u8>,
 }
 
+/// Where the replies of [`relay_packets`] go.
+#[derive(Clone)]
+pub(crate) enum Replies {
+    Packets(mpsc::Sender<Packet>),
+    /// Straight into a Mux connection's writer queue as sub-stream `id`'s
+    /// reply: no hop through the sub-stream's task.
+    Mux(mpsc::Sender<crate::mux::Reply>, u16),
+    /// Sealed and sent on the inbound's socket right away.
+    Datagram(Arc<DatagramSink>),
+}
+
+impl Replies {
+    async fn send(&self, packet: Packet) -> Result<(), ()> {
+        match self {
+            Self::Packets(sender) => sender.send(packet).await.map_err(drop),
+            Self::Mux(sender, id) => sender
+                .send(crate::mux::Reply::Udp(*id, packet))
+                .await
+                .map_err(drop),
+            Self::Datagram(sink) => {
+                sink.send(&packet).await;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Seals a reply into the buffer and names its destination; None drops it.
+pub(crate) type Seal = dyn Fn(&Packet, &mut Vec<u8>) -> Option<SocketAddr> + Send + Sync;
+
+/// Replies sealed and sent on a datagram socket by whichever task has them
+/// (the route's receiver), without a hop through the session's task.
+pub(crate) struct DatagramSink {
+    socket: Arc<UdpSocket>,
+    seal: Box<Seal>,
+}
+
+impl DatagramSink {
+    pub(crate) fn new(socket: Arc<UdpSocket>, seal: Box<Seal>) -> Self {
+        Self { socket, seal }
+    }
+
+    /// One unsendable reply is lost, as any datagram may be; the session goes on.
+    async fn send(&self, packet: &Packet) {
+        thread_local! {
+            static WIRE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // Sealed into a per-thread buffer and sent at once; only a full socket
+        // buffer makes the reply wait, in a buffer of its own.
+        let waiting = WIRE.with_borrow_mut(|wire| {
+            let peer = (self.seal)(packet, wire)?;
+            let waiting = match self.socket.try_send_to(wire, peer) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => Some((wire.clone(), peer)),
+                _ => None,
+            };
+            if wire.capacity() > 2 * MAX_DATAGRAM {
+                *wire = Vec::new();
+            }
+            waiting
+        });
+        if let Some((wire, peer)) = waiting {
+            let _ = self.socket.send_to(&wire, peer).await;
+        }
+    }
+}
+
+impl From<mpsc::Sender<Packet>> for Replies {
+    fn from(sender: mpsc::Sender<Packet>) -> Self {
+        Self::Packets(sender)
+    }
+}
+
+/// A shortcut from a Mux connection's reader to one sub-stream's direct UDP
+/// route: the reader sends there itself instead of waking the sub-stream's
+/// task, but only while nothing it queued for that task is still unsent, so
+/// datagrams keep their order.
+#[derive(Default)]
+pub(crate) struct Direct {
+    route: std::sync::Mutex<Option<DirectRoute>>,
+    /// Packets handed to the sub-stream's relay and not yet done with.
+    queued: AtomicUsize,
+    /// A route whose send failed here, for the relay to drop as it drops
+    /// routes that fail in its own hands.
+    broken: std::sync::Mutex<Option<Target>>,
+    has_broken: AtomicBool,
+}
+
+struct DirectRoute {
+    target: Target,
+    socket: Arc<UdpSocket>,
+    meter: Meter,
+    active: Arc<AtomicBool>,
+}
+
+impl Direct {
+    /// Sends `data` to `target` on the published route; false when the
+    /// packet must go through the relay instead.
+    pub(crate) fn try_send(&self, target: &Target, data: &[u8]) -> bool {
+        if self.queued.load(Acquire) != 0 {
+            return false;
+        }
+        let mut slot = self.route.lock().unwrap();
+        let Some(route) = slot.as_ref().filter(|route| route.target == *target) else {
+            return false;
+        };
+        // Shaped traffic waits in the relay; the reader never sleeps.
+        if route.meter.shape_chunk_limit(true).is_some() {
+            return false;
+        }
+        match route.socket.try_send(data) {
+            Ok(sent) => {
+                route.active.store(true, Relaxed);
+                route.meter.add(sent, true);
+                true
+            }
+            // A full buffer: the relay waits for room.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            // As in the relay, the packet is lost and the route goes.
+            Err(_) => {
+                let broken = slot.take().map(|route| route.target);
+                drop(slot);
+                *self.broken.lock().unwrap() = broken;
+                self.has_broken.store(true, Release);
+                true
+            }
+        }
+    }
+
+    /// The route that failed in [`Direct::try_send`], once.
+    fn take_broken(&self) -> Option<Target> {
+        if !self.has_broken.swap(false, Acquire) {
+            return None;
+        }
+        self.broken.lock().unwrap().take()
+    }
+
+    /// Counts a packet handed to the relay.
+    pub(crate) fn queue(&self) {
+        self.queued.fetch_add(1, AcqRel);
+    }
+
+    /// Takes back [`Direct::queue`] for a packet that was not queued after all.
+    pub(crate) fn unqueue(&self) {
+        self.done(1);
+    }
+
+    fn done(&self, packets: usize) {
+        if packets != 0 {
+            self.queued.fetch_sub(packets, AcqRel);
+        }
+    }
+
+    /// Publishes the route of `target` if the slot is free.
+    fn publish(&self, target: &Target, entry: &RouteEntry) {
+        let (Sender::Datagram(socket), meter, active, _) = entry else {
+            return;
+        };
+        let mut route = self.route.lock().unwrap();
+        if route.is_none() {
+            *route = Some(DirectRoute {
+                target: target.clone(),
+                socket: socket.clone(),
+                meter: meter.clone(),
+                active: active.clone(),
+            });
+        }
+    }
+
+    /// Withdraws the route of `target` (all routes when None).
+    fn forget(&self, target: Option<&Target>) {
+        let mut route = self.route.lock().unwrap();
+        if route
+            .as_ref()
+            .is_some_and(|route| target.is_none_or(|target| route.target == *target))
+        {
+            *route = None;
+        }
+    }
+}
+
+/// Withdraws the shortcut when the relay ends, even if it is aborted.
+struct Withdraw<'a>(&'a Direct);
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        self.0.forget(None);
+    }
+}
+
+/// Last-activity clock of one UDP session, shared by the uplink and downlink halves.
+pub(crate) struct Activity {
+    start: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Activity {
+    pub(crate) fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn deadline(&self, idle: Duration) -> tokio::time::Instant {
+        let last = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
+        self.start + Duration::from_millis(last) + idle
+    }
+}
+
+/// Resolves once no traffic moved for `idle`. One timer, re-armed only when it fires.
+pub(crate) async fn until_idle(activity: &Activity, idle: Duration) {
+    let sleep = tokio::time::sleep_until(activity.deadline(idle));
+    tokio::pin!(sleep);
+    loop {
+        (&mut sleep).await;
+        let deadline = activity.deadline(idle);
+        if deadline <= tokio::time::Instant::now() {
+            return;
+        }
+        sleep.as_mut().reset(deadline);
+    }
+}
+
 struct PendingQuic {
     probe: QuicProbe,
     packets: Vec<Vec<u8>>,
@@ -223,11 +455,23 @@ fn put_reply_frame(out: &mut Vec<u8>, xudp: bool, packet: Packet) {
 }
 
 pub(crate) async fn relay_packets(
-    mut packets: mpsc::Receiver<Packet>,
-    sender: mpsc::Sender<Packet>,
+    packets: mpsc::Receiver<Packet>,
+    sender: impl Into<Replies>,
     ctx: &ContextInfo<'_>,
 ) -> Result<()> {
-    let result = relay_packets_inner(&mut packets, sender, ctx).await;
+    relay_packets_with(packets, sender.into(), ctx, None).await
+}
+
+/// [`relay_packets`] that publishes a direct route in `direct` for the
+/// caller's shortcut.
+pub(crate) async fn relay_packets_with(
+    mut packets: mpsc::Receiver<Packet>,
+    sender: Replies,
+    ctx: &ContextInfo<'_>,
+    direct: Option<&Direct>,
+) -> Result<()> {
+    let _withdraw = direct.map(Withdraw);
+    let result = relay_packets_inner(&mut packets, sender, ctx, direct).await;
     // Close explicitly so a caller holding the matching `Sender` sees
     // `is_closed()` as soon as the relay ends, even on error or idle exit.
     packets.close();
@@ -237,8 +481,9 @@ pub(crate) async fn relay_packets(
 
 async fn relay_packets_inner(
     packets: &mut mpsc::Receiver<Packet>,
-    sender: mpsc::Sender<Packet>,
+    sender: Replies,
     ctx: &ContextInfo<'_>,
+    direct: Option<&Direct>,
 ) -> Result<()> {
     let mut sockets = HashMap::<Target, RouteEntry>::new();
     let mut torrent_sockets = HashMap::<Target, RouteEntry>::new();
@@ -247,7 +492,17 @@ async fn relay_packets_inner(
     let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
     cleanup.tick().await;
+    // Packets taken from the queue in the last turn, done with now.
+    let mut taken = 0;
     loop {
+        if let Some(direct) = direct {
+            direct.done(std::mem::take(&mut taken));
+            if let Some(target) = direct.take_broken()
+                && let Some((_, _, _, abort)) = sockets.remove(&target)
+            {
+                abort.abort();
+            }
+        }
         let route_count = sockets.len() + torrent_sockets.len();
         let deadline = pending
             .iter()
@@ -257,11 +512,14 @@ async fn relay_packets_inner(
             _ = receivers.join_next(), if !receivers.is_empty() => continue,
             _ = cleanup.tick(), if !sockets.is_empty() || !torrent_sockets.is_empty() => {
                 let sweep = |routes: &mut HashMap<Target, RouteEntry>| {
-                    routes.retain(|_, (_, _, active, abort)| {
+                    routes.retain(|target, (_, _, active, abort)| {
                         if active.swap(false, Relaxed) {
                             true
                         } else {
                             abort.abort();
+                            if let Some(direct) = direct {
+                                direct.forget(Some(target));
+                            }
                             false
                         }
                     });
@@ -293,6 +551,23 @@ async fn relay_packets_inner(
             }
             packet = packets.recv() => match packet {
                 Some(packet) => {
+                    // The common case first: destinations with a route, for
+                    // this packet and whatever is already queued behind it.
+                    let mut next = Some(packet);
+                    let mut unrouted = None;
+                    while let Some(packet) = next.take() {
+                        taken += 1;
+                        if let Err(packet) =
+                            send_routed(packet, &mut sockets, &mut torrent_sockets, direct).await
+                        {
+                            unrouted = Some(packet);
+                            break;
+                        }
+                        if taken < DRAIN_LIMIT {
+                            next = packets.try_recv().ok();
+                        }
+                    }
+                    let Some(packet) = unrouted else { continue };
                     classify(
                         packet,
                         ctx,
@@ -346,9 +621,62 @@ async fn relay_packets_inner(
                 }
             }
         }
-        if failed && let Some((_, _, _, abort)) = routes.remove(&target) {
-            abort.abort();
+        if failed {
+            if let Some((_, _, _, abort)) = routes.remove(&target) {
+                abort.abort();
+            }
+            if let Some(direct) = direct {
+                direct.forget(Some(&target));
+            }
+        } else if let Some(direct) = direct
+            && let Some(entry) = routes.get(&target)
+        {
+            // Only now: the frames held back while the route opened must
+            // not be overtaken.
+            direct.publish(&target, entry);
         }
+    }
+}
+
+/// Packets taken from the queue in one turn of [`relay_packets_inner`].
+const DRAIN_LIMIT: usize = 32;
+
+/// Sends `packet` on its destination's route, if it has one (one lookup);
+/// gives the packet back otherwise. A failed send drops the route, as in
+/// [`classify`].
+async fn send_routed(
+    packet: Packet,
+    sockets: &mut HashMap<Target, RouteEntry>,
+    torrent_sockets: &mut HashMap<Target, RouteEntry>,
+    direct: Option<&Direct>,
+) -> Result<(), Packet> {
+    for routes in [sockets, torrent_sockets] {
+        if let Some(entry) = routes.get_mut(&packet.target) {
+            if !send_on(entry, &packet.data).await
+                && let Some((_, _, _, abort)) = routes.remove(&packet.target)
+            {
+                abort.abort();
+                if let Some(direct) = direct {
+                    direct.forget(Some(&packet.target));
+                }
+            }
+            return Ok(());
+        }
+    }
+    Err(packet)
+}
+
+/// Sends one datagram on a route; false when the route failed.
+async fn send_on(entry: &mut RouteEntry, data: &[u8]) -> bool {
+    let (socket, meter, active, _) = entry;
+    active.store(true, Relaxed);
+    match socket.send(data).await {
+        Ok(sent) => {
+            meter.add(sent, true);
+            meter.shape(sent, true).await;
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -440,7 +768,7 @@ async fn open(
     target: &Target,
     detected: &Detected,
     tasks: &mut JoinSet<()>,
-    replies: mpsc::Sender<Packet>,
+    replies: Replies,
 ) -> Result<RouteEntry> {
     let flow = ctx.flow;
     let target = target.clone();
@@ -753,7 +1081,7 @@ async fn receive_udp(
     target: Target,
     meter: Meter,
     active: Arc<AtomicBool>,
-    replies: mpsc::Sender<Packet>,
+    replies: Replies,
 ) {
     loop {
         let ready = if let Some(control) = &mut control {
@@ -807,7 +1135,7 @@ async fn receive_hysteria(
     target: Target,
     meter: Meter,
     active: Arc<AtomicBool>,
-    replies: mpsc::Sender<Packet>,
+    replies: Replies,
 ) {
     while let Some((_, data)) = packets.recv().await {
         active.store(true, Relaxed);
@@ -829,7 +1157,7 @@ async fn receive_shadowsocks(
     target: Target,
     meter: Meter,
     active: Arc<AtomicBool>,
-    replies: mpsc::Sender<Packet>,
+    replies: Replies,
 ) {
     loop {
         if socket.readable().await.is_err() {
@@ -865,7 +1193,7 @@ async fn receive_stream(
     target: Target,
     meter: Meter,
     active: Arc<AtomicBool>,
-    replies: mpsc::Sender<Packet>,
+    replies: Replies,
     hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
 ) {
     if header {
@@ -1119,6 +1447,64 @@ mod sender_tests {
         let writes = writes.lock().unwrap();
         assert_eq!(writes[0], expected);
         assert_eq!(writes[1], b"\x00\x04\x00\x00\x02\x01\x00\x01b");
+    }
+
+    #[tokio::test]
+    async fn direct_shortcut_waits_for_queued_packets_and_matching_targets() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(sink.local_addr().unwrap()).await.unwrap();
+        // tokio's try_send needs a readiness event first (in the relay, the
+        // route's first packet went out with send().await).
+        socket.writable().await.unwrap();
+        let target = Target::socket(sink.local_addr().unwrap());
+        let other = example_target();
+        let traffic = Arc::new(Traffic::default());
+        let meter = Meter::new_with_id(
+            traffic,
+            "in",
+            None,
+            "",
+            Uuid::nil(),
+            sink.local_addr().unwrap().ip(),
+        );
+        let (_, abort) = {
+            let task = tokio::spawn(async {});
+            ((), task.abort_handle())
+        };
+        let entry: RouteEntry = (
+            Sender::Datagram(Arc::new(socket)),
+            meter,
+            Arc::new(AtomicBool::new(false)),
+            abort,
+        );
+        let direct = Direct::default();
+        // Nothing published yet.
+        assert!(!direct.try_send(&target, b"a"));
+        direct.publish(&target, &entry);
+        assert!(direct.try_send(&target, b"b"));
+        assert!(entry.2.load(Relaxed), "the route counts as active");
+        // Another destination goes through the relay.
+        assert!(!direct.try_send(&other, b"c"));
+        // A packet queued for the relay holds the shortcut back until done.
+        direct.queue();
+        assert!(!direct.try_send(&target, b"d"));
+        direct.done(1);
+        assert!(direct.try_send(&target, b"e"));
+        direct.queue();
+        direct.unqueue();
+        assert!(direct.try_send(&target, b"f"));
+        let mut buf = [0; 8];
+        for expected in [b"b", b"e", b"f"] {
+            let size = sink.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..size], expected);
+        }
+        // Withdrawn routes and the relay's end close the shortcut.
+        direct.forget(Some(&other));
+        assert!(direct.try_send(&target, b"g"));
+        drop(Withdraw(&direct));
+        assert!(!direct.try_send(&target, b"h"));
+        assert!(direct.take_broken().is_none());
     }
 
     // One datagram, one write: no lone length-prefix packets.
