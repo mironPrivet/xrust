@@ -832,7 +832,7 @@ impl Meter {
                 );
             };
             if inbound_on {
-                register("inbound", inner.inbound.as_str());
+                register("inbound", display_tag(inner.inbound.as_str()));
             }
             if outbound_on && let Some(tag) = inner.outbound.as_deref() {
                 register("outbound", tag);

@@ -173,6 +173,8 @@ impl Inbound {
             .iter()
             .map(|port| SocketAddr::new(listen, *port))
             .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("dokodemo-door inbound");
         Ok(Self {
             tag: profile.tag,
             addresses,
@@ -182,7 +184,7 @@ impl Inbound {
             udp,
             follow_redirect: settings.follow_redirect,
             port_map,
-            socket_options: profile.stream_settings.sockopt,
+            socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -219,7 +221,7 @@ impl Inbound {
                 crate::log::Level::Warning,
                 &format!(
                     "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
-                    inbound.tag
+                    crate::state::display_tag(&inbound.tag)
                 ),
             );
         }

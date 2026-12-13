@@ -64,6 +64,29 @@ async fn reality_require_mlkem_loads_on_inbound_and_outbound() {
 }
 
 #[tokio::test]
+async fn unix_vless_may_keep_port_zero() {
+    let mut inbound = vless_in(json!({"network": "ws", "security": "none",
+        "wsSettings": {"path": "/x"}}));
+    inbound["listen"] = json!("/tmp/xrust-unix-port-zero.sock");
+    inbound["port"] = json!(0);
+    let config = load(json!({"inbounds": [inbound]})).await.unwrap();
+    assert!(config.inbounds[0].unix.is_some());
+}
+
+#[tokio::test]
+async fn reality_fallback_cannot_point_to_any_listener_port() {
+    let mut inbound = vless_in(json!({"network": "raw", "security": "reality",
+        "realitySettings": {"privateKey": KEY, "serverNames": ["a.test"],
+            "shortIds": ["01"], "dest": "127.0.0.1:18443"}}));
+    inbound["port"] = json!("18442,18443");
+    let error = load(json!({"inbounds": [inbound]})).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("points to its own listener"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
 async fn reality_target_may_share_the_port_of_a_wildcard_listener() {
     let mut inbound = vless_in(
         json!({"network": "raw", "security": "reality", "realitySettings": {

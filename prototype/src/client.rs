@@ -131,6 +131,8 @@ impl Inbound {
             .iter()
             .map(|port| SocketAddr::new(listen, *port))
             .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("local socks/http inbound");
         Ok(Self {
             tag: profile.tag,
             // Xray's default is every address; a client proxy without a password
@@ -140,7 +142,7 @@ impl Inbound {
             accounts,
             udp: settings.udp,
             udp_ip: settings.ip,
-            socket_options: profile.stream_settings.sockopt,
+            socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -246,7 +248,10 @@ async fn session(
     match request {
         Request::Associate => {
             let bind_ip = inbound.udp_ip.unwrap_or_else(|| listener.ip());
-            let relay = UdpSocket::bind((bind_ip, 0)).await?;
+            let relay = crate::address::bind_inbound_udp(
+                SocketAddr::new(bind_ip, 0),
+                &inbound.socket_options,
+            )?;
             let mut reply = vec![5, 0, 0];
             put_socks_target(&mut reply, &Target::socket(relay.local_addr()?))?;
             stream.write_all(&reply).await?;
@@ -488,12 +493,32 @@ where
         return Err(error);
     }
     let request = std::str::from_utf8(request).context("HTTP request line is not text")?;
+    ensure!(
+        !request
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0)),
+        "invalid HTTP request line"
+    );
     let mut parts = request.split(' ');
     let (Some(method), Some(uri), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
         bail!("invalid HTTP request line");
     };
-    ensure!(version.starts_with("HTTP/1."), "unsupported HTTP version");
+    ensure!(parts.next().is_none(), "invalid HTTP request line");
+    ensure!(
+        method
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)),
+        "invalid HTTP method"
+    );
+    ensure!(
+        !uri.bytes().any(|byte| byte <= 0x20 || byte == 0x7f),
+        "invalid HTTP request target"
+    );
+    ensure!(
+        matches!(version, "HTTP/1.0" | "HTTP/1.1"),
+        "unsupported HTTP version"
+    );
     let authed_user = if inbound.accounts.is_empty() {
         String::new()
     } else if let Some(user) = headers.iter().find_map(|line| authorized(line, inbound)) {
@@ -557,7 +582,18 @@ where
             if line[..colon].eq_ignore_ascii_case(b"connection") {
                 for token in line[colon + 1..].split(|b| *b == b',') {
                     let token = token.trim_ascii();
-                    if !token.is_empty() {
+                    // A client must not be able to strip framing or the host
+                    // through `Connection`: that turns a valid CL into CL.0.
+                    let protected = [
+                        b"content-length".as_slice(),
+                        b"transfer-encoding",
+                        b"host",
+                        b"trailer",
+                        b"trailers",
+                    ]
+                    .iter()
+                    .any(|name| token.eq_ignore_ascii_case(name));
+                    if !token.is_empty() && !protected {
                         hop.push(token.to_ascii_lowercase());
                     }
                 }
@@ -1073,6 +1109,28 @@ mod tests {
                 answer
             );
         }
+    }
+
+    #[tokio::test]
+    async fn connection_cannot_strip_request_framing() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent = b"POST http://a.test/ HTTP/1.1\r\nConnection: content-length\r\n\
+            Content-Length: 4\r\n\r\nBODY";
+        let (request, _) = run(&proxy, sent).await;
+        let Request::Connect { pending, .. } = request.unwrap() else {
+            panic!("expected a forward request");
+        };
+        let head = String::from_utf8_lossy(&pending).to_ascii_lowercase();
+        assert!(head.contains("content-length: 4"), "{head}");
+        assert!(head.contains("connection: close"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn http_request_line_rejects_bare_cr() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent = b"GET http://a.test/pa\rX-Evil: 1 HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let (request, _) = run(&proxy, sent).await;
+        assert!(request.is_err());
     }
 
     #[tokio::test]

@@ -1375,6 +1375,7 @@ mod tests {
             &UdpMask::default(),
             0,
             "",
+            false,
         )
         .unwrap();
         let server_addr = server.local_addr().unwrap();

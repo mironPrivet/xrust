@@ -135,6 +135,23 @@ pub async fn bind_udp_with(
     UdpSocket::from_std(socket.into())
 }
 
+/// Binds a UDP socket used by an inbound listener (SOCKS UDP ASSOCIATE). The
+/// outbound FD protector is not applied: this socket only carries datagrams
+/// between the local application and the inbound relay.
+pub fn bind_inbound_udp(
+    bind: SocketAddr,
+    options: &crate::config::SocketOptions,
+) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if bind.is_ipv6() {
+        tolerate(socket.set_only_v6(options.v6only), "v6only");
+    }
+    apply_udp_socket_options(&socket, options)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&bind.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
 /// Xray logs a socket option it cannot set (`failed to apply socket options`)
 /// and keeps the connection; only `sockopt.interface` is a hard failure, since
 /// traffic must not leave through another device.
@@ -678,6 +695,18 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inbound_udp_socket_options_fail_on_an_unusable_interface() {
+        let mut options = crate::config::SocketOptions::default();
+        options.interface = "nonexist0".into();
+        assert!(
+            bind_inbound_udp("127.0.0.1:0".parse().unwrap(), &options).is_err(),
+            "an unknown interface must fail before bind"
+        );
+        assert!(bind_inbound_udp("127.0.0.1:0".parse().unwrap(), &Default::default()).is_ok());
     }
 
     #[cfg(target_os = "linux")]

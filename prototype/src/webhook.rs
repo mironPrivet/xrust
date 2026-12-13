@@ -119,7 +119,7 @@ impl Webhook {
             "destination": format!("{network}:{}", route.authority()),
             "originalTarget": format!("{network}:{}", original.authority()),
             "routeTarget": format!("{network}:{}", route.authority()),
-            "inboundTag": flow.inbound, "inboundName": "vless",
+            "inboundTag": crate::state::display_tag(flow.inbound), "inboundName": "vless",
             "inboundLocal": format!("{network}:{}", flow.listener),
             "outboundTag": tag,
             "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),

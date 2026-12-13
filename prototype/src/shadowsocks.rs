@@ -491,10 +491,12 @@ impl Inbound {
             .iter()
             .map(|port| SocketAddr::new(listen, *port))
             .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("Shadowsocks inbound");
         Ok(Self {
             tag: profile.tag,
             addresses,
-            socket_options: profile.stream_settings.sockopt,
+            socket_options,
             users: Arc::new(RwLock::new(users)),
             // A relay only sees ciphertext, so there is nothing to sniff.
             sniffing: if relay {
@@ -529,6 +531,8 @@ impl Inbound {
         // only partially free must not leave half its ports listening.
         let (tcp, udp) = {
             let bind = |address: SocketAddr, kind, protocol| -> Result<socket2::Socket> {
+                let ipv4_wildcard =
+                    matches!(address, SocketAddr::V4(ip) if ip.ip().is_unspecified());
                 let address = match address {
                     SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
                         (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
@@ -541,7 +545,7 @@ impl Inbound {
                     Some(protocol),
                 )?;
                 if address.is_ipv6() {
-                    socket.set_only_v6(self.socket_options.v6only)?;
+                    socket.set_only_v6(!ipv4_wildcard && self.socket_options.v6only)?;
                 }
                 match kind {
                     socket2::Type::STREAM => {
@@ -678,13 +682,16 @@ fn session_key(client: &Client, salt: &Salt) -> aead::LessSafeKey {
 #[derive(Default)]
 struct AuthBudget {
     peers: HashMap<IpAddr, (Instant, usize)>,
+    /// Rotates the starting user so a list larger than one tick's budget does
+    /// not permanently starve the tail.
+    cursor: usize,
 }
 
 impl AuthBudget {
-    /// Charges `cost` per candidate and returns how many candidates the peer
-    /// may try now. This bounds the actual AEAD opens, not just their estimated
-    /// total cost.
-    fn take_attempts(&mut self, peer: IpAddr, cost: usize, wanted: usize) -> usize {
+    /// Charges one candidate attempt. `false` means this peer has spent its
+    /// budget for the current tick. Charging as the attempts happen avoids
+    /// billing a successful first candidate for the whole batch.
+    fn charge(&mut self, peer: IpAddr, cost: usize) -> bool {
         let now = Instant::now();
         let mut peer = peer;
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_AUTH_PEERS {
@@ -700,9 +707,17 @@ impl AuthBudget {
             *entry = (now, AUTH_WORK_PER_TICK);
         }
         let cost = cost.max(1);
-        let allowed = wanted.min(entry.1 / cost);
-        entry.1 -= allowed * cost;
-        allowed
+        if entry.1 < cost {
+            return false;
+        }
+        entry.1 -= cost;
+        true
+    }
+
+    fn next_start(&mut self, len: usize) -> usize {
+        let start = self.cursor % len.max(1);
+        self.cursor = self.cursor.wrapping_add(1);
+        start
     }
 }
 
@@ -755,23 +770,19 @@ fn authenticate(
         // stop after the budget, so a huge user list cannot multiply the work
         // one packet causes.
         let hinted_id = hinted.map(|hinted| hinted.id);
-        let candidates = users
+        let candidates: Vec<&Client> = users
             .values()
             .filter(|client| client.psk.is_none() && hinted_id != Some(client.id))
-            .count();
-        if candidates > 0 {
+            .collect();
+        if !candidates.is_empty() {
             let cost = 1 + ciphertext.len() / 1024;
-            let allowed = inbound
-                .auth_budget
-                .lock()
-                .unwrap()
-                .take_attempts(peer, cost, candidates);
-            ensure!(allowed > 0, "Shadowsocks authentication rate limit reached");
-            for client in users
-                .values()
-                .filter(|client| client.psk.is_none() && hinted_id != Some(client.id))
-                .take(allowed)
-            {
+            let mut budget = inbound.auth_budget.lock().unwrap();
+            let start = budget.next_start(candidates.len());
+            for offset in 0..candidates.len() {
+                if !budget.charge(peer, cost) {
+                    anyhow::bail!("Shadowsocks authentication rate limit reached");
+                }
+                let client = candidates[(start + offset) % candidates.len()];
                 if let Some(key) = open(client) {
                     found = Some((client, key));
                     break;
@@ -2627,12 +2638,64 @@ mod audit_fix_tests {
     fn the_auth_budget_is_kept_per_source_address() {
         let mut budget = AuthBudget::default();
         let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-        assert_eq!(
-            budget.take_attempts(a, 1, AUTH_WORK_PER_TICK),
-            AUTH_WORK_PER_TICK
+        for _ in 0..AUTH_WORK_PER_TICK {
+            assert!(budget.charge(a, 1));
+        }
+        assert!(!budget.charge(a, 1));
+        assert!(budget.charge(b, 1));
+    }
+
+    #[test]
+    fn a_successful_login_is_not_charged_for_the_whole_user_list() {
+        let mut users = HashMap::new();
+        for index in 0..100 {
+            let client = Client::with_cipher(
+                Uuid::new_v4(),
+                format!("u{index}@test"),
+                format!("pw-{index}"),
+                Cipher::Chacha20Poly1305,
+            )
+            .unwrap();
+            users.insert(client.id(), client);
+        }
+        let inbound = Inbound {
+            tag: "ss".into(),
+            addresses: Vec::new(),
+            users: Arc::new(RwLock::new(users)),
+            sniffing: Sniffing::default(),
+            tcp: true,
+            udp: false,
+            socket_options: crate::config::SocketOptions::default(),
+            salts: Arc::new(Mutex::new(Salts::default())),
+            auth_budget: Mutex::new(AuthBudget::default()),
+            modern: None,
+        };
+        let client = inbound
+            .users
+            .read()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let salt = [5; SALT_SIZE];
+        let wire = packet(&client, salt, b"payload");
+        reset_auth_open_attempts();
+        // The cursor starts at zero, so the first candidate is the first user.
+        authenticate(
+            &inbound,
+            "192.0.2.4".parse().unwrap(),
+            salt,
+            &wire,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            auth_open_attempts() <= 2,
+            "a first-candidate success spent {} opens",
+            auth_open_attempts()
         );
-        assert_eq!(budget.take_attempts(a, 1, 1), 0);
-        assert_eq!(budget.take_attempts(b, 1, 1), 1);
     }
 
     #[test]
@@ -2681,7 +2744,11 @@ mod audit_fix_tests {
             "{attempts} AEAD opens exceed the budget"
         );
         assert!(attempts < 10_000, "the whole user list was tried");
-        assert!(format!("{error:#}").contains("authentication failed"));
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("rate limit") || text.contains("authentication failed"),
+            "{text}"
+        );
     }
 
     #[test]

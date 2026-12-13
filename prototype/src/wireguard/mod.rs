@@ -1213,11 +1213,13 @@ impl Inbound {
             .iter()
             .map(|port| SocketAddr::new(listen_ip, *port))
             .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("WireGuard inbound");
         Ok(Self {
             tag: profile.tag,
             addresses,
             config: Arc::new(config),
-            socket_options: profile.stream_settings.sockopt,
+            socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -1274,7 +1276,8 @@ fn bind_inbound_udp(
     options: &crate::config::SocketOptions,
 ) -> Result<UdpSocket> {
     let mut addr = address;
-    if addr.is_ipv4() && addr.ip().is_unspecified() {
+    let ipv4_wildcard = addr.is_ipv4() && addr.ip().is_unspecified();
+    if ipv4_wildcard {
         addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, addr.port()));
     }
     let sock = socket2::Socket::new(
@@ -1283,10 +1286,9 @@ fn bind_inbound_udp(
         Some(socket2::Protocol::UDP),
     )?;
     if addr.is_ipv6() {
-        sock.set_only_v6(options.v6only)?;
+        sock.set_only_v6(!ipv4_wildcard && options.v6only)?;
     }
     crate::address::apply_udp_socket_options(&sock, options)?;
-    sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     Ok(UdpSocket::from_std(sock.into())?)

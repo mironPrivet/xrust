@@ -165,11 +165,15 @@ impl PortSpec {
             (1..=u64::from(u16::MAX)).contains(&port),
             "invalid inbound port {port}"
         );
+        let port = port as u16;
+        if self.ports.contains(&port) {
+            return Ok(());
+        }
         ensure!(
             self.ports.len() < MAX_INBOUND_PORTS,
             "too many inbound ports (limit {MAX_INBOUND_PORTS})"
         );
-        self.ports.push(port as u16);
+        self.ports.push(port);
         Ok(())
     }
 
@@ -194,7 +198,7 @@ impl PortSpec {
                 );
                 let count = (to - from) as usize + 1;
                 ensure!(
-                    count <= MAX_INBOUND_PORTS && self.ports.len() + count <= MAX_INBOUND_PORTS,
+                    count <= MAX_INBOUND_PORTS,
                     "too many inbound ports (limit {MAX_INBOUND_PORTS})"
                 );
                 for port in from..=to {
@@ -1444,6 +1448,19 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// Warn when an option that changes the wire framing is accepted but not
+    /// implemented for this inbound type.
+    pub(crate) fn warn_unimplemented_inbound(&self, what: &str) {
+        if self.accept_proxy_protocol {
+            crate::log::emit(
+                crate::log::Level::Warning,
+                &format!(
+                    "{what}: acceptProxyProtocol is not implemented; the PROXY header will be parsed as payload"
+                ),
+            );
+        }
+    }
+
     /// The congestion control name, whichever spelling the profile used.
     pub fn tcp_congestion(&self) -> &str {
         if self.tcp_congestion_lower.is_empty() {
@@ -1923,8 +1940,12 @@ async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config
     load_value(value).await
 }
 
-async fn load_value(mut value: serde_json::Value) -> Result<Config> {
-    strip_nulls(&mut value);
+/// Xray applies `env` by mutating the process environment, but config loading
+/// happens after Tokio has started its worker threads. `setenv` would race with
+/// any concurrent `getenv` in this process or its libraries, so a non-empty
+/// block is refused on startup and reload alike; the service environment is
+/// the safe place for these variables.
+fn reject_env(value: &serde_json::Value) -> Result<()> {
     if let Some(env) = value.get("env") {
         let env_map = env
             .as_object()
@@ -1932,15 +1953,17 @@ async fn load_value(mut value: serde_json::Value) -> Result<Config> {
         for (k, v) in env_map {
             ensure!(v.is_string(), "env.{k} must be a string");
         }
-        // The config is loaded after Tokio has started its worker threads, so
-        // `setenv` would race with any concurrent `getenv` in this process or
-        // its libraries. Refuse the mutation instead of invoking UB; service
-        // environments are the safe place for these variables.
         ensure!(
             env_map.is_empty(),
             "`env` cannot be applied after startup; set these variables in the service environment"
         );
     }
+    Ok(())
+}
+
+async fn load_value(mut value: serde_json::Value) -> Result<Config> {
+    strip_nulls(&mut value);
+    reject_env(&value)?;
     refuse_retired(&value)?;
     if is_legacy_fixture(&value) {
         from_legacy(serde_json::from_value(value).context("decode legacy test fixture config")?)
@@ -2353,6 +2376,10 @@ fn name_inbounds<'a>(
     let mut seen = std::collections::HashSet::new();
     for tag in &tags {
         if !tag.is_empty() {
+            ensure!(
+                !tag.starts_with(crate::state::INTERNAL_TAG_PREFIX),
+                "inbound tag uses a reserved prefix"
+            );
             ensure!(seen.insert((*tag).clone()), "duplicate inbound tag");
         }
     }
@@ -2431,6 +2458,7 @@ fn configured_inbound_views(
 
 pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
+    reject_env(&value)?;
     refuse_retired(&value)?;
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
@@ -2607,8 +2635,17 @@ fn lowercase_protocol(value: &mut serde_json::Value) {
     }
 }
 
-fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
+fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
     warn_vless_inbound_fields(&value);
+    // A unix listener has no port; Xray profiles often still write `"port": 0`.
+    // It must not fail PortSpec's positive-port check before `listen` is read.
+    if value["listen"]
+        .as_str()
+        .is_some_and(|listen| listen.starts_with('/'))
+        && let Some(object) = value.as_object_mut()
+    {
+        object.remove("port");
+    }
     let config: VlessInbound =
         serde_json::from_value(value).context("unsupported VLESS inbound")?;
     let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
@@ -2627,12 +2664,8 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         "unsupported inbound flow"
     );
     let (addresses, unix) = listen_addresses(config.listen.as_deref(), &config.port)?;
-    let transport_address = addresses
-        .first()
-        .copied()
-        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0));
     let mut stream = config.stream_settings;
-    let transport = stream.transport(transport_address)?;
+    let transport = stream.transport(&addresses)?;
     let mut users = HashMap::new();
     let mut emails = std::collections::HashSet::new();
     // Xray: `clients` takes the place of `users` when both are present.
@@ -2829,12 +2862,14 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 )
                 .context("invalid API inbound listen IP")?;
-                let port = value["port"]
-                    .as_u64()
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p != 0)
-                    .context("invalid API inbound port")?;
-                let address = SocketAddr::new(listen_ip, port);
+                let ports: PortSpec =
+                    serde_json::from_value(value.get("port").cloned().unwrap_or_default())
+                        .context("invalid API inbound port")?;
+                ensure!(
+                    ports.ports().len() == 1,
+                    "API inbound needs exactly one port"
+                );
+                let address = SocketAddr::new(listen_ip, ports.ports()[0]);
                 check_api_tcp(address, api_remote_allowed(api_allow_remote))?;
                 api_tcp = Some(address);
             }
@@ -3088,7 +3123,12 @@ impl StreamSettings {
         serde_json::from_value(raw).context("invalid tlsSettings")
     }
 
-    fn transport(&mut self, address: SocketAddr) -> Result<Transport> {
+    fn transport(&mut self, addresses: &[SocketAddr]) -> Result<Transport> {
+        // A unix listener has no address; every TCP/QUIC listener must satisfy
+        // the transport's exposure checks.
+        let all_loopback = addresses
+            .iter()
+            .all(|address| address.port() == 0 || address.ip().is_loopback());
         // Xray lower-cases network and security, lets `method` replace `network`,
         // and reads only the settings block of the chosen network.
         let network = self
@@ -3143,9 +3183,7 @@ impl StreamSettings {
                 "" | "none" => {
                     ensure!(self.tls_settings.is_none(), "tlsSettings without TLS");
                     ensure!(
-                        !self.sockopt.accept_proxy_protocol
-                            || address.port() == 0
-                            || address.ip().is_loopback(),
+                        !self.sockopt.accept_proxy_protocol || all_loopback,
                         "PROXY protocol requires a loopback HTTPUpgrade listener"
                     );
                     Ok(Transport::HttpUpgrade(settings))
@@ -3153,8 +3191,7 @@ impl StreamSettings {
                 "tls" => {
                     ensure!(
                         !self.sockopt.accept_proxy_protocol
-                            || address.port() == 0
-                            || address.ip().is_loopback()
+                            || all_loopback
                             || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                         "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                     );
@@ -3184,9 +3221,7 @@ impl StreamSettings {
                 );
                 self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
                 ensure!(
-                    !self.sockopt.accept_proxy_protocol
-                        || address.port() == 0
-                        || address.ip().is_loopback(),
+                    !self.sockopt.accept_proxy_protocol || all_loopback,
                     "PROXY protocol requires a loopback WebSocket listener"
                 );
                 Ok(Transport::WebSocket(settings))
@@ -3206,8 +3241,7 @@ impl StreamSettings {
                 self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
                 ensure!(
                     !self.sockopt.accept_proxy_protocol
-                        || address.port() == 0
-                        || address.ip().is_loopback()
+                        || all_loopback
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                 );
@@ -3216,13 +3250,13 @@ impl StreamSettings {
             }
             ("grpc", "" | "none") => {
                 ensure!(
-                    (address.port() == 0 || address.ip().is_loopback())
+                    all_loopback
                         && self.reality_settings.is_none()
                         && self.tls_settings.is_none()
                         && self.ws_settings.is_none()
                         && self.xhttp_settings.is_none()
                         // A unix socket's peer is the proxy on this host, which may name the client.
-                        && (address.port() == 0 || !self.sockopt.accept_proxy_protocol),
+                        && (addresses.is_empty() || !self.sockopt.accept_proxy_protocol),
                     "cleartext gRPC requires a loopback listener behind a TLS reverse proxy"
                 );
                 let settings = self.grpc_settings.take().unwrap_or_default();
@@ -3257,7 +3291,7 @@ impl StreamSettings {
                 );
                 ensure!(
                     !self.sockopt.accept_proxy_protocol
-                        || address.ip().is_loopback()
+                        || all_loopback
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "public REALITY PROXY protocol requires trustedProxyProtocolSources"
                 );
@@ -3274,7 +3308,9 @@ impl StreamSettings {
                     "unsupported REALITY proxy protocol version"
                 );
                 ensure!(
-                    !reality.target.points_to(address),
+                    addresses
+                        .iter()
+                        .all(|address| !reality.target.points_to(*address)),
                     "REALITY fallback points to its own listener"
                 );
                 let (tls, verifier) = reality_tls(
@@ -4362,6 +4398,10 @@ mod port_spec_tests {
             [443, 8443, 9443, 10443]
         );
         assert_eq!(spec(json!(" 10 , 20-21 ")).ports(), [10, 20, 21]);
+        // The cap bounds the normalised set, not duplicate pushes.
+        assert_eq!(spec(json!("1-1024,1")).ports().len(), 1024);
+        assert_eq!(spec(json!("1-700,700-1024")).ports().len(), 1024);
+        assert!(serde_json::from_value::<PortSpec>(json!("1-1024,1025")).is_err());
     }
 
     #[test]
@@ -4448,6 +4488,30 @@ mod inbound_view_tests {
         let dokodemo: serde_json::Value =
             serde_json::from_slice(&parts.inbound_views["dk"].proxy_value).unwrap();
         assert_eq!(dokodemo["protocol"], "dokodemo-door");
+    }
+
+    #[test]
+    fn a_reload_with_non_empty_env_is_refused() {
+        let error = parse_reload_parts(json!({"env": {"X": "1"}}))
+            .err()
+            .expect("a reload must not apply env");
+        assert!(format!("{error:#}").contains("env"), "{error:#}");
+        assert!(parse_reload_parts(json!({"env": {}})).is_ok());
+    }
+
+    #[test]
+    fn an_inbound_tag_cannot_use_the_private_prefix() {
+        let profile = json!({"inbounds": [{
+            "tag": "\0xrust-untagged-0", "port": 18448, "protocol": "vless",
+            "settings": {"decryption": "none", "clients": []},
+        }]});
+        let error = parse_reload_parts(profile)
+            .err()
+            .expect("a reserved tag must be rejected");
+        assert!(
+            format!("{error:#}").contains("reserved prefix"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

@@ -213,6 +213,11 @@ pub struct Inbound {
     udp_mask: UdpMask,
 }
 
+pub struct StartedInbound {
+    pub endpoints: Vec<quinn::Endpoint>,
+    pub tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+}
+
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let what = format!(
@@ -367,7 +372,7 @@ impl Inbound {
         traffic: Arc<Traffic>,
     ) -> Result<()> {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        for handle in self.start_handles(backend, traffic, rx)? {
+        for handle in self.start_handles(backend, traffic, rx)?.tasks {
             let tx = tx.clone();
             services.spawn(async move {
                 let _keep_tx = tx;
@@ -382,7 +387,7 @@ impl Inbound {
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+    ) -> Result<StartedInbound> {
         // Bind every QUIC endpoint before spawning any accept loop: a range
         // that is only partially free must not leave half its ports listening.
         let mut endpoints = Vec::new();
@@ -393,11 +398,12 @@ impl Inbound {
                 &self.udp_mask,
                 self.socket_options.mark as u32,
                 &self.socket_options.interface,
+                self.socket_options.v6only,
             )?);
         }
         let inbound = Arc::new(self);
         let mut handles = Vec::new();
-        for endpoint in endpoints {
+        for endpoint in endpoints.clone() {
             let inbound = inbound.clone();
             let backend = backend.clone();
             let traffic = traffic.clone();
@@ -451,7 +457,10 @@ impl Inbound {
                 bail!("Hysteria endpoint closed")
             }));
         }
-        Ok(handles)
+        Ok(StartedInbound {
+            endpoints,
+            tasks: handles,
+        })
     }
 }
 
@@ -1224,16 +1233,17 @@ mod tests {
         let backend = Arc::new(Backend::Native(router));
         let traffic = Arc::new(crate::state::Traffic::default());
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let handles = inbound.start_handles(backend, traffic, rx).unwrap();
+        let started = inbound.start_handles(backend, traffic, rx).unwrap();
         for port in ports {
             assert!(
                 std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
                 "Hysteria endpoint must own UDP port {port}"
             );
         }
-        for handle in handles {
+        for handle in started.tasks {
             handle.abort();
         }
+        drop(started.endpoints);
     }
 
     #[test]
