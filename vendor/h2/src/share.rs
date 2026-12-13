@@ -537,6 +537,19 @@ impl FlowControl {
             .release_capacity(sz as proto::WindowSize)
             .map_err(Into::into)
     }
+
+    /// PATCHED: widens this stream's receive window by `sz` beyond the initial
+    /// window, with a WINDOW_UPDATE, without touching any other stream. Unlike a
+    /// SETTINGS change, nothing the peer has already sent can then exceed the
+    /// window. A window only shrinks back by capacity left unreleased.
+    pub fn grow_window(&mut self, sz: usize) -> Result<(), crate::Error> {
+        if sz > proto::MAX_WINDOW_SIZE as usize {
+            return Err(UserError::ReleaseCapacityTooBig.into());
+        }
+        self.inner
+            .grow_recv_window(sz as proto::WindowSize)
+            .map_err(Into::into)
+    }
 }
 
 // ===== impl PingPong =====

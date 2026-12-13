@@ -252,7 +252,9 @@ where
     let mut tunnels = JoinSet::new();
     let slots = Arc::new(Semaphore::new(STREAM_SLOTS));
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(base_window);
+    // Streams take up a new window as they read (`bdp::StreamWindow`); the receiver
+    // only keeps the estimator running.
+    let (grown, _window) = watch::channel(base_window);
     // Aborted with the connection: it is dropped when this function returns.
     let mut estimator = JoinSet::new();
     if let Some(ping_pong) = connection.ping_pong() {
@@ -266,33 +268,17 @@ where
             adaptive,
         ));
     }
-    let mut growing = adaptive;
-    // A window that waits for the peer to acknowledge the previous SETTINGS.
-    let mut unsent = None;
     let (single, multi) = paths(&settings.service_name);
     let idle_close = keepalive.map_or(IDLE, |ka| IDLE.max(ka.idle.saturating_add(ka.timeout)));
     loop {
-        // h2 allows one SETTINGS in flight; the only error here is that one still is.
-        if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
-            unsent = None;
-        }
         let request = tokio::select! {
             request = connection.accept() => request,
-            changed = window.changed(), if growing => {
-                if changed.is_ok() {
-                    unsent = Some(*window.borrow_and_update());
-                } else {
-                    growing = false;
-                }
-                continue;
-            }
             _ = estimator.join_next(), if !estimator.is_empty() => {
                 if keepalive.is_some() {
                     return Ok(());
                 }
                 continue;
             }
-            _ = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => continue,
             _ = tunnels.join_next(), if !tunnels.is_empty() => continue,
             _ = tokio::time::sleep(idle_close), if tunnels.is_empty() => return Ok(()),
         };
@@ -399,6 +385,7 @@ pub struct GrpcRead {
     pending_read: Bytes,
     decode: DecodeState,
     arrived: Arc<bdp::Received>,
+    window: bdp::StreamWindow,
     _stream_guard: Arc<bdp::StreamGuard>,
 }
 
@@ -422,12 +409,13 @@ pub struct Stream {
 
 impl Stream {
     pub fn server(
-        recv: RecvStream,
+        mut recv: RecvStream,
         send: SendStream<Bytes>,
         arrived: Arc<bdp::Received>,
         multi_mode: bool,
     ) -> Self {
         let guard = arrived.track_stream();
+        let window = bdp::StreamWindow::open(recv.flow_control(), &arrived);
         Self {
             read: GrpcRead {
                 recv: RecvSource::Body(recv),
@@ -437,6 +425,7 @@ impl Stream {
                     pos: 0,
                 },
                 arrived,
+                window,
                 _stream_guard: guard.clone(),
             },
             write: GrpcWrite {
@@ -467,6 +456,7 @@ impl Stream {
                     pos: 0,
                 },
                 arrived,
+                window: bdp::StreamWindow::default(),
                 _stream_guard: guard.clone(),
             },
             write: GrpcWrite {
@@ -510,7 +500,9 @@ impl GrpcRead {
                             "gRPC call failed with status {status}"
                         ))));
                     }
-                    self.recv = RecvSource::Body(response.into_body());
+                    let mut body = response.into_body();
+                    self.window = bdp::StreamWindow::open(body.flow_control(), &self.arrived);
+                    self.recv = RecvSource::Body(body);
                 }
                 RecvSource::Body(stream) => match ready!(stream.poll_data(cx)) {
                     Some(Ok(chunk)) => {
@@ -539,9 +531,8 @@ impl GrpcRead {
         if bytes != 0
             && let RecvSource::Body(stream) = &mut self.recv
         {
-            stream
-                .flow_control()
-                .release_capacity(bytes)
+            self.window
+                .release(stream.flow_control(), bytes, self.arrived.window())
                 .map_err(io::Error::other)?;
         }
         Ok(())

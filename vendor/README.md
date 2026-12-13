@@ -13,6 +13,10 @@ Frames now queue until 64 KiB wait: DATA payloads as `Bytes` without a copy
 WINDOW_UPDATE between them, all in one vectored write. Tests:
 `framed_write.rs` (`coalesce_tests`, need h2's dev-dependencies).
 
+`FlowControl::grow_window` widens one stream's receive window with a
+WINDOW_UPDATE. Lowering SETTINGS_INITIAL_WINDOW_SIZE on a live connection made
+Go peers overrun the window (FLOW_CONTROL_ERROR); see `prototype/src/bdp.rs`.
+
 ## h3 0.0.8 (`src/frame.rs`)
 
 `poll_next` and `poll_data` read another chunk from QUIC on every call, even

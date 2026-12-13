@@ -496,6 +496,31 @@ impl Recv {
         Ok(())
     }
 
+    /// PATCHED: widens one stream's window; see `FlowControl::grow_window`.
+    pub fn grow_window(
+        &mut self,
+        size: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) -> Result<(), UserError> {
+        // `Window` arithmetic fails past i32::MAX, the largest window there is.
+        if stream.recv_flow.available().add(size).is_err() {
+            return Err(UserError::ReleaseCapacityTooBig);
+        }
+        let _res = stream.recv_flow.assign_capacity(size);
+        debug_assert!(_res.is_ok());
+
+        if stream.recv_flow.unclaimed_capacity().is_some() {
+            self.pending_window_updates.push(stream);
+
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
+
+        Ok(())
+    }
+
     /// Release any unclaimed capacity for a closed stream.
     pub fn release_closed_capacity(
         &mut self,

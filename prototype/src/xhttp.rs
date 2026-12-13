@@ -353,6 +353,7 @@ enum Reader {
         Arc<bdp::Received>,
         #[expect(dead_code, reason = "counts this stream in the window budget")]
         Arc<bdp::StreamGuard>,
+        bdp::StreamWindow,
     ),
     H1(Incoming),
     H3(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
@@ -361,11 +362,11 @@ enum Reader {
 impl Reader {
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         match self {
-            Self::H2(body, received, _) => match ready!(body.poll_data(cx)) {
+            Self::H2(body, received, _, window) => match ready!(body.poll_data(cx)) {
                 Some(Ok(data)) => {
                     received.add(data.len());
                     // The caller holds one such chunk at a time.
-                    let _ = body.flow_control().release_capacity(data.len());
+                    let _ = window.release(body.flow_control(), data.len(), received.window());
                     Poll::Ready(Some(Ok(data)))
                 }
                 Some(Err(error)) => Poll::Ready(Some(Err(io::Error::other(error)))),
@@ -855,7 +856,8 @@ where
     let mut connection = timeout(crate::CONNECT_TIMEOUT, builder.handshake(stream)).await??;
     let mut requests = JoinSet::new();
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(H2_WINDOW);
+    // Streams take up a new window as they read (`bdp::StreamWindow`).
+    let (grown, _window) = watch::channel(H2_WINDOW);
     let mut estimator = JoinSet::new();
     if let Some(ping_pong) = connection.ping_pong() {
         estimator.spawn(bdp::run(
@@ -868,23 +870,9 @@ where
             true,
         ));
     }
-    let mut growing = true;
-    let mut unsent = None;
     loop {
-        if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
-            unsent = None;
-        }
         let request = tokio::select! {
             request = connection.accept() => request,
-            changed = window.changed(), if growing => {
-                if changed.is_ok() {
-                    unsent = Some(*window.borrow_and_update());
-                } else {
-                    growing = false;
-                }
-                continue;
-            }
-            _ = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => continue,
             _ = requests.join_next(), if !requests.is_empty() => continue,
             _ = tokio::time::sleep(IDLE), if requests.is_empty() => return Ok(()),
         };
@@ -896,13 +884,15 @@ where
         let (settings, handle) = (settings.clone(), handle.clone());
         let received = received.clone();
         let guard = received.track_stream();
+        let mut body = body;
+        let window = bdp::StreamWindow::open(body.flow_control(), &received);
         requests.spawn(async move {
             let tunnel = |stream| handle(stream, forwarded);
             // A peer can cancel a single stream while the HTTP/2 connection stays open.
             if let Err(error) = h2_request(
                 settings,
                 parts,
-                Reader::H2(body, received, guard),
+                Reader::H2(body, received, guard, window),
                 reply,
                 action,
                 tunnel,
