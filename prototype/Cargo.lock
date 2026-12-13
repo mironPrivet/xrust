@@ -1723,6 +1723,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-ring"
+version = "0.24.0-dev.2"
+source = "git+https://github.com/mironPrivet/reality-rs?rev=2f9e5e2d8a97a8308513428d8a22489255883b79#2f9e5e2d8a97a8308513428d8a22489255883b79"
+dependencies = [
+ "ring",
+ "rustls 0.24.0-dev.2",
+ "rustls-pki-types",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "rustls-webpki"
 version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2598,6 +2610,7 @@ dependencies = [
  "regex",
  "rustls 0.24.0-dev.2",
  "rustls-aws-lc-rs",
+ "rustls-ring",
  "serde",
  "serde_json",
  "smoltcp",

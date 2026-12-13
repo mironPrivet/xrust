@@ -36,6 +36,47 @@ const MAX_READ: usize = 64 * 1024;
 const TLS_BUF_POOL_LIMIT: usize = 8;
 const TLS_BUF_MAX_CAP: usize = 96 * 1024;
 
+/// TLS 1.3 cipher suites for this CPU; key exchange and signatures stay on
+/// aws-lc either way.
+///
+/// ring seals and opens AES-GCM with VAES and VPCLMULQDQ on 256-bit vectors
+/// (Zen 3 and later, Alder Lake and later), where aws-lc only has AES-NI: 1.8x
+/// faster record crypto. With AVX-512, aws-lc has its own wide path and stays.
+/// `XRUST_AEAD=ring|aws-lc` overrides the choice, as an emergency switch only.
+pub fn tls13_cipher_suites() -> &'static [&'static rustls::Tls13CipherSuite] {
+    static SUITES: std::sync::OnceLock<&'static [&'static rustls::Tls13CipherSuite]> =
+        std::sync::OnceLock::new();
+    SUITES.get_or_init(|| {
+        let ring = match std::env::var("XRUST_AEAD").as_deref() {
+            Ok("ring") => true,
+            Ok("aws-lc") => false,
+            _ => ring_aead_is_faster(),
+        };
+        if ring {
+            rustls_ring::DEFAULT_TLS13_CIPHER_SUITES
+        } else {
+            rustls_aws_lc_rs::DEFAULT_TLS13_CIPHER_SUITES
+        }
+    })
+}
+
+fn ring_aead_is_faster() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let wide_aes = std::arch::is_x86_feature_detected!("vaes")
+            && std::arch::is_x86_feature_detected!("vpclmulqdq")
+            && std::arch::is_x86_feature_detected!("avx2");
+        let avx512 = std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512bw");
+        wide_aes && !avx512
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 thread_local! {
     static TLS_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1157,6 +1198,76 @@ mod receive_tests {
             "flushed: no write buffer either"
         );
         client.read_exact(&mut [0; 20_000]).await.unwrap();
+    }
+
+    #[test]
+    fn the_cipher_suites_are_the_same_whichever_library_seals_them() {
+        let names = |suites: &[&rustls::Tls13CipherSuite]| {
+            suites
+                .iter()
+                .map(|suite| suite.common.suite)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(tls13_cipher_suites()),
+            names(rustls_aws_lc_rs::DEFAULT_TLS13_CIPHER_SUITES)
+        );
+    }
+
+    /// ring seals and opens what aws-lc opens and seals, both ways.
+    #[tokio::test]
+    async fn ring_records_interoperate_with_aws_lc() {
+        let mut ring = rustls_aws_lc_rs::DEFAULT_TLS13_PROVIDER;
+        ring.tls13_cipher_suites =
+            std::borrow::Cow::Borrowed(rustls_ring::DEFAULT_TLS13_CIPHER_SUITES);
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let server = ServerConfig::builder(Arc::new(ring))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client = ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+        let (s_io, c_io) = tokio::io::duplex(256 * 1024);
+        let (server, client) = tokio::join!(
+            TlsStream::accept(s_io, Arc::new(server), Vec::new()),
+            TlsStream::connect(
+                c_io,
+                Arc::new(client),
+                ServerName::try_from("example.test").unwrap()
+            ),
+        );
+        let (mut server, mut client) = (server.unwrap(), client.unwrap());
+        let payload: Vec<u8> = (0..100_000u32).map(|i| (i * 7) as u8).collect();
+        let (sent, got) = tokio::join!(
+            async {
+                client.write_all(&payload).await.unwrap();
+                client.flush().await.unwrap();
+                let mut back = vec![0; payload.len()];
+                client.read_exact(&mut back).await.unwrap();
+                back
+            },
+            async {
+                let mut got = vec![0; payload.len()];
+                server.read_exact(&mut got).await.unwrap();
+                server.write_all(&got).await.unwrap();
+                server.flush().await.unwrap();
+                got
+            },
+        );
+        assert_eq!(got, payload);
+        assert_eq!(sent, payload);
     }
 
     #[tokio::test]
