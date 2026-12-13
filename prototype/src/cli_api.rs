@@ -1737,7 +1737,7 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
-                Arc::new(RwLock::new(HashMap::from([(
+                Arc::new(RwLock::new(crate::state::UserMap::from_iter([(
                     user_key(seed_uid),
                     seed_user,
                 )]))),
@@ -2016,7 +2016,7 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "abs-in".to_owned(),
-                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(RwLock::new(Default::default())),
             )])),
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),

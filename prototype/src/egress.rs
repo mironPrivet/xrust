@@ -776,6 +776,39 @@ impl Direct {
         target: &Target,
         allow_private: bool,
     ) -> Result<Vec<SocketAddr>> {
+        self.addresses_prefetched(router, target, allow_private, None)
+            .await
+    }
+
+    /// Whether dialing `target` asks the system resolver for exactly its name,
+    /// the lookup routing does without a `dns` section: no redirect, AsIs.
+    fn dials_by_system_name(&self, target: &Target) -> bool {
+        self.redirect_host.is_none()
+            && self.redirect_port == 0
+            && !self.sockopt.domain_strategy.resolves()
+            && !self.target_strategy.resolves()
+            && matches!(target.host, Host::Name(_))
+    }
+
+    /// Like [`Self::addresses`]; `prefetched` is the system resolver's answer for
+    /// `target` that routing already has, dialed when this outbound would ask the
+    /// same resolver for the same name ([`Self::dials_by_system_name`]).
+    pub async fn addresses_prefetched(
+        &self,
+        router: &Router,
+        target: &Target,
+        allow_private: bool,
+        prefetched: Option<&[IpAddr]>,
+    ) -> Result<Vec<SocketAddr>> {
+        if let Some(ips) = prefetched
+            && self.dials_by_system_name(target)
+        {
+            let addresses = ips
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, target.port))
+                .collect();
+            return self.permitted(addresses, allow_private);
+        }
         let redirected;
         let effective = if self.redirect_host.is_some() || self.redirect_port != 0 {
             redirected = Target {
@@ -798,7 +831,15 @@ impl Direct {
         } else {
             self.target_strategy
         };
-        let mut addresses = router.resolve_as(effective, strategy).await?;
+        let addresses = router.resolve_as(effective, strategy).await?;
+        self.permitted(addresses, allow_private)
+    }
+
+    fn permitted(
+        &self,
+        mut addresses: Vec<SocketAddr>,
+        allow_private: bool,
+    ) -> Result<Vec<SocketAddr>> {
         addresses.retain(|address| {
             let matched = self
                 .final_rules
@@ -3845,6 +3886,69 @@ mod send_through_tests {
             port: 443,
         };
         assert!(direct.addresses(&router, &target, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn prefetched_answer_is_dialed_only_where_freedom_would_ask_the_same() {
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        // A name the system resolver cannot answer: only a reused answer dials it.
+        let target = Target {
+            host: Host::Name("prefetch.invalid".into()),
+            port: 443,
+        };
+        let prefetched: [IpAddr; 2] = ["203.0.114.7".parse().unwrap(), "10.0.0.1".parse().unwrap()];
+        let direct = freedom_with(json!({}));
+        let addresses = direct
+            .addresses_prefetched(&router, &target, false, Some(&prefetched))
+            .await
+            .unwrap();
+        // The private-network guard and final rules still apply.
+        assert_eq!(
+            addresses,
+            ["203.0.114.7:443".parse::<SocketAddr>().unwrap()]
+        );
+        let blocked =
+            freedom_with(json!({"finalRules": [{"action": "block", "ip": ["203.0.114.0/24"]}]}));
+        assert!(
+            blocked
+                .addresses_prefetched(&router, &target, false, Some(&prefetched))
+                .await
+                .is_err()
+        );
+        // A redirect or a resolving strategy asks its own question.
+        for settings in [
+            json!({"redirect": "127.0.0.1:9"}),
+            json!({"domainStrategy": "UseIPv4"}),
+        ] {
+            let direct = freedom_with(settings);
+            let addresses = direct
+                .addresses_prefetched(&router, &target, true, Some(&prefetched))
+                .await;
+            assert!(
+                addresses
+                    .as_deref()
+                    .is_ok_and(|a| a.iter().all(|a| a.ip() != prefetched[0]))
+                    || addresses.is_err()
+            );
+        }
+        // An address target is dialed as written.
+        let ip_target = Target {
+            host: Host::Ip("198.51.100.1".parse().unwrap()),
+            port: 80,
+        };
+        assert_eq!(
+            direct
+                .addresses_prefetched(&router, &ip_target, true, Some(&prefetched))
+                .await
+                .unwrap(),
+            ["198.51.100.1:80".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

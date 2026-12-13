@@ -1749,6 +1749,18 @@ async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config
     load_value(value).await
 }
 
+/// Like [`load_many`], and hands the merged JSON to `inspect` before it is
+/// consumed: the files are read and parsed once, and the tree (about 0.8 KB per
+/// client) is not kept for what little a caller needs from it later.
+pub async fn load_many_with<T>(
+    arguments: &[String],
+    inspect: impl FnOnce(&serde_json::Value) -> T,
+) -> Result<(Config, T)> {
+    let value = read_and_merge(arguments).await?;
+    let seen = inspect(&value);
+    Ok((load_value(value).await?, seen))
+}
+
 async fn load_value(mut value: serde_json::Value) -> Result<Config> {
     strip_nulls(&mut value);
     if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
@@ -1999,7 +2011,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
     )?;
     // The original isolated test fixture runs both flows with the same UUID.
     let id = Uuid::parse_str(&config.uuid)?;
-    let users = Arc::new(RwLock::new(HashMap::from([(
+    let users = Arc::new(RwLock::new(crate::state::UserMap::from_iter([(
         id,
         User::new("".into(), "")?,
     )])));
@@ -2392,7 +2404,7 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         fallbacks,
         fragment,
         transport,
-        users: Arc::new(RwLock::new(users)),
+        users: Arc::new(RwLock::new(users.into())),
         socket_options: stream.sockopt,
         sniffing: config.sniffing.unwrap_or_default(),
         decryption,

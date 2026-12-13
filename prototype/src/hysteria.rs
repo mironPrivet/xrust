@@ -43,7 +43,7 @@ const MAX_UDP_SESSIONS: usize = 1024;
 const UDP_HEADER: usize = 8;
 
 /// Accounts by their `auth`; a UUID is found without its route bytes.
-pub type Users = RwLock<HashMap<String, Client>>;
+pub type Users = RwLock<crate::state::UserMap<String, Client>>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -251,7 +251,7 @@ impl Inbound {
                 .context("invalid Hysteria listen address")?,
                 profile.port,
             ),
-            users: Arc::new(RwLock::new(users)),
+            users: Arc::new(RwLock::new(users.into())),
             auth: settings.auth,
             sniffing: profile.sniffing.unwrap_or_default(),
             certificates: Arc::new(certificates),

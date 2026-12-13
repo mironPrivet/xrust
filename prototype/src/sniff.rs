@@ -7,6 +7,11 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{Instant, timeout_at};
 
+/// Bytes read per attempt while sniffing a TCP stream, and the initial buffer.
+const SNIFF_CHUNK: usize = 4096;
+/// The most a TCP sniff reads before it gives up on the protocol.
+const SNIFF_LIMIT: usize = 16 * 1024;
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sniffing {
@@ -95,16 +100,23 @@ impl Sniffing {
         let mut prefix = Vec::new();
         if self.enabled && !self.metadata_only {
             let deadline = Instant::now() + Duration::from_millis(200);
-            let mut buffer = [0; 4096];
-            while prefix.len() < 16 * 1024 {
-                let Ok(count) = timeout_at(deadline, reader.read(&mut buffer)).await else {
-                    break;
+            // Reads land in `prefix` itself; one allocation fits a usual first
+            // flight (a ClientHello with a post-quantum share is ~1.5-2 KB).
+            prefix.reserve_exact(SNIFF_CHUNK);
+            while prefix.len() < SNIFF_LIMIT {
+                let filled = prefix.len();
+                let room = SNIFF_CHUNK.min(SNIFF_LIMIT - filled);
+                prefix.resize(filled + room, 0);
+                let read = timeout_at(deadline, reader.read(&mut prefix[filled..])).await;
+                let count = match read {
+                    Ok(Ok(count)) => count,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => 0,
                 };
-                let count = count?;
+                prefix.truncate(filled + count);
                 if count == 0 {
                     break;
                 }
-                prefix.extend_from_slice(&buffer[..count]);
                 if let Some(result) = tcp_protocol(&prefix) {
                     return Ok((prefix, result));
                 }
@@ -617,6 +629,46 @@ mod tests {
         assert!(!dht(
             b"d1:ad2:id999999999999999999999:1ae1:q4:ping1:t2:aa1:y1:qe"
         ));
+    }
+
+    #[tokio::test]
+    async fn tcp_sniff_reassembles_split_reads_and_stops_at_the_limit() {
+        let sniffer = sniffing(serde_json::json!({"enabled": true, "destOverride": ["http"]}));
+        let request = b"GET / HTTP/1.1\r\nHost: split.example\r\n\r\nbody";
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let feed = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for part in request.chunks(5) {
+                writer.write_all(part).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer
+        });
+        let (prefix, detected) = sniffer.tcp(&mut reader).await.unwrap();
+        assert_eq!(detected.domain.as_deref(), Some("split.example"));
+        assert!(request.starts_with(&prefix) && !prefix.is_empty());
+        drop(feed.await.unwrap());
+
+        // An endless header: everything up to the limit is kept, in order, then
+        // the sniff gives up.
+        let mut endless = b"GET / HTTP/1.1\r\n".to_vec();
+        while endless.len() < SNIFF_LIMIT + 5000 {
+            endless.extend_from_slice(b"X-Pad: 0123456789abcdef\r\n");
+        }
+        let (mut writer, mut reader) = tokio::io::duplex(SNIFF_LIMIT * 2);
+        {
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(&endless).await.unwrap();
+        }
+        let (prefix, detected) = sniffer.tcp(&mut reader).await.unwrap();
+        assert!(detected.domain.is_none());
+        assert_eq!(prefix, endless[..SNIFF_LIMIT]);
+
+        // EOF before anything recognisable returns what was read.
+        let (writer, mut reader) = tokio::io::duplex(64);
+        drop(writer);
+        let (prefix, _) = sniffer.tcp(&mut reader).await.unwrap();
+        assert!(prefix.is_empty());
     }
 
     #[test]
