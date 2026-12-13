@@ -19,6 +19,13 @@ const MAX_HELD: usize = 0xffff;
 /// Plaintext per record of a bulk write: Xray's buffer size. Its clients take
 /// these markedly faster than 16 KiB records.
 const WRITE_RECORD: usize = 8 * 1024;
+/// A remainder this short is sealed into the record before it.
+const MIN_TAIL_RECORD: usize = 1024;
+/// Plaintext taken per write call: an HTTP/2 DATA frame of 64 KiB and its
+/// header leave in one go, not with their last bytes as a packet of their own.
+const MAX_WRITE: usize = 80 * 1024;
+/// Slices of a vectored write sealed per call.
+const MAX_WRITE_SLICES: usize = 16;
 /// Unsent bytes beyond which reading waits for the socket to drain.
 const MAX_READ_BACKLOG: usize = 256 * 1024;
 
@@ -187,8 +194,6 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     plaintext_offset: usize,
     outgoing: Vec<u8>,
     write_offset: usize,
-    /// Reused to join vectored writes without allocating per frame.
-    joined: Vec<u8>,
     direct_read: Arc<AtomicBool>,
     direct_write: Arc<AtomicBool>,
     splice_boundary: Option<Arc<AtomicBool>>,
@@ -421,7 +426,6 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             plaintext_offset: 0,
             outgoing,
             write_offset: 0,
-            joined: Vec::new(),
             direct_read: Arc::new(AtomicBool::new(false)),
             direct_write: Arc::new(AtomicBool::new(false)),
             splice_boundary: None,
@@ -481,9 +485,6 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if self.write_offset == self.outgoing.len() {
             release_tls_buf(&mut self.outgoing);
             self.write_offset = 0;
-        }
-        if !self.joined.is_empty() || self.joined.capacity() != 0 {
-            self.joined = Vec::new();
         }
     }
 
@@ -571,15 +572,41 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         Poll::Ready(Ok(true))
     }
 
+    /// Encrypts the first `size` bytes of `chunks` into records of
+    /// `WRITE_RECORD`, straight from the caller's slices. A short tail, such as
+    /// what an HTTP/2 frame header pushes past a record, joins the last record
+    /// instead of costing a record of its own.
+    fn seal(&mut self, chunks: &[&[u8]], size: usize) -> io::Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        if self.outgoing.capacity() == 0 {
+            self.outgoing = take_tls_buf(size + size / WRITE_RECORD * 32 + 256);
+        }
+        let mut start = 0;
+        while start < size {
+            let mut end = (start + WRITE_RECORD).min(size);
+            if size - end < MIN_TAIL_RECORD {
+                end = size;
+            }
+            let plaintext = match chunks {
+                [single] => rustls::crypto::cipher::OutboundPlain::Single(&single[start..end]),
+                _ => rustls::crypto::cipher::OutboundPlain::Multiple { chunks, start, end },
+            };
+            self.conn
+                .write(plaintext, &mut self.outgoing)
+                .map_err(io::Error::other)?;
+            start = end;
+        }
+        Ok(())
+    }
+
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.direct_write.load(Ordering::Relaxed) {
             // The wire now carries the inner stream; an outer record would corrupt it.
             // Release now-dead TLS write buffers so Vision direct connections stay slim.
             if self.outgoing.capacity() > 0 {
                 self.outgoing = Vec::new();
-            }
-            if self.joined.capacity() > 0 {
-                self.joined = Vec::new();
             }
             self.write_offset = 0;
         }
@@ -683,16 +710,8 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write(cx, src);
         }
-        let size = src.len().min(4 * 16_384);
-        if stream.outgoing.capacity() == 0 {
-            stream.outgoing = take_tls_buf(size + 256);
-        }
-        for record in src[..size].chunks(WRITE_RECORD) {
-            stream
-                .conn
-                .write(record.into(), &mut stream.outgoing)
-                .map_err(io::Error::other)?;
-        }
+        let size = src.len().min(MAX_WRITE);
+        stream.seal(&[&src[..size]], size)?;
         if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
             return Poll::Ready(Err(error));
         }
@@ -711,34 +730,18 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write_vectored(cx, slices);
         }
-        let mut non_empty = slices.iter().filter(|s| !s.is_empty());
-        if let (Some(first), None) = (non_empty.next(), non_empty.next()) {
-            let size = first.len().min(4 * 16_384);
-            for record in first[..size].chunks(WRITE_RECORD) {
-                stream
-                    .conn
-                    .write(record.into(), &mut stream.outgoing)
-                    .map_err(io::Error::other)?;
+        let mut chunks: [&[u8]; MAX_WRITE_SLICES] = [&[]; MAX_WRITE_SLICES];
+        let (mut count, mut size) = (0, 0);
+        for slice in slices.iter().filter(|slice| !slice.is_empty()) {
+            if count == MAX_WRITE_SLICES || size == MAX_WRITE {
+                break;
             }
-            if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
-                return Poll::Ready(Err(error));
-            }
-            return Poll::Ready(Ok(size));
+            let take = slice.len().min(MAX_WRITE - size);
+            chunks[count] = &slice[..take];
+            count += 1;
+            size += take;
         }
-        let total: usize = slices.iter().map(|slice| slice.len()).sum();
-        let size = total.min(4 * 16_384);
-        stream.joined.clear();
-        for slice in slices {
-            let take = slice.len().min(size - stream.joined.len());
-            stream.joined.extend_from_slice(&slice[..take]);
-        }
-        for record in stream.joined.chunks(WRITE_RECORD) {
-            stream
-                .conn
-                .write(record.into(), &mut stream.outgoing)
-                .map_err(io::Error::other)?;
-        }
-        stream.joined.clear();
+        stream.seal(&chunks[..count], size)?;
         if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
             return Poll::Ready(Err(error));
         }
@@ -1025,6 +1028,41 @@ mod receive_tests {
         for record in wire.chunks(wire.len() / 2) {
             assert_eq!(u16::from_be_bytes([record[3], record[4]]), 8_192 + 17);
         }
+    }
+
+    #[tokio::test]
+    async fn an_http2_frame_of_64k_leaves_whole_without_a_tiny_record() {
+        let head = [1u8; 9];
+        let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let slices = [io::IoSlice::new(&head), io::IoSlice::new(&body)];
+        // Sealed straight from both slices: the peer reads them back intact.
+        let (mut server, mut client, _) = pair().await;
+        assert_eq!(server.write_vectored(&slices).await.unwrap(), 65_545);
+        server.flush().await.unwrap();
+        let mut plain = vec![0; 65_545];
+        client.read_exact(&mut plain).await.unwrap();
+        assert_eq!(&plain[..9], head);
+        assert_eq!(&plain[9..], body);
+        // And as these records.
+        let (mut server, mut client, _) = pair().await;
+        assert_eq!(server.write_vectored(&slices).await.unwrap(), 65_545);
+        server.flush().await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        client.socket.read_to_end(&mut wire).await.unwrap();
+        let mut lengths = Vec::new();
+        let mut rest = wire.as_slice();
+        while rest.len() >= 5 {
+            let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            lengths.push(length - 17);
+            rest = &rest[5 + length..];
+        }
+        // Seven records of 8 KiB, the last one with the 9 spare bytes, and close_notify.
+        assert_eq!(
+            lengths[..8],
+            [8192, 8192, 8192, 8192, 8192, 8192, 8192, 8201]
+        );
+        assert_eq!(lengths.len(), 9);
     }
 
     #[tokio::test]
