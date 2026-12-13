@@ -248,12 +248,16 @@ pub fn log_inbound_error(
     stage: &str,
     error: &anyhow::Error,
 ) {
+    let level = crate::log::session_level(error);
+    if !crate::log::enabled_for(tag, level) {
+        return;
+    }
     log_inbound_event(
         tag,
         protocol,
         peer,
         stage,
-        crate::log::session_level(error),
+        level,
         &format!("error={error:#}"),
     );
 }

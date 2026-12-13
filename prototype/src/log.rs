@@ -450,6 +450,21 @@ pub fn emit(level: Level, message: &str) {
     emit_for(None, level, message);
 }
 
+/// Whether a message of `level` for `inbound` would be written anywhere, so
+/// that it need not be formatted otherwise.
+pub fn enabled_for(inbound: &str, level: Level) -> bool {
+    if level == Level::None {
+        return false;
+    }
+    match logger_read().as_ref() {
+        Some(logger) => {
+            let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
+            level <= cfg.level && !matches!(*cfg.error, Sink::Disabled)
+        }
+        None => level <= Level::Warning,
+    }
+}
+
 #[allow(dead_code)]
 pub fn emit_inbound(inbound: &str, level: Level, message: &str) {
     emit_for(Some(inbound), level, message);
@@ -508,6 +523,19 @@ pub fn dns_log_enabled() -> bool {
 /// connection are normal operation and belong to the debug log. Anything else
 /// stays a warning so real failures are not hidden by the configured level.
 pub fn session_level(error: &anyhow::Error) -> Level {
+    // Most closures are I/O errors: judged by kind, nothing is formatted.
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                // The peer hung up: what ends most sessions. Xray logs it as info.
+                std::io::ErrorKind::UnexpectedEof => return Level::Info,
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => return Level::Debug,
+                _ => {}
+            }
+        }
+    }
     let text = format!("{error:#}").to_ascii_lowercase();
     const NORMAL: [&str; 9] = [
         "stream no longer needed",
@@ -550,6 +578,19 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_peer_closing_its_stream_is_info_as_in_xray() {
+        let eof =
+            |text: &str| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text.to_owned());
+        assert_eq!(session_level(&eof("early eof").into()), Level::Info);
+        let wrapped = anyhow::Error::from(eof("unexpected end of file")).context("reading request");
+        assert_eq!(session_level(&wrapped), Level::Info);
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(session_level(&reset.into()), Level::Debug);
+        let other = std::io::Error::other("invalid Vision prefix");
+        assert_eq!(session_level(&other.into()), Level::Warning);
     }
 
     #[test]
