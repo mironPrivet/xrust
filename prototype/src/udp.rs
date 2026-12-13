@@ -137,6 +137,8 @@ pub(crate) enum Replies {
     Mux(mpsc::Sender<crate::mux::Reply>, u16),
     /// Sealed and sent on the inbound's socket right away.
     Datagram(Arc<DatagramSink>),
+    /// Encoded into a Hysteria session's QUIC datagrams right away.
+    Hysteria(Arc<crate::hysteria::Replies>),
 }
 
 impl Replies {
@@ -151,6 +153,7 @@ impl Replies {
                 sink.send(&packet).await;
                 Ok(())
             }
+            Self::Hysteria(replies) => replies.send(packet).await,
         }
     }
 }
