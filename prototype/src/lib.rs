@@ -2519,6 +2519,9 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     }
     let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
         grpc::HUNK_DATA
+    } else if (&stream as &dyn std::any::Any).is::<ws::ServerWs<TcpStream>>() {
+        // One 64 KiB WebSocket frame per read: fewer frames and syscalls.
+        ws::WRITE_CHUNK
     } else {
         RELAY_BUFFER
     };
