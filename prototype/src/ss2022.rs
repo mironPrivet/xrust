@@ -128,7 +128,7 @@ pub fn key_hash(key: &[u8]) -> [u8; BLOCK] {
 }
 
 fn random(bytes: &mut [u8]) -> Result<()> {
-    rand::fill(bytes).map_err(|_| anyhow::anyhow!("random generator failed"))
+    crate::shadowsocks::fill_random(bytes)
 }
 
 fn now() -> u64 {
