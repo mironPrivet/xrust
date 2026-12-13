@@ -1056,6 +1056,68 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
     }
 }
 
+/// The replies of one UDP session, encoded and queued on the connection by
+/// the task that receives them from the destination.
+pub(crate) struct Replies {
+    connection: quinn::Connection,
+    id: u32,
+    activity: Arc<Activity>,
+    /// Packet ids of fragmented replies, and the last source address as
+    /// sent: replies of a session mostly come from one address.
+    state: std::sync::Mutex<(u16, Option<(Target, Arc<str>)>)>,
+    /// Set when a reply could not be queued: the session ends, as it did
+    /// when replies had a task of their own.
+    failed: tokio::sync::Notify,
+}
+
+impl Replies {
+    /// Err ends the session: the connection is gone.
+    pub(crate) async fn send(&self, reply: Packet) -> Result<(), ()> {
+        self.activity.touch();
+        let Some(limit) = self.connection.max_datagram_size() else {
+            return Ok(());
+        };
+        let (next, address) = {
+            let mut state = self.state.lock().unwrap();
+            state.0 = state.0.wrapping_add(1).max(1);
+            if state
+                .1
+                .as_ref()
+                .is_none_or(|(target, _)| *target != reply.target)
+            {
+                state.1 = Some((reply.target.clone(), reply.target.authority().into()));
+            }
+            (state.0, state.1.as_ref().expect("reply address").1.clone())
+        };
+        if let Some(whole) = encode_whole(self.id, &address, &reply.data, limit) {
+            return self.queue(whole).await;
+        }
+        let datagram = Datagram {
+            session: self.id,
+            packet: 0,
+            fragment: 0,
+            count: 1,
+            address: address.to_string(),
+            data: reply.data.into(),
+        };
+        for part in datagram.fragments(limit, next) {
+            self.queue(part.encode()).await?;
+        }
+        Ok(())
+    }
+
+    /// Queues a datagram, waiting for room; a failure ends the session (a
+    /// lost connection also ends it through `closed()`).
+    async fn queue(&self, datagram: Bytes) -> Result<(), ()> {
+        let result = self.connection.send_datagram_wait(datagram).await;
+        if result.is_err() {
+            // A stored permit: the session sees it even if not waiting yet.
+            self.failed.notify_one();
+        }
+        result.map_err(drop)
+    }
+}
+
 async fn udp_session(
     connection: quinn::Connection,
     session: Arc<Session>,
@@ -1063,7 +1125,6 @@ async fn udp_session(
     input: mpsc::Receiver<Packet>,
     activity: Arc<Activity>,
 ) -> Result<()> {
-    let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
     let ctx = ContextInfo {
         backend: &session.backend,
         traffic: session.traffic.clone(),
@@ -1072,45 +1133,17 @@ async fn udp_session(
     };
     // Idle time counts traffic in both directions, as Go's InterConn does.
     let idle = session.inbound.udp_idle;
-    let receive = async {
-        let mut next: u16 = 0;
-        // Replies of a session mostly come from one address.
-        let mut last: Option<(Target, String)> = None;
-        while let Some(reply) = replies.recv().await {
-            activity.touch();
-            let Some(limit) = connection.max_datagram_size() else {
-                continue;
-            };
-            next = next.wrapping_add(1).max(1);
-            if last
-                .as_ref()
-                .is_none_or(|(target, _)| *target != reply.target)
-            {
-                last = Some((reply.target.clone(), reply.target.authority()));
-            }
-            let address = &last.as_ref().expect("reply address cached").1;
-            if let Some(whole) = encode_whole(id, address, &reply.data, limit) {
-                connection.send_datagram_wait(whole).await?;
-                continue;
-            }
-            let datagram = Datagram {
-                session: id,
-                packet: 0,
-                fragment: 0,
-                count: 1,
-                address: address.clone(),
-                data: reply.data.into(),
-            };
-            for part in datagram.fragments(limit, next) {
-                connection.send_datagram_wait(part.encode()).await?;
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
+    let replies = Arc::new(Replies {
+        connection,
+        id,
+        activity: activity.clone(),
+        state: Default::default(),
+        failed: tokio::sync::Notify::new(),
+    });
     tokio::select! {
         () = until_idle(&activity, idle) => Ok(()),
-        result = receive => result,
-        result = udp::relay_packets(input, reply_tx, &ctx) => result,
+        () = replies.failed.notified() => bail!("Hysteria UDP reply failed"),
+        result = udp::relay_packets(input, udp::Replies::Hysteria(replies.clone()), &ctx) => result,
     }
 }
 
