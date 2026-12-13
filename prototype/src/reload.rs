@@ -198,9 +198,11 @@ impl ConfigReloader {
     /// Records the raw config of the dokodemo/wireguard inbounds started by
     /// `start_initial`, so the first reload does not tear down an unchanged one.
     /// `raw` must be the merged JSON the initial `Config` was built from.
-    pub async fn remember_initial(&self, raw: &serde_json::Value) {
+    /// Records the fingerprints ([`udp_fingerprints`]) of the config the process
+    /// started with, so the first reload can tell unchanged UDP inbounds apart.
+    pub async fn remember_initial(&self, prints: HashMap<String, String>) {
         let mut mgr = self.inbounds.lock().await;
-        for (tag, print) in udp_fingerprints(raw) {
+        for (tag, print) in prints {
             if mgr.running.contains_key(&tag) {
                 mgr.fingerprints.insert(tag, print);
             }
@@ -1349,7 +1351,7 @@ fn same_reality_target(a: &config::RealityTarget, b: &config::RealityTarget) -> 
 }
 
 /// Fingerprints (raw JSON) of dokodemo/tunnel and wireguard inbounds by tag.
-fn udp_fingerprints(value: &serde_json::Value) -> HashMap<String, String> {
+pub(crate) fn udp_fingerprints(value: &serde_json::Value) -> HashMap<String, String> {
     let mut prints = HashMap::new();
     let mut tagged = |entries: &[serde_json::Value]| {
         for entry in entries {
@@ -1503,7 +1505,7 @@ mod tests {
             cfg.cert_reloader.clone(),
         ));
         reloader.start_initial(&mut cfg).await.unwrap();
-        reloader.remember_initial(json).await;
+        reloader.remember_initial(udp_fingerprints(json)).await;
         (reloader, state, backend)
     }
 
