@@ -21,12 +21,18 @@ use crate::bdp;
 
 /// Receive window of a stream until the estimator finds the path needs more.
 const WINDOW: u32 = bdp::H2_BASE_WINDOW;
-const CHUNK: usize = 16 * 1024;
-/// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 2 (len varint) + 16,367 = 16,375 B,
-/// so with the 9 B HTTP/2 DATA header it totals 16,384 B and fits one TLS 1.3 record.
-pub const HUNK_DATA: usize = CHUNK - 17;
+/// Payload per Hunk: 5 (gRPC header) + 1 (tag) + 3 (len varint) + 32,741 = 32,750 B,
+/// so with the two 9 B HTTP/2 DATA headers of a 16 KiB max frame it totals 32 KiB, as
+/// ferrum sends. Fewer, larger messages mean fewer DATA frames and wakeups; Xray takes
+/// messages up to 4 MiB.
+pub const HUNK_DATA: usize = 32 * 1024 - 27;
+/// Data per entry of a `MultiHunk`: 1 (tag) + 2 (len varint) + 16,367 = 16 KiB - 14.
+const MULTI_CHUNK: usize = 16 * 1024 - 17;
 /// Maximum payload packed into one `MultiHunk` frame: 4 chunks + framing stay under 64 KiB.
-const MULTI_HUNK_DATA: usize = 4 * HUNK_DATA;
+const MULTI_HUNK_DATA: usize = 4 * MULTI_CHUNK;
+/// h2 queues this much of a stream's DATA beyond what has been written. At 16 KiB a
+/// tunnel waited for the connection task after every message.
+pub(crate) const SEND_BUFFER: usize = 128 * 1024;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 const DEFAULT_HEALTH_CHECK_TIMEOUT_SECS: u64 = 20;
@@ -203,7 +209,7 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
         // Wider than one stream, so a stalled flow cannot starve the others.
         .initial_connection_window_size(crate::transport::H2_CONNECTION_WINDOW.max(window))
         .max_frame_size(64 * 1024)
-        .max_send_buffer_size(16 * 1024)
+        .max_send_buffer_size(SEND_BUFFER)
         .max_header_list_size(16 * 1024);
     builder
 }
@@ -252,7 +258,9 @@ where
     let mut tunnels = JoinSet::new();
     let slots = Arc::new(Semaphore::new(STREAM_SLOTS));
     let received = Arc::new(bdp::Received::default());
-    let (grown, mut window) = watch::channel(base_window);
+    // Streams take up a new window as they read (`bdp::StreamWindow`); the receiver
+    // only keeps the estimator running.
+    let (grown, _window) = watch::channel(base_window);
     // Aborted with the connection: it is dropped when this function returns.
     let mut estimator = JoinSet::new();
     if let Some(ping_pong) = connection.ping_pong() {
@@ -266,33 +274,17 @@ where
             adaptive,
         ));
     }
-    let mut growing = adaptive;
-    // A window that waits for the peer to acknowledge the previous SETTINGS.
-    let mut unsent = None;
     let (single, multi) = paths(&settings.service_name);
     let idle_close = keepalive.map_or(IDLE, |ka| IDLE.max(ka.idle.saturating_add(ka.timeout)));
     loop {
-        // h2 allows one SETTINGS in flight; the only error here is that one still is.
-        if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
-            unsent = None;
-        }
         let request = tokio::select! {
             request = connection.accept() => request,
-            changed = window.changed(), if growing => {
-                if changed.is_ok() {
-                    unsent = Some(*window.borrow_and_update());
-                } else {
-                    growing = false;
-                }
-                continue;
-            }
             _ = estimator.join_next(), if !estimator.is_empty() => {
                 if keepalive.is_some() {
                     return Ok(());
                 }
                 continue;
             }
-            _ = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => continue,
             _ = tunnels.join_next(), if !tunnels.is_empty() => continue,
             _ = tokio::time::sleep(idle_close), if tunnels.is_empty() => return Ok(()),
         };
@@ -351,10 +343,9 @@ where
         };
         let tunnel = Stream::server(request.into_body(), send, received.clone(), stream_multi);
         let run = handle(tunnel, forwarded);
-        tunnels.spawn(async move {
-            let _slot = slot;
-            let _ = run.await;
-        });
+        // `map` holds one copy of `run`; an async block holding the slot kept two
+        // (the captured future and the one being awaited), doubling the task.
+        tunnels.spawn(futures_util::FutureExt::map(run, move |_| drop(slot)));
     }
 }
 
@@ -399,6 +390,9 @@ pub struct GrpcRead {
     pending_read: Bytes,
     decode: DecodeState,
     arrived: Arc<bdp::Received>,
+    window: bdp::StreamWindow,
+    /// An error met while filling a read that already had data; the next read gets it.
+    error: Option<io::Error>,
     _stream_guard: Arc<bdp::StreamGuard>,
 }
 
@@ -422,12 +416,13 @@ pub struct Stream {
 
 impl Stream {
     pub fn server(
-        recv: RecvStream,
+        mut recv: RecvStream,
         send: SendStream<Bytes>,
         arrived: Arc<bdp::Received>,
         multi_mode: bool,
     ) -> Self {
         let guard = arrived.track_stream();
+        let window = bdp::StreamWindow::open(recv.flow_control(), &arrived);
         Self {
             read: GrpcRead {
                 recv: RecvSource::Body(recv),
@@ -437,6 +432,8 @@ impl Stream {
                     pos: 0,
                 },
                 arrived,
+                window,
+                error: None,
                 _stream_guard: guard.clone(),
             },
             write: GrpcWrite {
@@ -467,6 +464,8 @@ impl Stream {
                     pos: 0,
                 },
                 arrived,
+                window: bdp::StreamWindow::default(),
+                error: None,
                 _stream_guard: guard.clone(),
             },
             write: GrpcWrite {
@@ -510,7 +509,9 @@ impl GrpcRead {
                             "gRPC call failed with status {status}"
                         ))));
                     }
-                    self.recv = RecvSource::Body(response.into_body());
+                    let mut body = response.into_body();
+                    self.window = bdp::StreamWindow::open(body.flow_control(), &self.arrived);
+                    self.recv = RecvSource::Body(body);
                 }
                 RecvSource::Body(stream) => match ready!(stream.poll_data(cx)) {
                     Some(Ok(chunk)) => {
@@ -539,9 +540,8 @@ impl GrpcRead {
         if bytes != 0
             && let RecvSource::Body(stream) = &mut self.recv
         {
-            stream
-                .flow_control()
-                .release_capacity(bytes)
+            self.window
+                .release(stream.flow_control(), bytes, self.arrived.window())
                 .map_err(io::Error::other)?;
         }
         Ok(())
@@ -633,17 +633,31 @@ impl AsyncRead for GrpcRead {
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if let Some(error) = self.error.take() {
+            return Poll::Ready(Err(error));
+        }
         let initial_filled = dst.filled().len();
         loop {
             if self.pending_read.is_empty() {
                 if dst.filled().len() > initial_filled {
-                    return Poll::Ready(Ok(()));
+                    // Keep filling from DATA frames that have already arrived, so the
+                    // target gets one large write instead of one per frame. An error
+                    // waits for the next read.
+                    match self.poll_next_chunk(cx) {
+                        Poll::Ready(Ok(true)) => {}
+                        Poll::Ready(Ok(false)) | Poll::Pending => return Poll::Ready(Ok(())),
+                        Poll::Ready(Err(error)) => {
+                            self.error = Some(error);
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
                 }
-                let more = match self.poll_next_chunk(cx)? {
-                    Poll::Ready(more) => more,
-                    Poll::Pending => {
-                        self.pending_read = Bytes::new();
-                        return Poll::Pending;
+                let more = if !self.pending_read.is_empty() {
+                    true
+                } else {
+                    match self.poll_next_chunk(cx)? {
+                        Poll::Ready(more) => more,
+                        Poll::Pending => return Poll::Pending,
                     }
                 };
                 if !more {
@@ -921,20 +935,20 @@ impl AsyncWrite for GrpcWrite {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_flush_pending_send(cx))?;
-        if self.multi_mode && src.len() > HUNK_DATA {
+        if self.multi_mode && src.len() > MULTI_CHUNK {
             let max_payload = src.len().min(MULTI_HUNK_DATA);
-            let chunk_count = max_payload.div_ceil(HUNK_DATA);
+            let chunk_count = max_payload.div_ceil(MULTI_CHUNK);
             let overhead = 5 + chunk_count * 3;
             let cap = ready!(self.poll_acquire_capacity(cx, overhead + max_payload))?;
             let payload_len = if cap >= 64 {
                 max_payload.min(cap - overhead).max(1)
             } else {
-                max_payload.min(HUNK_DATA)
+                max_payload.min(MULTI_CHUNK)
             };
             self.outgoing.clear();
             let mut chunks = [&[][..]; 4];
             let mut count = 0;
-            for chunk in src[..payload_len].chunks(HUNK_DATA) {
+            for chunk in src[..payload_len].chunks(MULTI_CHUNK) {
                 chunks[count] = chunk;
                 count += 1;
             }
@@ -945,8 +959,9 @@ impl AsyncWrite for GrpcWrite {
         let max_payload = src.len().min(HUNK_DATA);
         let probe_len = 5 + 1 + prost::length_delimiter_len(max_payload) + max_payload;
         let cap = ready!(self.poll_acquire_capacity(cx, probe_len))?;
+        // 5 (gRPC header) + 1 (tag) + up to 3 (length varint).
         let payload_len = if cap >= 64 {
-            max_payload.min(cap - 8).max(1)
+            max_payload.min(cap - 9).max(1)
         } else {
             max_payload
         };
@@ -980,7 +995,7 @@ impl AsyncWrite for GrpcWrite {
             }
             let take = buf.len().min(remaining);
             total += take;
-            est_chunks += take.div_ceil(HUNK_DATA);
+            est_chunks += take.div_ceil(MULTI_CHUNK);
         }
         if total == 0 {
             return Poll::Ready(Ok(0));
@@ -991,18 +1006,21 @@ impl AsyncWrite for GrpcWrite {
         let frame_cap = if cap >= 64 {
             cap.min(MAX_MESSAGE)
         } else {
-            5 + 3 + HUNK_DATA
+            5 + 3 + MULTI_CHUNK
         };
         let mut frame_bytes = 5usize;
         let mut payload_written = 0usize;
-        let mut chunks: Vec<&[u8]> = Vec::with_capacity(est_chunks);
+        // At most MULTI_HUNK_DATA / MULTI_CHUNK entries, plus one cut short by
+        // each of up to as many slices; a slice cut by `frame_cap` ends the loop.
+        let mut chunks: [&[u8]; 8] = [&[]; 8];
+        let mut count = 0;
         'outer: for buf in bufs {
             let mut slice: &[u8] = buf;
             while !slice.is_empty() && payload_written < MULTI_HUNK_DATA {
                 let remaining_payload = MULTI_HUNK_DATA - payload_written;
-                let mut take = slice.len().min(HUNK_DATA).min(remaining_payload);
+                let mut take = slice.len().min(MULTI_CHUNK).min(remaining_payload);
                 let field_overhead = 1 + prost::length_delimiter_len(take);
-                if !chunks.is_empty() && frame_bytes + field_overhead + take > frame_cap {
+                if count != 0 && frame_bytes + field_overhead + take > frame_cap {
                     if frame_cap <= frame_bytes + 3 {
                         break 'outer;
                     }
@@ -1012,7 +1030,11 @@ impl AsyncWrite for GrpcWrite {
                     }
                 }
                 let actual_overhead = 1 + prost::length_delimiter_len(take);
-                chunks.push(&slice[..take]);
+                if count == chunks.len() {
+                    break 'outer;
+                }
+                chunks[count] = &slice[..take];
+                count += 1;
                 frame_bytes += actual_overhead + take;
                 payload_written += take;
                 slice = &slice[take..];
@@ -1022,7 +1044,7 @@ impl AsyncWrite for GrpcWrite {
             }
         }
         self.outgoing.clear();
-        put_multi_hunk(&mut self.outgoing, &chunks);
+        put_multi_hunk(&mut self.outgoing, &chunks[..count]);
         self.send_outgoing(cap)?;
         Poll::Ready(Ok(payload_written))
     }
@@ -1149,13 +1171,18 @@ mod frame_tests {
         }
     }
 
-    // One tunnel read plus HTTP/2 framing (9 bytes) fits inside one 16 KiB TLS 1.3 record.
+    // A full message and the heads of the two DATA frames it takes at the
+    // smallest max frame size come to 32 KiB.
     #[test]
-    fn a_full_hunk_fits_one_http2_frame() {
+    fn a_full_hunk_fits_two_http2_frames() {
         let hunk = Hunk {
             data: Bytes::from(vec![0; HUNK_DATA]),
         };
-        assert!(9 + 5 + hunk.encoded_len() <= 16_384);
+        assert_eq!(2 * 9 + 5 + hunk.encoded_len(), 32 * 1024);
+        let entry = Hunk {
+            data: Bytes::from(vec![0; MULTI_CHUNK]),
+        };
+        assert!(9 + 5 + entry.encoded_len() <= 16_384);
     }
 
     #[derive(Message)]
@@ -1403,6 +1430,66 @@ mod tests {
             panic!("the connection ended: {:?}", server.await.unwrap().err());
         }
         assert!(answered);
+    }
+
+    // Hunks that have already arrived fill one read; a reset after them is reported
+    // by the next read, after the data.
+    #[tokio::test]
+    async fn a_read_takes_every_hunk_that_has_arrived() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (got, result) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = server_builder().handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let send = respond.send_response(Response::new(()), false).unwrap();
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut stream = Stream::server(
+                req.into_body(),
+                send,
+                Arc::new(bdp::Received::default()),
+                false,
+            );
+            // Let every frame arrive first.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut buffer = vec![0; 64 * 1024];
+            let first = stream.read(&mut buffer).await.unwrap();
+            let data = buffer[..first].to_vec();
+            let second = stream.read(&mut buffer).await.map(|n| n);
+            let _ = got.send((data, second.map_err(|e| e.kind())));
+            driver.abort();
+        });
+        let (sender, conn) = h2::client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
+        let request = Request::post("http://h/s/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let mut sender = sender.ready().await.unwrap();
+        let (_response, mut send) = sender.send_request(request, false).unwrap();
+        let mut expected = Vec::new();
+        for part in 0..5u8 {
+            let data = vec![part; 8000];
+            let mut message = BytesMut::new();
+            put_hunk(&mut message, &data);
+            send.send_data(message.freeze(), false).unwrap();
+            expected.extend(data);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send.send_reset(h2::Reason::CANCEL);
+        let (data, second) = timeout(Duration::from_secs(5), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, expected, "one read takes all five hunks");
+        assert!(
+            second.is_err(),
+            "the reset comes after the data: {second:?}"
+        );
+        driver.abort();
+        server.abort();
     }
 
     #[tokio::test]
