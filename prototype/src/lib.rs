@@ -1413,11 +1413,21 @@ struct RealitySite<'a> {
 impl RealitySite<'_> {
     /// Connects and forwards what the client has sent so far.
     async fn open(&self, preface: &[u8]) -> Result<RealityConnection> {
-        let mut site = timeout(
+        let mut site = self.connect().await?;
+        self.forward(&mut site, preface).await?;
+        Ok(site)
+    }
+
+    async fn connect(&self) -> Result<RealityConnection> {
+        timeout(
             CONNECT_TIMEOUT,
             connect_reality_target(self.target, self.listener),
         )
-        .await??;
+        .await?
+    }
+
+    /// Sends the PROXY header, if configured, and what the client has sent so far.
+    async fn forward(&self, site: &mut RealityConnection, preface: &[u8]) -> Result<()> {
         let mut hello = if self.proxy_version != 0 {
             proxy_protocol::encode(self.proxy_version, self.peer, self.listener)?
         } else {
@@ -1425,7 +1435,7 @@ impl RealitySite<'_> {
         };
         hello.extend_from_slice(preface);
         timeout(CONNECT_TIMEOUT, site.io().write_all(&hello)).await??;
-        Ok(site)
+        Ok(())
     }
 }
 
@@ -1441,13 +1451,21 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut preface = Vec::new();
     // Anything that is not an authentic ClientHello, however malformed or slow,
     // is the target's to answer: closing here would tell it apart from the target.
-    let hello = timeout(
-        CONNECT_TIMEOUT,
-        client_hello(&mut socket, &mut preface, verifier),
-    )
-    .await
-    .unwrap_or(Ok(None))?;
-    let mut target = site.open(&preface).await?;
+    let hello = async {
+        timeout(
+            CONNECT_TIMEOUT,
+            client_hello(&mut socket, &mut preface, verifier),
+        )
+        .await
+        .unwrap_or(Ok(None))
+    };
+    // The target is dialled while the ClientHello is on its way, as upstream
+    // REALITY dials it before reading anything: its answer, which every
+    // handshake waits for, then comes a connection setup sooner.
+    let (hello, target) = tokio::join!(hello, site.connect());
+    let hello = hello?;
+    let mut target = target?;
+    site.forward(&mut target, &preface).await?;
     let Some(hello) = hello else {
         pass_through(socket, target, site.limits, site.fragment).await?;
         return Ok(None);
@@ -1831,6 +1849,63 @@ mod reality_unix_target_tests {
         assert!(!is_fd_exhaustion(&std::io::Error::from_raw_os_error(
             libc::EINVAL
         )));
+    }
+
+    /// The target is dialled before the client has said anything, as upstream
+    /// REALITY does, yet hears nothing until the client speaks, and then the
+    /// PROXY header and the client's bytes exactly as they came.
+    #[tokio::test]
+    async fn the_target_is_dialled_while_the_client_hello_is_awaited() {
+        let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = RealityTarget::Address(site.local_addr().unwrap());
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_address = front.local_addr().unwrap();
+        let mut client = TcpStream::connect(front_address).await.unwrap();
+        let (socket, peer) = front.accept().await.unwrap();
+        let (tls, verifier) = config::reality_tls(
+            "Ocuri4kkSgShfsHt1JuHZnLQcH2ifM2xCbKTI3j_CRk",
+            &["0123456789abcdef".to_owned()],
+            vec!["example.test".to_owned()],
+            [0; 3],
+            [255; 3],
+            Duration::from_secs(30),
+            None,
+            false,
+        )
+        .unwrap();
+        let reality_site = RealitySite {
+            target: &target,
+            fragment: None,
+            proxy_version: 1,
+            limits: Default::default(),
+            peer,
+            listener: front_address,
+        };
+        let post = Arc::default();
+        let accept = accept_reality(socket, &reality_site, &tls, &verifier, &post);
+        let site_side = async {
+            let (mut dialled, _) = timeout(Duration::from_secs(2), site.accept())
+                .await
+                .expect("dialled before the client spoke")
+                .unwrap();
+            let mut early = [0; 1];
+            assert!(
+                timeout(Duration::from_millis(100), dialled.read(&mut early))
+                    .await
+                    .is_err(),
+                "nothing is sent before the client speaks"
+            );
+            client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = Vec::new();
+            dialled.read_to_end(&mut heard).await.unwrap();
+            let mut expected =
+                proxy_protocol::encode(1, peer, front_address).expect("PROXY v1 header");
+            expected.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+            assert_eq!(heard, expected);
+        };
+        let (accepted, ()) = tokio::join!(accept, site_side);
+        assert!(matches!(accepted, Ok(None)), "served by the target");
     }
 
     #[cfg(unix)]
