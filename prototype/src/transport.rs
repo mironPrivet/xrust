@@ -584,7 +584,7 @@ where
     builder
         .initial_window_size(base)
         .initial_connection_window_size(H2_CONNECTION_WINDOW.max(base))
-        .max_send_buffer_size(64 * 1024)
+        .max_send_buffer_size(grpc::SEND_BUFFER)
         .enable_push(false);
     connect_adaptive(
         io,
