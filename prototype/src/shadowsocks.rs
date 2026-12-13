@@ -1484,10 +1484,10 @@ async fn serve_udp(
     let listener = canonical_address(socket.local_addr()?);
     println!("Shadowsocks UDP listener ready on {listener}");
     let mut data = vec![0; MAX_DATAGRAM];
-    let mut sessions = HashMap::<(SocketAddr, Uuid), mpsc::Sender<Packet>>::new();
+    let mut sessions = HashMap::<(SocketAddr, Uuid), Uplink>::new();
     // Whom each peer last authenticated as, with that session: its next packets
     // try that user first, and a live session is found with one lookup.
-    let mut known = HashMap::<SocketAddr, (Uuid, Option<mpsc::Sender<Packet>>)>::new();
+    let mut known = HashMap::<SocketAddr, (Uuid, Option<Uplink>)>::new();
     // Ciphertext copy for the known-peer path: a failed open leaves the buffer
     // unspecified, and the full search needs the original.
     let mut scratch = Vec::new();
@@ -1503,7 +1503,7 @@ async fn serve_udp(
                 continue;
             }
             _ = cleanup.tick() => {
-                sessions.retain(|_, sender| !sender.is_closed());
+                sessions.retain(|_, uplink| !uplink.is_closed());
                 known.retain(|peer, (id, _)| sessions.contains_key(&(*peer, *id)));
                 inbound.salts.lock().unwrap().prune();
                 continue;
@@ -1526,7 +1526,7 @@ async fn serve_udp(
         {
             // The peer's current user and session: no search, no clone of the user.
             if let Ok(packet) = parse_datagram(&mut scratch[..length]).await {
-                let _ = sender.try_send(packet);
+                sender.try_send(packet);
             }
             continue;
         }
@@ -1550,14 +1550,14 @@ async fn serve_udp(
             continue;
         };
         let key = (peer, client.id);
-        if sessions.get(&key).is_some_and(mpsc::Sender::is_closed) {
+        if sessions.get(&key).is_some_and(Uplink::is_closed) {
             sessions.remove(&key);
         }
         if sessions.len() >= MAX_UDP_SESSIONS && !sessions.contains_key(&key) {
             continue;
         }
         let sender = sessions.entry(key).or_insert_with(|| {
-            let (sender, input) = mpsc::channel(32);
+            let (uplink, input, activity) = Uplink::new();
             let (socket, inbound, backend, traffic) = (
                 socket.clone(),
                 inbound.clone(),
@@ -1568,16 +1568,16 @@ async fn serve_udp(
             tokio::spawn(async move {
                 let answers = Answers::Legacy(peer);
                 let _ = udp_session(
-                    socket, answers, listener, &inbound, &backend, traffic, client, input,
+                    socket, answers, listener, &inbound, &backend, traffic, client, input, activity,
                 )
                 .await;
             });
-            sender
+            uplink
         });
         if fits {
             known.insert(peer, (client.id, Some(sender.clone())));
         }
-        let _ = sender.try_send(packet);
+        sender.try_send(packet);
     }
 }
 
@@ -1629,9 +1629,39 @@ impl Answers {
     }
 }
 
+/// The listener's end of a UDP session: packets go straight to the session's
+/// relay, and count as its activity.
+#[derive(Clone)]
+struct Uplink {
+    packets: mpsc::Sender<Packet>,
+    activity: Arc<udp::Activity>,
+}
+
+impl Uplink {
+    fn new() -> (Self, mpsc::Receiver<Packet>, Arc<udp::Activity>) {
+        let (packets, input) = mpsc::channel(32);
+        let activity = Arc::new(udp::Activity::new());
+        let uplink = Self {
+            packets,
+            activity: activity.clone(),
+        };
+        (uplink, input, activity)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.packets.is_closed()
+    }
+
+    /// Queues `packet` for the relay; a full queue drops it.
+    fn try_send(&self, packet: Packet) {
+        self.activity.touch();
+        let _ = self.packets.try_send(packet);
+    }
+}
+
 /// One 2022 client session, known by the id in its packets.
 struct Session {
-    sender: mpsc::Sender<Packet>,
+    sender: Uplink,
     peer: Arc<Mutex<SocketAddr>>,
     window: ss2022::Window,
     client: Client,
@@ -1737,7 +1767,7 @@ async fn serve_modern_udp(
             if sessions.len() >= MAX_UDP_SESSIONS {
                 continue;
             }
-            let (sender, input) = mpsc::channel(32);
+            let (sender, input, activity) = Uplink::new();
             let at = Arc::new(Mutex::new(peer));
             let Ok(replies) = ss2022::Replies::new(modern.method, &psk, id) else {
                 continue;
@@ -1752,7 +1782,7 @@ async fn serve_modern_udp(
             );
             tokio::spawn(async move {
                 let _ = udp_session(
-                    socket, answers, listener, &inbound, &backend, traffic, owner, input,
+                    socket, answers, listener, &inbound, &backend, traffic, owner, input, activity,
                 )
                 .await;
             });
@@ -1769,7 +1799,7 @@ async fn serve_modern_udp(
         let session = sessions.get_mut(&id).context("session just inserted")?;
         if session.window.take(number).is_ok() {
             *session.peer.lock().unwrap() = peer;
-            let _ = session.sender.try_send(Packet {
+            session.sender.try_send(Packet {
                 target,
                 data: payload,
             });
@@ -1798,16 +1828,15 @@ fn seal_legacy_reply(
 
 async fn udp_session(
     socket: Arc<UdpSocket>,
-    mut answers: Answers,
+    answers: Answers,
     listener: SocketAddr,
     inbound: &Inbound,
     backend: &Backend,
     traffic: Arc<Traffic>,
     client: Client,
-    mut input: mpsc::Receiver<Packet>,
+    input: mpsc::Receiver<Packet>,
+    activity: Arc<udp::Activity>,
 ) -> Result<()> {
-    let (packets, packet_rx) = mpsc::channel(32);
-    let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
     let ctx = ContextInfo {
         backend,
         traffic,
@@ -1821,53 +1850,35 @@ async fn udp_session(
             listener,
         },
     };
-    let send = async {
-        // One idle timer for the session: packets only move `last`, and the
-        // timer is re-armed when it fires early.
-        let mut last = Instant::now();
-        let idle = tokio::time::sleep(UDP_IDLE);
-        tokio::pin!(idle);
-        loop {
-            tokio::select! {
-                packet = input.recv() => {
-                    let Some(packet) = packet else { break };
-                    last = Instant::now();
-                    if packets.send(packet).await.is_err() {
-                        break;
-                    }
-                }
-                () = &mut idle => {
-                    if last.elapsed() >= UDP_IDLE {
-                        break;
-                    }
-                    idle.as_mut().reset(last + UDP_IDLE);
-                }
-            }
+    // Replies are sealed and sent by the task that receives them from the
+    // destination, with no hop through this one.
+    let seal: Box<udp::Seal> = match answers {
+        Answers::Legacy(peer) => {
+            let client = client.clone();
+            Box::new(move |reply, wire| {
+                let salt = response_salt(&client, &Mutex::default()).ok()?;
+                seal_legacy_reply(&client, &salt, reply, wire).ok()?;
+                (wire.len() <= MAX_DATAGRAM).then_some(peer)
+            })
         }
-        Ok::<_, anyhow::Error>(())
-    };
-    let recv = async {
-        let mut wire = Vec::new();
-        while let Some(reply) = replies.recv().await {
-            let peer = answers.peer();
-            match &mut answers {
-                Answers::Modern(sealer, _) => wire = sealer.seal(&reply.target, &reply.data)?,
-                Answers::Legacy(_) => {
-                    let salt = response_salt(&client, &inbound.salts)?;
-                    seal_legacy_reply(&client, &salt, &reply, &mut wire)?;
-                }
-            }
-            if wire.len() <= MAX_DATAGRAM {
-                // One unreachable reply must not end the session.
-                let _ = socket.send_to(&wire, peer).await;
-            }
+        Answers::Modern(sealer, peer) => {
+            let sealer = Mutex::new(sealer);
+            Box::new(move |reply, wire| {
+                *wire = sealer
+                    .lock()
+                    .unwrap()
+                    .seal(&reply.target, &reply.data)
+                    .ok()?;
+                (wire.len() <= MAX_DATAGRAM).then(|| *peer.lock().unwrap())
+            })
         }
-        Ok::<_, anyhow::Error>(())
     };
+    let replies = udp::Replies::Datagram(Arc::new(udp::DatagramSink::new(socket, seal)));
+    // The listener hands packets straight to the relay and counts them as
+    // activity; the session ends after UDP_IDLE without uplink packets.
     tokio::select! {
-        result = send => result,
-        result = recv => result,
-        result = udp::relay_packets(packet_rx, reply_tx, &ctx) => result,
+        () = udp::until_idle(&activity, UDP_IDLE) => Ok(()),
+        result = udp::relay_packets(input, replies, &ctx) => result,
         _ = client.user.revoked() => Ok(()),
     }
 }

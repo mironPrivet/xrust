@@ -23,7 +23,7 @@ use crate::quic::{self, Certificate, Certificates, Congestion, Params};
 use crate::routing::{Host, Target};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::{Traffic, User, user_key};
-use crate::udp::{self, ContextInfo, Packet};
+use crate::udp::{self, Activity, ContextInfo, Packet, until_idle};
 use crate::udpmask::UdpMask;
 use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, canonical_address};
 
@@ -1053,45 +1053,6 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
             target,
             data: data.into(),
         });
-    }
-}
-
-/// Last-activity clock of one UDP session, shared by the uplink and downlink halves.
-struct Activity {
-    start: tokio::time::Instant,
-    last_ms: std::sync::atomic::AtomicU64,
-}
-
-impl Activity {
-    fn new() -> Self {
-        Self {
-            start: tokio::time::Instant::now(),
-            last_ms: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn touch(&self) {
-        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn deadline(&self, idle: Duration) -> tokio::time::Instant {
-        let last = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
-        self.start + Duration::from_millis(last) + idle
-    }
-}
-
-/// Resolves once no traffic moved for `idle`. One timer, re-armed only when it fires.
-async fn until_idle(activity: &Activity, idle: Duration) {
-    let sleep = tokio::time::sleep_until(activity.deadline(idle));
-    tokio::pin!(sleep);
-    loop {
-        (&mut sleep).await;
-        let deadline = activity.deadline(idle);
-        if deadline <= tokio::time::Instant::now() {
-            return;
-        }
-        sleep.as_mut().reset(deadline);
     }
 }
 
