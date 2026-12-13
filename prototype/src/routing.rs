@@ -1515,7 +1515,7 @@ impl Router {
     pub(crate) fn add_rules(&self, configs: Vec<RuleConfig>, should_append: bool) -> Result<()> {
         // Compile before locking: reading geodata takes long enough that holding
         // the write lock would stall routing on every worker thread.
-        let mut geodata = Geodata::default();
+        let mut geodata = Geodata::shared();
         let mut domain_index = DomainTrie::new();
         let mut compiled = Vec::new();
         for cfg in configs
