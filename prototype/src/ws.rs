@@ -244,10 +244,14 @@ const READ_POOL_LIMIT: usize = 8;
 /// Largest frame and message accepted from a client (as configured before for tungstenite).
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
-/// Largest data frame written; the downlink copy uses the same chunk.
-pub(crate) const WRITE_CHUNK: usize = 64 * 1024;
+/// Largest data frame written; the downlink copy uses the same chunk. With its
+/// 4-byte header a frame is exactly 64 KiB, what TlsStream takes in one write,
+/// so a frame never leaves a few bytes behind for a record of their own.
+pub(crate) const WRITE_CHUNK: usize = 64 * 1024 - 4;
 /// Control frames queued for writing (heartbeat Ping and Close); beyond it they are dropped.
 const CONTROL_LIMIT: usize = 1024;
+/// Free room in the caller's buffer worth another read for the same message.
+const EAGER_MIN: usize = 4096;
 /// Longest frame header: 2 + 8 (length) + 4 (mask).
 const MAX_HEADER: usize = 14;
 
@@ -780,9 +784,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 self.frame = Some(frame);
                 continue;
             }
-            if dst.filled().len() > start {
-                // Hand over what we have before another syscall.
-                return Poll::Ready(Ok(()));
+            let delivered = dst.filled().len() > start;
+            if delivered {
+                // Hand over what we have, unless the rest of the message is
+                // coming: clients send messages in fragments (Xray's in 4 KiB
+                // ones), and over TLS each one arrives as its own record.
+                let more = self.fragmented || self.frame.is_some_and(|frame| frame.left > 0);
+                if !more || dst.remaining() < EAGER_MIN {
+                    return Poll::Ready(Ok(()));
+                }
             }
             self.prepare_read_buffer();
             let mut rb = ReadBuf::new(&mut self.rbuf[self.rend..]);
@@ -790,6 +800,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 Poll::Ready(Ok(())) => {
                     let got = rb.filled().len();
                     if got == 0 {
+                        if delivered {
+                            // The next read reports it.
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Ready(Err(reset_error()));
                     }
                     self.rend += got;
@@ -797,6 +811,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => {
                     self.park_read_buffer();
+                    if delivered {
+                        return Poll::Ready(Ok(()));
+                    }
                     return Poll::Pending;
                 }
             }
@@ -1450,6 +1467,40 @@ mod server_tests {
             expected.extend_from_slice(&[0x88, 2, 0x03, 0xe8]);
             assert_eq!(ws.inner.output, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_fragmented_message_is_read_across_fragments() {
+        // Xray sends 4 KiB fragments; over TLS each arrives as its own read.
+        let (a, mut b) = tokio::io::duplex(1 << 20);
+        let mut ws = ServerWs::new(a, Bytes::new(), 0);
+        let mut sent = Vec::new();
+        for i in 0..8u8 {
+            let opcode = if i == 0 { 0x2 } else { 0x0 };
+            let piece = vec![i; 4096];
+            b.write_all(&client_frame(i == 7, opcode, &piece, [1, 2, 3, 4]))
+                .await
+                .unwrap();
+            sent.extend(piece);
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = ws.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &sent[..]);
+        // Nothing more: the next read waits, it does not fail.
+        let parked = futures_util::poll!(std::pin::pin!(ws.read(&mut buf)));
+        assert!(parked.is_pending());
+        // A message that ends with the data is handed over at once.
+        b.write_all(&client_frame(true, 0x2, b"x", [0; 4]))
+            .await
+            .unwrap();
+        assert_eq!(ws.read(&mut buf).await.unwrap(), 1);
+        // EOF right after delivered data surfaces on the next read.
+        b.write_all(&client_frame(false, 0x2, b"yz", [0; 4]))
+            .await
+            .unwrap();
+        drop(b);
+        assert_eq!(ws.read(&mut buf).await.unwrap(), 2);
+        assert!(ws.read(&mut buf).await.is_err());
     }
 
     #[tokio::test]
