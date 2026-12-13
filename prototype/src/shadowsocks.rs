@@ -1065,7 +1065,7 @@ enum WriterMode<'a> {
     },
 }
 
-const SS_WIRE_POOL_LIMIT: usize = 4;
+const SS_WIRE_POOL_LIMIT: usize = 2;
 const SS_WIRE_BUF_CAP: usize = BATCH + 4 * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64;
 
 thread_local! {
@@ -1480,8 +1480,12 @@ async fn serve_udp(
     println!("Shadowsocks UDP listener ready on {listener}");
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<(SocketAddr, Uuid), mpsc::Sender<Packet>>::new();
-    // Whom each peer last authenticated as: its next packets try that user first.
-    let mut known = HashMap::<SocketAddr, Uuid>::new();
+    // Whom each peer last authenticated as, with that session: its next packets
+    // try that user first, and a live session is found with one lookup.
+    let mut known = HashMap::<SocketAddr, (Uuid, Option<mpsc::Sender<Packet>>)>::new();
+    // Ciphertext copy for the known-peer path: a failed open leaves the buffer
+    // unspecified, and the full search needs the original.
+    let mut scratch = Vec::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cleanup.tick().await;
@@ -1495,7 +1499,7 @@ async fn serve_udp(
             }
             _ = cleanup.tick() => {
                 sessions.retain(|_, sender| !sender.is_closed());
-                known.retain(|peer, id| sessions.contains_key(&(*peer, *id)));
+                known.retain(|peer, (id, _)| sessions.contains_key(&(*peer, *id)));
                 inbound.salts.lock().unwrap().prune();
                 continue;
             }
@@ -1508,23 +1512,36 @@ async fn serve_udp(
         if size < SALT_SIZE + TAG_SIZE + 1 {
             continue;
         }
-        let salt = data[..SALT_SIZE].try_into()?;
+        let salt: Salt = data[..SALT_SIZE].try_into()?;
+        let hint = known.get(&peer);
+        if let Some((id, Some(sender))) = hint
+            && !sender.is_closed()
+            && let Some(length) =
+                open_as(&inbound, *id, &salt, &data[SALT_SIZE..size], &mut scratch)
+        {
+            // The peer's current user and session: no search, no clone of the user.
+            if let Ok(packet) = parse_datagram(&mut scratch[..length]).await {
+                let _ = sender.try_send(packet);
+            }
+            continue;
+        }
+        // Not this user's key any more (or tampered, or no live session): the
+        // full search decides, on the untouched ciphertext.
         let Ok((client, _, mut plaintext)) = authenticate(
             &inbound,
             peer.ip(),
             salt,
             &data[SALT_SIZE..size],
             false,
-            known.get(&peer).copied(),
+            hint.map(|(id, _)| *id),
         ) else {
             continue;
         };
-        if known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer) {
-            known.insert(peer, client.id);
+        let fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
+        if fits {
+            known.insert(peer, (client.id, None));
         }
-        plaintext[0] &= 0x0f;
-        let mut body = plaintext.as_slice();
-        let Ok(target) = read_socks_target(&mut body).await else {
+        let Ok(packet) = parse_datagram(&mut plaintext).await else {
             continue;
         };
         let key = (peer, client.id);
@@ -1542,6 +1559,7 @@ async fn serve_udp(
                 backend.clone(),
                 traffic.clone(),
             );
+            let client = client.clone();
             tokio::spawn(async move {
                 let answers = Answers::Legacy(peer);
                 let _ = udp_session(
@@ -1551,11 +1569,43 @@ async fn serve_udp(
             });
             sender
         });
-        let _ = sender.try_send(Packet {
-            target,
-            data: body.to_vec(),
-        });
+        if fits {
+            known.insert(peer, (client.id, Some(sender.clone())));
+        }
+        let _ = sender.try_send(packet);
     }
+}
+
+/// Opens a legacy datagram with user `id`'s key into `scratch`; the plaintext length.
+fn open_as(
+    inbound: &Inbound,
+    id: Uuid,
+    salt: &Salt,
+    ciphertext: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<usize> {
+    let users = inbound.users.read().unwrap();
+    let client = users.get(&id).filter(|client| client.psk.is_none())?;
+    scratch.clear();
+    scratch.extend_from_slice(ciphertext);
+    session_key(client, salt)
+        .open_in_place(nonce(0), aead::Aad::empty(), &mut scratch[..])
+        .ok()
+        .map(|plain| plain.len())
+}
+
+/// Parses an opened legacy datagram: address, then payload.
+async fn parse_datagram(plaintext: &mut [u8]) -> Result<Packet> {
+    let first = plaintext
+        .first_mut()
+        .context("empty Shadowsocks datagram")?;
+    *first &= 0x0f;
+    let mut body = &plaintext[..];
+    let target = read_socks_target(&mut body).await?;
+    Ok(Packet {
+        target,
+        data: body.to_vec(),
+    })
 }
 
 /// How a UDP session's replies are sealed and where they go.
@@ -1722,6 +1772,25 @@ async fn serve_modern_udp(
     }
 }
 
+/// `salt ‖ seal(address ‖ payload)` built in one buffer and sealed in place.
+fn seal_legacy_reply(
+    client: &Client,
+    salt: &Salt,
+    reply: &Packet,
+    wire: &mut Vec<u8>,
+) -> Result<()> {
+    wire.clear();
+    wire.reserve(SALT_SIZE + 1 + 1 + 255 + 2 + reply.data.len() + TAG_SIZE);
+    wire.extend_from_slice(salt);
+    put_socks_target(wire, &reply.target)?;
+    wire.extend_from_slice(&reply.data);
+    let tag = session_key(client, salt)
+        .seal_in_place_separate_tag(nonce(0), aead::Aad::empty(), &mut wire[SALT_SIZE..])
+        .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))?;
+    wire.extend_from_slice(tag.as_ref());
+    Ok(())
+}
+
 async fn udp_session(
     socket: Arc<UdpSocket>,
     mut answers: Answers,
@@ -1748,29 +1817,41 @@ async fn udp_session(
         },
     };
     let send = async {
-        while let Ok(Some(packet)) = timeout(UDP_IDLE, input.recv()).await {
-            if packets.send(packet).await.is_err() {
-                break;
+        // One idle timer for the session: packets only move `last`, and the
+        // timer is re-armed when it fires early.
+        let mut last = Instant::now();
+        let idle = tokio::time::sleep(UDP_IDLE);
+        tokio::pin!(idle);
+        loop {
+            tokio::select! {
+                packet = input.recv() => {
+                    let Some(packet) = packet else { break };
+                    last = Instant::now();
+                    if packets.send(packet).await.is_err() {
+                        break;
+                    }
+                }
+                () = &mut idle => {
+                    if last.elapsed() >= UDP_IDLE {
+                        break;
+                    }
+                    idle.as_mut().reset(last + UDP_IDLE);
+                }
             }
         }
         Ok::<_, anyhow::Error>(())
     };
     let recv = async {
+        let mut wire = Vec::new();
         while let Some(reply) = replies.recv().await {
             let peer = answers.peer();
-            let wire = match &mut answers {
-                Answers::Modern(sealer, _) => sealer.seal(&reply.target, &reply.data)?,
+            match &mut answers {
+                Answers::Modern(sealer, _) => wire = sealer.seal(&reply.target, &reply.data)?,
                 Answers::Legacy(_) => {
-                    let mut packet = Vec::new();
-                    put_socks_target(&mut packet, &reply.target)?;
-                    packet.extend_from_slice(&reply.data);
                     let salt = response_salt(&client, &inbound.salts)?;
-                    seal(&session_key(&client, &salt), 0, &mut packet)?;
-                    let mut wire = salt.to_vec();
-                    wire.extend_from_slice(&packet);
-                    wire
+                    seal_legacy_reply(&client, &salt, &reply, &mut wire)?;
                 }
-            };
+            }
             if wire.len() <= MAX_DATAGRAM {
                 // One unreachable reply must not end the session.
                 let _ = socket.send_to(&wire, peer).await;
@@ -2346,6 +2427,72 @@ mod audit_fix_tests {
             authenticate(&inbound, peer, salt, &wire, false, Some(client.id)).unwrap();
         }
         assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn known_peer_path_opens_only_with_its_users_key() {
+        let inbound = parse(serde_json::json!({
+            "method": METHOD, "clients": [
+                {"password": "one", "email": "a", "method": METHOD},
+                {"password": "two", "email": "b", "method": METHOD}]}))
+        .unwrap();
+        let users: Vec<Client> = inbound.users.read().unwrap().values().cloned().collect();
+        let (a, b) = (&users[0], &users[1]);
+        let salt = [3; SALT_SIZE];
+        let wire = packet(a, salt, b"\x01\x7f\x00\x00\x01\x00\x35hello");
+        let mut scratch = Vec::new();
+        let length = open_as(&inbound, a.id, &salt, &wire, &mut scratch).unwrap();
+        assert_eq!(&scratch[..length], b"\x01\x7f\x00\x00\x01\x00\x35hello");
+        // Another user's key, a tampered packet or a removed user fall through
+        // to the full search, which costs budget.
+        assert!(open_as(&inbound, b.id, &salt, &wire, &mut scratch).is_none());
+        let mut tampered = wire.clone();
+        tampered[0] ^= 1;
+        assert!(open_as(&inbound, a.id, &salt, &tampered, &mut scratch).is_none());
+        inbound.users.write().unwrap().remove(&a.id);
+        assert!(open_as(&inbound, a.id, &salt, &wire, &mut scratch).is_none());
+        assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_reply_is_salt_then_sealed_address_and_payload() {
+        let client = Client::new(Uuid::nil(), "u".into(), "p".into()).unwrap();
+        let salt = [5; SALT_SIZE];
+        let reply = Packet {
+            target: Target {
+                host: crate::routing::Host::Ip("198.51.100.7".parse().unwrap()),
+                port: 53,
+            },
+            data: b"answer".to_vec(),
+        };
+        let mut wire = vec![1, 2, 3];
+        seal_legacy_reply(&client, &salt, &reply, &mut wire).unwrap();
+        assert_eq!(&wire[..SALT_SIZE], &salt);
+        let mut body = wire[SALT_SIZE..].to_vec();
+        let length = open(&session_key(&client, &salt), 0, &mut body).unwrap();
+        let mut plain = &body[..length];
+        assert_eq!(read_socks_target(&mut plain).await.unwrap(), reply.target);
+        assert_eq!(plain, b"answer");
+        // The same as the previous construction (seal, then prefix the salt).
+        let mut old = Vec::new();
+        put_socks_target(&mut old, &reply.target).unwrap();
+        old.extend_from_slice(&reply.data);
+        seal(&session_key(&client, &salt), 0, &mut old).unwrap();
+        assert_eq!(&wire[SALT_SIZE..], &old[..]);
+    }
+
+    #[tokio::test]
+    async fn parsed_datagram_keeps_payload_and_strips_flags() {
+        let mut plain = b"\x31\x7f\x00\x00\x01\x00\x35hello".to_vec();
+        let packet = parse_datagram(&mut plain).await.unwrap();
+        assert_eq!(packet.target.port, 53);
+        assert_eq!(
+            packet.target.host,
+            crate::routing::Host::Ip("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(packet.data, b"hello");
+        assert!(parse_datagram(&mut []).await.is_err());
+        assert!(parse_datagram(&mut [0x09, 1]).await.is_err());
     }
 
     #[test]

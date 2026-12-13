@@ -100,14 +100,14 @@ impl Sender {
             Self::Stream(socket, xudp) => {
                 let mut frame = Vec::with_capacity(payload.len() + 32);
                 if let Some((target, first)) = xudp {
-                    let mut meta = vec![0, 0, if *first { 1 } else { 2 }, 1];
+                    frame.extend_from_slice(&[0, 0, 0, 0, if *first { 1 } else { 2 }, 1]);
                     if *first {
-                        meta.push(2);
-                        put_target(&mut meta, target);
+                        frame.push(2);
+                        put_target(&mut frame, target);
                         *first = false;
                     }
-                    frame.extend_from_slice(&(meta.len() as u16).to_be_bytes());
-                    frame.extend_from_slice(&meta);
+                    let metadata_len = (frame.len() - 2) as u16;
+                    frame[..2].copy_from_slice(&metadata_len.to_be_bytes());
                 }
                 frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 frame.extend_from_slice(payload);
@@ -145,21 +145,32 @@ pub async fn relay(
     let downlink = Arc::new(AtomicBool::new(false));
     let uplink_downlink = downlink.clone();
     let read = async move {
+        // One idle timer for the session: packets only move `last`, and the
+        // timer is re-armed when it fires early.
+        let mut last = Instant::now();
+        let idle = tokio::time::sleep(udp_idle);
+        tokio::pin!(idle);
         loop {
             let packet = {
                 let next = read_packet(&mut reader, xudp, &mut target);
                 tokio::pin!(next);
                 loop {
-                    match timeout(udp_idle, next.as_mut()).await {
-                        Ok(result) => break result?,
-                        Err(elapsed) => {
-                            if !uplink_downlink.swap(false, Relaxed) {
-                                return Err(elapsed.into());
+                    tokio::select! {
+                        result = next.as_mut() => break result?,
+                        () = &mut idle => {
+                            if last.elapsed() < udp_idle {
+                                idle.as_mut().reset(last + udp_idle);
+                            } else if uplink_downlink.swap(false, Relaxed) {
+                                last = Instant::now();
+                                idle.as_mut().reset(last + udp_idle);
+                            } else {
+                                bail!("UDP session idle");
                             }
                         }
                     }
                 }
             };
+            last = Instant::now();
             let Some(packet) = packet else { break };
             if input.send(packet).await.is_err() {
                 break;
@@ -169,22 +180,24 @@ pub async fn relay(
     };
     let receive = async {
         let mut first = vision;
+        let mut batch = Vec::new();
         while let Some(packet) = replies.recv().await {
             downlink.store(true, Relaxed);
-            let mut frame = Vec::new();
-            if xudp {
-                let mut metadata = vec![0, 0, 2, 1, 2];
-                put_target(&mut metadata, &packet.target);
-                frame.extend_from_slice(&(metadata.len() as u16).to_be_bytes());
-                frame.extend(metadata);
-            }
-            frame.extend_from_slice(&(packet.data.len() as u16).to_be_bytes());
-            frame.extend(packet.data);
             if let Some(user) = first.take() {
+                let mut frame = Vec::new();
+                put_reply_frame(&mut frame, xudp, packet);
                 vision_first(&mut writer, user, &frame).await?;
             } else {
-                writer.write_all(&frame).await?;
-                writer.flush().await?;
+                // Replies already queued go out with one write and one flush.
+                crate::mux::write_queued(
+                    &mut writer,
+                    packet,
+                    &mut replies,
+                    &mut batch,
+                    |_| None,
+                    |packet, out| put_reply_frame(out, xudp, packet),
+                )
+                .await?;
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -193,6 +206,20 @@ pub async fn relay(
         result = async { tokio::try_join!(read, relay_packets(packets, sender, &ctx)).map(|_| ()) } => result,
         result = receive => result,
     }
+}
+
+/// Appends a reply as a VLESS UDP frame: XUDP (metadata with the source
+/// address) or plain (length and payload).
+fn put_reply_frame(out: &mut Vec<u8>, xudp: bool, packet: Packet) {
+    if xudp {
+        let start = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, 2, 1, 2]);
+        put_target(out, &packet.target);
+        let metadata_len = (out.len() - start - 2) as u16;
+        out[start..start + 2].copy_from_slice(&metadata_len.to_be_bytes());
+    }
+    out.extend_from_slice(&(packet.data.len() as u16).to_be_bytes());
+    out.extend_from_slice(&packet.data);
 }
 
 pub(crate) async fn relay_packets(
@@ -1041,6 +1068,57 @@ mod sender_tests {
             .unwrap()
             .unwrap();
         assert_eq!(packet.data, b"hi");
+    }
+
+    #[tokio::test]
+    async fn reply_frames_match_the_previous_encoding() {
+        for xudp in [false, true] {
+            let packet = || Packet {
+                target: example_target(),
+                data: b"payload".to_vec(),
+            };
+            let mut expected = Vec::new();
+            if xudp {
+                let mut metadata = vec![0, 0, 2, 1, 2];
+                put_target(&mut metadata, &example_target());
+                expected.extend_from_slice(&(metadata.len() as u16).to_be_bytes());
+                expected.extend(metadata);
+            }
+            expected.extend_from_slice(&7u16.to_be_bytes());
+            expected.extend_from_slice(b"payload");
+            let mut out = vec![9];
+            put_reply_frame(&mut out, xudp, packet());
+            assert_eq!(&out[1..], &expected[..]);
+            // It reads back as the same packet.
+            let mut wire = &out[1..];
+            let mut default = Some(example_target());
+            let read = read_packet(&mut wire, xudp, &mut default)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.data, b"payload");
+            assert_eq!(read.target, example_target());
+        }
+    }
+
+    #[tokio::test]
+    async fn xudp_stream_sender_metadata() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let target = example_target();
+        let mut sender = Sender::Stream(
+            Box::new(Writes(writes.clone())),
+            Some((target.clone(), true)),
+        );
+        sender.send(b"a").await.unwrap();
+        sender.send(b"b").await.unwrap();
+        let mut first = vec![0, 0, 1, 1, 2];
+        put_target(&mut first, &target);
+        let mut expected = (first.len() as u16).to_be_bytes().to_vec();
+        expected.extend(first);
+        expected.extend_from_slice(b"\x00\x01a");
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes[0], expected);
+        assert_eq!(writes[1], b"\x00\x04\x00\x00\x02\x01\x00\x01b");
     }
 
     // One datagram, one write: no lone length-prefix packets.
