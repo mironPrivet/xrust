@@ -585,7 +585,7 @@ fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
     }
 }
 
-/// The start message, `[Warning] core: XRUST Core 26.11.10 (build v41) started`
+/// The start message, `[Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started`
 /// next to Xray's `[Warning] core: Xray 26.11.9 started`. It names the Xray version
 /// the core follows and the build of the core itself, so one line says which binary runs.
 ///
@@ -713,9 +713,9 @@ mod tests {
                 "2026/12/12 19:03:35.123456",
                 "Warning",
                 "core",
-                "XRUST Core 26.11.10 (build v41) started"
+                "XRUST Core 26.11.10-xrust.v42 (build v42) started"
             ),
-            "2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10 (build v41) started"
+            "2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started"
         );
     }
 
@@ -760,9 +760,8 @@ mod tests {
         assert!(lines[1].ends_with("[Warning] app/observatory: outbound a failed its probe"));
         assert!(
             lines[2].ends_with(&format!(
-                "[Warning] core: XRUST Core {} (build {}) started",
-                crate::version::XRAY,
-                crate::version::BUILD
+                "[Warning] core: {} started",
+                crate::version::short()
             )),
             "{}",
             lines[2]
