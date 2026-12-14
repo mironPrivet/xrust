@@ -868,8 +868,7 @@ mod tests {
     fn stacks_with_other_masks() {
         let (local, remote) = (sa("192.168.0.1:56324"), sa("192.168.0.11:443"));
         let custom = serde_json::json!({"type": "header-custom", "settings": {
-            "clients": [[{"type": "str", "packet": "CLIENT"}]],
-            "servers": [[{"type": "str", "packet": "SRV"}]]}});
+            "clients": [[{"type": "str", "packet": "CLIENT"}]]}});
         let noise = serde_json::json!({"type": "noise", "settings": {"noise": [
             {"type": "str", "packet": "NOISE"}]}});
         let sudoku = serde_json::json!({"type": "sudoku", "settings": {"password": "pw"}});
