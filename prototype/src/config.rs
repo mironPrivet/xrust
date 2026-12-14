@@ -1558,6 +1558,17 @@ struct RealitySettings {
     _mldsa65_verify: serde::de::IgnoredAny,
 }
 
+/// Decodes `realitySettings`. Xray reads both `target` and its older name
+/// `dest` and uses `target` when a profile carries both.
+fn reality_settings(mut value: serde_json::Value) -> Result<RealitySettings> {
+    if let Some(object) = value.as_object_mut()
+        && object.contains_key("target")
+    {
+        object.remove("dest");
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
 pub enum RealityTarget {
     Address(SocketAddr),
     Domain(Target),
@@ -1669,6 +1680,22 @@ mod reality_target_tests {
         assert!(
             matches!(target, RealityTarget::Unix(path) if path == PathBuf::from("/dev/shm/nginx.sock"))
         );
+    }
+
+    #[test]
+    fn target_wins_over_dest_as_in_xray() {
+        let base = serde_json::json!({
+            "target": "127.0.0.1:8443", "dest": "127.0.0.1:9443",
+            "privateKey": "k", "serverNames": ["example.test"], "shortIds": [""],
+        });
+        let settings = reality_settings(base.clone()).unwrap();
+        let expected: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        assert!(matches!(settings.target, RealityTarget::Address(a) if a == expected));
+        let mut only_dest = base;
+        only_dest.as_object_mut().unwrap().remove("target");
+        let settings = reality_settings(only_dest).unwrap();
+        let expected: SocketAddr = "127.0.0.1:9443".parse().unwrap();
+        assert!(matches!(settings.target, RealityTarget::Address(a) if a == expected));
     }
 
     #[test]
@@ -3341,7 +3368,7 @@ impl StreamSettings {
                     "public REALITY PROXY protocol requires trustedProxyProtocolSources"
                 );
                 let (xhttp, grpc) = self.carrier(network)?;
-                let reality: RealitySettings = serde_json::from_value(
+                let reality = reality_settings(
                     self.reality_settings
                         .take()
                         .context("missing realitySettings")?,
@@ -3551,7 +3578,7 @@ pub(crate) fn reality_tls(
 /// Validates a REALITY server settings JSON object against the exact same rules
 /// used by inbound compilation (`reality_tls` + `xver` + `target`/`dest`).
 pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
-    let reality: RealitySettings = serde_json::from_str(json)?;
+    let reality = reality_settings(serde_json::from_str(json)?)?;
     ensure!(
         reality.xver <= 2,
         "unsupported REALITY proxy protocol version"
