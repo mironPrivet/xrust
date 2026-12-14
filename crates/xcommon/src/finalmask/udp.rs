@@ -23,14 +23,14 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::header_custom::{
+    evaluate_items, measure_items, CustomItem, EvalCtx, StateStore, Vars, MAX_STATE_ENTRIES,
+};
 use super::noise_exp::NoiseExp;
 use super::realm::RealmConfig;
 use super::sudoku::SudokuConfig;
 use super::xmc::XmcConfig;
-use super::{
-    byte_range, fill_random_bytes, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, Range,
-    Result,
-};
+use super::{byte_range, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, Range, Result};
 
 const PER_PEER_MAX_ENTRIES: usize = 4096;
 const PER_PEER_IDLE_TTL: Duration = Duration::from_secs(120);
@@ -83,14 +83,6 @@ impl<T> BoundedPeerMap<T> {
         let now = Instant::now();
         self.evict_if_needed(&peer, now);
         self.entries.insert(peer, (now, val));
-    }
-
-    fn get_or_insert_with(&mut self, peer: SocketAddr, f: impl FnOnce() -> T) -> &mut T {
-        let now = Instant::now();
-        self.evict_if_needed(&peer, now);
-        let entry = self.entries.entry(peer).or_insert_with(|| (now, f()));
-        entry.0 = now;
-        &mut entry.1
     }
 
     #[cfg(test)]
@@ -398,45 +390,107 @@ impl MkcpHeader {
 }
 
 // ---------------------------------------------------------------------------
-// 4. header-custom (UDP prefix / standalone with capture / reuse)
+// 4. header-custom (UDP prefix / standalone with capture / reuse / transform)
 // ---------------------------------------------------------------------------
+//
+// Ported from Xray `transport/internet/finalmask/header/custom/udp.go` and
+// `state.go` (items and transforms: `header_custom.rs`).
+//
+// `mode` `""` / `"prefix"` (Go `UDPConfig`): every datagram gets the items'
+// bytes in front; on read the first `read` bytes are matched and cut off.
+//
+// `mode` `"standalone"` (Go `UDPStandaloneConfig`): a one-off handshake per
+// peer, then raw datagrams. The client sends `client` items and the server
+// answers with `server` items; datagrams are never framed.
+//
+// Where this differs from Go, on purpose:
+// - Go's standalone client blocks in `WriteTo` until the handshake reply
+//   arrives. Sans-IO cannot block: the request goes out as a datagram sent
+//   before the payload ([`HeaderCustomSeal::before`]) and the payload follows
+//   at once (the Go server keeps no handshake state, so it accepts either
+//   order). While no reply came, the request is repeated after
+//   [`HANDSHAKE_RETRY`] (Go would hang on a lost handshake).
+// - A standalone server's reply and a datagram that finishes a handshake are
+//   not payload: [`HeaderCustomOpen`] carries the reply to send back.
+// - Go's `Serialize` (header manager) is not used by these conns and is not
+//   ported. The state store is capped (`header_custom::MAX_STATE_ENTRIES`).
+// - Go's match context has no addresses, so a `metadata` transform in a
+//   *matched* item never matches (as Go); in a *sent* item it is the peer
+//   (`remote_*`) and, when set with [`HeaderCustomUdp::set_local_addr`], the
+//   local address (`local_*`).
+// - Go falls back to the variables of the last matched datagram (from any
+//   peer) when a peer's state has expired; kept.
 
+/// A standalone client sends its handshake request again when no reply came
+/// within this long.
+const HANDSHAKE_RETRY: Duration = Duration::from_secs(1);
+/// A sent handshake request can be answered for this long.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(30);
+
+/// A string field where JSON `null` is the empty string (as Go's decoder).
+fn null_string<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(input)?.unwrap_or_default())
+}
+
+/// `finalmask.udp[]` `header-custom`: `mode`, and the `client` / `server`
+/// item lists (`null` is empty). Items are parsed by
+/// [`CustomItem::list_from_value`].
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeaderCustomUdpSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     pub mode: String,
     #[serde(default)]
-    pub client: Vec<CustomUdpItemRaw>,
+    pub client: serde_json::Value,
     #[serde(default)]
-    pub server: Vec<CustomUdpItemRaw>,
+    pub server: serde_json::Value,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomUdpItemRaw {
-    #[serde(default)]
-    pub rand: usize,
-    #[serde(default)]
-    pub rand_range: Option<Range>,
-    #[serde(default, rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub packet: serde_json::Value,
-    #[serde(default)]
-    pub capture: String,
-    #[serde(default)]
-    pub reuse: String,
+/// One UDP item: `rand`/`randRange`, `packet`, `reuse` or `transform`, and
+/// `capture`.
+pub type CustomUdpItem = CustomItem;
+
+/// What [`HeaderCustomUdp::seal_datagrams`] sends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderCustomSeal {
+    /// Datagrams to send before `wire`: the handshake request of a
+    /// standalone client. Empty otherwise.
+    pub before: Vec<Vec<u8>>,
+    /// The datagram for the payload.
+    pub wire: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
-pub struct CustomUdpItem {
-    pub rand_len: usize,
-    pub rand_byte_min: u8,
-    pub rand_byte_max: u8,
-    pub static_bytes: Vec<u8>,
-    pub capture: String,
-    pub reuse: String,
+/// What [`HeaderCustomUdp::open_datagram`] makes of a datagram.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderCustomOpen {
+    /// The payload; `None` when the datagram was a handshake (consumed).
+    pub payload: Option<Vec<u8>>,
+    /// Datagrams to send back to the peer: a standalone server's reply.
+    pub replies: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct HeaderState {
+    /// Go's `stateStore` (5 s TTL): the variables per peer. In standalone
+    /// mode, a client's entry means "handshake done".
+    state: StateStore,
+    /// Go's `header.vars`: variables of the last matched datagram.
+    last_vars: Vars,
+    /// Standalone client: handshake requests waiting for their reply
+    /// (Go's `wait`).
+    pending: HashMap<SocketAddr, PendingHandshake>,
+}
+
+/// A standalone client's handshake request that has no reply yet.
+struct PendingHandshake {
+    sent: Instant,
+    /// The variables the request captured; the reply is matched with them.
+    vars: Vars,
+    /// The request as sent, so a retry is the same bytes (and the reply to
+    /// either one matches).
+    request: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -445,8 +499,70 @@ pub struct HeaderCustomUdp {
     pub server_items: Vec<CustomUdpItem>,
     pub is_client: bool,
     pub standalone: bool,
-    state: PerPeer<HashMap<String, Vec<u8>>>,
+    local: Option<SocketAddr>,
+    /// Prefix mode: the length of the header this side sends.
+    send_len: usize,
+    /// Bytes the other side's header takes (prefix) or its handshake
+    /// datagram takes (standalone).
+    read_len: usize,
+    inner: Arc<Mutex<HeaderState>>,
     crypto: CryptoRef,
+}
+
+/// Go's `collectSavedUDPSizes`: the sizes of the variables `items` capture.
+fn collect_saved_sizes(items: &[CustomItem]) -> HashMap<String, usize> {
+    let mut sizes = HashMap::new();
+    for item in items {
+        // `measure` records a `capture`'s size; an item that cannot be
+        // measured is skipped.
+        let _ = item.measure(&mut sizes);
+    }
+    sizes
+}
+
+/// Go's `matchUDPItems`: whether `data` starts with what `items` describe,
+/// given variables `initial`; the variables after the match. The context has
+/// no addresses.
+fn match_items(
+    items: &[CustomItem],
+    data: &[u8],
+    total: usize,
+    initial: Option<&Vars>,
+) -> Option<Vars> {
+    if data.len() < total {
+        return None;
+    }
+    let mut ctx = EvalCtx::with_vars(initial.cloned().unwrap_or_default());
+    let mut offset = 0usize;
+    for item in items {
+        let mut sizes = if item.reuse.is_empty() && item.transform.is_none() {
+            HashMap::new()
+        } else {
+            ctx.vars.sizes()
+        };
+        let length = item.measure(&mut sizes).ok()?;
+        let segment = data.get(offset..)?.get(..length)?;
+        if item.rand > 0 {
+        } else if !item.packet.is_empty() {
+            if item.packet != segment {
+                return None;
+            }
+        } else if !item.reuse.is_empty() {
+            if ctx.vars.get(&item.reuse)? != segment {
+                return None;
+            }
+        } else if let Some(expr) = &item.transform {
+            let expected = expr.eval(&mut ctx).ok()?.into_bytes().ok()?;
+            if expected != segment {
+                return None;
+            }
+        }
+        if !item.capture.is_empty() {
+            ctx.vars.set(&item.capture, segment).ok()?;
+        }
+        offset += length;
+    }
+    Some(ctx.vars)
 }
 
 impl HeaderCustomUdp {
@@ -458,128 +574,229 @@ impl HeaderCustomUdp {
         let standalone = match settings.mode.as_str() {
             "" | "prefix" => false,
             "standalone" => true,
-            other => bail!("unknown header-custom udp mode {other:?}"),
+            other => bail!("unknown udp mode {other:?}"),
         };
-        let convert = |raws: Vec<CustomUdpItemRaw>| -> Result<Vec<CustomUdpItem>> {
-            raws.into_iter()
-                .map(|raw| {
-                    let static_bytes = parse_packet_bytes(&raw.kind, &raw.packet)?;
-                    let (min_b, max_b) = byte_range(raw.rand_range, "header-custom")?;
-                    Ok(CustomUdpItem {
-                        rand_len: raw.rand,
-                        rand_byte_min: min_b,
-                        rand_byte_max: max_b,
-                        static_bytes,
-                        capture: raw.capture,
-                        reuse: raw.reuse,
-                    })
-                })
-                .collect()
+        let list = |side: &str, value: &serde_json::Value| {
+            CustomItem::list_from_value(value, false)
+                .map_err(|e| Error::new(format!("header-custom udp {side}: {e}")))
+        };
+        let client_items = list("client", &settings.client)?;
+        let server_items = list("server", &settings.server)?;
+
+        let measure = |items: &[CustomItem], fallback: &HashMap<String, usize>| {
+            measure_items(items, fallback)
+                .map_err(|e| Error::new(format!("header-custom udp: {e}")))
+        };
+        let none = HashMap::new();
+        let saved = collect_saved_sizes(&client_items);
+        let (send_len, read_len) = match (standalone, is_client) {
+            (false, true) => (
+                measure(&client_items, &none)?,
+                measure(&server_items, &saved)?,
+            ),
+            (false, false) => (
+                measure(&server_items, &saved)?,
+                measure(&client_items, &none)?,
+            ),
+            (true, true) => (0, measure(&server_items, &saved)?),
+            (true, false) => (0, measure(&client_items, &none)?),
         };
         Ok(Self {
-            client_items: convert(settings.client)?,
-            server_items: convert(settings.server)?,
+            client_items,
+            server_items,
             is_client,
             standalone,
-            state: Arc::new(Mutex::new(BoundedPeerMap::new())),
+            local: None,
+            send_len,
+            read_len,
+            inner: Arc::new(Mutex::new(HeaderState::default())),
             crypto: c,
         })
     }
 
-    pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
-        let items = if self.is_client {
-            &self.client_items
-        } else {
-            &self.server_items
-        };
-        let mut map = self.state.lock().unwrap();
-        let mut captures: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut hdr = Vec::new();
-        for item in items {
-            let seg = if !item.static_bytes.is_empty() {
-                item.static_bytes.clone()
-            } else if !item.reuse.is_empty() {
-                captures
-                    .get(&item.reuse)
-                    .or_else(|| map.get(&peer).and_then(|vars| vars.get(&item.reuse)))
-                    .cloned()
-                    .ok_or_else(|| {
-                        Error::new(format!("header-custom udp missing var {:?}", item.reuse))
-                    })?
-            } else {
-                fill_random_bytes(
-                    self.crypto,
-                    item.rand_len,
-                    item.rand_byte_min,
-                    item.rand_byte_max,
-                )
-            };
-            if !item.capture.is_empty() {
-                captures.insert(item.capture.clone(), seg.clone());
-            }
-            hdr.extend_from_slice(&seg);
-        }
-        if !captures.is_empty() {
-            map.get_or_insert_with(peer, HashMap::new).extend(captures);
-        }
-        drop(map);
-        let mut out = Vec::with_capacity(hdr.len() + plain.len());
-        out.extend_from_slice(&hdr);
-        out.extend_from_slice(plain);
-        Ok(out)
+    /// The local socket address, for the `local_*` / `dst_*` metadata of
+    /// transforms (Go's `PacketConn.LocalAddr()`). Unset: those names are
+    /// unknown and a transform using them fails.
+    pub fn set_local_addr(&mut self, local: Option<SocketAddr>) {
+        self.local = local;
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeaderState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The datagram for `plain` to `peer`. A standalone client's handshake
+    /// request is dropped here: use [`Self::seal_datagrams`].
+    pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal_datagrams(peer, plain).map(|sealed| sealed.wire)
+    }
+
+    /// Like [`Self::seal`], with the handshake request a standalone client
+    /// has to send first (once per peer, again after the 5 s state TTL).
+    pub fn seal_datagrams(&self, peer: SocketAddr, plain: &[u8]) -> Result<HeaderCustomSeal> {
+        self.seal_at(peer, plain, Instant::now())
+    }
+
+    fn seal_at(&self, peer: SocketAddr, plain: &[u8], now: Instant) -> Result<HeaderCustomSeal> {
+        let key = peer.to_string();
+        let mut inner = self.lock();
+        if self.standalone {
+            let mut before = Vec::new();
+            if self.is_client && !inner.state.contains(&key, now) {
+                match inner.pending.get_mut(&peer) {
+                    Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_RETRY => {}
+                    Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT => {
+                        p.sent = now;
+                        before.push(p.request.clone());
+                    }
+                    _ => {
+                        let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
+                        let request = evaluate_items(&self.client_items, &mut ctx, self.crypto)
+                            .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
+                        let vars = ctx.vars;
+                        insert_pending(&mut inner.pending, peer, now, vars, request.clone());
+                        before.push(request);
+                    }
+                }
+            }
+            return Ok(HeaderCustomSeal {
+                before,
+                wire: plain.to_vec(),
+            });
+        }
+
+        let items = if self.is_client {
+            &self.client_items
+        } else {
+            &self.server_items
+        };
+        let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
+        if let Some(vars) = inner.state.get(&key, now) {
+            ctx.vars = vars;
+        } else if !inner.last_vars.is_empty() {
+            ctx.vars = inner.last_vars.clone();
+        }
+        let header = evaluate_items(items, &mut ctx, self.crypto)
+            .map_err(|e| Error::new(format!("header-custom udp: {e}")))?;
+        ensure!(
+            header.len() == self.send_len,
+            "header-custom udp header size mismatch"
+        );
+        inner.state.set(&key, &ctx.vars, now);
+        drop(inner);
+        let mut wire = header;
+        wire.extend_from_slice(plain);
+        Ok(HeaderCustomSeal {
+            before: Vec::new(),
+            wire,
+        })
+    }
+
+    /// The payload of `wire` from `peer`; an error when the header does not
+    /// match or the datagram was a standalone handshake (see
+    /// [`Self::open_datagram`]).
     pub fn open(&self, peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
+        match self.open_datagram(peer, wire)?.payload {
+            Some(payload) => Ok(payload),
+            None => bail!("header-custom udp handshake datagram"),
+        }
+    }
+
+    /// Reads one datagram from `peer`: the payload, or (standalone) a
+    /// consumed handshake datagram and the reply for the peer.
+    pub fn open_datagram(&self, peer: SocketAddr, wire: &[u8]) -> Result<HeaderCustomOpen> {
+        self.open_at(peer, wire, Instant::now())
+    }
+
+    fn open_at(&self, peer: SocketAddr, wire: &[u8], now: Instant) -> Result<HeaderCustomOpen> {
+        let key = peer.to_string();
+        let mut inner = self.lock();
+        if self.standalone {
+            let mut opened = HeaderCustomOpen {
+                payload: Some(wire.to_vec()),
+                replies: Vec::new(),
+            };
+            if wire.len() != self.read_len {
+                return Ok(opened);
+            }
+            if self.is_client {
+                let waiter = inner
+                    .pending
+                    .get(&peer)
+                    .filter(|p| now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT)
+                    .map(|p| p.vars.clone());
+                if let Some(waiter) = waiter {
+                    if let Some(vars) =
+                        match_items(&self.server_items, wire, self.read_len, Some(&waiter))
+                    {
+                        inner.state.set(&key, &vars, now);
+                        inner.pending.remove(&peer);
+                        opened.payload = None;
+                    }
+                }
+            } else if let Some(vars) = match_items(&self.client_items, wire, self.read_len, None) {
+                let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
+                ctx.vars = vars;
+                let reply = evaluate_items(&self.server_items, &mut ctx, self.crypto)
+                    .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
+                inner.state.set(&key, &ctx.vars, now);
+                opened.payload = None;
+                opened.replies.push(reply);
+            }
+            return Ok(opened);
+        }
+
         let items = if self.is_client {
             &self.server_items
         } else {
             &self.client_items
         };
-        let mut map = self.state.lock().unwrap();
-        let mut captures: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut offset = 0usize;
-        for item in items {
-            let expected_reuse = if !item.reuse.is_empty() {
-                let v = captures
-                    .get(&item.reuse)
-                    .or_else(|| map.get(&peer).and_then(|vars| vars.get(&item.reuse)))
-                    .ok_or_else(|| {
-                        Error::new(format!("header-custom udp missing var {:?}", item.reuse))
-                    })?;
-                Some(v.as_slice())
-            } else {
-                None
-            };
-            let len = if !item.static_bytes.is_empty() {
-                item.static_bytes.len()
-            } else if let Some(exp) = expected_reuse {
-                exp.len()
-            } else {
-                item.rand_len
-            };
-            ensure!(
-                wire.len() >= offset + len,
-                "header-custom udp packet too short"
-            );
-            let seg = &wire[offset..offset + len];
-            if !item.static_bytes.is_empty() {
-                ensure!(
-                    seg == item.static_bytes.as_slice(),
-                    "header-custom udp static mismatch"
-                );
-            } else if let Some(exp) = expected_reuse {
-                ensure!(seg == exp, "header-custom udp reuse mismatch");
-            }
-            if !item.capture.is_empty() {
-                captures.insert(item.capture.clone(), seg.to_vec());
-            }
-            offset += len;
-        }
-        if !captures.is_empty() {
-            map.get_or_insert_with(peer, HashMap::new).extend(captures);
-        }
-        Ok(wire[offset..].to_vec())
+        let initial = inner.state.get(&key, now);
+        let Some(vars) = match_items(items, wire, self.read_len, initial.as_ref()) else {
+            bail!("header-custom udp header mismatch");
+        };
+        inner.state.set(&key, &vars, now);
+        inner.last_vars = vars;
+        drop(inner);
+        Ok(HeaderCustomOpen {
+            payload: Some(wire[self.read_len..].to_vec()),
+            replies: Vec::new(),
+        })
     }
+
+    #[cfg(test)]
+    fn state_len(&self) -> usize {
+        self.lock().state.len()
+    }
+}
+
+/// Remembers a sent handshake request, within [`MAX_STATE_ENTRIES`].
+fn insert_pending(
+    pending: &mut HashMap<SocketAddr, PendingHandshake>,
+    peer: SocketAddr,
+    now: Instant,
+    vars: Vars,
+    request: Vec<u8>,
+) {
+    if pending.len() >= MAX_STATE_ENTRIES && !pending.contains_key(&peer) {
+        pending.retain(|_, p| now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT);
+        if pending.len() >= MAX_STATE_ENTRIES {
+            let oldest = pending.iter().min_by_key(|(_, p)| p.sent).map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                pending.remove(&oldest);
+            }
+        }
+    }
+    pending.insert(
+        peer,
+        PendingHandshake {
+            sent: now,
+            vars,
+            request,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,26 +1710,47 @@ impl UdpLayers {
         self.layers.is_empty()
     }
 
-    /// Encodes one datagram for `peer`. Returns the noise datagrams to send
-    /// first (as they are, outside any obfuscation) and the datagram.
+    /// Encodes one datagram for `peer`. Returns the datagrams to send first
+    /// and the datagram. The first are the noise datagrams (as they are,
+    /// outside any obfuscation) and the handshake requests of a standalone
+    /// `header-custom` client (already through the layers below it).
     pub fn seal(&self, peer: SocketAddr, payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
-        let mut noise_out = Vec::new();
-        let mut buf = payload.to_vec();
-        for layer in &self.layers {
+        let mut first = Vec::new();
+        let wire = self.seal_from(peer, 0, payload.to_vec(), &mut first)?;
+        Ok((first, wire))
+    }
+
+    /// Runs `buf` through the layers from index `start` on; datagrams that go
+    /// out ahead of it are appended to `first`.
+    fn seal_from(
+        &self,
+        peer: SocketAddr,
+        start: usize,
+        mut buf: Vec<u8>,
+        first: &mut Vec<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        for (index, layer) in self.layers.iter().enumerate().skip(start) {
             match layer {
                 UdpLayer::Filter(_) | UdpLayer::Realm(_) => {}
-                UdpLayer::Noise(noise) => noise_out.extend(noise.take_noise_packets(peer)),
+                UdpLayer::Noise(noise) => first.extend(noise.take_noise_packets(peer)),
                 UdpLayer::MkcpOriginal => buf = mkcp_original_seal(&buf)?,
                 UdpLayer::MkcpAes128Gcm(aead) => buf = aead.seal(&buf)?,
                 UdpLayer::MkcpHeader(hdr) => buf = hdr.seal(&buf),
-                UdpLayer::HeaderCustom(custom) => buf = custom.seal(peer, &buf)?,
+                UdpLayer::HeaderCustom(custom) => {
+                    let sealed = custom.seal_datagrams(peer, &buf)?;
+                    for request in sealed.before {
+                        let request = self.seal_from(peer, index + 1, request, first)?;
+                        first.push(request);
+                    }
+                    buf = sealed.wire;
+                }
                 UdpLayer::Sudoku(s) => buf = s.encode_udp(&buf),
                 UdpLayer::Xdns(xdns) => buf = xdns.seal(peer, &buf)?,
                 UdpLayer::Xicmp(xicmp) => buf = xicmp.seal(peer, &buf)?,
                 UdpLayer::Xmc(xmc) => buf = xmc.encode_udp(&buf)?,
             }
         }
-        Ok((noise_out, buf))
+        Ok(buf)
     }
 
     /// Whether `filter` lets datagrams from `ip` in.
@@ -1524,13 +1762,24 @@ impl UdpLayers {
     }
 
     /// Decodes one datagram from `peer` (already without `salamander`);
-    /// `None` drops it: filtered, malformed, or a realm punch packet.
+    /// `None` drops it: filtered, malformed, a realm punch packet, or a
+    /// standalone `header-custom` handshake (use [`Self::open_with_replies`]
+    /// to answer those).
     pub fn open(&self, peer: SocketAddr, wire: &[u8]) -> Option<Vec<u8>> {
+        self.open_with_replies(peer, wire)?.payload
+    }
+
+    /// Like [`Self::open`], also returning the datagrams to send back to
+    /// `peer` (a standalone `header-custom` server's handshake reply, already
+    /// through the layers below it, before `salamander`). `None` drops the
+    /// datagram; `payload: None` means it was consumed (a handshake).
+    pub fn open_with_replies(&self, peer: SocketAddr, wire: &[u8]) -> Option<UdpOpened> {
         if !self.permits(peer.ip()) {
             return None;
         }
+        let mut replies = Vec::new();
         let mut buf = wire.to_vec();
-        for layer in self.layers.iter().rev() {
+        for (index, layer) in self.layers.iter().enumerate().rev() {
             buf = match layer {
                 UdpLayer::Filter(_) | UdpLayer::Noise(_) => buf,
                 // Punch control packets are dropped; datagrams pass.
@@ -1543,15 +1792,43 @@ impl UdpLayers {
                 UdpLayer::MkcpOriginal => mkcp_original_open(&buf).ok()?,
                 UdpLayer::MkcpAes128Gcm(aead) => aead.open(&buf).ok()?,
                 UdpLayer::MkcpHeader(hdr) => hdr.open(&buf).ok()?,
-                UdpLayer::HeaderCustom(custom) => custom.open(peer, &buf).ok()?,
+                UdpLayer::HeaderCustom(custom) => {
+                    let opened = custom.open_datagram(peer, &buf).ok()?;
+                    for reply in opened.replies {
+                        let reply = self.seal_from(peer, index + 1, reply, &mut replies).ok()?;
+                        replies.push(reply);
+                    }
+                    match opened.payload {
+                        Some(payload) => payload,
+                        None => {
+                            return Some(UdpOpened {
+                                payload: None,
+                                replies,
+                            })
+                        }
+                    }
+                }
                 UdpLayer::Sudoku(s) => s.decode_udp(&buf).ok()?,
                 UdpLayer::Xdns(xdns) => xdns.open(peer, &buf).ok()?,
                 UdpLayer::Xicmp(xicmp) => xicmp.open(peer, &buf).ok()?,
                 UdpLayer::Xmc(xmc) => xmc.decode_udp(&buf).ok()?,
             };
         }
-        Some(buf)
+        Some(UdpOpened {
+            payload: Some(buf),
+            replies,
+        })
     }
+}
+
+/// What [`UdpLayers::open_with_replies`] makes of a datagram.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UdpOpened {
+    /// The decoded datagram; `None` when a layer consumed it.
+    pub payload: Option<Vec<u8>>,
+    /// Datagrams to send back to the peer, as the wire form (before
+    /// `salamander`).
+    pub replies: Vec<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -1636,6 +1913,15 @@ mod tests {
                 {"type": "mkcp-legacy", "settings": {"header": hdr, "value": "example.org"}}
             ]));
         }
+    }
+
+    fn custom_udp(settings: serde_json::Value, client: bool) -> HeaderCustomUdp {
+        HeaderCustomUdp::from_settings(
+            &CRYPTO,
+            super::super::settings("header-custom", &settings).unwrap(),
+            client,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1737,16 +2023,342 @@ mod tests {
 
     #[test]
     fn header_custom_rejects_invalid_packet_without_storing_peer() {
-        let settings: HeaderCustomUdpSettings = serde_json::from_value(serde_json::json!({
-            "client": [{"type": "hex", "packet": "cafebabe"}, {"rand": 4, "capture": "sid"}],
-            "server": [{"type": "str", "packet": "OK"}, {"reuse": "sid"}]
-        }))
-        .unwrap();
-        let server = HeaderCustomUdp::from_settings(&CRYPTO, settings, false).unwrap();
+        let server = custom_udp(
+            serde_json::json!({
+                "client": [{"type": "hex", "packet": "cafebabe"}, {"rand": 4, "capture": "sid"}],
+                "server": [{"type": "str", "packet": "OK"}, {"reuse": "sid"}]
+            }),
+            false,
+        );
         for port in 1..=10u16 {
             let peer: SocketAddr = format!("10.0.0.1:{port}").parse().unwrap();
             assert!(server.open(peer, b"deadbeef1234payload").is_err());
         }
-        assert_eq!(server.state.lock().unwrap().len(), 0);
+        assert_eq!(server.state_len(), 0);
+    }
+
+    // ---- header-custom, hand-derived from Go's udp.go / udp_runtime_test.go
+
+    fn pair(settings: serde_json::Value) -> (HeaderCustomUdp, HeaderCustomUdp) {
+        (
+            custom_udp(settings.clone(), true),
+            custom_udp(settings, false),
+        )
+    }
+
+    fn peer(port: u16) -> SocketAddr {
+        format!("203.0.113.9:{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn header_custom_prefix_fixed_wire_bytes() {
+        // Go `udpCustomClientConn.WriteTo`: evaluated client items, then the
+        // payload; the server cuts `read` = 4 bytes after matching.
+        let (client, server) = pair(serde_json::json!({
+            "client": [{"type": "hex", "packet": "cafebabe"}],
+            "server": [{"type": "str", "packet": "OK"}]
+        }));
+        let p = peer(1);
+        let wire = client.seal(p, b"DATA").unwrap();
+        assert_eq!(wire, [0xca, 0xfe, 0xba, 0xbe, b'D', b'A', b'T', b'A']);
+        assert_eq!(server.open(p, &wire).unwrap(), b"DATA");
+        let wire = server.seal(p, b"REPLY").unwrap();
+        assert_eq!(wire, b"OKREPLY");
+        assert_eq!(client.open(p, &wire).unwrap(), b"REPLY");
+        // Empty payload is a bare header; the header alone matches.
+        assert_eq!(server.open(p, &[0xca, 0xfe, 0xba, 0xbe]).unwrap(), b"");
+    }
+
+    #[test]
+    fn header_custom_prefix_rand_length_and_range() {
+        // `rand: 4`, `randRange: 42` is 2a2a2a2a (RandBytesBetween 42..42).
+        let (client, server) = pair(serde_json::json!({
+            "client": [{"rand": 4, "randRange": 42}, {"type": "str", "packet": "!"}],
+            "server": [{"rand": 3}]
+        }));
+        let p = peer(2);
+        let wire = client.seal(p, b"xy").unwrap();
+        assert_eq!(wire, [0x2a, 0x2a, 0x2a, 0x2a, b'!', b'x', b'y']);
+        assert_eq!(server.open(p, &wire).unwrap(), b"xy");
+        // `rand` matches by length only: any 4 bytes, but `!` is fixed and
+        // the datagram must be at least 5 bytes.
+        assert_eq!(server.open(p, &[9, 8, 7, 6, b'!', b'z']).unwrap(), b"z");
+        assert!(server.open(p, &[9, 8, 7, 6]).is_err());
+        assert!(server.open(p, &[9, 8, 7, 6, b'?', b'z']).is_err());
+        assert!(server.open(p, &[]).is_err());
+        // The server header is exactly 3 random bytes.
+        let wire = server.seal(p, b"q").unwrap();
+        assert_eq!(wire.len(), 4);
+        assert_eq!(client.open(p, &wire).unwrap(), b"q");
+        assert!(client.open(p, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn header_custom_capture_reuse_transform_across_datagrams() {
+        // Go TestStateUDPResponseReusesPriorCapturedValues, extended with a
+        // transform: the client's captured txid (2a2a) comes back as
+        // concat(txid, ff) and the client matches it against its saved state.
+        let (client, server) = pair(serde_json::json!({
+            "client": [{"type": "hex", "packet": "cafe"}, {"rand": 2, "randRange": 42, "capture": "txid"}],
+            "server": [
+                {"transform": {"op": "concat", "args": [{"reuse": "txid"}, {"bytes": [255]}]}},
+                {"reuse": "txid"}
+            ]
+        }));
+        let p = peer(3);
+        let up = client.seal(p, b"one").unwrap();
+        assert_eq!(up, [0xca, 0xfe, 0x2a, 0x2a, b'o', b'n', b'e']);
+        assert_eq!(server.open(p, &up).unwrap(), b"one");
+        for i in 0..3u8 {
+            let down = server.seal(p, &[i]).unwrap();
+            assert_eq!(down, [0x2a, 0x2a, 0xff, 0x2a, 0x2a, i]);
+            assert_eq!(client.open(p, &down).unwrap(), [i]);
+        }
+        // A reply with another txid does not match the client's state.
+        assert!(client.open(p, &[1, 1, 0xff, 1, 1, 0]).is_err());
+        // The server saw txid in the datagram it opened; a different peer
+        // has its own variables.
+        let p2 = peer(4);
+        let client2 = custom_udp(
+            serde_json::json!({
+                "client": [{"type": "hex", "packet": "cafe"}, {"rand": 2, "randRange": 7, "capture": "txid"}],
+                "server": [
+                    {"transform": {"op": "concat", "args": [{"reuse": "txid"}, {"bytes": [255]}]}},
+                    {"reuse": "txid"}
+                ]
+            }),
+            true,
+        );
+        let up2 = client2.seal(p2, b"two").unwrap();
+        assert_eq!(&up2[2..4], [7, 7]);
+        assert_eq!(server.open(p2, &up2).unwrap(), b"two");
+        assert_eq!(server.seal(p2, b"").unwrap(), [7, 7, 0xff, 7, 7]);
+        assert_eq!(server.seal(p, b"").unwrap(), [0x2a, 0x2a, 0xff, 0x2a, 0x2a]);
+        assert_eq!(client2.open(p2, &[7, 7, 0xff, 7, 7, 1]).unwrap(), [1]);
+    }
+
+    #[test]
+    fn header_custom_state_expires_after_ttl_and_falls_back_to_last_match() {
+        let (client, server) = pair(serde_json::json!({
+            "client": [{"rand": 2, "randRange": 5, "capture": "id"}],
+            "server": [{"reuse": "id"}]
+        }));
+        let now = Instant::now();
+        let p = peer(5);
+        assert!(server.seal_at(p, b"", now).is_err(), "no variable yet");
+        let up = client.seal_at(p, b"a", now).unwrap().wire;
+        assert_eq!(server.open_at(p, &up, now).unwrap().payload.unwrap(), b"a");
+        let later = now + Duration::from_secs(6);
+        // The peer's state expired; Go then uses the last matched datagram's
+        // variables, from any peer.
+        assert_eq!(server.seal_at(peer(6), b"", later).unwrap().wire, [5, 5]);
+        // Expired entries stay until the key is read again or the cap bites.
+        assert_eq!(server.state_len(), 2);
+        assert!(server.lock().state.get(&p.to_string(), later).is_none());
+        assert_eq!(server.state_len(), 1);
+    }
+
+    #[test]
+    fn header_custom_metadata_comes_from_the_peer_address() {
+        // Go TestMetadataUDPStandaloneWriteUsesRemotePort (prefix flavour):
+        // the sender evaluates `remote_port` with the peer's port. The
+        // receiver's match context has no addresses, so Go does not accept
+        // such an item either.
+        let mut client = custom_udp(
+            serde_json::json!({"client": [{"transform": {"op": "be16", "args": [{"metadata": "remote_port"}]}},
+                {"transform": {"op": "be32", "args": [{"metadata": "dst_ip4_u32"}]}}]}),
+            true,
+        );
+        let p: SocketAddr = "203.0.113.9:54321".parse().unwrap();
+        let err = client.seal(p, b"x").unwrap_err();
+        assert!(err.to_string().contains("unknown metadata"), "{err}");
+        client.set_local_addr(Some("10.0.0.1:3478".parse().unwrap()));
+        let wire = client.seal(p, b"x").unwrap();
+        assert_eq!(wire, [0xd4, 0x31, 10, 0, 0, 1, b'x']);
+        let server = custom_udp(
+            serde_json::json!({"client": [{"transform": {"op": "be16", "args": [{"metadata": "remote_port"}]}}]}),
+            false,
+        );
+        assert!(server.open(p, &wire[..3]).is_err());
+    }
+
+    #[test]
+    fn header_custom_standalone_handshake_then_raw_datagrams() {
+        // Go `NewConnClientUDPStandalone` / `...ServerUDPStandalone`: the
+        // client's first write sends the evaluated client items, the server
+        // answers with the evaluated server items (variables from the
+        // request), then datagrams go as they are.
+        let cfg = serde_json::json!({"mode": "standalone",
+            "client": [{"type": "hex", "packet": "0102"}, {"rand": 2, "randRange": 9, "capture": "sid"}],
+            "server": [{"type": "str", "packet": "OK"}, {"reuse": "sid"}]
+        });
+        let (client, server) = pair(cfg);
+        assert!(client.standalone && server.standalone);
+        let p = peer(7);
+        let t0 = Instant::now();
+
+        let sealed = client.seal_at(p, b"first", t0).unwrap();
+        assert_eq!(sealed.before, vec![vec![1, 2, 9, 9]]);
+        assert_eq!(sealed.wire, b"first");
+        // Until the reply arrives the request is not repeated at once...
+        let again = client
+            .seal_at(p, b"second", t0 + Duration::from_millis(10))
+            .unwrap();
+        assert!(again.before.is_empty());
+        assert_eq!(again.wire, b"second");
+        // ...but after the retry delay, as the same bytes.
+        let retry = client
+            .seal_at(p, b"third", t0 + Duration::from_millis(1500))
+            .unwrap();
+        assert_eq!(retry.before, vec![vec![1, 2, 9, 9]]);
+
+        // The server consumes the request and answers; payload is not framed.
+        let got = server.open_at(p, &[1, 2, 9, 9], t0).unwrap();
+        assert_eq!(got.payload, None);
+        assert_eq!(got.replies, vec![b"OK\x09\x09".to_vec()]);
+        let got = server.open_at(p, b"first", t0).unwrap();
+        assert_eq!(got.payload.as_deref(), Some(&b"first"[..]));
+        assert!(got.replies.is_empty());
+        assert_eq!(server.seal(p, b"down").unwrap(), b"down");
+
+        // A reply that is not the expected one is payload, not a handshake.
+        let bogus = client.open_at(p, b"OK\x01\x01", t0).unwrap();
+        assert_eq!(bogus.payload.as_deref(), Some(&b"OK\x01\x01"[..]));
+        let done = client.open_at(p, b"OK\x09\x09", t0).unwrap();
+        assert_eq!(done.payload, None);
+        let sealed = client
+            .seal_at(p, b"data", t0 + Duration::from_secs(1))
+            .unwrap();
+        assert!(sealed.before.is_empty());
+        assert_eq!(sealed.wire, b"data");
+        // The state lives 5 s (Go's stateStore); then a new handshake.
+        let sealed = client
+            .seal_at(p, b"data", t0 + Duration::from_secs(7))
+            .unwrap();
+        assert_eq!(sealed.before.len(), 1);
+        // A datagram that happens to have the reply's length but does not
+        // match is payload.
+        let plain = client.open_at(peer(8), b"OK\x09\x09", t0).unwrap();
+        assert_eq!(plain.payload.as_deref(), Some(&b"OK\x09\x09"[..]));
+    }
+
+    #[test]
+    fn header_custom_standalone_through_layers() {
+        let cfg = serde_json::json!([
+            {"type": "header-custom", "settings": {"mode": "standalone",
+                "client": [{"type": "str", "packet": "HELLO"}],
+                "server": [{"type": "str", "packet": "WORLD"}]}},
+            {"type": "header-dtls"}
+        ]);
+        let client = compile(cfg.clone(), true).unwrap();
+        let server = compile(cfg, false).unwrap();
+        let p = peer(9);
+        let (first, wire) = client.seal(p, b"payload").unwrap();
+        // The handshake goes through the layer below (dtls: 13 byte header).
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].len(), 13 + 5);
+        assert!(first[0].ends_with(b"HELLO"));
+        assert_eq!(wire.len(), 13 + 7);
+        let got = server.open_with_replies(p, &first[0]).unwrap();
+        assert_eq!(got.payload, None);
+        assert_eq!(got.replies.len(), 1);
+        assert!(got.replies[0].ends_with(b"WORLD"));
+        // `open` alone drops a handshake.
+        assert!(server.open(p, &first[0]).is_none());
+        assert_eq!(server.open(p, &wire).unwrap(), b"payload");
+        let done = client.open_with_replies(p, &got.replies[0]).unwrap();
+        assert_eq!(done.payload, None);
+        let (first, _) = client.seal(p, b"more").unwrap();
+        assert!(first.is_empty());
+    }
+
+    #[test]
+    fn header_custom_settings_modes_and_nulls() {
+        let compile_hc = |settings: serde_json::Value| {
+            UdpLayer::compile(&CRYPTO, "header-custom", &settings, true)
+        };
+        assert!(compile_hc(serde_json::json!({"mode": "bogus"})).is_err());
+        for settings in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"mode": null, "client": null, "server": null}),
+            serde_json::json!({"mode": "prefix", "client": [], "server": null}),
+            serde_json::json!({"mode": "standalone", "client": null}),
+        ] {
+            assert!(compile_hc(settings).unwrap().is_some());
+        }
+        // Empty lists add no header.
+        let c = custom_udp(serde_json::json!({}), true);
+        assert_eq!(c.seal(peer(1), b"x").unwrap(), b"x");
+        assert_eq!(c.open(peer(1), b"x").unwrap(), b"x");
+        // Item validation as Go's Build: unknown variable, two kinds.
+        assert!(compile_hc(serde_json::json!({"client": [{"reuse": "nope"}]})).is_err());
+        assert!(compile_hc(serde_json::json!({"client": [{"rand": 1, "reuse": "a"}]})).is_err());
+        assert!(
+            compile_hc(serde_json::json!({"client": [{"rand": 1, "randRange": "0-300"}]})).is_err()
+        );
+    }
+
+    #[test]
+    fn header_custom_state_is_bounded() {
+        let (client, server) = pair(serde_json::json!({
+            "client": [{"rand": 2, "capture": "id"}],
+            "server": [{"reuse": "id"}]
+        }));
+        let now = Instant::now();
+        for i in 0..(MAX_STATE_ENTRIES as u32 + 500) {
+            let p: SocketAddr = format!("10.{}.{}.1:{}", (i >> 8) & 255, i & 255, 1000 + i % 50)
+                .parse()
+                .unwrap();
+            let up = client.seal_at(p, b"x", now).unwrap().wire;
+            server.open_at(p, &up, now).unwrap();
+            assert!(server.state_len() <= MAX_STATE_ENTRIES);
+        }
+        assert_eq!(server.state_len(), MAX_STATE_ENTRIES);
+
+        let (sc, _) = pair(serde_json::json!({"mode": "standalone",
+            "client": [{"rand": 2}], "server": [{"rand": 2}]}));
+        for i in 0..(MAX_STATE_ENTRIES as u32 + 500) {
+            let p: SocketAddr = format!("10.{}.{}.2:9", (i >> 8) & 255, i & 255)
+                .parse()
+                .unwrap();
+            sc.seal_at(p, b"x", now).unwrap();
+            assert!(sc.lock().pending.len() <= MAX_STATE_ENTRIES);
+        }
+    }
+
+    #[test]
+    fn header_custom_survives_hostile_datagrams() {
+        let items = serde_json::json!({
+            "client": [{"type": "hex", "packet": "ca"}, {"rand": 3, "capture": "a"},
+                {"transform": {"op": "slice", "args": [{"reuse": "a"}, {"u64": 1}, {"u64": 2}]}}],
+            "server": [{"reuse": "a"}, {"transform": {"op": "pad", "args": [{"reuse": "a"}, {"u64": 5}, {"bytes": [1]}]}}]
+        });
+        let mut standalone = items.clone();
+        standalone["mode"] = "standalone".into();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for cfg in [items, standalone] {
+            for is_client in [true, false] {
+                let hc = custom_udp(cfg.clone(), is_client);
+                for len in (0..40).chain([1500, 4096, 65_535]) {
+                    let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                    let _ = hc.open(peer(1 + (len % 7) as u16), &data);
+                    let _ = hc.seal_datagrams(peer(1), &data);
+                }
+                for data in [
+                    &[0xca][..],
+                    &[0xca, 1, 2, 3, 2, 3],
+                    &[0xca, 1, 2, 3, 2, 3, 9],
+                ] {
+                    let _ = hc.open_datagram(peer(2), data);
+                }
+            }
+        }
     }
 }

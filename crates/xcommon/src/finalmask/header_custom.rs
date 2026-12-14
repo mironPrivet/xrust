@@ -205,6 +205,24 @@ impl StateStore {
             .insert(key.to_owned(), (vars.clone(), now + self.ttl));
     }
 
+    /// Whether `key` has a live entry (no copy of the variables); an expired
+    /// entry is dropped.
+    pub fn contains(&mut self, key: &str, now: Instant) -> bool {
+        match self.entries.get(key) {
+            None => false,
+            Some((_, expires)) if now > *expires => {
+                self.entries.remove(key);
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// Drops the entry for `key`.
+    pub fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
