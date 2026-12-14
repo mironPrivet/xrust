@@ -641,7 +641,8 @@ def main():
         })
         manifest = Path(__file__).with_name("Cargo.toml")
         version = tomllib.loads(manifest.read_text())["package"]["version"]
-        assert status["isStarted"] and status["version"] == version, status
+        # The node shows `semver.coerce` of the first `version` line: 26.11.10-xrust.<build>.
+        assert status["isStarted"] and status["version"].startswith(f"{version}-xrust."), status
         api("stats/get-system-stats")
         print("PASS stock Remnanode 3.4.3 started Rust from abstract socket and read gRPC system stats")
 

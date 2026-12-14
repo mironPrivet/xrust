@@ -3,7 +3,7 @@
 # patch-remnawave-xrust.sh
 #
 # Interactive & CLI patcher for Remnawave Panel (v3.x / docs.rw) that adds
-# XRUST v34 core support to the Monaco config editor and WASM validator:
+# XRUST v43 core support to the Monaco config editor and WASM validator:
 #   1. Built-in tblocker in routing.rules[]:
 #        - action ("blockTraffic", "banIP", "banUser" — string or array)
 #        - ipBanDuration  (e.g. "30m", "1h30m", "1d12h"; units s/m/h/d)
@@ -30,6 +30,13 @@
 #        - sockopt.trustedProxyProtocolSources (CIDR array)
 #        - finalmask.tcp (filter, realm, header/http, header/dns, noise) & finalmask.udp (filter, udphop)
 #        - observatory.probeURL alias & legacy reverse: { bridges, portals }
+#   9. Core name in the node list, node card and node details:
+#        - versions.xray "26.11.10-xrust.v42" from /api/ responses is shown as
+#          "xrust 26.11.10 (v42)" (XHR/fetch wrapper, fail-open); plain Xray
+#          versions stay as they are
+#        - locales/{en,ru,fa,zh}/remnawave.json: "Xray V." / "Xray Core version"
+#          labels become neutral "Core v." / "Core version" (backed up and
+#          restored like the other files)
 #
 # Interactive mode (default when run with no mode flags):
 #   sh patch-remnawave-xrust.sh
@@ -161,8 +168,8 @@ t() {
     key="$1"
     if [ "$LANG_CODE" = "ru" ]; then
         case "$key" in
-            banner_title)      printf 'XRUST v34 — Патчер панели Remnawave' ;;
-            banner_sub)        printf 'Поддержка всех расширений XRUST v34 в редакторе и WASM-валидаторе' ;;
+            banner_title)      printf 'XRUST v43 — Патчер панели Remnawave' ;;
+            banner_sub)        printf 'Поддержка всех расширений XRUST v43 в редакторе и WASM-валидаторе' ;;
             select_dir_title)  printf 'Выберите директорию с Remnawave Panel (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ — выбор, Enter — подтвердить)' ;;
             manual_dir_opt)    printf 'Ввести путь вручную...' ;;
@@ -197,8 +204,8 @@ t() {
         esac
     else
         case "$key" in
-            banner_title)      printf 'XRUST v34 — Remnawave Panel Patcher' ;;
-            banner_sub)        printf 'Adds full XRUST v34 support to Monaco editor & WASM validator' ;;
+            banner_title)      printf 'XRUST v43 — Remnawave Panel Patcher' ;;
+            banner_sub)        printf 'Adds full XRUST v43 support to Monaco editor & WASM validator' ;;
             select_dir_title)  printf 'Select Remnawave Panel directory (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ to move, Enter to confirm)' ;;
             manual_dir_opt)    printf 'Enter path manually...' ;;
@@ -508,16 +515,16 @@ if (!mode || !assetsDir) {
     process.exit(1);
 }
 
-const PATCH_MARKER_START = '// === XRUST_PATCH_START v34 ===';
-const PATCH_MARKER_END   = '// === XRUST_PATCH_END v34 ===';
+const PATCH_MARKER_START = '// === XRUST_PATCH_START v43 ===';
+const PATCH_MARKER_END   = '// === XRUST_PATCH_END v43 ===';
 const SCHEMA_MARKER_KEY  = 'x-xrust-patched';
-const SCHEMA_MARKER_VAL  = 'v34';
+const SCHEMA_MARKER_VAL  = 'v43';
 
 const SCHEMA_FILES = ['xray.schema.json', 'xray.schema.cn.json'];
 const WASM_EXEC_FILE = 'wasm_exec.js';
 
 // -----------------------------------------------------------------------------
-// 1. JSON Schema additions for Monaco Editor (XRUST v34)
+// 1. JSON Schema additions for Monaco Editor (XRUST v43)
 // -----------------------------------------------------------------------------
 const XRUST_VERSION_SCHEMA = {
     title: 'VersionObject (XRUST / Xray)',
@@ -1068,7 +1075,261 @@ function patchXraySchema(schema) {
 }
 
 // -----------------------------------------------------------------------------
-// 2. Runtime WASM validator wrapper appended to wasm_exec.js
+// 2a. Core name in node versions (appended to wasm_exec.js with the validator).
+//
+// Remnawave Node reports the core version as semver.coerce() of the first line
+// of 'rw-core version'. xrust puts its name there as a pre-release, so the
+// panel API returns versions.xray = '26.11.10-xrust.v42'. The frontend prints
+// that string as is (nodes table, node card, node details); the shim rewrites
+// it in /api/ responses to 'xrust 26.11.10 (v42)'. Plain Xray versions
+// ('26.11.10') are left alone. Fail-open: any error returns the original data.
+//
+// wasm_exec.js is a classic script in <head>, so it runs before the module
+// bundle creates its axios instance (XHR adapter) or calls fetch.
+// No backticks, '${' or backslashes below: this text lives in a template literal.
+// -----------------------------------------------------------------------------
+const CORE_NAME_SHIM = `
+(() => {
+    if (globalThis.__XRUST_CORE_NAME_INSTALLED__) return;
+    globalThis.__XRUST_CORE_NAME_INSTALLED__ = true;
+
+    const XRUST_VERSION = /^([0-9]+[.][0-9]+[.][0-9]+)-xrust(?:[.]([0-9A-Za-z.-]+))?$/;
+    const MAX_DEPTH = 12;
+
+    function prettyCoreVersion(value) {
+        if (typeof value !== 'string') return value;
+        const m = XRUST_VERSION.exec(value);
+        if (!m) return value;
+        return 'xrust ' + m[1] + (m[2] ? ' (' + m[2] + ')' : '');
+    }
+
+    // Rewrites every { versions: { xray: '...-xrust...' } } in place.
+    // Returns the number of rewritten values.
+    function rewriteTree(node, depth) {
+        if (node === null || typeof node !== 'object' || depth > MAX_DEPTH) return 0;
+        let changed = 0;
+        if (Array.isArray(node)) {
+            for (let i = 0; i < node.length; i++) changed += rewriteTree(node[i], depth + 1);
+            return changed;
+        }
+        const versions = node.versions;
+        if (versions && typeof versions === 'object' && typeof versions.xray === 'string') {
+            const pretty = prettyCoreVersion(versions.xray);
+            if (pretty !== versions.xray) {
+                versions.xray = pretty;
+                changed++;
+            }
+        }
+        for (const key in node) {
+            if (key === 'versions' || !Object.prototype.hasOwnProperty.call(node, key)) continue;
+            const child = node[key];
+            if (child !== null && typeof child === 'object') changed += rewriteTree(child, depth + 1);
+        }
+        return changed;
+    }
+
+    function isPanelApi(url) {
+        try {
+            if (!url) return false;
+            const u = new URL(String(url), globalThis.location ? globalThis.location.href : undefined);
+            if (globalThis.location && u.origin !== globalThis.location.origin) return false;
+            return u.pathname.indexOf('/api/') === 0;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    // JSON text -> rewritten JSON text, or the same string if nothing to do.
+    function rewriteText(text) {
+        try {
+            if (typeof text !== 'string' || text.indexOf('-xrust') === -1 || text.indexOf('"versions"') === -1) {
+                return text;
+            }
+            const data = JSON.parse(text);
+            return rewriteTree(data, 0) > 0 ? JSON.stringify(data) : text;
+        } catch (_) {
+            return text;
+        }
+    }
+
+    globalThis.__xrustPrettyCoreVersion = prettyCoreVersion;
+    globalThis.__xrustRewriteNodesJson = rewriteText;
+
+    // --- XMLHttpRequest (axios XHR adapter reads responseText) ---------------
+    try {
+        const XHR = globalThis.XMLHttpRequest;
+        const proto = XHR && XHR.prototype;
+        const textDesc = proto && Object.getOwnPropertyDescriptor(proto, 'responseText');
+        const respDesc = proto && Object.getOwnPropertyDescriptor(proto, 'response');
+        const origOpen = proto && proto.open;
+        if (proto && typeof origOpen === 'function' && textDesc && typeof textDesc.get === 'function') {
+            const urlOf = (xhr) => {
+                try {
+                    return xhr.__xrustUrl || xhr.responseURL || '';
+                } catch (_) {
+                    return '';
+                }
+            };
+            const doneOk = (xhr) => {
+                try {
+                    return xhr.readyState === 4;
+                } catch (_) {
+                    return false;
+                }
+            };
+            proto.open = function (method, url) {
+                try {
+                    this.__xrustUrl = url;
+                    this.__xrustRaw = undefined;
+                    this.__xrustText = undefined;
+                } catch (_) { /* fail-open */ }
+                return origOpen.apply(this, arguments);
+            };
+            const rewrittenText = (xhr, raw) => {
+                try {
+                    if (typeof raw !== 'string' || !doneOk(xhr) || !isPanelApi(urlOf(xhr))) return raw;
+                    if (xhr.__xrustRaw === raw) return xhr.__xrustText;
+                    const out = rewriteText(raw);
+                    xhr.__xrustRaw = raw;
+                    xhr.__xrustText = out;
+                    return out;
+                } catch (_) {
+                    return raw;
+                }
+            };
+            Object.defineProperty(proto, 'responseText', {
+                configurable: true,
+                enumerable: textDesc.enumerable,
+                get() {
+                    return rewrittenText(this, textDesc.get.call(this));
+                },
+            });
+            if (respDesc && typeof respDesc.get === 'function') {
+                Object.defineProperty(proto, 'response', {
+                    configurable: true,
+                    enumerable: respDesc.enumerable,
+                    get() {
+                        const raw = respDesc.get.call(this);
+                        try {
+                            if (typeof raw === 'string') return rewrittenText(this, raw);
+                            if (raw && typeof raw === 'object' && this.responseType === 'json'
+                                && doneOk(this) && isPanelApi(urlOf(this))) {
+                                rewriteTree(raw, 0);
+                            }
+                        } catch (_) { /* fail-open */ }
+                        return raw;
+                    },
+                });
+            }
+        }
+    } catch (_) { /* fail-open: leave XHR untouched */ }
+
+    // --- fetch ----------------------------------------------------------------
+    try {
+        const origFetch = globalThis.fetch;
+        const NativeResponse = globalThis.Response;
+        if (typeof origFetch === 'function' && typeof NativeResponse === 'function' && !origFetch.__xrustWrapped) {
+            const wrappedFetch = function (input, init) {
+                const pending = origFetch.apply(this, arguments);
+                let url = '';
+                try {
+                    url = typeof input === 'string' ? input : (input && input.url) || String(input);
+                } catch (_) {
+                    return pending;
+                }
+                if (!isPanelApi(url)) return pending;
+                return pending.then((res) => {
+                    try {
+                        const type = (res.headers && res.headers.get('content-type')) || '';
+                        if (!res.ok || type.indexOf('json') === -1 || res.bodyUsed) return res;
+                        return res.clone().text().then((text) => {
+                            try {
+                                const out = rewriteText(text);
+                                if (out === text) return res;
+                                const headers = new Headers(res.headers);
+                                headers.delete('content-length');
+                                headers.delete('content-encoding');
+                                const copy = new NativeResponse(out, {
+                                    status: res.status,
+                                    statusText: res.statusText,
+                                    headers,
+                                });
+                                try {
+                                    Object.defineProperty(copy, 'url', { value: res.url });
+                                    Object.defineProperty(copy, 'redirected', { value: res.redirected });
+                                } catch (_) { /* cosmetic */ }
+                                return copy;
+                            } catch (_) {
+                                return res;
+                            }
+                        }, () => res);
+                    } catch (_) {
+                        return res;
+                    }
+                });
+            };
+            wrappedFetch.__xrustWrapped = true;
+            globalThis.fetch = wrappedFetch;
+        }
+    } catch (_) { /* fail-open: leave fetch untouched */ }
+})();
+`;
+
+// -----------------------------------------------------------------------------
+// 2b. Neutral core labels in the panel locales (shared by Xray and xrust nodes).
+// Only existing keys are replaced; a namespace marker tells status/apply apart.
+// -----------------------------------------------------------------------------
+const LOCALE_NS_FILE = 'remnawave.json';
+const LOCALE_MARKER_KEY = 'x-xrust-patched';
+const LOCALE_KEYS = {
+    'use-nodes-table-widget.xray-v': {
+        en: 'Core v.', ru: 'Ядро v.', fa: 'نسخه هسته', zh: '核心 V.',
+    },
+    'node-details-card.widget.xray-core-version': {
+        en: 'Core version', ru: 'Версия ядра', fa: 'نسخه هسته', zh: '核心版本',
+    },
+    'node-stats.card.represents-the-uptime-of-the-xray-core': {
+        en: 'Represents the uptime of the core', ru: 'Показывает аптайм ядра',
+        fa: 'نشان‌دهنده آپتایم هسته', zh: '表示核心的运行时间',
+    },
+};
+const LOCALE_LANGS = ['en', 'ru', 'fa', 'zh'];
+
+// <frontend>/locales next to <frontend>/assets (served as /locales/<lng>/<ns>.json).
+function localesDir() {
+    if (process.env.XRUST_LOCALES_DIR) return process.env.XRUST_LOCALES_DIR;
+    for (const candidate of [path.join(assetsDir, '..', 'locales'), path.join(assetsDir, 'locales')]) {
+        if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+}
+
+function localeFiles() {
+    const dir = localesDir();
+    if (!dir) return [];
+    return LOCALE_LANGS
+        .map((lng) => ({ lng, file: path.join(dir, lng, LOCALE_NS_FILE) }))
+        .filter((entry) => fs.existsSync(entry.file));
+}
+
+function patchLocale(data, lng) {
+    for (const [dotted, values] of Object.entries(LOCALE_KEYS)) {
+        const keys = dotted.split('.');
+        const leaf = keys.pop();
+        let node = data;
+        for (const key of keys) {
+            node = node && typeof node === 'object' ? node[key] : undefined;
+        }
+        if (node && typeof node === 'object' && typeof node[leaf] === 'string' && values[lng]) {
+            node[leaf] = values[lng];
+        }
+    }
+    data[LOCALE_MARKER_KEY] = SCHEMA_MARKER_VAL;
+    return data;
+}
+
+// -----------------------------------------------------------------------------
+// 2c. Runtime WASM validator wrapper appended to wasm_exec.js
 // -----------------------------------------------------------------------------
 const WASM_SHIM = `
 ${PATCH_MARKER_START}
@@ -1736,6 +1997,7 @@ ${PATCH_MARKER_START}
         },
     });
 })();
+${CORE_NAME_SHIM}
 ${PATCH_MARKER_END}
 `;
 
@@ -1778,13 +2040,32 @@ function checkStatus() {
         console.log(`  ${WASM_EXEC_FILE}: ${patched ? 'PATCHED (' + SCHEMA_MARKER_VAL + ')' : 'ORIGINAL'}`);
         if (!patched) allPatched = false;
     }
+    // Locales are optional: a panel build without them still gets the version rewrite.
+    const locales = localeFiles();
+    if (locales.length === 0) {
+        console.log(`  locales/*/${LOCALE_NS_FILE}: MISSING (labels not patched)`);
+    }
+    for (const { lng, file } of locales) {
+        let patched = false;
+        try {
+            patched = JSON.parse(fs.readFileSync(file, 'utf8'))[LOCALE_MARKER_KEY] === SCHEMA_MARKER_VAL;
+        } catch (_) { /* unreadable counts as not patched */ }
+        console.log(`  locales/${lng}/${LOCALE_NS_FILE}: ${patched ? 'PATCHED (' + SCHEMA_MARKER_VAL + ')' : 'ORIGINAL'}`);
+        if (!patched) allPatched = false;
+    }
     process.exit(allPatched ? 0 : 2);
 }
 
 function restoreFiles() {
     let restored = 0;
-    for (const name of [...SCHEMA_FILES, WASM_EXEC_FILE]) {
-        const p = path.join(assetsDir, name);
+    const targets = [...SCHEMA_FILES, WASM_EXEC_FILE].map((name) => ({ name, p: path.join(assetsDir, name) }));
+    const dir = localesDir();
+    if (dir) {
+        for (const lng of LOCALE_LANGS) {
+            targets.push({ name: `locales/${lng}/${LOCALE_NS_FILE}`, p: path.join(dir, lng, LOCALE_NS_FILE) });
+        }
+    }
+    for (const { name, p } of targets) {
         const bak = origPath(p);
         if (fs.existsSync(bak)) {
             fs.copyFileSync(bak, p);
@@ -1826,6 +2107,22 @@ function applyPatch() {
     }
     fs.writeFileSync(wp, js.trimEnd() + '\n' + WASM_SHIM, 'utf8');
     console.log(`  patched ${WASM_EXEC_FILE}`);
+
+    // Labels are cosmetic: a broken or missing locale never fails the patch.
+    const locales = localeFiles();
+    if (locales.length === 0) {
+        console.error(`WARN: locales/*/${LOCALE_NS_FILE} not found next to ${assetsDir}, labels not patched`);
+    }
+    for (const { lng, file } of locales) {
+        try {
+            const bak = ensureBackup(file);
+            const data = patchLocale(JSON.parse(fs.readFileSync(bak, 'utf8')), lng);
+            fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+            console.log(`  patched locales/${lng}/${LOCALE_NS_FILE}`);
+        } catch (e) {
+            console.error(`WARN: locales/${lng}/${LOCALE_NS_FILE} not patched: ${e && e.message}`);
+        }
+    }
 }
 
 if (mode === 'status') {
@@ -1899,7 +2196,7 @@ install_override_in_dir() {
 
     cat > "$override_file" <<EOF
 ${override_marker}
-# Automatically patches fresh Remnawave Panel assets for XRUST v34 on every
+# Automatically patches fresh Remnawave Panel assets for XRUST v43 on every
 # container start and after every 'docker compose pull && docker compose up -d'.
 # Fail-open: if a future Remnawave update breaks patching, stock assets are restored automatically.
 # Rollback: rm -f docker-compose.override.yml && docker compose up -d
@@ -2066,10 +2363,10 @@ case "$MODE" in
         ;;
 
     entrypoint)
-        info "Auto-patching Remnawave Panel assets for XRUST v34 ($ASSETS_IN_CONTAINER)..."
+        info "Auto-patching Remnawave Panel assets for XRUST v43 ($ASSETS_IN_CONTAINER)..."
         if [ -d "$ASSETS_IN_CONTAINER" ]; then
             if run_patcher_local apply "$ASSETS_IN_CONTAINER"; then
-                ok "XRUST v34 panel patch applied."
+                ok "XRUST v43 panel patch applied."
             else
                 warn "XRUST patch failed (possible breaking change in Remnawave). Restoring stock assets and continuing..."
                 run_patcher_local restore "$ASSETS_IN_CONTAINER" >/dev/null 2>&1 || true
@@ -2087,7 +2384,7 @@ case "$MODE" in
         [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
         info "Patching local assets directory: $LOCAL_DIR"
         run_patcher_local apply "$LOCAL_DIR"
-        ok "Done! Local assets patched for XRUST v34."
+        ok "Done! Local assets patched for XRUST v43."
         ;;
 
     status)
@@ -2095,7 +2392,7 @@ case "$MODE" in
             [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
             info "Checking patch status in local directory '$LOCAL_DIR':"
             if run_patcher_local status "$LOCAL_DIR"; then
-                ok "Local assets are patched for XRUST v34."
+                ok "Local assets are patched for XRUST v43."
             else
                 warn "Local assets are NOT fully patched."
                 exit 2
@@ -2104,7 +2401,7 @@ case "$MODE" in
             detect_container
             info "Checking patch status in container '$CONTAINER' ($ASSETS_IN_CONTAINER):"
             if run_patcher_in_container status; then
-                ok "Panel is patched for XRUST v34."
+                ok "Panel is patched for XRUST v43."
             else
                 warn "Panel is NOT fully patched."
                 exit 2
