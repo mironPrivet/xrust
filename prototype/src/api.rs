@@ -1914,11 +1914,23 @@ fn pb_socks_inbound(config: &PbSocksServer) -> Result<serde_json::Value, Status>
         .iter()
         .map(|(user, pass)| serde_json::json!({"user": user, "pass": pass}))
         .collect::<Vec<_>>();
-    let auth = if config.auth_type == 1 {
-        "password"
-    } else {
-        "noauth"
+    // Only the two enum values Xray defines for SocksServerConfig.auth_type
+    // are valid. Unknown values and the unset enum (-1) must never turn into
+    // an unauthenticated listener.
+    let auth = match config.auth_type {
+        0 => "noauth",
+        1 => "password",
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "unsupported SOCKS auth_type {other}; expected NO_AUTH (0) or PASSWORD (1)"
+            )));
+        }
     };
+    if auth == "password" && accounts.is_empty() {
+        return Err(Status::invalid_argument(
+            "SOCKS password authentication requires at least one account",
+        ));
+    }
     Ok(serde_json::json!({
         "protocol": "socks",
         "settings": {
@@ -2029,16 +2041,27 @@ fn dynamic_inbound_json(config: InboundHandlerConfig) -> Result<DynamicInboundCo
             .as_object_mut()
             .ok_or_else(|| Status::invalid_argument("inbound JSON must be an object"))?;
         for (key, value) in receiver.as_object().into_iter().flatten() {
-            if key == "streamSettings" && object.contains_key(key) {
-                continue;
-            }
+            // Receiver fields describe the listener that is actually bound:
+            // they win over stale embedded port/listen/transport/sniffing.
             object.insert(key.clone(), value.clone());
         }
     }
     let object = raw
         .as_object_mut()
         .ok_or_else(|| Status::invalid_argument("inbound JSON must be an object"))?;
+    // The request's handler tag is authoritative, even if the JSON carried an
+    // older embedded tag (and even when the handler is untagged).
     object.insert("tag".to_owned(), serde_json::json!(tag));
+    // JSON handlers are listed as the normalized config that was applied, so
+    // a ListInbounds -> RemoveInbound -> AddInbound round-trip rebuilds the
+    // same listener instead of losing fields supplied by receiver_settings.
+    // Typed handlers keep their protobuf bytes and receiver separately.
+    let proxy_value = if is_json {
+        serde_json::to_vec(&raw)
+            .map_err(|err| Status::invalid_argument(format!("cannot encode inbound JSON: {err}")))?
+    } else {
+        proxy_value
+    };
     Ok(DynamicInboundConfig {
         tag,
         raw,
@@ -3755,6 +3778,136 @@ mod tests {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("a reload must restore a configured inbound");
+    }
+
+    #[tokio::test]
+    async fn listed_json_inbound_keeps_receiver_fields_and_authoritative_tag() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let id = uuid::Uuid::new_v4();
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange {
+                    from: u32::from(port),
+                    to: u32::from(port),
+                }],
+            }),
+            listen: Some(PbIpOrDomain {
+                address: Some(PbAddress::Ip(vec![127, 0, 0, 1])),
+            }),
+            ..Default::default()
+        };
+        let proxy_json = serde_json::json!({
+            "tag": "stale-embedded-tag",
+            "protocol": "vless",
+            "settings": {
+                "decryption": "none",
+                "clients": [{"id": id.to_string(), "email": "dyn@test"}],
+            },
+        });
+        let request = AddInboundRequest {
+            inbound: Some(InboundHandlerConfig {
+                tag: "live-tag".into(),
+                receiver_settings: Some(TypedMessage {
+                    r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                    value: receiver.encode_to_vec(),
+                }),
+                proxy_settings: Some(TypedMessage {
+                    r#type: "json".into(),
+                    value: serde_json::to_vec(&proxy_json).unwrap(),
+                }),
+            }),
+        };
+        api.add_inbound(Request::new(request)).await.unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("JSON handler combined with typed receiver must listen");
+
+        let listed = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let handler = listed
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == "live-tag")
+            .expect("dynamic inbound listed")
+            .clone();
+        assert!(
+            handler.receiver_settings.is_some(),
+            "typed receiver settings must survive ListInbounds"
+        );
+        let proxy = handler.proxy_settings.as_ref().unwrap();
+        assert_eq!(proxy.r#type, "json");
+        let value: serde_json::Value = serde_json::from_slice(&proxy.value).unwrap();
+        assert_eq!(value["tag"], "live-tag");
+        assert!(
+            value.to_string().find("stale-embedded-tag").is_none(),
+            "embedded stale tag leaked into ListInbounds: {value}"
+        );
+        assert_eq!(value["port"], port.to_string());
+        assert_eq!(value["listen"], "127.0.0.1");
+
+        api.remove_inbound(Request::new(RemoveInboundRequest {
+            tag: "live-tag".into(),
+        }))
+        .await
+        .unwrap();
+        assert_refused(port).await;
+        api.add_inbound(Request::new(AddInboundRequest {
+            inbound: Some(handler),
+        }))
+        .await
+        .expect("listed config must be accepted by AddInbound again");
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("round-tripped inbound must bind the same listener");
+        reloader.stop_all().await;
+    }
+
+    #[test]
+    fn typed_socks_auth_type_is_strictly_validated() {
+        let noauth = PbSocksServer {
+            auth_type: 0,
+            accounts: HashMap::new(),
+            udp_enabled: false,
+        };
+        assert_eq!(
+            pb_socks_inbound(&noauth).unwrap()["settings"]["auth"],
+            "noauth"
+        );
+        for auth_type in [-1, 2, i32::MAX] {
+            let invalid = PbSocksServer {
+                auth_type,
+                accounts: HashMap::new(),
+                udp_enabled: false,
+            };
+            let error = pb_socks_inbound(&invalid).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{auth_type}");
+        }
+        let mut accounts = HashMap::new();
+        accounts.insert("user".to_owned(), "pass".to_owned());
+        let password = PbSocksServer {
+            auth_type: 1,
+            accounts: accounts.clone(),
+            udp_enabled: true,
+        };
+        let built = pb_socks_inbound(&password).unwrap();
+        assert_eq!(built["settings"]["auth"], "password");
+        assert_eq!(built["settings"]["accounts"].as_array().unwrap().len(), 1);
+        let missing_accounts = PbSocksServer {
+            auth_type: 1,
+            accounts: HashMap::new(),
+            udp_enabled: false,
+        };
+        assert_eq!(
+            pb_socks_inbound(&missing_accounts).unwrap_err().code(),
+            tonic::Code::InvalidArgument,
+            "password auth with no accounts must not become an open listener"
+        );
     }
 
     #[test]
