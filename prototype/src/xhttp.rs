@@ -26,7 +26,7 @@ use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::bdp;
 use crate::xhttp_config::{Config, Place};
@@ -81,6 +81,11 @@ impl<'de> serde::Deserialize<'de> for Settings {
     }
 }
 
+/// A packet-up buffer's reservation against the session and global budgets.
+/// While a POST is still being read, `len` is the reserved amount (at least
+/// the bytes collected so far) and `bytes` is empty; once complete, `bytes`
+/// holds the packet and `len` is its exact length. Dropping it, including on
+/// timeout or cancellation, releases whatever is still reserved.
 struct BudgetedBytes {
     bytes: Bytes,
     len: usize,
@@ -90,6 +95,59 @@ struct BudgetedBytes {
 
 /// Woken whenever queued packet bytes are released, for uploads waiting on the budget.
 static BUDGET_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+impl BudgetedBytes {
+    fn reservation(session: &Session) -> Self {
+        Self {
+            bytes: Bytes::new(),
+            len: 0,
+            global: session.global_buffered_bytes.clone(),
+            session: session.buffered_bytes.clone(),
+        }
+    }
+
+    fn release_excess(&mut self, actual: usize) {
+        debug_assert!(self.len >= actual);
+        let excess = self.len.saturating_sub(actual);
+        self.len = actual;
+        if excess > 0 {
+            self.session.fetch_sub(excess, Relaxed);
+            self.global.fetch_sub(excess, Relaxed);
+            BUDGET_FREED.notify_waiters();
+        }
+    }
+}
+
+/// Reserves `amount` additional bytes for an in-progress packet before that
+/// memory is retained. Waits for queued bytes to drain until `deadline`.
+/// Returns false on timeout without changing the reservation; callers drop or
+/// shrink it on every other error path.
+async fn reserve_budget(
+    reservation: &mut BudgetedBytes,
+    amount: usize,
+    session_limit: usize,
+    deadline: tokio::time::Instant,
+) -> bool {
+    if amount == 0 {
+        return true;
+    }
+    loop {
+        // Registered before the check, so a release in between is not missed.
+        let freed = BUDGET_FREED.notified();
+        let mut freed = std::pin::pin!(freed);
+        freed.as_mut().enable();
+        if try_reserve_budget(&reservation.session, amount, session_limit) {
+            if try_reserve_budget(&reservation.global, amount, MAX_BUFFERED_BYTES) {
+                reservation.len += amount;
+                return true;
+            }
+            reservation.session.fetch_sub(amount, Relaxed);
+        }
+        if tokio::time::timeout_at(deadline, freed).await.is_err() {
+            return false;
+        }
+    }
+}
 
 impl Drop for BudgetedBytes {
     fn drop(&mut self) {
@@ -388,16 +446,6 @@ impl Reader {
             }),
         }
     }
-
-    async fn collect(mut self, limit: usize, mut data: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        while let Some(chunk) = std::future::poll_fn(|cx| self.poll_data(cx)).await {
-            data.extend_from_slice(&chunk?);
-            if data.len() > limit {
-                return Ok(None);
-            }
-        }
-        Ok((data.len() <= limit).then_some(data))
-    }
 }
 
 /// A stream-up body; its request is answered until this is dropped.
@@ -668,59 +716,96 @@ async fn receive_packet(
     };
     let wants_body = matches!(config.data_place, Place::Auto | Place::Body);
     let before = data.len();
+    if before > config.max_post {
+        return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
+    }
     if wants_body {
         if declared.is_some_and(|length| length > config.max_post as u64) {
             return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
         }
-        // One allocation of the declared size: growth by doubling leaves up to twice
-        // the packet resident for as long as it waits in the queue.
-        if let Some(length) = declared {
-            data.reserve_exact((length as usize).min(config.max_post));
-        }
-        let Ok(collected) = timeout(PACKET_READ_TIMEOUT, body.collect(config.max_post, data)).await
-        else {
-            return Ok((StatusCode::REQUEST_TIMEOUT, false));
-        };
-        match collected {
-            Ok(Some(all)) => data = all,
-            Ok(None) => return Ok((StatusCode::PAYLOAD_TOO_LARGE, false)),
-            Err(_) => return Ok((StatusCode::BAD_REQUEST, false)),
+        if let Some(length) = declared
+            && before
+                .checked_add(length as usize)
+                .is_none_or(|total| total > config.max_post)
+        {
+            return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
         }
     }
-    if data.len() > config.max_post {
-        return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
-    }
-    let empty_body = data.len() == before;
-    let len = data.len();
-    // Xray holds up to scMaxBufferedPosts packets per session and blocks the POST
-    // when the queue is full; wait for the tunnel to drain instead of failing it.
+
+    // Account for header-borne bytes and (when known) the declared body
+    // before keeping the body in memory. Unknown-length bodies reserve one
+    // bounded read chunk ahead and are reconciled to their actual length at
+    // EOF. Any early return drops this reservation.
     let session_limit = session_buffer_limit(config);
     let deadline = tokio::time::Instant::now() + PACKET_READ_TIMEOUT;
-    loop {
-        // Registered before the check, so a release in between is not missed.
-        let freed = BUDGET_FREED.notified();
-        let mut freed = std::pin::pin!(freed);
-        freed.as_mut().enable();
-        if try_reserve_budget(&session.buffered_bytes, len, session_limit) {
-            if try_reserve_budget(&session.global_buffered_bytes, len, MAX_BUFFERED_BYTES) {
-                break;
+    let mut reserved = BudgetedBytes::reservation(session);
+    if !reserve_budget(&mut reserved, before, session_limit, deadline).await {
+        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+    }
+    if wants_body {
+        if let Some(length) = declared {
+            let total = before + length as usize;
+            let extra = total.saturating_sub(reserved.len);
+            if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
+                return Ok((StatusCode::TOO_MANY_REQUESTS, false));
             }
-            session.buffered_bytes.fetch_sub(len, Relaxed);
+            // One allocation of the declared size: growth by doubling leaves up to
+            // twice the packet resident for as long as it waits in the queue.
+            data.reserve_exact(length as usize);
         }
-        if tokio::time::timeout_at(deadline, freed).await.is_err() {
-            return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+        let mut body = body;
+        loop {
+            if declared.is_none() {
+                // Make room for the next bounded read chunk before asking the
+                // transport for it, so blocked uploads hold no unaccounted body.
+                let target = data.len().saturating_add(CHUNK).min(config.max_post);
+                if target > reserved.len {
+                    let extra = target - reserved.len;
+                    if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
+                        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+                    }
+                }
+            }
+            let next = timeout_at(deadline, std::future::poll_fn(|cx| body.poll_data(cx))).await;
+            let chunk = match next {
+                Err(_) => return Ok((StatusCode::REQUEST_TIMEOUT, false)),
+                Ok(None) => break,
+                Ok(Some(Err(_))) => return Ok((StatusCode::BAD_REQUEST, false)),
+                Ok(Some(Ok(chunk))) => chunk,
+            };
+            let Some(new_len) = data
+                .len()
+                .checked_add(chunk.len())
+                .filter(|length| *length <= config.max_post)
+            else {
+                return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
+            };
+            if new_len > reserved.len {
+                // A transport delivered a chunk larger than the reserved
+                // read-ahead window. Account for the difference before
+                // copying it into the packet buffer.
+                let extra = new_len - reserved.len;
+                if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
+                    return Ok((StatusCode::TOO_MANY_REQUESTS, false));
+                }
+            }
+            data.extend_from_slice(&chunk);
         }
     }
-    let packet = BudgetedBytes {
-        bytes: data.into(),
-        len,
-        global: session.global_buffered_bytes.clone(),
-        session: session.buffered_bytes.clone(),
-    };
+    let len = data.len();
+    if len > config.max_post {
+        return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
+    }
+    let empty_body = len == before;
+    reserved.release_excess(len);
+    debug_assert_eq!(reserved.len, len);
+    reserved.bytes = data.into();
+    // Xray holds up to scMaxBufferedPosts packets per session and blocks the POST
+    // when the queue is full; wait for the tunnel to drain instead of failing it.
     if session.has_stream.load(Relaxed)
         || session
             .packets
-            .send(Packet::Data(seq, packet))
+            .send(Packet::Data(seq, reserved))
             .await
             .is_err()
     {
@@ -1504,6 +1589,55 @@ mod window_tests {
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 500);
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_reservations_are_accounted_before_reading_and_released_on_drop() {
+        let (packets, _queue) = mpsc::channel(1);
+        let session = Session {
+            packets,
+            queue: Mutex::new(None),
+            has_stream: AtomicBool::new(false),
+            created_at: tokio::time::Instant::now(),
+            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            global_buffered_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let mut reserved = BudgetedBytes::reservation(&session);
+        assert!(reserve_budget(&mut reserved, 100, 10_000, deadline).await);
+        assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
+        assert_eq!(reserved.len, 250);
+        assert_eq!(session.buffered_bytes.load(Relaxed), 250);
+        assert_eq!(session.global_buffered_bytes.load(Relaxed), 250);
+        reserved.release_excess(120);
+        assert_eq!(session.buffered_bytes.load(Relaxed), 120);
+        assert_eq!(session.global_buffered_bytes.load(Relaxed), 120);
+        drop(reserved);
+        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.global_buffered_bytes.load(Relaxed), 0);
+
+        // A full global budget refuses new reservations without charging the
+        // session counter; callers cannot retain an unaccounted read buffer.
+        session
+            .global_buffered_bytes
+            .store(MAX_BUFFERED_BYTES, Relaxed);
+        let mut blocked = BudgetedBytes::reservation(&session);
+        assert!(
+            !reserve_budget(
+                &mut blocked,
+                1,
+                MAX_SESSION_BUFFERED_BYTES,
+                tokio::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await
+        );
+        assert_eq!(blocked.len, 0);
+        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        drop(blocked);
+        assert_eq!(
+            session.global_buffered_bytes.load(Relaxed),
+            MAX_BUFFERED_BYTES
+        );
     }
 
     #[test]
