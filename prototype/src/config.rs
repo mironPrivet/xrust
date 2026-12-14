@@ -1285,6 +1285,13 @@ const fn default_happy_eyeballs_max_concurrent_try() -> u32 {
     4
 }
 
+/// Xray keeps a pointer here: `null` is the same as leaving the block out.
+fn de_happy_eyeballs<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<HappyEyeballsConfig, D::Error> {
+    Ok(Option::<HappyEyeballsConfig>::deserialize(input)?.unwrap_or_default())
+}
+
 impl Default for HappyEyeballsConfig {
     fn default() -> Self {
         Self {
@@ -1438,7 +1445,7 @@ pub struct SocketOptions {
     pub custom_sockopt: Vec<CustomSockoptConfig>,
     #[serde(default, deserialize_with = "de_address_port_strategy")]
     pub address_port_strategy: AddressPortStrategy,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_happy_eyeballs")]
     pub happy_eyeballs: HappyEyeballsConfig,
     #[serde(default)]
     pub accept_proxy_protocol: bool,
@@ -4597,5 +4604,23 @@ mod policy_timeout_tests {
                 "{field} above uint32 must be refused"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sockopt_null_tests {
+    use super::*;
+
+    #[test]
+    fn null_happy_eyeballs_means_the_defaults() {
+        let parsed: SocketOptions =
+            serde_json::from_value(serde_json::json!({"happyEyeballs": null})).unwrap();
+        assert_eq!(parsed.happy_eyeballs, HappyEyeballsConfig::default());
+        let partial: SocketOptions =
+            serde_json::from_value(serde_json::json!({"happyEyeballs": {"tryDelayMs": 250}}))
+                .unwrap();
+        assert_eq!(partial.happy_eyeballs.interleave, 1);
+        assert_eq!(partial.happy_eyeballs.max_concurrent_try, 4);
+        assert_eq!(partial.happy_eyeballs.try_delay_ms, 250);
     }
 }
