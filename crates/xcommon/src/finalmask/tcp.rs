@@ -23,12 +23,13 @@
 //! exist for TCP in Go Xray.
 
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::proxy_protocol::{self, ProxyProtocolConfig, ProxyState};
 use super::realm::{RealmConfig, RealmTcpState};
 use super::sudoku::{SudokuConfig, SudokuTcpState};
 use super::xmc::{XmcConfig, XmcTcpState};
@@ -169,6 +170,9 @@ pub enum TcpMask {
     Sudoku(SudokuConfig),
     Realm(RealmConfig),
     Xmc(XmcConfig),
+    /// PROXY protocol header, written raw before everything else; must be
+    /// the last entry (see [`proxy_protocol`]).
+    ProxyProtocol(ProxyProtocolConfig),
 }
 
 fn build_dns_preamble(domain: &str) -> Vec<u8> {
@@ -301,6 +305,7 @@ impl TcpMask {
             "sudoku" => Self::Sudoku(SudokuConfig::from_value(c, settings)?),
             "realm" => Self::Realm(RealmConfig::from_value(c, settings)?),
             "xmc" => Self::Xmc(XmcConfig::from_value(c, settings, true)?),
+            "proxy-protocol" => Self::ProxyProtocol(ProxyProtocolConfig::from_value(settings)?),
             _ => return Ok(None),
         }))
     }
@@ -319,6 +324,13 @@ impl TcpMasks {
             masks: masks.into(),
             crypto: c,
         }
+    }
+
+    /// Like [`Self::new`], refusing a `proxy-protocol` that is repeated or not
+    /// the last entry (see [`proxy_protocol::validate_order`]).
+    pub fn try_new(c: CryptoRef, masks: Vec<TcpMask>) -> Result<Self> {
+        proxy_protocol::validate_order(&masks)?;
+        Ok(Self::new(c, masks))
     }
 
     pub fn masks(&self) -> &[TcpMask] {
@@ -345,8 +357,10 @@ impl TcpMasks {
     pub fn session(&self, is_server: bool) -> TcpSession {
         let mut codecs = Vec::new();
         let mut strip = VecDeque::new();
+        let mut proxy = None;
         for mask in self.masks.iter() {
             match mask {
+                TcpMask::ProxyProtocol(cfg) => proxy = Some(ProxyState::new(*cfg, is_server)),
                 TcpMask::Sudoku(cfg) => codecs.push(Codec::Sudoku(cfg.new_tcp_state(is_server))),
                 TcpMask::Realm(cfg) => {
                     codecs.push(Codec::Realm(RealmTcpState::new(cfg.clone(), is_server)));
@@ -380,6 +394,7 @@ impl TcpMasks {
             masks: self.clone(),
             is_server,
             preamble_sent: false,
+            proxy,
             codecs,
             strip,
         }
@@ -409,6 +424,7 @@ pub struct TcpSession {
     masks: TcpMasks,
     is_server: bool,
     preamble_sent: bool,
+    proxy: Option<ProxyState>,
     codecs: Vec<Codec>,
     strip: VecDeque<Strip>,
 }
@@ -421,7 +437,33 @@ impl TcpSession {
 
     /// Whether reads need [`Self::decode`].
     pub fn transforms_reads(&self) -> bool {
-        !self.codecs.is_empty() || !self.strip.is_empty()
+        !self.codecs.is_empty() || !self.strip.is_empty() || self.proxy_header_pending()
+    }
+
+    /// `proxy-protocol` client: the addresses of the outbound connection.
+    /// Call before [`Self::take_preamble`]; ignored without that mask, on a
+    /// server, or once the header is out. `local` and `remote` are the
+    /// socket's own addresses; `source` is the original inbound source when
+    /// known (Xray's `Dialer.Source`) and then replaces `local` as the
+    /// header's source. Without this call the header says `UNKNOWN`/`LOCAL`.
+    pub fn set_addrs(&mut self, local: SocketAddr, remote: SocketAddr, source: Option<SocketAddr>) {
+        if let Some(proxy) = &mut self.proxy {
+            proxy.set_addrs(local, remote, source);
+        }
+    }
+
+    /// `proxy-protocol` server: the source address from the peer's header,
+    /// which replaces the connection's remote address. `None` until the header
+    /// is read, without the mask, or for `LOCAL`/`UNSPEC`/`UNKNOWN` headers
+    /// (keep the socket's peer address then).
+    pub fn peer_source(&self) -> Option<SocketAddr> {
+        self.proxy.as_ref().and_then(ProxyState::peer_source)
+    }
+
+    /// `proxy-protocol` server: the header is not complete yet. EOF while this
+    /// is true is a protocol error.
+    pub fn proxy_header_pending(&self) -> bool {
+        self.proxy.as_ref().is_some_and(ProxyState::pending)
     }
 
     /// The preamble as `(bytes, delay after)` segments; empty after the
@@ -432,6 +474,9 @@ impl TcpSession {
         }
         let c = self.masks.crypto;
         let mut out = Vec::new();
+        if let Some(header) = self.proxy.as_mut().and_then(ProxyState::take_header) {
+            out.push((header, Duration::ZERO));
+        }
         for mask in self.masks.masks.iter() {
             match mask {
                 TcpMask::Noise(items) => out.extend(items.iter().map(|i| i.segment(c))),
@@ -470,6 +515,10 @@ impl TcpSession {
 
     /// Decodes bytes read from the peer, appending payload to `out`.
     pub fn decode(&mut self, wire: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let wire = match &mut self.proxy {
+            Some(proxy) => proxy.feed(wire)?,
+            None => wire,
+        };
         let wire = self.strip_preamble(wire)?;
         if wire.is_empty() {
             return Ok(());

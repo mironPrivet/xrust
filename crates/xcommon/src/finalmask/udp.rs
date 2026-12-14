@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::noise_exp::NoiseExp;
 use super::realm::RealmConfig;
 use super::sudoku::SudokuConfig;
 use super::xmc::XmcConfig;
@@ -592,6 +593,10 @@ pub struct UdpNoiseSettings {
     pub noise: Vec<UdpNoiseItemRaw>,
     #[serde(default)]
     pub reset: Range,
+    /// Go's Lua noise script (a path or source). Not implemented: a
+    /// non-empty value is refused instead of silently dropping the noise.
+    #[serde(default)]
+    pub script: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -611,11 +616,17 @@ pub struct UdpNoiseItemRaw {
 
 #[derive(Clone, Debug)]
 pub struct UdpNoiseItem {
+    /// `rand`: a random packet of a length in this range (both ends
+    /// included; Go's `RandBetween` leaves the upper end out).
     pub rand_len: Range,
     pub rand_byte_min: u8,
     pub rand_byte_max: u8,
     pub static_bytes: Vec<u8>,
-    pub _delay: Range,
+    /// `type: "exp"`: a new packet from this expression at every send.
+    pub exp: Option<NoiseExp>,
+    /// Pause in milliseconds after this packet (`delay`, both ends
+    /// included). See [`UdpNoise::take_noise_packets_delayed`].
+    pub delay: Range,
 }
 
 #[derive(Clone)]
@@ -623,16 +634,46 @@ pub struct UdpNoise {
     pub items: Vec<UdpNoiseItem>,
     pub reset: Range,
     peer_next_reset: PerPeer<Instant>,
+    /// `<c>` of every `exp` item: one per mask, shared by its clones, like
+    /// Go's per-connection counter.
+    counter: Arc<AtomicU32>,
     crypto: CryptoRef,
+}
+
+/// Seconds since the Unix epoch, truncated to 32 bits like Go's
+/// `uint32(time.Now().Unix())`.
+fn unix_now() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32)
 }
 
 impl UdpNoise {
     pub fn from_settings(c: CryptoRef, settings: UdpNoiseSettings) -> Result<Self> {
+        // Go compiles `script` as Lua; there is no Lua here.
+        ensure!(
+            settings.script.is_empty(),
+            "udp noise \"script\" (Lua) is not supported"
+        );
         let mut items = Vec::with_capacity(settings.noise.len());
         for raw in settings.noise {
-            let static_bytes = parse_packet_bytes(&raw.kind, &raw.packet)?;
+            let is_exp = raw.kind.eq_ignore_ascii_case("exp");
+            let (static_bytes, exp) = if is_exp {
+                let Some(text) = raw.packet.as_str() else {
+                    bail!("\"packet\" of udp noise \"type\": \"exp\" must be a string");
+                };
+                (Vec::new(), Some(NoiseExp::parse(text)?))
+            } else {
+                (parse_packet_bytes(&raw.kind, &raw.packet)?, None)
+            };
+            // Go: `len(packet) > 0 && rand.To > 0`, also for exp.
+            let has_packet = if is_exp {
+                !raw.packet.is_null()
+            } else {
+                !static_bytes.is_empty()
+            };
             ensure!(
-                static_bytes.is_empty() || raw.rand.to == 0,
+                !has_packet || raw.rand.to == 0,
                 "udp noise item cannot set both packet and rand"
             );
             let (min_b, max_b) = byte_range(raw.rand_range, "udp noise")?;
@@ -641,27 +682,53 @@ impl UdpNoise {
                 rand_byte_min: min_b,
                 rand_byte_max: max_b,
                 static_bytes,
-                _delay: raw.delay,
+                exp,
+                delay: raw.delay,
             });
         }
         Ok(Self {
             items,
             reset: settings.reset,
             peer_next_reset: Arc::new(Mutex::new(BoundedPeerMap::new())),
+            counter: Arc::new(AtomicU32::new(0)),
             crypto: c,
         })
     }
 
     /// Returns noise packets to emit before sending a real packet to `peer`, if due.
     pub fn take_noise_packets(&self, peer: SocketAddr) -> Vec<Vec<u8>> {
-        let now = Instant::now();
+        self.take_noise_packets_delayed(peer)
+            .into_iter()
+            .map(|(packet, _)| packet)
+            .collect()
+    }
+
+    /// Like [`Self::take_noise_packets`], with the pause Go sleeps after
+    /// each packet (the item's `delay`, in milliseconds; zero when unset).
+    /// Callers that ignore it only lose the spacing between packets.
+    pub fn take_noise_packets_delayed(&self, peer: SocketAddr) -> Vec<(Vec<u8>, Duration)> {
+        let c = self.crypto;
+        self.take_at(peer, Instant::now(), unix_now(), &mut |b| c.fill(b))
+    }
+
+    /// The whole of [`Self::take_noise_packets_delayed`] with the clock and
+    /// the random source passed in.
+    fn take_at(
+        &self,
+        peer: SocketAddr,
+        now: Instant,
+        now_unix: u32,
+        rng: &mut impl FnMut(&mut [u8]),
+    ) -> Vec<(Vec<u8>, Duration)> {
         let mut map = self.peer_next_reset.lock().unwrap();
         let due = match map.get(&peer) {
             None => true,
             Some(&deadline) => self.reset.to > 0 && now >= deadline,
         };
+        // Every send pushes the deadline out (Go: after the last write), so
+        // `reset` is an idle time. Without one the noise goes out once.
         let next_secs = if self.reset.to > 0 {
-            self.reset.random(self.crypto) as u64
+            u64::from(pick(rng, self.reset))
         } else {
             3600 * 24 * 365
         };
@@ -671,26 +738,227 @@ impl UdpNoise {
         if !due {
             return Vec::new();
         }
-        self.items
-            .iter()
-            .filter_map(|item| {
-                let bytes = if !item.static_bytes.is_empty() {
-                    item.static_bytes.clone()
-                } else {
-                    fill_random_bytes(
-                        self.crypto,
-                        item.rand_len.random(self.crypto),
-                        item.rand_byte_min,
-                        item.rand_byte_max,
-                    )
-                };
-                if bytes.is_empty() {
-                    None
-                } else {
-                    Some(bytes)
+        let mut out = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            let bytes = if let Some(exp) = &item.exp {
+                exp.generate_with(&self.counter, rng, now_unix)
+            } else if !item.static_bytes.is_empty() {
+                item.static_bytes.clone()
+            } else {
+                let len = pick(rng, item.rand_len) as usize;
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    rng(&mut buf);
+                    map_to_byte_range(&mut buf, item.rand_byte_min, item.rand_byte_max);
                 }
-            })
-            .collect()
+                buf
+            };
+            // Go also sends an empty datagram; there is no use for one.
+            if !bytes.is_empty() {
+                let ms = pick(rng, item.delay);
+                out.push((bytes, Duration::from_millis(u64::from(ms))));
+            }
+        }
+        out
+    }
+}
+
+/// A value in `range`, both ends included (as [`Range::random`]).
+fn pick(rng: &mut impl FnMut(&mut [u8]), range: Range) -> u32 {
+    let span = u64::from(range.to.saturating_sub(range.from)) + 1;
+    if span == 1 {
+        return range.from;
+    }
+    let mut b = [0u8; 4];
+    rng(&mut b);
+    (u64::from(range.from) + u64::from(u32::from_ne_bytes(b)) % span) as u32
+}
+
+/// Go's `RandBytesBetween` mapping of random bytes into `lo..=hi`.
+fn map_to_byte_range(buf: &mut [u8], min_b: u8, max_b: u8) {
+    if min_b == 0 && max_b == 255 {
+        return;
+    }
+    let lo = u16::from(min_b.min(max_b));
+    let span = u16::from(min_b.max(max_b)) - lo + 1;
+    for b in buf {
+        *b = (lo + u16::from(*b) % span) as u8;
+    }
+}
+
+#[cfg(test)]
+mod noise_tests {
+    use super::super::test_crypto::CRYPTO;
+    use super::*;
+
+    fn layers(settings: serde_json::Value) -> Result<UdpLayers> {
+        let layer = UdpLayer::compile(&CRYPTO, "noise", &settings, true)?;
+        Ok(UdpLayers {
+            layers: vec![layer.expect("a layer")],
+        })
+    }
+
+    fn noise(settings: serde_json::Value) -> UdpNoise {
+        match UdpLayer::compile(&CRYPTO, "noise", &settings, true) {
+            Ok(Some(UdpLayer::Noise(n))) => n,
+            _ => panic!("not a noise layer"),
+        }
+    }
+
+    fn zeros() -> impl FnMut(&mut [u8]) {
+        |b: &mut [u8]| b.fill(0)
+    }
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:7777".parse().unwrap()
+    }
+
+    #[test]
+    fn exp_item_is_regenerated_at_every_send() {
+        let n = noise(serde_json::json!({"reset": "60-60", "noise": [
+            {"type": "exp", "packet": "<b 0d0a><t><c><rd 3>"}]}));
+        let t0 = Instant::now();
+        let mut rng = zeros();
+        let first = n.take_at(peer(), t0, 0x0102_0304, &mut rng);
+        assert_eq!(
+            first,
+            [(
+                vec![0x0d, 0x0a, 1, 2, 3, 4, 0, 0, 0, 1, b'0', b'0', b'0'],
+                Duration::ZERO
+            )]
+        );
+        // Not due yet: nothing, and the counter is untouched.
+        assert!(n
+            .take_at(peer(), t0 + Duration::from_secs(10), 5, &mut rng)
+            .is_empty());
+        // `reset` elapsed since the last send: a fresh packet, counter 2, new clock.
+        let again = n.take_at(peer(), t0 + Duration::from_secs(100), 0x0a0b_0c0d, &mut rng);
+        assert_eq!(&again[0].0[2..10], [0x0a, 0x0b, 0x0c, 0x0d, 0, 0, 0, 2]);
+        // Another peer is due immediately; the counter is per mask.
+        let other: SocketAddr = "127.0.0.2:1".parse().unwrap();
+        let third = n.take_at(other, t0 + Duration::from_secs(100), 0, &mut rng);
+        assert_eq!(&third[0].0[6..10], [0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn reset_is_an_idle_timer() {
+        let n = noise(serde_json::json!({"reset": "10-10", "noise": [
+            {"type": "exp", "packet": "<c>"}]}));
+        let t0 = Instant::now();
+        let mut rng = zeros();
+        assert_eq!(n.take_at(peer(), t0, 0, &mut rng).len(), 1);
+        // Each send moves the deadline: 9 s after the first, then 9 s again.
+        assert!(n
+            .take_at(peer(), t0 + Duration::from_secs(9), 0, &mut rng)
+            .is_empty());
+        assert!(n
+            .take_at(peer(), t0 + Duration::from_secs(18), 0, &mut rng)
+            .is_empty());
+        let late = n.take_at(peer(), t0 + Duration::from_secs(28), 0, &mut rng);
+        assert_eq!(late[0].0, [0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn no_reset_means_once_per_peer() {
+        let n = noise(serde_json::json!({"noise": [{"type": "EXP", "packet": "<c>"}]}));
+        let t0 = Instant::now();
+        let mut rng = zeros();
+        assert_eq!(n.take_at(peer(), t0, 0, &mut rng).len(), 1);
+        assert!(n
+            .take_at(peer(), t0 + Duration::from_secs(86_400), 0, &mut rng)
+            .is_empty());
+    }
+
+    #[test]
+    fn delay_is_reported_in_milliseconds() {
+        let n = noise(serde_json::json!({"noise": [
+            {"type": "exp", "packet": "<t>", "delay": "7-7"},
+            {"type": "str", "packet": "x", "delay": 3},
+            {"rand": 2}]}));
+        let out = n.take_at(peer(), Instant::now(), 0, &mut zeros());
+        let delays: Vec<_> = out.iter().map(|(_, d)| d.as_millis()).collect();
+        assert_eq!(delays, [7, 3, 0]);
+        // The plain API drops the delays and keeps the packets.
+        let n2 = noise(serde_json::json!({"noise": [{"type": "str", "packet": "x", "delay": 3}]}));
+        assert_eq!(n2.take_noise_packets(peer()), [b"x".to_vec()]);
+    }
+
+    #[test]
+    fn exp_with_random_parts_uses_the_rng() {
+        let n = noise(serde_json::json!({"noise": [{"type": "exp", "packet": "<r 2-4><n>"}]}));
+        let mut k = 0u8;
+        let mut rng = |b: &mut [u8]| {
+            for x in b {
+                *x = k;
+                k = k.wrapping_add(1);
+            }
+        };
+        // Size draw first (bytes 0..4 -> 0 % 3 = 0 -> size 2), then 2 + 8 bytes.
+        let out = n.take_at(peer(), Instant::now(), 0, &mut rng);
+        assert_eq!(out[0].0, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn settings_errors() {
+        let e = |j: serde_json::Value| layers(j).expect_err("error").to_string();
+        assert!(
+            e(serde_json::json!({"noise": [{"type": "exp", "packet": "<x>"}]}))
+                .contains("unknown <x> in noise exp")
+        );
+        assert!(
+            e(serde_json::json!({"noise": [{"type": "exp", "packet": "<r 70000>"}]}))
+                .contains("invalid size")
+        );
+        assert!(e(serde_json::json!({"noise": [{"type": "exp"}]})).contains("must be a string"));
+        assert!(
+            e(serde_json::json!({"noise": [{"type": "exp", "packet": [1, 2]}]}))
+                .contains("must be a string")
+        );
+        assert!(
+            e(serde_json::json!({"noise": [{"type": "exp", "packet": 5}]}))
+                .contains("must be a string")
+        );
+        assert!(e(
+            serde_json::json!({"noise": [{"type": "exp", "packet": "<t>", "rand": "10-20"}]})
+        )
+        .contains("both packet and rand"));
+        // `rand` on an item without a packet, or a static packet with rand 0, stays valid.
+        assert!(layers(
+            serde_json::json!({"noise": [{"type": "exp", "packet": "<t>", "rand": 0}]})
+        )
+        .is_ok());
+        assert!(
+            e(serde_json::json!({"noise": [{"type": "str", "packet": "x", "rand": 3}]}))
+                .contains("both packet and rand")
+        );
+        // The packet of other types is not an expression.
+        let n = noise(serde_json::json!({"noise": [{"type": "str", "packet": "<t>"}]}));
+        assert_eq!(n.take_noise_packets(peer()), [b"<t>".to_vec()]);
+        // Go's Lua script mode is refused, not ignored.
+        assert!(e(serde_json::json!({"script": "noise.lua"})).contains("Lua"));
+    }
+
+    #[test]
+    fn exp_through_layers_seal() {
+        let l = layers(serde_json::json!({"reset": "60-60", "noise": [
+            {"type": "exp", "packet": "<b cafe><c><rc 6-6>"},
+            {"type": "str", "packet": "PING"}]}))
+        .unwrap();
+        let (noise, wire) = l.seal(peer(), b"REAL").unwrap();
+        assert_eq!(wire, b"REAL");
+        assert_eq!(noise.len(), 2);
+        assert_eq!(&noise[0][..6], [0xca, 0xfe, 0, 0, 0, 1]);
+        assert_eq!(noise[0].len(), 12);
+        assert!(noise[0][6..].iter().all(u8::is_ascii_alphabetic));
+        assert_eq!(noise[1], b"PING");
+        let (noise, _) = l.seal(peer(), b"SECOND").unwrap();
+        assert!(noise.is_empty());
+        // The receiving side ignores noise and opens only the payload.
+        assert_eq!(l.open(peer(), b"REAL").unwrap(), b"REAL");
+        // A clone (as the cores hand to the send and receive tasks) shares the counter.
+        let other: SocketAddr = "127.0.0.9:9".parse().unwrap();
+        let (noise, _) = l.clone().seal(other, b"X").unwrap();
+        assert_eq!(&noise[0][2..6], [0, 0, 0, 2]);
     }
 }
 
