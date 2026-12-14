@@ -19,6 +19,15 @@ All notable user-facing changes to this project are documented in this file.
 - HTTP/2 (XHTTP/gRPC): окно потока больше не уменьшается через SETTINGS на живом соединении — Go-клиенты получали FLOW_CONTROL_ERROR (`Connection reset by peer`) на многих потоках.
 - Нормальное закрытие Vision-сессии пиром больше не пишется как `[Warning] early eof`.
 
+#### Добавлено (finalmask)
+- TCP `finalmask`: маска `proxy-protocol` (PROXY v1/v2, должна быть последней и единственной), клиентский заголовок берёт адреса сокета, сервер отдаёт `peer_source`.
+- `header-custom` (TCP) — многораундовое рукопожатие в порядке слоёв Go (`clients`/`servers`/`errors`, capture/reuse); до его конца payload не пишется.
+- `header-custom` (UDP, `mode: standalone`): запрос рукопожатия уходит отдельной датаграммой перед данными, ответ сервера отправляется пиру (через salamander, как noise); `local_*` берутся из локального адреса сокета.
+- Тип маски в `finalmask.tcp` / `finalmask.udp` читается без учёта регистра, как в Xray.
+
+#### Изменено (finalmask)
+- `quicParams` `brutalUp`/`brutalDown` (`"100 mbps"`): десятичные биты в байты/с, как Go `Bandwidth.Bps` (раньше двоичные кратные: `100 mbps` = 12 500 000 Б/с вместо 13 107 200).
+
 #### Изменено
 - Логи ядра приведены к формату Xray: `2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10 (build v41) started`,
   то есть дата, `[Уровень]`, модуль, сообщение. Модули названы как в Xray, где есть аналог: `proxy/vless/inbound`,

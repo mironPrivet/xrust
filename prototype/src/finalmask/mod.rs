@@ -1204,13 +1204,12 @@ mod handshake_tests {
 
     #[tokio::test]
     async fn proxy_protocol_wire_bytes_and_unknown_without_addrs() {
-        let p = pipeline(serde_json::json!([{"type": "proxy-protocol", "settings": {"version": 1}}]));
+        let p =
+            pipeline(serde_json::json!([{"type": "proxy-protocol", "settings": {"version": 1}}]));
         let (a, mut raw) = tokio::io::duplex(1024);
-        let mut client = p.wrap(a, false).with_addrs(
-            addr("10.0.0.1:40000"),
-            addr("192.0.2.9:443"),
-            None,
-        );
+        let mut client =
+            p.wrap(a, false)
+                .with_addrs(addr("10.0.0.1:40000"), addr("192.0.2.9:443"), None);
         client.write_all(b"x").await.unwrap();
         let want = b"PROXY TCP4 10.0.0.1 192.0.2.9 40000 443\r\nx";
         let mut got = vec![0u8; want.len()];
@@ -1237,7 +1236,8 @@ mod handshake_tests {
 
     #[tokio::test]
     async fn proxy_protocol_over_real_tcp_sockets_uses_the_socket_addrs() {
-        let p = pipeline(serde_json::json!([{"type": "proxy-protocol", "settings": {"version": 2}}]));
+        let p =
+            pipeline(serde_json::json!([{"type": "proxy-protocol", "settings": {"version": 2}}]));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen = listener.local_addr().unwrap();
         let client = tokio::net::TcpStream::connect(listen).await.unwrap();
@@ -1299,7 +1299,9 @@ mod handshake_tests {
         let mut got = [0u8; 4];
         timed(client.read_exact(&mut got)).await.unwrap();
         assert_eq!(&got, b"back");
-        let fragment = pipeline(serde_json::json!([{"type": "FRAGMENT", "settings": {"packets": "tlshello", "length": "5"}}]));
+        let fragment = pipeline(
+            serde_json::json!([{"type": "FRAGMENT", "settings": {"packets": "tlshello", "length": "5"}}]),
+        );
         assert_eq!(fragment.fragments.len(), 1);
     }
 
@@ -1310,10 +1312,16 @@ mod handshake_tests {
                 .unwrap()
                 .compile()
         };
-        assert!(compile(serde_json::json!([
-            {"type": "proxy-protocol"}, {"type": "sudoku", "settings": {"password": "pw"}}
-        ])).is_err());
-        assert!(compile(serde_json::json!([{"type": "proxy-protocol"}, {"type": "proxy-protocol"}])).is_err());
+        assert!(
+            compile(serde_json::json!([
+                {"type": "proxy-protocol"}, {"type": "sudoku", "settings": {"password": "pw"}}
+            ]))
+            .is_err()
+        );
+        assert!(
+            compile(serde_json::json!([{"type": "proxy-protocol"}, {"type": "proxy-protocol"}]))
+                .is_err()
+        );
         assert!(compile(serde_json::json!([{"type": "proxy-protocol"}])).is_ok());
     }
 }
