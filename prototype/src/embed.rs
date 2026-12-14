@@ -334,6 +334,11 @@ impl Instance {
                     ));
                     let start_res: Result<()> = async {
                         Box::pin(reloader.start_initial(&mut cfg)).await?;
+                        // The embedded path has no raw profile here; the parsed
+                        // views already hold every configured handler.
+                        reloader
+                            .remember_initial(std::collections::HashMap::new())
+                            .await;
                         if matches!(cfg.backend.as_ref(), Backend::Native(_)) {
                             services.spawn(balancer::observe_supervise(
                                 cfg.backend.clone(),

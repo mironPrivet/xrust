@@ -46,11 +46,16 @@ type Salt = [u8; SALT_SIZE];
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// The configured method/cipher string, used to decide whether API-added
+    /// users still have usable credentials after a reload.
+    pub(crate) method: String,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     pub users: Arc<Users>,
     sniffing: Sniffing,
     tcp: bool,
     udp: bool,
+    socket_options: crate::config::SocketOptions,
     salts: Arc<Mutex<Salts>>,
     auth_budget: Mutex<AuthBudget>,
     /// Set for the 2022 methods.
@@ -68,6 +73,32 @@ pub struct Modern {
     single: Option<Uuid>,
     /// A relay: users are destinations, and connections go on still encrypted.
     relay: bool,
+    /// Replay windows shared by every UDP port of this inbound. A user's
+    /// session id names one window; keeping them per listener would let a
+    /// packet replayed to a sibling port through.
+    replay: Arc<Mutex<HashMap<(Uuid, u64), (ss2022::Window, Instant)>>>,
+}
+
+impl Modern {
+    fn accept_udp_packet(&self, user: Uuid, session: u64, packet: u64) -> bool {
+        let now = Instant::now();
+        let key = (user, session);
+        let mut windows = self.replay.lock().unwrap();
+        if windows.len() >= MAX_UDP_SESSIONS && !windows.contains_key(&key) {
+            windows.retain(|_, (_, seen)| now.duration_since(*seen) < UDP_IDLE);
+            if windows.len() >= MAX_UDP_SESSIONS {
+                return false;
+            }
+        }
+        let (window, seen) = windows
+            .entry(key)
+            .or_insert_with(|| (ss2022::Window::default(), now));
+        if !window.fresh(packet) {
+            return false;
+        }
+        *seen = now;
+        window.take(packet).is_ok()
+    }
 }
 
 pub type Users = RwLock<crate::state::UserMap<Uuid, Client>>;
@@ -254,11 +285,15 @@ pub struct ModernAccount {
 #[serde(deny_unknown_fields)]
 struct Profile {
     protocol: String,
+    #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: Settings,
+    #[serde(default, rename = "streamSettings")]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
@@ -325,10 +360,11 @@ impl Inbound {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Shadowsocks inbound")?;
         ensure!(
-            profile.protocol == "shadowsocks" && profile.port != 0,
+            profile.protocol == "shadowsocks" && !profile.port.is_empty(),
             "invalid Shadowsocks inbound"
         );
         let mut settings = profile.settings;
+        let method_name = settings.method.clone();
         let network = settings.network.joined();
         let networks: HashSet<_> = network.split(',').map(str::trim).collect();
         ensure!(
@@ -358,6 +394,7 @@ impl Inbound {
                     many,
                     single: None,
                     relay: false,
+                    replay: Arc::new(Mutex::new(HashMap::new())),
                 })
             }
             None => None,
@@ -423,11 +460,18 @@ impl Inbound {
                     let mut client = Client::modern(method, config.email, config.password)?;
                     if relay && let Some(address) = &config.address {
                         ensure!(config.port != 0, "Shadowsocks 2022 (relay): missing port");
+                        let host = match address.parse::<IpAddr>() {
+                            Ok(ip) => Host::Ip(ip),
+                            Err(_) => Host::Name(
+                                crate::routing::validate_domain(address)
+                                    .with_context(|| {
+                                        format!("invalid Shadowsocks relay address {address:?}")
+                                    })?
+                                    .to_ascii_lowercase(),
+                            ),
+                        };
                         client.relay = Some(Target {
-                            host: match address.parse::<IpAddr>() {
-                                Ok(ip) => Host::Ip(ip),
-                                Err(_) => Host::Name(address.clone()),
-                            },
+                            host,
                             port: config.port,
                         });
                     }
@@ -475,15 +519,21 @@ impl Inbound {
                 "duplicate Shadowsocks user ID"
             );
         }
+        let listen =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("Shadowsocks inbound");
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(
-                crate::config::listen_ip(
-                    profile.listen.as_deref(),
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                )?,
-                profile.port,
-            ),
+            method: method_name,
+            addresses,
+            socket_options,
             users: Arc::new(RwLock::new(users.into())),
             // A relay only sees ciphertext, so there is nothing to sniff.
             sniffing: if relay {
@@ -499,9 +549,9 @@ impl Inbound {
         })
     }
 
-    pub(crate) fn bind_key(&self) -> (SocketAddr, bool, bool, Option<Method>) {
+    pub(crate) fn bind_key(&self) -> (Vec<SocketAddr>, bool, bool, Option<Method>) {
         (
-            self.address,
+            self.addresses.clone(),
             self.tcp,
             self.udp,
             self.modern.as_ref().map(|m| m.method),
@@ -514,42 +564,60 @@ impl Inbound {
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        let bind = |kind, protocol| -> Result<socket2::Socket> {
-            let address = match self.address {
-                SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
-                    (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
+        // Bind every socket before spawning any accept loop: a range that is
+        // only partially free must not leave half its ports listening.
+        let (tcp, udp) = {
+            let bind = |address: SocketAddr, kind, protocol| -> Result<socket2::Socket> {
+                let ipv4_wildcard =
+                    matches!(address, SocketAddr::V4(ip) if ip.ip().is_unspecified());
+                let address = match address {
+                    SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
+                        (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
+                    }
+                    address => address,
+                };
+                let socket = socket2::Socket::new(
+                    socket2::Domain::for_address(address),
+                    kind,
+                    Some(protocol),
+                )?;
+                if address.is_ipv6() {
+                    socket.set_only_v6(!ipv4_wildcard && self.socket_options.v6only)?;
                 }
-                address => address,
+                match kind {
+                    socket2::Type::STREAM => {
+                        crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
+                    }
+                    _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
+                }
+                socket.set_nonblocking(true)?;
+                if kind == socket2::Type::STREAM {
+                    socket.set_reuse_address(true)?;
+                }
+                socket.bind(&address.into())?;
+                Ok(socket)
             };
-            let socket =
-                socket2::Socket::new(socket2::Domain::for_address(address), kind, Some(protocol))?;
-            if address.ip().is_unspecified() {
-                socket.set_only_v6(false)?;
+            let mut tcp = Vec::new();
+            if self.tcp {
+                for address in &self.addresses {
+                    let socket = bind(*address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
+                    socket.listen(crate::LISTEN_BACKLOG)?;
+                    tcp.push(TcpListener::from_std(socket.into())?);
+                }
             }
-            socket.set_nonblocking(true)?;
-            if kind == socket2::Type::STREAM {
-                socket.set_reuse_address(true)?;
+            let mut udp = Vec::new();
+            if self.udp {
+                for address in &self.addresses {
+                    udp.push(UdpSocket::from_std(
+                        bind(*address, socket2::Type::DGRAM, socket2::Protocol::UDP)?.into(),
+                    )?);
+                }
             }
-            socket.bind(&address.into())?;
-            Ok(socket)
-        };
-        let tcp = if self.tcp {
-            let socket = bind(socket2::Type::STREAM, socket2::Protocol::TCP)?;
-            socket.listen(crate::LISTEN_BACKLOG)?;
-            Some(TcpListener::from_std(socket.into())?)
-        } else {
-            None
-        };
-        let udp = if self.udp {
-            Some(UdpSocket::from_std(
-                bind(socket2::Type::DGRAM, socket2::Protocol::UDP)?.into(),
-            )?)
-        } else {
-            None
+            (tcp, udp)
         };
         let inbound = Arc::new(self);
         let mut handles = Vec::new();
-        if let Some(listener) = tcp {
+        for listener in tcp {
             handles.push(tokio::spawn(serve_tcp(
                 listener,
                 inbound.clone(),
@@ -558,15 +626,23 @@ impl Inbound {
                 shutdown.clone(),
             )));
         }
-        if let Some(listener) = udp {
+        for listener in udp {
             let listener = Arc::new(listener);
             if inbound.modern.is_some() {
                 handles.push(tokio::spawn(serve_modern_udp(
-                    listener, inbound, backend, traffic, shutdown,
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
                 )));
             } else {
                 handles.push(tokio::spawn(serve_udp(
-                    listener, inbound, backend, traffic, shutdown,
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
                 )));
             }
         }
@@ -695,10 +771,16 @@ fn subkey(salt: &[u8], master: &[u8], out: &mut [u8]) {
 #[derive(Default)]
 struct AuthBudget {
     peers: HashMap<IpAddr, (Instant, usize)>,
+    /// Rotates the starting user so a list larger than one tick's budget does
+    /// not permanently starve the tail.
+    cursor: usize,
 }
 
 impl AuthBudget {
-    fn take(&mut self, peer: IpAddr, work: usize) -> bool {
+    /// Charges one candidate attempt. `false` means this peer has spent its
+    /// budget for the current tick. Charging as the attempts happen avoids
+    /// billing a successful first candidate for the whole batch.
+    fn charge(&mut self, peer: IpAddr, cost: usize) -> bool {
         let now = Instant::now();
         let mut peer = peer;
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_AUTH_PEERS {
@@ -713,12 +795,34 @@ impl AuthBudget {
         if now.duration_since(entry.0) >= AUTH_TICK {
             *entry = (now, AUTH_WORK_PER_TICK);
         }
-        let Some(remaining) = entry.1.checked_sub(work) else {
+        let cost = cost.max(1);
+        if entry.1 < cost {
             return false;
-        };
-        entry.1 = remaining;
+        }
+        entry.1 -= cost;
         true
     }
+
+    fn next_start(&mut self, len: usize) -> usize {
+        let start = self.cursor % len.max(1);
+        self.cursor = self.cursor.wrapping_add(1);
+        start
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTH_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_auth_open_attempts() {
+    AUTH_OPEN_ATTEMPTS.with(|attempts| attempts.set(0));
+}
+
+#[cfg(test)]
+fn auth_open_attempts() -> usize {
+    AUTH_OPEN_ATTEMPTS.with(std::cell::Cell::get)
 }
 
 /// Finds the user whose key opens `ciphertext`. TCP (`replay`) records the salt;
@@ -735,6 +839,8 @@ fn authenticate(
     let users = inbound.users.read().unwrap();
     let mut plaintext = ciphertext.to_vec();
     let mut open = |client: &Client| {
+        #[cfg(test)]
+        AUTH_OPEN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         let key = session_key(client, &salt);
         plaintext.copy_from_slice(ciphertext);
         let opened = key
@@ -749,21 +855,27 @@ fn authenticate(
         .filter(|client| client.psk.is_none());
     let mut found = hinted.and_then(|client| open(client).map(|key| (client, key)));
     if found.is_none() {
-        // Budget failed authentication too. Each candidate key processes the packet.
-        let work = (1 + ciphertext.len() / 1024)
-            .saturating_mul(users.len())
-            .min(AUTH_WORK_PER_TICK);
-        ensure!(
-            inbound.auth_budget.lock().unwrap().take(peer, work),
-            "Shadowsocks authentication rate limit reached"
-        );
-        for client in users.values().filter(|client| client.psk.is_none()) {
-            if hinted.is_some_and(|hinted| hinted.id == client.id) {
-                continue;
-            }
-            if let Some(key) = open(client) {
-                found = Some((client, key));
-                break;
+        // Budget failed authentication too. Charge every candidate key and
+        // stop after the budget, so a huge user list cannot multiply the work
+        // one packet causes.
+        let hinted_id = hinted.map(|hinted| hinted.id);
+        let candidates: Vec<&Client> = users
+            .values()
+            .filter(|client| client.psk.is_none() && hinted_id != Some(client.id))
+            .collect();
+        if !candidates.is_empty() {
+            let cost = 1 + ciphertext.len() / 1024;
+            let mut budget = inbound.auth_budget.lock().unwrap();
+            let start = budget.next_start(candidates.len());
+            for offset in 0..candidates.len() {
+                if !budget.charge(peer, cost) {
+                    anyhow::bail!("Shadowsocks authentication rate limit reached");
+                }
+                let client = candidates[(start + offset) % candidates.len()];
+                if let Some(key) = open(client) {
+                    found = Some((client, key));
+                    break;
+                }
             }
         }
     }
@@ -1033,6 +1145,8 @@ async fn relay_tcp(
         peer,
         listener,
     };
+    // Xray's RelayInbound dispatches the next hop through the router, so
+    // routing rules and the default outbound apply here too.
     let origin = crate::open_metered_tcp(
         backend,
         &target,
@@ -1048,6 +1162,8 @@ async fn relay_tcp(
     let (recv, mut send) = socket.into_split();
     let mut recv = progress.reader(recv);
     let mut source = progress.reader(source);
+    // `destination` is the metered writer, so these handshake bytes are
+    // counted as uplink just like the following copy.
     destination.write_all(&forwarded).await?;
     let uplink = async {
         half_close::copy_with_capacity(&mut recv, &mut destination, BATCH).await?;
@@ -1893,7 +2009,6 @@ impl Uplink {
 struct Session {
     sender: Uplink,
     peer: Arc<Mutex<SocketAddr>>,
-    window: ss2022::Window,
     client: Client,
 }
 
@@ -1939,6 +2054,7 @@ async fn serve_modern_udp(
                 continue;
             };
             let id = u64::from_be_bytes(header[..8].try_into()?);
+            let number = u64::from_be_bytes(header[8..].try_into()?);
             if sessions
                 .get(&id)
                 .is_some_and(|session| session.sender.is_closed())
@@ -1954,6 +2070,9 @@ async fn serve_modern_udp(
             let Ok(data) = ss2022::relay_packet(modern.method, &psk, &header, packet) else {
                 continue;
             };
+            if !modern.accept_udp_packet(client.id(), id, number) {
+                continue;
+            }
             if !sessions.contains_key(&id) {
                 if sessions.len() >= MAX_UDP_SESSIONS {
                     continue;
@@ -1980,7 +2099,6 @@ async fn serve_modern_udp(
                     Session {
                         sender,
                         peer: at,
-                        window: Default::default(),
                         client,
                     },
                 );
@@ -2003,9 +2121,6 @@ async fn serve_modern_udp(
                 sessions.remove(&id);
             }
             let known = sessions.get(&id);
-            if known.is_some_and(|session| !session.window.fresh(number)) {
-                continue;
-            }
             let client = match known {
                 Some(session) => session.client.clone(),
                 None => match inbound.named(None) {
@@ -2032,9 +2147,6 @@ async fn serve_modern_udp(
                 sessions.remove(&id);
             }
             let known = sessions.get(&id);
-            if known.is_some_and(|session| !session.window.fresh(number)) {
-                continue;
-            }
             let client = match known {
                 Some(session) => session.client.clone(),
                 None => match inbound.named(identity) {
@@ -2053,6 +2165,9 @@ async fn serve_modern_udp(
             };
             (id, number, client, psk, target, payload)
         };
+        if !modern.accept_udp_packet(client.id(), id, number) {
+            continue;
+        }
         if !sessions.contains_key(&id) {
             if sessions.len() >= MAX_UDP_SESSIONS {
                 continue;
@@ -2081,19 +2196,16 @@ async fn serve_modern_udp(
                 Session {
                     sender,
                     peer: at,
-                    window: Default::default(),
                     client,
                 },
             );
         }
         let session = sessions.get_mut(&id).context("session just inserted")?;
-        if session.window.take(number).is_ok() {
-            *session.peer.lock().unwrap() = peer;
-            session.sender.try_send(Packet {
-                target,
-                data: payload,
-            });
-        }
+        *session.peer.lock().unwrap() = peer;
+        session.sender.try_send(Packet {
+            target,
+            data: payload,
+        });
     }
 }
 
@@ -2749,6 +2861,26 @@ mod audit_fix_tests {
     }
 
     #[test]
+    fn udp_replay_windows_are_shared_by_every_port_task() {
+        let modern = Modern {
+            method: Method::Aes128,
+            key: Arc::from(vec![0u8; 16]),
+            many: true,
+            single: None,
+            relay: false,
+            replay: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let sibling_port = modern.clone();
+        let user = Uuid::new_v4();
+        assert!(modern.accept_udp_packet(user, 42, 7));
+        assert!(
+            !sibling_port.accept_udp_packet(user, 42, 7),
+            "the same packet must not pass through a second listener"
+        );
+        assert!(sibling_port.accept_udp_packet(user, 42, 8));
+    }
+
+    #[test]
     fn replies_do_not_fill_the_replay_cache() {
         let client = Client::new(Uuid::nil(), "u".into(), "p".into()).unwrap();
         let salts = Mutex::new(Salts::default());
@@ -2874,9 +3006,119 @@ mod audit_fix_tests {
     fn the_auth_budget_is_kept_per_source_address() {
         let mut budget = AuthBudget::default();
         let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-        assert!(budget.take(a, AUTH_WORK_PER_TICK));
-        assert!(!budget.take(a, 1));
-        assert!(budget.take(b, 1));
+        for _ in 0..AUTH_WORK_PER_TICK {
+            assert!(budget.charge(a, 1));
+        }
+        assert!(!budget.charge(a, 1));
+        assert!(budget.charge(b, 1));
+    }
+
+    #[test]
+    fn a_successful_login_is_not_charged_for_the_whole_user_list() {
+        let mut users = HashMap::new();
+        for index in 0..100 {
+            let client = Client::with_cipher(
+                Uuid::new_v4(),
+                format!("u{index}@test"),
+                format!("pw-{index}"),
+                Cipher::Chacha20Poly1305,
+            )
+            .unwrap();
+            users.insert(client.id(), client);
+        }
+        let inbound = Inbound {
+            tag: "ss".into(),
+            method: METHOD.to_owned(),
+            addresses: Vec::new(),
+            users: Arc::new(RwLock::new(users.into())),
+            sniffing: Sniffing::default(),
+            tcp: true,
+            udp: false,
+            socket_options: crate::config::SocketOptions::default(),
+            salts: Arc::new(Mutex::new(Salts::default())),
+            auth_budget: Mutex::new(AuthBudget::default()),
+            modern: None,
+        };
+        let client = inbound
+            .users
+            .read()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let salt = [5; SALT_SIZE];
+        let wire = packet(&client, salt, b"payload");
+        reset_auth_open_attempts();
+        // The cursor starts at zero, so the first candidate is the first user.
+        authenticate(
+            &inbound,
+            "192.0.2.4".parse().unwrap(),
+            salt,
+            &wire,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            auth_open_attempts() <= 2,
+            "a first-candidate success spent {} opens",
+            auth_open_attempts()
+        );
+    }
+
+    #[test]
+    fn a_wrong_password_tries_only_the_budgeted_number_of_users() {
+        let mut users = HashMap::new();
+        for index in 0..10_000 {
+            let client = Client::with_cipher(
+                Uuid::new_v4(),
+                format!("u{index}@test"),
+                format!("pw-{index}"),
+                Cipher::Chacha20Poly1305,
+            )
+            .unwrap();
+            users.insert(client.id(), client);
+        }
+        let inbound = Inbound {
+            tag: "ss".into(),
+            method: METHOD.to_owned(),
+            addresses: Vec::new(),
+            users: Arc::new(RwLock::new(users.into())),
+            sniffing: Sniffing::default(),
+            tcp: true,
+            udp: false,
+            socket_options: crate::config::SocketOptions::default(),
+            salts: Arc::new(Mutex::new(Salts::default())),
+            auth_budget: Mutex::new(AuthBudget::default()),
+            modern: None,
+        };
+        reset_auth_open_attempts();
+        // A large packet makes each candidate expensive, so the budget allows
+        // only a few real AEAD opens even with 10k users configured.
+        let ciphertext = vec![0u8; 1024 * 1024];
+        let cost = 1 + ciphertext.len() / 1024;
+        let error = authenticate(
+            &inbound,
+            "192.0.2.9".parse().unwrap(),
+            [9u8; SALT_SIZE],
+            &ciphertext,
+            false,
+            None,
+        )
+        .err()
+        .expect("wrong password must not authenticate");
+        let attempts = auth_open_attempts();
+        assert!(
+            attempts <= AUTH_WORK_PER_TICK / cost,
+            "{attempts} AEAD opens exceed the budget"
+        );
+        assert!(attempts < 10_000, "the whole user list was tried");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("rate limit") || text.contains("authentication failed"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2946,6 +3188,18 @@ mod audit_fix_tests {
             "method": METHOD, "password": "p", "network": ["sctp"]}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn stream_settings_sockopt_is_parsed() {
+        let inbound = Inbound::parse(serde_json::json!({
+            "protocol": "shadowsocks", "tag": "ss", "port": 1,
+            "settings": {"method": METHOD, "password": "p"},
+            "streamSettings": {"sockopt": {"mark": 5, "interface": "lo"}}
+        }))
+        .unwrap();
+        assert_eq!(inbound.socket_options.mark, 5);
+        assert_eq!(inbound.socket_options.interface, "lo");
     }
 }
 
@@ -3087,6 +3341,42 @@ mod relay_tests {
             .unwrap();
         assert_eq!(opened, target);
         assert_eq!(data, b"query");
+    }
+
+    #[test]
+    fn relay_destinations_are_validated() {
+        for (address, port) in [("bad domain", 1080u16), ("192.0.2.10", 0), ("", 1080)] {
+            let clients = serde_json::json!([{
+                "password": USER_KEY, "email": "a@test", "address": address, "port": port
+            }]);
+            assert!(
+                Inbound::parse(profile(clients)).is_err(),
+                "{address:?}:{port} was accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_udp_uses_the_named_users_key_and_keeps_empty_payload() {
+        let method = Method::Aes128;
+        let server = method.key(SERVER_KEY).unwrap();
+        let target = Target::socket("192.0.2.1:53".parse().unwrap());
+        for (user_text, payload) in [(USER_KEY, &b"a"[..]), (DESTINATION_KEY, &b""[..])] {
+            let user = method.key(user_text).unwrap();
+            let keys = Keys::parse(method, &format!("{SERVER_KEY}:{user_text}")).unwrap();
+            let wire = keys.seal_datagram(1, 0, &target, payload).unwrap();
+            let (header, identity) = ss2022::relay_identity(method, &server, &wire).unwrap();
+            assert_eq!(identity, ss2022::key_hash(&user));
+            let forwarded = ss2022::relay_packet(method, &user, &header, &wire).unwrap();
+            let (seen, none) = ss2022::packet_identity(method, &user, &forwarded, false).unwrap();
+            assert!(none.is_none());
+            let mut body = forwarded[16..].to_vec();
+            let (opened, data) = ss2022::packet_payload(method, &user, &seen, &mut body)
+                .await
+                .unwrap();
+            assert_eq!(opened, target);
+            assert_eq!(data, payload);
+        }
     }
 
     #[test]

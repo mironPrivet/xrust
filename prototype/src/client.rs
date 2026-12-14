@@ -28,11 +28,13 @@ const MAX_DATAGRAM: usize = 65_535;
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     protocol: Protocol,
     accounts: Vec<Account>,
     udp: bool,
     udp_ip: Option<IpAddr>,
+    pub(crate) socket_options: crate::config::SocketOptions,
     sniffing: Sniffing,
 }
 
@@ -55,11 +57,14 @@ struct Profile {
     protocol: String,
     #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     #[serde(default)]
     settings: Option<Settings>,
+    #[serde(default)]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
@@ -116,19 +121,28 @@ impl Inbound {
                 );
             }
         }
-        ensure!(profile.port != 0, "invalid local inbound port");
+        ensure!(!profile.port.is_empty(), "invalid local inbound port");
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), Ipv4Addr::LOCALHOST.into())
                 .context("invalid local listen IP")?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("local socks/http inbound");
         Ok(Self {
             tag: profile.tag,
             // Xray's default is every address; a client proxy without a password
             // must not become an open proxy by omission.
-            address: SocketAddr::new(listen, profile.port),
+            addresses,
             protocol,
             accounts,
             udp: settings.udp,
             udp_ip: settings.ip,
+            socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -242,7 +256,10 @@ async fn session(
     match request {
         Request::Associate => {
             let bind_ip = inbound.udp_ip.unwrap_or_else(|| listener.ip());
-            let relay = UdpSocket::bind((bind_ip, 0)).await?;
+            let relay = crate::address::bind_inbound_udp(
+                SocketAddr::new(bind_ip, 0),
+                &inbound.socket_options,
+            )?;
             let mut reply = vec![5, 0, 0];
             put_socks_target(&mut reply, &Target::socket(relay.local_addr()?))?;
             stream.write_all(&reply).await?;
@@ -474,13 +491,42 @@ where
         lines.push(line);
     }
     let (request, headers) = lines.split_first().context("empty HTTP request")?;
+    if let Err(error) = validate_http_framing(headers) {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        stream.flush().await?;
+        return Err(error);
+    }
     let request = std::str::from_utf8(request).context("HTTP request line is not text")?;
+    ensure!(
+        !request
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0)),
+        "invalid HTTP request line"
+    );
     let mut parts = request.split(' ');
     let (Some(method), Some(uri), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
         bail!("invalid HTTP request line");
     };
-    ensure!(version.starts_with("HTTP/1."), "unsupported HTTP version");
+    ensure!(parts.next().is_none(), "invalid HTTP request line");
+    ensure!(
+        method
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)),
+        "invalid HTTP method"
+    );
+    ensure!(
+        !uri.bytes().any(|byte| byte <= 0x20 || byte == 0x7f),
+        "invalid HTTP request target"
+    );
+    ensure!(
+        matches!(version, "HTTP/1.0" | "HTTP/1.1"),
+        "unsupported HTTP version"
+    );
     let authed_user = if inbound.accounts.is_empty() {
         String::new()
     } else if let Some(user) = headers.iter().find_map(|line| authorized(line, inbound)) {
@@ -531,7 +577,9 @@ where
         "connection",
         "keep-alive",
         "te",
+        "trailer",
         "trailers",
+        "transfer-encoding",
         "upgrade",
     ]
     .iter()
@@ -542,7 +590,18 @@ where
             if line[..colon].eq_ignore_ascii_case(b"connection") {
                 for token in line[colon + 1..].split(|b| *b == b',') {
                     let token = token.trim_ascii();
-                    if !token.is_empty() {
+                    // A client must not be able to strip framing or the host
+                    // through `Connection`: that turns a valid CL into CL.0.
+                    let protected = [
+                        b"content-length".as_slice(),
+                        b"transfer-encoding",
+                        b"host",
+                        b"trailer",
+                        b"trailers",
+                    ]
+                    .iter()
+                    .any(|name| token.eq_ignore_ascii_case(name));
+                    if !token.is_empty() && !protected {
                         hop.push(token.to_ascii_lowercase());
                     }
                 }
@@ -581,6 +640,44 @@ where
         user: authed_user,
         assoc_port: None,
     })
+}
+
+/// Rejects request framing this proxy cannot safely relay. It forwards the
+/// body untouched, so a chunked request would reach the origin with a header
+/// the proxy did not decode; a second Content-Length is the classic smuggling
+/// ambiguity.
+fn validate_http_framing(headers: &[Vec<u8>]) -> Result<()> {
+    let mut transfer_encoding = false;
+    let mut content_length = 0usize;
+    for line in headers {
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        ensure!(
+            !name.is_empty() && !name.iter().any(u8::is_ascii_whitespace),
+            "malformed HTTP header name"
+        );
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            content_length += 1;
+            let value = line[colon + 1..].trim_ascii();
+            ensure!(
+                !value.is_empty() && value.iter().all(u8::is_ascii_digit),
+                "invalid Content-Length"
+            );
+        }
+    }
+    ensure!(
+        !transfer_encoding,
+        "HTTP proxy request uses Transfer-Encoding"
+    );
+    ensure!(
+        content_length <= 1,
+        "HTTP proxy request has duplicate Content-Length"
+    );
+    Ok(())
 }
 
 fn authorized(line: &[u8], inbound: &Inbound) -> Option<String> {
@@ -769,6 +866,16 @@ mod tests {
         Inbound::parse(json).unwrap()
     }
 
+    #[test]
+    fn stream_settings_sockopt_is_parsed() {
+        let inbound = inbound(serde_json::json!({
+            "protocol": "socks", "port": 1,
+            "streamSettings": {"sockopt": {"mark": 5, "interface": "lo"}}
+        }));
+        assert_eq!(inbound.socket_options.mark, 5);
+        assert_eq!(inbound.socket_options.interface, "lo");
+    }
+
     /// Feeds `sent` to the handshake; returns its result and what it answered.
     async fn run(inbound: &Inbound, sent: &[u8]) -> (Result<Request>, Vec<u8>) {
         let (request, answer, _) = run_with_user(inbound, sent).await;
@@ -804,7 +911,7 @@ mod tests {
     #[test]
     fn listens_on_loopback_unless_told_otherwise() {
         let parsed = inbound(serde_json::json!({"protocol": "socks", "port": 1080}));
-        assert_eq!(parsed.address, "127.0.0.1:1080".parse().unwrap());
+        assert_eq!(parsed.addresses[0], "127.0.0.1:1080".parse().unwrap());
         assert!(!parsed.udp);
     }
 
@@ -848,7 +955,7 @@ mod tests {
             "listen": "",
             "settings": {"users": [{"user": "alice", "pass": "pw"}]}
         }));
-        assert_eq!(mixed.address, "127.0.0.1:1".parse().unwrap());
+        assert_eq!(mixed.addresses[0], "127.0.0.1:1".parse().unwrap());
         let (res, _) = run(&mixed, b"\x05\x01\x00").await;
         assert!(res.is_err(), "omitted auth with users must enforce auth");
         // SOCKS4 must be rejected when auth is enabled.
@@ -985,6 +1092,53 @@ mod tests {
         let (request, _) = run(&proxy, b"GET http://a.test:81/ HTTP/1.1\r\n\r\n").await;
         let head = "GET / HTTP/1.1\r\nHost: a.test:81\r\nConnection: close\r\n\r\n";
         assert_eq!(request.unwrap(), connect("a.test", 81, head));
+    }
+
+    #[tokio::test]
+    async fn http_rejects_transfer_encoding_and_ambiguous_content_length() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        for sent in [
+            b"POST http://a.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                .as_slice(),
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length: nope\r\n\r\n",
+        ] {
+            let (request, answer) = run(&proxy, sent).await;
+            assert!(
+                request.is_err(),
+                "{}",
+                String::from_utf8_lossy(sent)
+            );
+            assert!(
+                answer.starts_with(b"HTTP/1.1 400 "),
+                "missing 400 for {}: {:?}",
+                String::from_utf8_lossy(sent),
+                answer
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_cannot_strip_request_framing() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent = b"POST http://a.test/ HTTP/1.1\r\nConnection: content-length\r\n\
+            Content-Length: 4\r\n\r\nBODY";
+        let (request, _) = run(&proxy, sent).await;
+        let Request::Connect { pending, .. } = request.unwrap() else {
+            panic!("expected a forward request");
+        };
+        let head = String::from_utf8_lossy(&pending).to_ascii_lowercase();
+        assert!(head.contains("content-length: 4"), "{head}");
+        assert!(head.contains("connection: close"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn http_request_line_rejects_bare_cr() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent = b"GET http://a.test/pa\rX-Evil: 1 HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let (request, _) = run(&proxy, sent).await;
+        assert!(request.is_err());
     }
 
     #[tokio::test]

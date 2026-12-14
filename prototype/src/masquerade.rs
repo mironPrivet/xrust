@@ -377,7 +377,9 @@ async fn listing(directory: &Path) -> Result<Response<Body>> {
 /// Go's `http.FileServer`.
 async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
     let raw = request.uri().path();
-    let Some(path) = percent_decode(raw).filter(|path| !path.contains('\0')) else {
+    // A backslash is a path separator on Windows; a decoded `%5c..` must not
+    // escape the root there. Refusing it everywhere keeps one code path.
+    let Some(path) = percent_decode(raw).filter(|path| !path.contains(['\0', '\\'])) else {
         return not_found();
     };
     if path.ends_with("/index.html") {
@@ -741,7 +743,12 @@ mod tests {
             get(&masquerade, "/sub/a%20b.txt").await,
             (200, b"text".to_vec())
         );
-        for escape in ["/../secret", "/%2e%2e/secret", "/sub/..%2f..%2fsecret"] {
+        for escape in [
+            "/../secret",
+            "/%2e%2e/secret",
+            "/sub/..%2f..%2fsecret",
+            "/%5c..%5csecret",
+        ] {
             assert_eq!(get(&masquerade, escape).await.0, 404, "{escape}");
         }
         std::fs::remove_dir_all(root).unwrap();

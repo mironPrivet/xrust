@@ -305,7 +305,8 @@ pub async fn tunnel(
 
 fn report(result: Result<()>) {
     if let Err(error) = result {
-        crate::log::warn(
+        crate::log::emit(
+            crate::log::session_level(&error),
             "transport/internet/splithttp",
             &format!("outbound stream closed: {error:#}"),
         );

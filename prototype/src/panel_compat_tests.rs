@@ -64,6 +64,29 @@ async fn reality_require_mlkem_loads_on_inbound_and_outbound() {
 }
 
 #[tokio::test]
+async fn unix_vless_may_keep_port_zero() {
+    let mut inbound = vless_in(json!({"network": "ws", "security": "none",
+        "wsSettings": {"path": "/x"}}));
+    inbound["listen"] = json!("/tmp/xrust-unix-port-zero.sock");
+    inbound["port"] = json!(0);
+    let config = load(json!({"inbounds": [inbound]})).await.unwrap();
+    assert!(config.inbounds[0].unix.is_some());
+}
+
+#[tokio::test]
+async fn reality_fallback_cannot_point_to_any_listener_port() {
+    let mut inbound = vless_in(json!({"network": "raw", "security": "reality",
+        "realitySettings": {"privateKey": KEY, "serverNames": ["a.test"],
+            "shortIds": ["01"], "dest": "127.0.0.1:18443"}}));
+    inbound["port"] = json!("18442,18443");
+    let error = load(json!({"inbounds": [inbound]})).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("points to its own listener"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
 async fn reality_target_may_share_the_port_of_a_wildcard_listener() {
     let mut inbound = vless_in(
         json!({"network": "raw", "security": "reality", "realitySettings": {
@@ -447,7 +470,7 @@ fn the_reload_path_takes_the_same_profiles() {
     assert_eq!(parts.dokodemo.len(), 1);
     dokodemo["listen"] = json!("localhost");
     let parts = crate::config::parse_reload_parts(json!({"inbounds": [dokodemo]})).unwrap();
-    assert!(parts.dokodemo[0].address.ip().is_loopback());
+    assert!(parts.dokodemo[0].addresses[0].ip().is_loopback());
 }
 
 #[tokio::test]
@@ -480,21 +503,21 @@ async fn inbounds_without_listen_bind_every_address() {
     .await
     .unwrap_or_else(|error| panic!("{error:#}"));
     let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-    assert_eq!(config.inbounds[0].address.ip(), any);
-    assert_eq!(config.shadowsocks[0].address.ip(), any);
-    assert_eq!(config.dokodemo[0].address.ip(), any);
+    assert_eq!(config.inbounds[0].addresses[0].ip(), any);
+    assert_eq!(config.shadowsocks[0].addresses[0].ip(), any);
+    assert_eq!(config.dokodemo[0].addresses[0].ip(), any);
     // Empty and `localhost` as Xray reads them.
     let mut empty = json!({"tag": "e", "port": 18447, "protocol": "dokodemo-door",
         "listen": "", "settings": {"address": "127.0.0.1", "port": 80}});
     let config = load(json!({"inbounds": [empty.clone()], "outbounds": [direct()]}))
         .await
         .unwrap();
-    assert_eq!(config.dokodemo[0].address.ip(), any);
+    assert_eq!(config.dokodemo[0].addresses[0].ip(), any);
     empty["listen"] = json!("localhost");
     let config = load(json!({"inbounds": [empty], "outbounds": [direct()]}))
         .await
         .unwrap();
-    assert!(config.dokodemo[0].address.ip().is_loopback());
+    assert!(config.dokodemo[0].addresses[0].ip().is_loopback());
 }
 
 #[tokio::test]
@@ -659,9 +682,16 @@ async fn inbound_without_stream_settings_is_raw_tcp_and_port_may_be_a_string() {
         config.inbounds[0].transport,
         crate::config::Transport::Raw
     ));
-    assert_eq!(config.inbounds[0].address.port(), 18444);
+    assert_eq!(config.inbounds[0].addresses[0].port(), 18444);
 
-    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1000-2000",
+    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1000-1001",
+        "protocol": "vless", "settings": {"decryption": "none"}});
+    let config = load(json!({"inbounds": [inbound], "outbounds": [direct()]}))
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(config.inbounds[0].addresses.len(), 2);
+
+    let inbound = json!({"tag": "in", "listen": "127.0.0.1", "port": "1-1025",
         "protocol": "vless", "settings": {"decryption": "none"}});
     rejects(inbound).await;
 }

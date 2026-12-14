@@ -635,7 +635,7 @@ where
             tokio::select! {
                 result = &mut connection => {
                     if let Err(error) = result {
-                        crate::log::warn("transport/internet/grpc", &format!("outbound connection closed: {error}"));
+                        crate::log::debug("transport/internet/grpc", &format!("outbound connection closed: {error}"));
                     }
                     break;
                 }
@@ -1362,6 +1362,7 @@ mod tests {
             &UdpMask::default(),
             0,
             "",
+            false,
         )
         .unwrap();
         let server_addr = server.local_addr().unwrap();

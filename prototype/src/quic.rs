@@ -420,7 +420,7 @@ impl Certificates {
                 loaded
             }
             Err(error) => {
-                crate::log::warn(
+                crate::log::error(
                     "transport/internet/tls",
                     &format!("certificate reload failed: {error:#}"),
                 );
@@ -545,8 +545,15 @@ pub fn client_crypto(
 }
 
 /// A UDP socket with room for bursts; an unspecified address takes both families.
-pub fn socket(mut address: SocketAddr) -> Result<std::net::UdpSocket> {
-    if address.is_ipv4() && address.ip().is_unspecified() && address.port() != 0 {
+pub fn socket(address: SocketAddr) -> Result<std::net::UdpSocket> {
+    socket_with_v6only(address, false)
+}
+
+/// As [`socket`], but honouring an explicit IPv6-only listener. A config that
+/// names `0.0.0.0` keeps accepting IPv4 even when `v6only` is set.
+pub fn socket_with_v6only(mut address: SocketAddr, v6only: bool) -> Result<std::net::UdpSocket> {
+    let ipv4_wildcard = address.is_ipv4() && address.ip().is_unspecified();
+    if ipv4_wildcard && address.port() != 0 {
         address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()));
     }
     let socket = socket2::Socket::new(
@@ -560,7 +567,7 @@ pub fn socket(mut address: SocketAddr) -> Result<std::net::UdpSocket> {
         crate::address::protect_raw_fd(socket.as_raw_fd())?;
     }
     if address.is_ipv6() && address.ip().is_unspecified() {
-        socket.set_only_v6(false)?;
+        socket.set_only_v6(!ipv4_wildcard && v6only)?;
     }
     // The kernel caps these at net.core.{r,w}mem_max.
     let _ = socket.set_recv_buffer_size(8 << 20);
@@ -576,8 +583,9 @@ pub fn listen_with(
     mask: &UdpMask,
     mark: u32,
     device: &str,
+    v6only: bool,
 ) -> Result<quinn::Endpoint> {
-    let socket = socket(address)?;
+    let socket = socket_with_v6only(address, v6only)?;
     crate::address::apply_socket_options(&socket, mark, device)?;
     let socket = mask.wrap(socket, None, || bail!("a listener does not hop"))?;
     Ok(quinn::Endpoint::new_with_abstract_socket(

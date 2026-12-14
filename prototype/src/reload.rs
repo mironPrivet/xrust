@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use crate::backend::Backend;
 use crate::cert_reload::CertReloader;
-use crate::config::{self, Config, Inbound, ReloadConfig, Transport};
+use crate::config::{self, Config, Inbound, ParsedInbound, ReloadConfig, Transport};
 use crate::state::{State, Users};
 use crate::{LiveInbound, quic};
 
@@ -29,19 +29,50 @@ pub struct ReloadSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VlessBindKey {
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
     unix: Option<(PathBuf, Option<u32>)>,
     is_h3: bool,
     tfo: bool,
+    v6only: bool,
+    mark: i32,
+    interface: String,
+    congestion: String,
 }
 
 impl VlessBindKey {
     fn from_inbound(inbound: &Inbound) -> Self {
         Self {
-            address: inbound.address,
+            addresses: inbound.addresses.clone(),
             unix: inbound.unix.as_ref().map(|u| (u.path.clone(), u.mode)),
             is_h3: matches!(inbound.transport, Transport::Http3 { .. }),
             tfo: inbound.socket_options.tcp_fast_open_enabled(),
+            v6only: inbound.socket_options.v6only,
+            mark: inbound.socket_options.mark,
+            interface: inbound.socket_options.interface.clone(),
+            congestion: inbound.socket_options.tcp_congestion().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalBindKey {
+    addresses: Vec<SocketAddr>,
+    tfo: bool,
+    v6only: bool,
+    mark: i32,
+    interface: String,
+    congestion: String,
+}
+
+impl LocalBindKey {
+    fn from_inbound(inbound: &crate::client::Inbound) -> Self {
+        Self {
+            addresses: inbound.addresses.clone(),
+            tfo: inbound.socket_options.tcp_fast_open_enabled(),
+            v6only: inbound.socket_options.v6only,
+            mark: inbound.socket_options.mark,
+            interface: inbound.socket_options.interface.clone(),
+            congestion: inbound.socket_options.tcp_congestion().to_owned(),
         }
     }
 }
@@ -54,28 +85,32 @@ enum RunningKind {
         /// Users that came from the config at the last start/reload. Users added
         /// later through the gRPC API are not in this set and survive a reload.
         config_users: HashSet<uuid::Uuid>,
-        /// Kept to push a new TLS server config into a running HTTP/3 endpoint.
-        endpoint: Option<quinn::Endpoint>,
+        /// Kept to push a new TLS server config into running HTTP/3 endpoints.
+        endpoints: Vec<quinn::Endpoint>,
     },
     Local {
-        address: SocketAddr,
+        key: LocalBindKey,
         live: crate::client::LiveInbound,
     },
     Dokodemo {
-        key: (SocketAddr, bool, bool),
+        key: (Vec<SocketAddr>, bool, bool),
     },
     Shadowsocks {
-        key: (SocketAddr, bool, bool, Option<crate::ss2022::Method>),
+        key: (Vec<SocketAddr>, bool, bool, Option<crate::ss2022::Method>),
         users: Arc<crate::shadowsocks::Users>,
         config_users: HashSet<uuid::Uuid>,
+        /// The configured method/cipher, to reject carried API users whose
+        /// credentials the recreated listener can no longer authenticate.
+        method: String,
     },
     Hysteria {
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
+        endpoints: Vec<quinn::Endpoint>,
         users: Arc<crate::hysteria::Users>,
         config_users: HashSet<String>,
     },
     WireGuard {
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
     },
     Tun {
         key: (String, u16, Option<i32>),
@@ -98,7 +133,33 @@ impl RunningInbound {
     /// Stops the inbound and waits until its tasks are really gone, so the
     /// listening sockets are closed before a replacement binds the same address.
     async fn stop(self) {
+        let _ = self.stop_with(true).await;
+    }
+
+    /// Stops accepting but leaves QUIC endpoints and their live connections
+    /// alive. The caller owns the returned handles until the drain is over.
+    async fn stop_accepting(self) -> Vec<quinn::Endpoint> {
+        self.stop_with(false).await
+    }
+
+    async fn stop_with(self, close_quic: bool) -> Vec<quinn::Endpoint> {
         self.signal();
+        // QUIC endpoints own their UDP socket beyond the accept loop; close
+        // them before a replacement tries to bind a retained port.
+        let endpoints = match &self.kind {
+            RunningKind::Vless { endpoints, .. } | RunningKind::Hysteria { endpoints, .. } => {
+                endpoints.clone()
+            }
+            _ => Vec::new(),
+        };
+        if close_quic {
+            for endpoint in &endpoints {
+                endpoint.close(0u32.into(), b"reload");
+            }
+        }
+        // Drop the live handles before waiting so the endpoint driver can see
+        // ref_count == 0; otherwise its UDP socket outlives these accept loops.
+        drop(self.kind);
         for mut task in self.tasks {
             if tokio::time::timeout(Duration::from_secs(2), &mut task)
                 .await
@@ -107,6 +168,18 @@ impl RunningInbound {
                 task.abort();
                 let _ = task.await;
             }
+        }
+        if close_quic {
+            for endpoint in &endpoints {
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+            }
+            // Drop the handles before yielding: the driver releases the socket
+            // only after the last handle is gone, and a replacement binds next.
+            drop(endpoints);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Vec::new()
+        } else {
+            endpoints
         }
     }
 }
@@ -119,6 +192,18 @@ async fn stop_many(items: Vec<RunningInbound>) {
     futures_util::future::join_all(items.into_iter().map(RunningInbound::stop)).await;
 }
 
+/// Like `stop_many`, but keeps QUIC endpoints open for a graceful drain.
+async fn stop_many_accepting(items: Vec<RunningInbound>) -> Vec<quinn::Endpoint> {
+    for item in &items {
+        item.signal();
+    }
+    futures_util::future::join_all(items.into_iter().map(RunningInbound::stop_accepting))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 #[derive(Default)]
 struct InboundManager {
     running: HashMap<String, RunningInbound>,
@@ -128,10 +213,12 @@ struct InboundManager {
 }
 
 enum PreboundVless {
-    Tcp(TcpListener),
+    /// Only addresses that are not retained by a listener being stopped.
+    /// The rest are bound after the old listener releases them.
+    Tcp(HashMap<SocketAddr, TcpListener>),
     #[cfg(unix)]
     Unix(UnixListener),
-    Http3(quinn::Endpoint),
+    Http3(HashMap<SocketAddr, quinn::Endpoint>),
 }
 
 /// Coordinates atomic hot-reload of all runtime sections:
@@ -195,13 +282,18 @@ impl ConfigReloader {
         Ok(())
     }
 
-    /// Records the raw config of the dokodemo/wireguard inbounds started by
-    /// `start_initial`, so the first reload does not tear down an unchanged one.
-    /// `raw` must be the merged JSON the initial `Config` was built from.
     /// Records the fingerprints ([`udp_fingerprints`]) of the config the process
     /// started with, so the first reload can tell unchanged UDP inbounds apart.
     pub async fn remember_initial(&self, prints: HashMap<String, String>) {
         let mut mgr = self.inbounds.lock().await;
+        // The parsed profile names every inbound by its internal key (untagged
+        // ones included); `prints` from the raw tree is the fallback.
+        let views = self.state.configured_inbounds.read().unwrap().clone();
+        let prints = if views.is_empty() {
+            prints
+        } else {
+            inbound_fingerprints(&views)
+        };
         for (tag, print) in prints {
             if mgr.running.contains_key(&tag) {
                 mgr.fingerprints.insert(tag, print);
@@ -210,12 +302,109 @@ impl ConfigReloader {
     }
 
     /// Gracefully stops all inbound accept loops (used on process shutdown).
-    /// Already-accepted connections continue draining until process exit.
-    pub async fn stop_all(&self) {
+    /// Already-accepted TCP connections keep draining; QUIC endpoints are
+    /// returned so the caller can hold them until the drain finishes instead of
+    /// closing HTTP/3 and Hysteria sessions immediately.
+    pub async fn stop_all(&self) -> Vec<quinn::Endpoint> {
         let mut mgr = self.inbounds.lock().await;
         let drained: Vec<RunningInbound> = mgr.running.drain().map(|(_, v)| v).collect();
         drop(mgr);
-        stop_many(drained).await;
+        stop_many_accepting(drained).await
+    }
+
+    /// Starts an inbound received through `HandlerService.AddInbound`.
+    ///
+    /// The caller holds `state.mutations`, so this must not take it again.
+    /// `value` is the full inbound JSON stored in `state.dynamic_inbounds` and
+    /// replayed on every config reload.
+    pub async fn add_dynamic_inbound(&self, value: serde_json::Value) -> Result<()> {
+        let mut value = value;
+        // The reload path lower-cases protocols and drops nulls before it
+        // fingerprints a handler. Do the same here, otherwise the first reload
+        // sees a different fingerprint and recreates an unchanged API inbound.
+        config::normalize_inbound(&mut value);
+        let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+        let mut fingerprint = value.clone();
+        if let Some(object) = fingerprint.as_object_mut() {
+            object.insert(
+                "tag".to_owned(),
+                serde_json::Value::String(crate::state::display_tag(&tag).to_owned()),
+            );
+        }
+        let raw_fingerprint = fingerprint.to_string();
+        let settings_print = settings_fingerprint(&fingerprint);
+        let parsed = config::parse_inbound(value, &[])?;
+        let mut mgr = self.inbounds.lock().await;
+        anyhow::ensure!(!mgr.running.contains_key(&tag), "inbound already exists");
+        anyhow::ensure!(
+            !self
+                .state
+                .dynamic_inbounds
+                .read()
+                .unwrap()
+                .contains_key(&tag),
+            "inbound already exists"
+        );
+        let is_local = matches!(
+            &parsed,
+            ParsedInbound::Local(_) | ParsedInbound::Dokodemo(_) | ParsedInbound::Tun(_)
+        );
+        if is_local && let Backend::Native(router) = self.backend.as_ref() {
+            router.insert_local(tag.clone());
+        }
+        let result: Result<()> = async {
+            match parsed {
+                ParsedInbound::Vless(inbound) => self.start_vless(&mut mgr, inbound, None)?,
+                ParsedInbound::Shadowsocks(inbound) => {
+                    self.start_shadowsocks(&mut mgr, inbound)?;
+                    mgr.fingerprints.insert(tag.clone(), settings_print.clone());
+                }
+                ParsedInbound::Hysteria(inbound) => {
+                    self.start_hysteria(&mut mgr, inbound)?;
+                    mgr.fingerprints.insert(tag.clone(), settings_print.clone());
+                }
+                ParsedInbound::Wireguard(inbound) => {
+                    self.start_wireguard(&mut mgr, inbound)?;
+                    mgr.fingerprints
+                        .insert(tag.clone(), raw_fingerprint.clone());
+                }
+                ParsedInbound::Local(inbound) => self.start_local(&mut mgr, inbound, None).await?,
+                ParsedInbound::Dokodemo(inbound) => {
+                    self.start_dokodemo(&mut mgr, inbound)?;
+                    mgr.fingerprints
+                        .insert(tag.clone(), raw_fingerprint.clone());
+                }
+                ParsedInbound::Tun(inbound) => self.start_tun(&mut mgr, inbound)?,
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err()
+            && is_local
+            && let Backend::Native(router) = self.backend.as_ref()
+        {
+            router.remove_local(&tag);
+        }
+        result?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
+        Ok(())
+    }
+
+    /// Stops one inbound started by the API or by the current configuration.
+    /// Returns `false` when no such listener was running. The caller cancels
+    /// the users and updates `state.dynamic_inbounds`/`removed_inbounds`.
+    pub async fn stop_inbound(&self, tag: &str) -> bool {
+        let mut mgr = self.inbounds.lock().await;
+        let Some(running) = mgr.running.remove(tag) else {
+            return false;
+        };
+        mgr.fingerprints.remove(tag);
+        if let Backend::Native(router) = self.backend.as_ref() {
+            router.remove_local(tag);
+        }
+        self.remove_state_tag(tag);
+        running.stop().await;
+        true
     }
 
     /// Resolves when an inbound task exits on its own. Inbounds stopped by a
@@ -228,7 +417,10 @@ impl ConfigReloader {
                 let Some(index) = running.tasks.iter().position(|task| task.is_finished()) else {
                     continue;
                 };
-                let context = format!("inbound '{tag}' unexpectedly exited");
+                let context = format!(
+                    "inbound '{}' unexpectedly exited",
+                    crate::state::display_tag(tag)
+                );
                 return match running.tasks.swap_remove(index).await {
                     Ok(Ok(())) => anyhow::anyhow!(context),
                     Ok(Err(error)) => error.context(context),
@@ -245,6 +437,8 @@ impl ConfigReloader {
             let cert_reloader = self.cert_reloader.clone();
             let certs = tokio::task::spawn_blocking(move || -> Result<u32> {
                 let certs = cert_reloader.reload_all() as u32;
+                #[cfg(test)]
+                let _log = crate::log::test_log_guard();
                 crate::log::restart()?;
                 Ok(certs)
             })
@@ -282,18 +476,59 @@ impl ConfigReloader {
     /// `dns`/`fakedns`, `outbounds`/`balancers`/`observatory`, `inbounds`) and
     /// pre-binds new non-conflicting listeners before mutating any live state.
     /// Any error aborts cleanly and keeps the previous configuration serving.
-    pub async fn reload_value(&self, value: serde_json::Value) -> Result<ReloadSummary> {
-        let mut mgr = self.inbounds.lock().await;
-        // Serialise with gRPC AddUser/RemoveUser/AlterInbound so a reload never
-        // interleaves with a user mutation.
+    pub async fn reload_value(&self, mut value: serde_json::Value) -> Result<ReloadSummary> {
+        // Lock order is `mutations` then `inbounds`, matching the API handlers
+        // that hold `mutations` and call into this manager.
         let _mutations = self.state.mutations.lock().await;
+        let mut mgr = self.inbounds.lock().await;
+
+        // Inbounds added through the gRPC API are not in the file, but they
+        // keep listening across a reload: replay their JSON as part of the
+        // desired profile. A tag defined in both places is a clear error rather
+        // than one of the two silently winning.
+        let dynamic: Vec<serde_json::Value> = self
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .values()
+            .map(|inbound| inbound.config.clone())
+            .collect();
+        // Dynamic inbounds keep the private map key they were added under; the
+        // reload parser must allow exactly those tags, as a profile may not use
+        // the reserved prefix itself.
+        let dynamic_tags: HashSet<String> = self
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        if !dynamic.is_empty() {
+            let root = value
+                .as_object_mut()
+                .context("reload config is not a JSON object")?;
+            let inbounds = root
+                .entry("inbounds")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if inbounds.is_null() {
+                *inbounds = serde_json::Value::Array(Vec::new());
+            }
+            inbounds
+                .as_array_mut()
+                .context("inbounds is not a JSON array")?
+                .extend(dynamic);
+        }
 
         // ── Phase 1: Validate & prepare everything without mutating live state ──
         let backend = self.backend.clone();
+        let allowed_internal = dynamic_tags.clone();
         let (parsed, prepared_log, prepared_router, new_prints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                let new_prints = udp_fingerprints(&value);
-                let mut parsed: ReloadConfig = config::parse_reload_parts(value)?;
+                let mut parsed: ReloadConfig =
+                    config::parse_reload_parts_allowing(value, &allowed_internal)?;
+                let new_prints = inbound_fingerprints(&parsed.inbound_views);
                 let prepared_log = parsed.log.as_ref().map(crate::log::prepare).transpose()?;
 
                 let local_tags: HashSet<String> = parsed
@@ -330,7 +565,9 @@ impl ConfigReloader {
             })
             .await
             .context("reload preparation task failed")??;
-
+        // The profile's own JSON for each configured handler, published after
+        // the listeners are up. Dynamic inbounds keep their typed view.
+        let inbound_views = parsed.inbound_views.clone();
         // Determine which tags are kept/live-updated vs removed/recreated vs added.
         let mut desired_tags = HashSet::new();
         for tag in parsed
@@ -359,44 +596,61 @@ impl ConfigReloader {
         for (tag, running) in &mgr.running {
             let will_stop = !desired_tags.contains(tag)
                 || will_recreate_running(tag, running, &parsed, &unchanged_udp);
-            if will_stop && let Some(addr) = running_addr(&running.kind) {
-                ports_to_be_freed.insert(addr);
+            if will_stop {
+                ports_to_be_freed.extend(running_addrs(&running.kind));
             }
         }
 
-        // Pre-bind brand-new VLESS and local TCP listeners whose address is not being freed,
-        // so bind errors (e.g. port in use by another process) fail BEFORE any state changes.
+        // Pre-bind every new VLESS/local address that is not being released by
+        // the stop above. An address that is retained is bound after its old
+        // listener stops; a new conflicting one still fails before any state
+        // changes, instead of after the old listener is already gone.
         let mut prebound_vless: HashMap<String, PreboundVless> = HashMap::new();
         for inbound in &parsed.inbounds {
             let can_live = matches!(
                 mgr.running.get(&inbound.tag).map(|r| &r.kind),
                 Some(RunningKind::Vless { key, .. }) if *key == VlessBindKey::from_inbound(inbound)
             );
-            if !can_live && !ports_to_be_freed.contains(&inbound.address) && inbound.unix.is_none()
-            {
-                let pre = prebind_vless(inbound)?;
+            if !can_live {
+                let pre = prebind_vless(inbound, &ports_to_be_freed)?;
                 prebound_vless.insert(inbound.tag.clone(), pre);
             }
         }
-        let mut prebound_local: HashMap<String, TcpListener> = HashMap::new();
+        let mut prebound_local: HashMap<String, HashMap<SocketAddr, TcpListener>> = HashMap::new();
         for inbound in &parsed.local {
             let can_live = matches!(
                 mgr.running.get(&inbound.tag).map(|r| &r.kind),
-                Some(RunningKind::Local { address, .. }) if *address == inbound.address
+                Some(RunningKind::Local { key, .. })
+                    if *key == LocalBindKey::from_inbound(inbound)
             );
-            if !can_live && !ports_to_be_freed.contains(&inbound.address) {
-                let listener = TcpListener::bind(inbound.address)
-                    .await
-                    .with_context(|| format!("bind local inbound {}", inbound.address))?;
-                prebound_local.insert(inbound.tag.clone(), listener);
+            if !can_live {
+                let mut listeners = HashMap::new();
+                for address in &inbound.addresses {
+                    if ports_to_be_freed.contains(address) {
+                        continue;
+                    }
+                    listeners.insert(
+                        *address,
+                        crate::bind_tcp_listener(*address, &inbound.socket_options)
+                            .with_context(|| format!("bind local inbound {address}"))?,
+                    );
+                }
+                prebound_local.insert(inbound.tag.clone(), listeners);
             }
         }
 
         // ── Phase 2: Atomic Commit ──
-        if let Some(plog) = prepared_log {
-            crate::log::apply(plog);
-        } else {
-            crate::log::clear();
+        {
+            // A reload applies/clears the process-global logger; in tests a
+            // guard keeps that from interleaving with a logger test. The block
+            // has no await, so the reload future stays `Send`.
+            #[cfg(test)]
+            let _log = crate::log::test_log_guard();
+            if let Some(plog) = prepared_log {
+                crate::log::apply(plog);
+            } else {
+                crate::log::clear();
+            }
         }
 
         parsed.policy.apply(&self.state.stats);
@@ -421,28 +675,80 @@ impl ConfigReloader {
             .map(|(tag, _)| tag.clone())
             .collect();
 
-        // Users added through the API outlive a recreate of their VLESS inbound.
+        // Users added through the API outlive a recreate of their inbound.
         let mut carried: HashMap<String, Vec<(uuid::Uuid, crate::state::User)>> = HashMap::new();
+        let mut carried_ss: HashMap<String, Vec<(uuid::Uuid, crate::shadowsocks::Client)>> =
+            HashMap::new();
+        let mut carried_hysteria: HashMap<String, Vec<(String, crate::hysteria::Client)>> =
+            HashMap::new();
         let mut stopping = Vec::new();
         for tag in tags_to_stop {
             let is_removed = !desired_tags.contains(&tag);
             if let Some(running) = mgr.running.remove(&tag) {
-                if !is_removed
-                    && let RunningKind::Vless {
-                        users,
-                        config_users,
-                        ..
-                    } = &running.kind
-                    && !self.state.removed_inbounds.read().unwrap().contains(&tag)
-                {
-                    let dynamic = users
-                        .read()
-                        .unwrap()
-                        .iter()
-                        .filter(|(key, _)| !config_users.contains(*key))
-                        .map(|(key, user)| (*key, user.clone()))
-                        .collect();
-                    carried.insert(tag.clone(), dynamic);
+                if !is_removed && !self.state.removed_inbounds.read().unwrap().contains(&tag) {
+                    match &running.kind {
+                        RunningKind::Vless {
+                            users,
+                            config_users,
+                            ..
+                        } => {
+                            let dynamic = users
+                                .read()
+                                .unwrap()
+                                .iter()
+                                .filter(|(key, _)| !config_users.contains(*key))
+                                .map(|(key, user)| (*key, user.clone()))
+                                .collect();
+                            carried.insert(tag.clone(), dynamic);
+                        }
+                        RunningKind::Shadowsocks {
+                            users,
+                            config_users,
+                            method: old_method,
+                            ..
+                        } => {
+                            let method_matches = parsed
+                                .shadowsocks
+                                .iter()
+                                .find(|inbound| inbound.tag == tag)
+                                .is_some_and(|inbound| {
+                                    inbound.method.as_str() == old_method.as_str()
+                                });
+                            if method_matches {
+                                let dynamic = users
+                                    .read()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(key, _)| !config_users.contains(*key))
+                                    .map(|(key, client)| (*key, client.clone()))
+                                    .collect();
+                                carried_ss.insert(tag.clone(), dynamic);
+                            } else if !users.read().unwrap().is_empty() {
+                                crate::log::warn(
+                                    "app/reload",
+                                    &format!(
+                                        "Shadowsocks inbound '{}': API users were not carried across a method change",
+                                        crate::state::display_tag(&tag)
+                                    ),
+                                );
+                            }
+                        }
+                        RunningKind::Hysteria {
+                            users,
+                            config_users,
+                            ..
+                        } => {
+                            let dynamic = users
+                                .read()
+                                .unwrap()
+                                .iter()
+                                .filter(|(key, _)| !config_users.contains(*key))
+                                .map(|(key, client)| (key.clone(), client.clone()))
+                                .collect();
+                            carried_hysteria.insert(tag.clone(), dynamic);
+                        }
+                        _ => {}
+                    }
                 }
                 self.remove_state_tag(&tag);
                 mgr.fingerprints.remove(&tag);
@@ -471,7 +777,7 @@ impl ConfigReloader {
                         live,
                         users: existing_users,
                         config_users,
-                        endpoint,
+                        endpoints,
                     },
                 ..
             }) = mgr.running.get_mut(&tag)
@@ -483,19 +789,23 @@ impl ConfigReloader {
                     existing_users.write().unwrap().clear();
                     config_users.clear();
                 }
-                sync_vless_users(
-                    existing_users,
-                    &inbound.users,
-                    &self.state.stats,
-                    config_users,
-                );
+                if !dynamic_tags.contains(&tag) {
+                    sync_vless_users(
+                        existing_users,
+                        &inbound.users,
+                        &self.state.stats,
+                        config_users,
+                    );
+                }
                 let mut updated = inbound;
                 updated.users = existing_users.clone();
                 register_vless_tls(&self.cert_reloader, &updated);
-                if let (Some(endpoint), Transport::Http3 { server, .. }) =
-                    (endpoint.as_ref(), &updated.transport)
+                if let (endpoints, Transport::Http3 { server, .. }) =
+                    (endpoints.as_slice(), &updated.transport)
                 {
-                    endpoint.set_server_config(Some(server.clone()));
+                    for endpoint in endpoints {
+                        endpoint.set_server_config(Some(server.clone()));
+                    }
                 }
                 let probed = reuse_post_handshake(&live.read().unwrap(), &mut updated);
                 let updated_arc = Arc::new(updated);
@@ -523,7 +833,10 @@ impl ConfigReloader {
                         }
                         summary.inbounds_added += 1;
                     }
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -532,10 +845,10 @@ impl ConfigReloader {
         for inbound in parsed.local {
             let tag = inbound.tag.clone();
             if let Some(RunningInbound {
-                kind: RunningKind::Local { address, live },
+                kind: RunningKind::Local { key, live },
                 ..
             }) = mgr.running.get(&tag)
-                && *address == inbound.address
+                && *key == LocalBindKey::from_inbound(&inbound)
             {
                 *live.write().unwrap() = Arc::new(inbound);
                 summary.inbounds_updated += 1;
@@ -543,7 +856,10 @@ impl ConfigReloader {
                 let pre = prebound_local.remove(&tag);
                 match self.start_local(&mut mgr, inbound, pre).await {
                     Ok(()) => summary.inbounds_added += 1,
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -557,7 +873,10 @@ impl ConfigReloader {
             } else {
                 match self.start_dokodemo(&mut mgr, inbound) {
                     Ok(()) => summary.inbounds_added += 1,
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -572,17 +891,38 @@ impl ConfigReloader {
                         key,
                         users: existing_users,
                         config_users,
+                        ..
                     },
                 ..
             }) = mgr.running.get_mut(&tag)
                 && *key == new_key
             {
-                sync_shadowsocks_users(existing_users, &inbound.users, config_users);
+                if !dynamic_tags.contains(&tag) {
+                    sync_shadowsocks_users(existing_users, &inbound.users, config_users);
+                }
                 summary.inbounds_updated += 1;
             } else {
                 match self.start_shadowsocks(&mut mgr, inbound) {
-                    Ok(()) => summary.inbounds_added += 1,
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Ok(()) => {
+                        if let Some(dynamic) = carried_ss.remove(&tag)
+                            && let Some(RunningInbound {
+                                kind: RunningKind::Shadowsocks { users, .. },
+                                ..
+                            }) = mgr.running.get(&tag)
+                        {
+                            let mut users = users.write().unwrap();
+                            for (id, client) in dynamic {
+                                if !users.contains_key(&id) {
+                                    users.insert(id, client);
+                                }
+                            }
+                        }
+                        summary.inbounds_added += 1;
+                    }
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -593,20 +933,41 @@ impl ConfigReloader {
             if let Some(RunningInbound {
                 kind:
                     RunningKind::Hysteria {
-                        address,
+                        addresses,
                         users: existing_users,
                         config_users,
+                        ..
                     },
                 ..
             }) = mgr.running.get_mut(&tag)
-                && *address == inbound.address
+                && *addresses == inbound.addresses
             {
-                sync_hysteria_users(existing_users, &inbound.users, config_users);
+                if !dynamic_tags.contains(&tag) {
+                    sync_hysteria_users(existing_users, &inbound.users, config_users);
+                }
                 summary.inbounds_updated += 1;
             } else {
                 match self.start_hysteria(&mut mgr, inbound) {
-                    Ok(()) => summary.inbounds_added += 1,
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Ok(()) => {
+                        if let Some(dynamic) = carried_hysteria.remove(&tag)
+                            && let Some(RunningInbound {
+                                kind: RunningKind::Hysteria { users, .. },
+                                ..
+                            }) = mgr.running.get(&tag)
+                        {
+                            let mut users = users.write().unwrap();
+                            for (auth, client) in dynamic {
+                                if !users.contains_key(&auth) {
+                                    users.insert(auth, client);
+                                }
+                            }
+                        }
+                        summary.inbounds_added += 1;
+                    }
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -617,7 +978,10 @@ impl ConfigReloader {
             if !mgr.running.contains_key(&tag) {
                 match self.start_wireguard(&mut mgr, inbound) {
                     Ok(()) => summary.inbounds_added += 1,
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -628,7 +992,10 @@ impl ConfigReloader {
             if !mgr.running.contains_key(&tag) {
                 match self.start_tun(&mut mgr, inbound) {
                     Ok(()) => summary.inbounds_added += 1,
-                    Err(error) => errors.push(error.context(format!("start inbound '{tag}'"))),
+                    Err(error) => errors.push(error.context(format!(
+                        "start inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    ))),
                 }
             }
         }
@@ -650,6 +1017,16 @@ impl ConfigReloader {
             }
         }
 
+        {
+            let mut views = self.state.configured_inbounds.write().unwrap();
+            views.clear();
+            for (tag, view) in inbound_views {
+                if mgr.running.contains_key(&tag) && !dynamic_tags.contains(&tag) {
+                    views.insert(tag, view);
+                }
+            }
+        }
+
         let cert_reloader = self.cert_reloader.clone();
         summary.certs_reloaded =
             tokio::task::spawn_blocking(move || cert_reloader.reload_all() as u32)
@@ -667,6 +1044,14 @@ impl ConfigReloader {
                 }
             );
         }
+        // A tag removed through the API is only hidden until a reload; once it
+        // is gone from the profile as well, clear the marker so it can be added
+        // back through the API without a process restart.
+        self.state
+            .removed_inbounds
+            .write()
+            .unwrap()
+            .retain(|tag| desired_tags.contains(tag));
         Ok(summary)
     }
 
@@ -687,13 +1072,13 @@ impl ConfigReloader {
         let key = VlessBindKey::from_inbound(&inbound);
         let users = inbound.users.clone();
         let config_users: HashSet<uuid::Uuid> = users.read().unwrap().keys().copied().collect();
-        let mut http3_endpoint = None;
+        let mut http3_endpoints = Vec::new();
         register_vless_tls(&self.cert_reloader, &inbound);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let backend = self.backend.clone();
         let stats = self.state.stats.clone();
 
-        let task = if let Some(unix) = &inbound.unix {
+        let (live, tasks) = if let Some(unix) = &inbound.unix {
             #[cfg(unix)]
             {
                 let listener = match prebound {
@@ -708,7 +1093,7 @@ impl ConfigReloader {
                     stats,
                     shutdown_rx,
                 ));
-                (live, handle)
+                (live, vec![handle])
             }
             #[cfg(not(unix))]
             bail!(
@@ -716,42 +1101,65 @@ impl ConfigReloader {
                 unix.path.display()
             );
         } else if let Transport::Http3 { server, mask, .. } = &inbound.transport {
-            let endpoint = match prebound {
-                Some(PreboundVless::Http3(ep)) => ep,
-                _ => quic::listen_with(
-                    inbound.address,
-                    server.clone(),
-                    mask,
-                    inbound.socket_options.mark as u32,
-                    &inbound.socket_options.interface,
-                )?,
+            let mut prebound = match prebound {
+                Some(PreboundVless::Http3(endpoints)) => endpoints,
+                _ => HashMap::new(),
             };
+            let mut endpoints = Vec::new();
+            for address in &inbound.addresses {
+                if let Some(endpoint) = prebound.remove(address) {
+                    endpoints.push(endpoint);
+                } else {
+                    endpoints.push(quic::listen_with(
+                        *address,
+                        server.clone(),
+                        mask,
+                        inbound.socket_options.mark as u32,
+                        &inbound.socket_options.interface,
+                        inbound.socket_options.v6only,
+                    )?);
+                }
+            }
             let live: LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
-            http3_endpoint = Some(endpoint.clone());
-            let handle = tokio::spawn(crate::serve_http3(
-                endpoint,
-                live.clone(),
-                backend,
-                stats,
-                shutdown_rx,
-            ));
-            (live, handle)
+            let mut tasks = Vec::new();
+            for endpoint in &endpoints {
+                tasks.push(tokio::spawn(crate::serve_http3(
+                    endpoint.clone(),
+                    live.clone(),
+                    backend.clone(),
+                    stats.clone(),
+                    shutdown_rx.clone(),
+                )));
+            }
+            http3_endpoints = endpoints;
+            (live, tasks)
         } else {
-            let listener = match prebound {
-                Some(PreboundVless::Tcp(l)) => l,
-                _ => crate::bind(&inbound)?,
+            let mut prebound = match prebound {
+                Some(PreboundVless::Tcp(listeners)) => listeners,
+                _ => HashMap::new(),
             };
+            let mut listeners = Vec::new();
+            for address in &inbound.addresses {
+                if let Some(listener) = prebound.remove(address) {
+                    listeners.push(listener);
+                } else {
+                    listeners.push(crate::bind(&inbound, *address)?);
+                }
+            }
             let inbound_arc = Arc::new(inbound);
             crate::start_probes(&inbound_arc);
             let live: LiveInbound = Arc::new(RwLock::new(inbound_arc));
-            let handle = tokio::spawn(crate::serve(
-                listener,
-                live.clone(),
-                backend,
-                stats,
-                shutdown_rx,
-            ));
-            (live, handle)
+            let mut tasks = Vec::new();
+            for listener in listeners {
+                tasks.push(tokio::spawn(crate::serve(
+                    listener,
+                    live.clone(),
+                    backend.clone(),
+                    stats.clone(),
+                    shutdown_rx.clone(),
+                )));
+            }
+            (live, tasks)
         };
 
         self.state.removed_inbounds.write().unwrap().remove(&tag);
@@ -765,13 +1173,13 @@ impl ConfigReloader {
             RunningInbound {
                 kind: RunningKind::Vless {
                     key,
-                    live: task.0,
+                    live,
                     users,
                     config_users,
-                    endpoint: http3_endpoint,
+                    endpoints: http3_endpoints,
                 },
                 shutdown_tx,
-                tasks: vec![task.1],
+                tasks,
             },
         );
         Ok(())
@@ -781,31 +1189,41 @@ impl ConfigReloader {
         &self,
         mgr: &mut InboundManager,
         inbound: crate::client::Inbound,
-        prebound: Option<TcpListener>,
+        prebound: Option<HashMap<SocketAddr, TcpListener>>,
     ) -> Result<()> {
         let tag = inbound.tag.clone();
-        let address = inbound.address;
-        let listener = match prebound {
-            Some(l) => l,
-            None => TcpListener::bind(address)
-                .await
-                .with_context(|| format!("bind local inbound {address}"))?,
-        };
+        let mut prebound = prebound.unwrap_or_default();
+        let mut listeners = Vec::new();
+        for address in &inbound.addresses {
+            if let Some(listener) = prebound.remove(address) {
+                listeners.push(listener);
+            } else {
+                listeners.push(
+                    crate::bind_tcp_listener(*address, &inbound.socket_options)
+                        .with_context(|| format!("bind local inbound {address}"))?,
+                );
+            }
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let key = LocalBindKey::from_inbound(&inbound);
         let live: crate::client::LiveInbound = Arc::new(RwLock::new(Arc::new(inbound)));
-        let handle = tokio::spawn(crate::client::serve_live(
-            listener,
-            live.clone(),
-            self.backend.clone(),
-            self.state.stats.clone(),
-            shutdown_rx,
-        ));
+        let mut tasks = Vec::new();
+        for listener in listeners {
+            tasks.push(tokio::spawn(crate::client::serve_live(
+                listener,
+                live.clone(),
+                self.backend.clone(),
+                self.state.stats.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
-                kind: RunningKind::Local { address, live },
+                kind: RunningKind::Local { key, live },
                 shutdown_tx,
-                tasks: vec![handle],
+                tasks,
             },
         );
         Ok(())
@@ -821,6 +1239,7 @@ impl ConfigReloader {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let tasks =
             inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -839,6 +1258,7 @@ impl ConfigReloader {
     ) -> Result<()> {
         let tag = inbound.tag.clone();
         let key = inbound.bind_key();
+        let method = inbound.method.clone();
         let users = inbound.users.clone();
         let config_users: HashSet<uuid::Uuid> = users.read().unwrap().keys().copied().collect();
         let modern_method = inbound.modern.as_ref().map(|m| m.method);
@@ -867,6 +1287,7 @@ impl ConfigReloader {
                     key,
                     users,
                     config_users,
+                    method,
                 },
                 shutdown_tx,
                 tasks,
@@ -881,12 +1302,12 @@ impl ConfigReloader {
         inbound: crate::hysteria::Inbound,
     ) -> Result<()> {
         let tag = inbound.tag.clone();
-        let address = inbound.address;
+        let addresses = inbound.addresses.clone();
         let users = inbound.users.clone();
         let config_users: HashSet<String> = users.read().unwrap().keys().cloned().collect();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle =
-            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        let crate::hysteria::StartedInbound { endpoints, tasks } =
+            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .hysteria
@@ -897,12 +1318,13 @@ impl ConfigReloader {
             tag,
             RunningInbound {
                 kind: RunningKind::Hysteria {
-                    address,
+                    addresses,
+                    endpoints,
                     users,
                     config_users,
                 },
                 shutdown_tx,
-                tasks: vec![handle],
+                tasks,
             },
         );
         Ok(())
@@ -914,16 +1336,17 @@ impl ConfigReloader {
         inbound: crate::wireguard::Inbound,
     ) -> Result<()> {
         let tag = inbound.tag.clone();
-        let address = inbound.address;
+        let addresses = inbound.addresses.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle =
-            inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        let tasks =
+            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
-                kind: RunningKind::WireGuard { address },
+                kind: RunningKind::WireGuard { addresses },
                 shutdown_tx,
-                tasks: vec![handle],
+                tasks,
             },
         );
         Ok(())
@@ -935,6 +1358,7 @@ impl ConfigReloader {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle =
             inbound.start_handle(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         mgr.running.insert(
             tag,
             RunningInbound {
@@ -948,6 +1372,7 @@ impl ConfigReloader {
 
     fn start_reverse_bridge(&self, mgr: &mut InboundManager, bridge: crate::reverse::Bridge) {
         let tag = bridge.tag.clone();
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle =
             tokio::spawn(bridge.run(self.backend.clone(), self.state.stats.clone(), shutdown_rx));
@@ -1054,6 +1479,8 @@ impl ConfigReloader {
                                 let cert_reloader = reloader.cert_reloader.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
                                     let _ = cert_reloader.reload_all();
+                                    #[cfg(test)]
+                                    let _log = crate::log::test_log_guard();
                                     let _ = crate::log::restart();
                                 })
                                 .await;
@@ -1103,7 +1530,7 @@ fn report_reload(trigger: &str, result: &Result<ReloadSummary>) {
                 s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
             ),
         ),
-        Err(err) => crate::log::warn(
+        Err(err) => crate::log::error(
             "app/reload",
             &format!(
                 "configuration reload failed ({trigger}); new routing/policy may already be active: {err:#}"
@@ -1121,7 +1548,7 @@ fn report_cert_reload(refreshed: usize) {
     }
 }
 
-fn prebind_vless(inbound: &Inbound) -> Result<PreboundVless> {
+fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<PreboundVless> {
     if let Some(unix) = &inbound.unix {
         #[cfg(unix)]
         return Ok(PreboundVless::Unix(crate::bind_unix(unix)?));
@@ -1132,15 +1559,33 @@ fn prebind_vless(inbound: &Inbound) -> Result<PreboundVless> {
         );
     }
     if let Transport::Http3 { server, mask, .. } = &inbound.transport {
-        return Ok(PreboundVless::Http3(quic::listen_with(
-            inbound.address,
-            server.clone(),
-            mask,
-            inbound.socket_options.mark as u32,
-            &inbound.socket_options.interface,
-        )?));
+        let mut endpoints = HashMap::new();
+        for address in &inbound.addresses {
+            if retained.contains(address) {
+                continue;
+            }
+            endpoints.insert(
+                *address,
+                quic::listen_with(
+                    *address,
+                    server.clone(),
+                    mask,
+                    inbound.socket_options.mark as u32,
+                    &inbound.socket_options.interface,
+                    inbound.socket_options.v6only,
+                )?,
+            );
+        }
+        return Ok(PreboundVless::Http3(endpoints));
     }
-    Ok(PreboundVless::Tcp(crate::bind(inbound)?))
+    let mut listeners = HashMap::new();
+    for address in &inbound.addresses {
+        if retained.contains(address) {
+            continue;
+        }
+        listeners.insert(*address, crate::bind(inbound, *address)?);
+    }
+    Ok(PreboundVless::Tcp(listeners))
 }
 
 fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
@@ -1154,15 +1599,22 @@ fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
     }
 }
 
-fn running_addr(kind: &RunningKind) -> Option<SocketAddr> {
+fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
     match kind {
-        RunningKind::Vless { key, .. } => key.unix.is_none().then_some(key.address),
-        RunningKind::Local { address, .. }
-        | RunningKind::Hysteria { address, .. }
-        | RunningKind::WireGuard { address } => Some(*address),
-        RunningKind::Dokodemo { key } => Some(key.0),
-        RunningKind::Shadowsocks { key, .. } => Some(key.0),
-        RunningKind::Tun { .. } | RunningKind::ReverseBridge => None,
+        RunningKind::Vless { key, .. } => {
+            if key.unix.is_none() {
+                key.addresses.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        RunningKind::Local { key, .. } => key.addresses.clone(),
+        RunningKind::Hysteria { addresses, .. } | RunningKind::WireGuard { addresses } => {
+            addresses.clone()
+        }
+        RunningKind::Dokodemo { key } => key.0.clone(),
+        RunningKind::Shadowsocks { key, .. } => key.0.clone(),
+        RunningKind::Tun { .. } | RunningKind::ReverseBridge => Vec::new(),
     }
 }
 
@@ -1177,18 +1629,24 @@ fn will_recreate_running(
             .inbounds
             .iter()
             .any(|i| i.tag == tag && VlessBindKey::from_inbound(i) == *key),
-        RunningKind::Local { address, .. } => !parsed
+        RunningKind::Local { key, .. } => !parsed
             .local
             .iter()
-            .any(|i| i.tag == tag && i.address == *address),
-        RunningKind::Shadowsocks { key, .. } => !parsed
-            .shadowsocks
-            .iter()
-            .any(|i| i.tag == tag && i.bind_key() == *key),
-        RunningKind::Hysteria { address, .. } => !parsed
-            .hysteria
-            .iter()
-            .any(|i| i.tag == tag && i.address == *address),
+            .any(|i| i.tag == tag && LocalBindKey::from_inbound(i) == *key),
+        RunningKind::Shadowsocks { key, .. } => {
+            !parsed
+                .shadowsocks
+                .iter()
+                .any(|i| i.tag == tag && i.bind_key() == *key)
+                || !unchanged_udp.contains(tag)
+        }
+        RunningKind::Hysteria { addresses, .. } => {
+            !parsed
+                .hysteria
+                .iter()
+                .any(|i| i.tag == tag && i.addresses == *addresses)
+                || !unchanged_udp.contains(tag)
+        }
         RunningKind::Tun { key } => !parsed
             .tun
             .iter()
@@ -1309,8 +1767,9 @@ fn sync_hysteria_users(
         let unchanged = old_guard.get(key).is_some_and(|old_client| {
             old_client.user.email == new_client.user.email && old_client.auth == new_client.auth
         });
-        if !unchanged {
-            old_guard.insert(key.clone(), new_client.clone());
+        if !unchanged && let Some(old) = old_guard.insert(key.clone(), new_client.clone()) {
+            // The password changed: sessions on the old one must not outlive it.
+            old.user.cancel();
         }
     }
     *config_users = next_guard.keys().cloned().collect();
@@ -1365,17 +1824,82 @@ fn same_reality_target(a: &config::RealityTarget, b: &config::RealityTarget) -> 
     }
 }
 
-/// Fingerprints (raw JSON) of dokodemo/tunnel and wireguard inbounds by tag.
+/// Settings that are compiled into a listener and cannot be changed through
+/// the shared user map. Users are removed from the fingerprint so adding or
+/// removing one keeps the listener (and its UDP sessions) alive; every other
+/// setting change recreates it.
+fn settings_fingerprint(entry: &serde_json::Value) -> String {
+    let mut copy = entry.clone();
+    let protocol = copy["protocol"].as_str().unwrap_or_default().to_owned();
+    if let Some(settings) = copy.get_mut("settings").and_then(|v| v.as_object_mut()) {
+        match protocol.as_str() {
+            "shadowsocks" => {
+                let relay = settings
+                    .get("clients")
+                    .or_else(|| settings.get("users"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|v| v.first())
+                    .is_some_and(|client| client.get("address").is_some());
+                for key in ["clients", "users"] {
+                    if let Some(value) = settings.get_mut(key) {
+                        *value = serde_json::Value::Array(Vec::new());
+                    }
+                }
+                // The first destination selects relay mode; the user list
+                // itself is live-updated and must not force a recreate.
+                copy["_xrust_relay"] = serde_json::Value::Bool(relay);
+            }
+            "hysteria" | "hysteria2" => {
+                settings.remove("clients");
+                settings.remove("users");
+            }
+            _ => {}
+        }
+    }
+    copy.to_string()
+}
+
+/// Fingerprints of inbounds whose listener cannot be fully live-updated, by
+/// internal tag. Built from the parsed profile so untagged and dynamic
+/// inbounds get the same key the reload manager uses.
+fn inbound_fingerprints(
+    views: &HashMap<String, crate::state::InboundView>,
+) -> HashMap<String, String> {
+    let mut prints = HashMap::new();
+    for (tag, view) in views {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&view.proxy_value) else {
+            continue;
+        };
+        let protocol = value["protocol"].as_str().unwrap_or_default();
+        if matches!(protocol, "dokodemo-door" | "tunnel" | "wireguard") {
+            prints.insert(tag.clone(), value.to_string());
+        } else if matches!(protocol, "shadowsocks" | "hysteria" | "hysteria2") {
+            prints.insert(tag.clone(), settings_fingerprint(&value));
+        }
+    }
+    prints
+}
+
+/// Fingerprints (raw JSON) of tagged dokodemo/tunnel and wireguard inbounds,
+/// used when only the raw profile is available (dynamic AddInbound and the
+/// legacy startup fallback).
 pub(crate) fn udp_fingerprints(value: &serde_json::Value) -> HashMap<String, String> {
     let mut prints = HashMap::new();
     let mut tagged = |entries: &[serde_json::Value]| {
         for entry in entries {
             let protocol = entry["protocol"].as_str().unwrap_or_default();
-            if matches!(protocol, "dokodemo-door" | "tunnel" | "wireguard")
-                && let Some(tag) = entry["tag"].as_str()
+            if matches!(
+                protocol,
+                "dokodemo-door" | "tunnel" | "wireguard" | "shadowsocks" | "hysteria" | "hysteria2"
+            ) && let Some(tag) = entry["tag"].as_str()
                 && !tag.is_empty()
             {
-                prints.insert(tag.to_owned(), entry.to_string());
+                let print = if matches!(protocol, "dokodemo-door" | "tunnel" | "wireguard") {
+                    entry.to_string()
+                } else {
+                    settings_fingerprint(entry)
+                };
+                prints.insert(tag.to_owned(), print);
             }
         }
     };
@@ -1413,6 +1937,7 @@ fn snapshot_watch_mtimes(paths: &[String]) -> Vec<(PathBuf, Option<SystemTime>)>
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
@@ -1421,8 +1946,6 @@ mod tests {
 
     /// The logger is process-global and every reload replaces it, so the tests
     /// that reload must not run beside the one that reads its own log files.
-    static LOG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn spawn_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1538,7 +2061,7 @@ mod tests {
     #[tokio::test]
     async fn hot_reload_routing_outbounds_balancers_observatory_and_tblocker_under_active_traffic()
     {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1691,7 +2214,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_log_and_logrotate_reopen_under_active_traffic() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let dir = std::env::temp_dir().join(format!("xrust-reload-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let access_a = dir.join("access.log");
@@ -1804,7 +2327,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_policy_timeouts_levels_and_max_conns_under_active_traffic() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -1926,7 +2449,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_dns_and_fakedns_preserves_valid_mappings_under_active_traffic() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let proxy_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
@@ -2078,7 +2601,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_inbounds_add_live_update_users_tls_reality_and_graceful_drain() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let vless_port = free_tcp_port();
         let tls_port = free_tcp_port();
@@ -2353,7 +2876,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_rollback_on_invalid_config_keeps_old_serving() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let socks_port = free_tcp_port();
         let occupied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2467,7 +2990,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_triggers_grpc_mtime_and_sighup() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let dir = std::env::temp_dir().join(format!("xrust-reload-trig-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
@@ -2615,7 +3138,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_applies_hints_section_and_reports_a_dead_inbound() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let port = free_tcp_port();
         let mut config = serde_json::json!({
             "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": port}],
@@ -2652,7 +3175,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_reload_speed_limit_policy_and_rollback_on_invalid_unit() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let vless_port = free_tcp_port();
         let socks_port = free_tcp_port();
@@ -2878,6 +3401,111 @@ mod tests {
     }
 
     #[test]
+    fn bind_keys_track_listener_sockopt() {
+        let vless = |mark: i32| {
+            let value = serde_json::json!({
+                "tag": "v", "protocol": "vless", "port": 18450,
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {"sockopt": {"mark": mark}},
+            });
+            let crate::config::ParsedInbound::Vless(inbound) =
+                crate::config::parse_inbound(value, &[]).unwrap()
+            else {
+                panic!("not VLESS");
+            };
+            VlessBindKey::from_inbound(&inbound)
+        };
+        assert_ne!(vless(0), vless(1));
+
+        let local = |mark: i32| {
+            let value = serde_json::json!({
+                "tag": "l", "protocol": "socks", "port": 18451,
+                "streamSettings": {"sockopt": {"mark": mark}},
+            });
+            let crate::config::ParsedInbound::Local(inbound) =
+                crate::config::parse_inbound(value, &[]).unwrap()
+            else {
+                panic!("not local");
+            };
+            LocalBindKey::from_inbound(&inbound)
+        };
+        assert_ne!(local(0), local(1));
+    }
+
+    #[test]
+    fn listener_fingerprints_ignore_users_but_track_server_settings() {
+        let ss = |password: &str, clients: serde_json::Value| {
+            serde_json::json!({
+                "tag": "ss", "protocol": "shadowsocks",
+                "settings": {"method": "2022-blake3-aes-128-gcm", "password": password,
+                    "clients": clients},
+            })
+        };
+        let base = ss(
+            "server-a",
+            serde_json::json!([{"password": "user-a", "email": "a@test"}]),
+        );
+        let other_user = ss(
+            "server-a",
+            serde_json::json!([{"password": "user-b", "email": "b@test"}]),
+        );
+        assert_eq!(
+            settings_fingerprint(&base),
+            settings_fingerprint(&other_user),
+            "a user edit must not tear the listener down"
+        );
+        assert_ne!(
+            settings_fingerprint(&base),
+            settings_fingerprint(&ss(
+                "server-b",
+                serde_json::json!([{"password": "user-a", "email": "a@test"}])
+            ))
+        );
+        let relay = ss(
+            "server-a",
+            serde_json::json!([{"password": "user-a", "email": "a@test",
+                "address": "192.0.2.1", "port": 1080}]),
+        );
+        assert_ne!(settings_fingerprint(&base), settings_fingerprint(&relay));
+
+        let hysteria = |auth: &str, clients: serde_json::Value| {
+            serde_json::json!({
+                "tag": "hy", "protocol": "hysteria", "settings": {"version": 2,
+                    "auth": auth, "clients": clients},
+            })
+        };
+        let hy = hysteria(
+            "old",
+            serde_json::json!([{"auth": "user", "email": "a@test"}]),
+        );
+        let hy_user = hysteria(
+            "old",
+            serde_json::json!([{"auth": "other", "email": "b@test"}]),
+        );
+        assert_eq!(settings_fingerprint(&hy), settings_fingerprint(&hy_user));
+        assert_ne!(
+            settings_fingerprint(&hy),
+            settings_fingerprint(&hysteria(
+                "new",
+                serde_json::json!([{"auth": "user", "email": "a@test"}])
+            ))
+        );
+
+        let views = HashMap::from([(
+            "\0xrust-untagged-0".to_owned(),
+            crate::state::InboundView {
+                proxy_type: "json".to_owned(),
+                proxy_value: serde_json::to_vec(&base).unwrap(),
+                ..Default::default()
+            },
+        )]);
+        assert!(
+            inbound_fingerprints(&views).contains_key("\0xrust-untagged-0"),
+            "untagged handlers need a fingerprint too"
+        );
+    }
+
+    #[test]
     fn udp_fingerprints_track_dokodemo_and_wireguard_by_tag() {
         let value = serde_json::json!({"inbounds": [
             {"tag": "d", "protocol": "dokodemo-door", "port": 1},
@@ -2890,8 +3518,355 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untagged_inbounds_start_and_survive_reload() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let tagged = free_tcp_port();
+        let user = uuid::Uuid::new_v4();
+        let inbound = |port: u16, tag: Option<&str>| {
+            let mut value = serde_json::json!({
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "u@test"}],
+                },
+            });
+            if let Some(tag) = tag {
+                value["tag"] = serde_json::json!(tag);
+            }
+            value
+        };
+        let cfg = serde_json::json!({
+            "inbounds": [
+                inbound(first, None),
+                inbound(second, None),
+                inbound(tagged, Some("tagged")),
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg).await;
+        let empty = state
+            .inbounds
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|tag| crate::state::display_tag(tag).is_empty())
+            .count();
+        assert_eq!(empty, 2);
+        for port in [first, second, tagged] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("untagged listener must be up");
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second, tagged] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("untagged listener must survive a reload");
+        }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn dokodemo_port_list_and_port_map_bind_every_port_across_reload() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let target = echo_addr.to_string();
+        let mut port_map = serde_json::Map::new();
+        port_map.insert(first.to_string(), serde_json::json!(target.clone()));
+        port_map.insert(second.to_string(), serde_json::json!(target));
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "doko",
+                "listen": "127.0.0.1",
+                "port": format!("{first},{second}"),
+                "protocol": "dokodemo-door",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": 1,
+                    "network": "tcp",
+                    "portMap": port_map,
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        for port in [first, second] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            assert_echo(&mut stream, b"before-reload").await;
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            assert_echo(&mut stream, b"after-reload").await;
+        }
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hysteria_port_list_reload_keeps_the_retained_port() {
+        let _log = crate::log::test_log_guard();
+        let (cert, key, _) = make_self_signed_pem("hy.test");
+        let pem = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let cfg = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "hy", "listen": "127.0.0.1", "port": ports,
+                    "protocol": "hysteria",
+                    "settings": {"version": 2, "clients": []},
+                    "streamSettings": {
+                        "network": "hysteria", "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificate": pem(&cert), "key": pem(&key),
+                            "usage": "encipherment"}]},
+                        "hysteriaSettings": {"version": 2},
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg(&first.to_string())).await;
+        reloader
+            .reload_from_json(&cfg(&format!("{first},{second}")).to_string())
+            .await
+            .expect("adding a Hysteria port must not unbind the retained one");
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_shadowsocks_server_key_change_recreates_the_listener() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use tokio::io::AsyncWriteExt;
+
+        let _log = crate::log::test_log_guard();
+        let port = free_tcp_port();
+        let server_a = STANDARD.encode([1u8; 16]);
+        let server_b = STANDARD.encode([2u8; 16]);
+        let user = STANDARD.encode([3u8; 16]);
+        let cfg = |server: &str| {
+            serde_json::json!({
+                "log": {"loglevel": "debug"},
+                "inbounds": [{
+                    "tag": "ss", "listen": "127.0.0.1", "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm", "password": server,
+                        "clients": [{"password": user, "email": "u@test"}],
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg(&server_a)).await;
+        reloader
+            .reload_from_json(&cfg(&server_b).to_string())
+            .await
+            .unwrap();
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (accepted, accepted_rx) = tokio::sync::oneshot::channel();
+        let target_task = tokio::spawn(async move {
+            let (mut socket, _) = target.accept().await.unwrap();
+            let _ = accepted.send(());
+            let mut payload = [0u8; 2];
+            let _ = tokio::io::AsyncReadExt::read_exact(&mut socket, &mut payload).await;
+        });
+
+        let method = crate::ss2022::Method::Aes128;
+        let keys = crate::ss2022::Keys::parse(method, &format!("{server_b}:{user}")).unwrap();
+        let (_salt, wire, _key) = keys
+            .request(&crate::routing::Target::socket(target_addr), b"hi")
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(&wire).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("the reloaded inbound must accept the new server key")
+            .unwrap();
+        drop(client);
+        target_task.abort();
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_port_list_binds_tcp_and_udp_on_every_port() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "ss",
+                "listen": "127.0.0.1",
+                "port": format!("{first},{second}"),
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": "chacha20-ietf-poly1305",
+                    "password": "test-password",
+                    "network": "tcp,udp",
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        for port in [first, second] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("Shadowsocks TCP listener must be up");
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+                "Shadowsocks UDP listener must own port {port}"
+            );
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("Shadowsocks TCP listener must survive a reload");
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+                "Shadowsocks UDP listener must survive a reload on port {port}"
+            );
+        }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn stop_all_keeps_quic_endpoints_open_for_the_drain() {
+        use futures_util::poll;
+
+        let _log = crate::log::test_log_guard();
+        let (cert, key, _) = make_self_signed_pem("hy.test");
+        let pem = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "hy", "listen": "127.0.0.1", "port": port,
+                "protocol": "hysteria",
+                "settings": {"version": 2, "clients": []},
+                "streamSettings": {
+                    "network": "hysteria", "security": "tls",
+                    "tlsSettings": {"certificates": [{
+                        "certificate": pem(&cert), "key": pem(&key),
+                        "usage": "encipherment"}]},
+                    "hysteriaSettings": {"version": 2},
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        let endpoints = reloader.stop_all().await;
+        assert_eq!(endpoints.len(), 1, "the Hysteria endpoint was not returned");
+        let mut accept = Box::pin(endpoints[0].accept());
+        assert!(
+            poll!(accept.as_mut()).is_pending(),
+            "stop_all closed the QUIC endpoint before the drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_multi_port_reload_keeps_the_retained_port_listening() {
+        let _log = crate::log::test_log_guard();
+        let retained = free_tcp_port();
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let user = uuid::Uuid::new_v4();
+        let cfg = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "vless",
+                    "listen": "127.0.0.1",
+                    "port": ports,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user.to_string(), "email": "u@test"}],
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        let (reloader, _state, _backend) =
+            start_reloader_from_json(&cfg(&retained.to_string())).await;
+        let error = reloader
+            .reload_from_json(&cfg(&format!("{retained},{occupied_port}")).to_string())
+            .await
+            .expect_err("the occupied new port must fail the reload");
+        assert!(
+            format!("{error:#}").contains("Address already in use"),
+            "unexpected reload error: {error:#}"
+        );
+        TcpStream::connect(("127.0.0.1", retained))
+            .await
+            .expect("a failed reload must keep the retained port listening");
+        drop(occupied);
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn vless_and_local_port_lists_bind_every_port_across_reload() {
+        let _log = crate::log::test_log_guard();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let third = free_tcp_port();
+        let fourth = free_tcp_port();
+        let user = uuid::Uuid::new_v4();
+        let cfg = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "vless",
+                    "listen": "127.0.0.1",
+                    "port": format!("{first},{second}"),
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": user.to_string(), "email": "u@test"}],
+                    },
+                },
+                {
+                    "tag": "local",
+                    "listen": "127.0.0.1",
+                    "port": format!("{third},{fourth}"),
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"},
+                },
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg).await;
+        for port in [first, second, third, fourth] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("every listener must be up");
+        }
+
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        for port in [first, second, third, fourth] {
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("every listener must survive a reload");
+        }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn hot_reload_keeps_api_added_vless_user_and_unchanged_dokodemo() {
-        let _log = LOG_GUARD.lock().await;
+        let _log = crate::log::test_log_guard();
         let vless_port = free_tcp_port();
         let doko_port = free_tcp_port();
         let (echo_addr, echo_task) = spawn_echo_server().await;

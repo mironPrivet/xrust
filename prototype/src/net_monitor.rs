@@ -328,7 +328,7 @@ mod platform {
                     }
                 }
             } else {
-                crate::log::warn("app/netmonitor", "socket closed, Fast Rebind stopped");
+                crate::log::debug("app/netmonitor", "socket closed, Fast Rebind stopped");
                 break;
             }
         }
@@ -678,7 +678,7 @@ mod platform {
                     }
                 }
             } else {
-                crate::log::warn("app/netmonitor", "socket closed, Fast Rebind stopped");
+                crate::log::debug("app/netmonitor", "socket closed, Fast Rebind stopped");
                 break;
             }
         }

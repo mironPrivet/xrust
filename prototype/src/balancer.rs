@@ -1592,7 +1592,7 @@ async fn run_observer_loop(
                         burst.record(tag, None);
                     }
                 } else {
-                    crate::log::warn(
+                    crate::log::debug(
                         "app/observatory/burst",
                         "connectivity check failed, skipping failure record",
                     );

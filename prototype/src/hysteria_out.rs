@@ -268,7 +268,7 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
     tokio::spawn(async move {
         let error = driver.wait_idle().await;
         if !error.is_h3_no_error() {
-            crate::log::warn(
+            crate::log::debug(
                 "proxy/hysteria/outbound",
                 &format!("connection to the server closed: {error}"),
             );

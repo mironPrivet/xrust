@@ -236,7 +236,7 @@ pub fn log_inbound_event(
         tag,
         level,
         module_for(protocol),
-        &inbound_message(tag, peer, stage, detail),
+        &inbound_message(crate::state::display_tag(tag), peer, stage, detail),
     );
 }
 

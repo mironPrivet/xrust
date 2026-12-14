@@ -298,6 +298,29 @@ pub fn user_key(id: Uuid) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Prefix of the internal key of an inbound without a tag. Xray keeps such
+/// handlers in an untagged list while its maps are tag-keyed; this core keeps
+/// one map, so untagged inbounds get a key that cannot be a user tag.
+pub(crate) const INTERNAL_TAG_PREFIX: &str = "\0xrust-";
+
+/// The tag Xray reports for an inbound. Internal untagged keys are empty.
+pub(crate) fn display_tag(tag: &str) -> &str {
+    if tag.starts_with(INTERNAL_TAG_PREFIX) {
+        ""
+    } else {
+        tag
+    }
+}
+
+/// A unique internal key for an inbound added through the API without a tag.
+pub(crate) fn new_untagged_tag() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{INTERNAL_TAG_PREFIX}dynamic-{}",
+        NEXT.fetch_add(1, Relaxed)
+    )
+}
+
 #[derive(Clone)]
 pub struct User {
     /// The account UUID as configured; nil for protocols without one.
@@ -408,10 +431,25 @@ pub struct DynamicInbound {
     pub receiver_value: Vec<u8>,
     pub proxy_type: String,
     pub proxy_value: Vec<u8>,
+    /// The full inbound JSON as applied, replayed by a config reload so an
+    /// inbound added through the gRPC API keeps listening.
+    pub config: serde_json::Value,
     pub users: Option<Arc<Users>>,
     pub ss_users: Option<Arc<crate::shadowsocks::Users>>,
     pub ss2022: Option<crate::ss2022::Method>,
-    pub task: Option<tokio::task::AbortHandle>,
+}
+
+/// What `HandlerService.ListInbounds` reports for one configured inbound.
+///
+/// The profile's own JSON is kept because the core parses each protocol into
+/// its own runtime type; this is the exact handler the operator wrote, and it
+/// is what a panel can send back through `AddInbound`.
+#[derive(Clone, Default)]
+pub struct InboundView {
+    pub receiver_type: String,
+    pub receiver_value: Vec<u8>,
+    pub proxy_type: String,
+    pub proxy_value: Vec<u8>,
 }
 
 pub struct State {
@@ -420,6 +458,9 @@ pub struct State {
     pub ss2022: RwLock<HashMap<String, crate::ss2022::Method>>,
     pub shadowsocks: RwLock<HashMap<String, Arc<crate::shadowsocks::Users>>>,
     pub hysteria: RwLock<HashMap<String, Arc<crate::hysteria::Users>>>,
+    /// Handlers that came from the profile, by internal tag. Dynamic inbounds
+    /// live in `dynamic_inbounds`; this map is replaced by every reload.
+    pub configured_inbounds: RwLock<HashMap<String, InboundView>>,
     pub dynamic_inbounds: RwLock<HashMap<String, DynamicInbound>>,
     pub removed_inbounds: RwLock<HashSet<String>>,
     pub mutations: tokio::sync::Mutex<()>,
@@ -1232,7 +1273,7 @@ impl Meter {
                 handles[0] = Some(traffic_counter(
                     registry,
                     "inbound",
-                    inner.inbound(),
+                    display_tag(inner.inbound()),
                     direction,
                 ));
             }

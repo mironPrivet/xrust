@@ -1022,9 +1022,12 @@ impl Router {
         self.policy.read().unwrap().has_portals
     }
 
-    #[cfg(test)]
     pub fn insert_local(&self, tag: String) {
         self.policy.write().unwrap().local.insert(tag);
+    }
+
+    pub fn remove_local(&self, tag: &str) {
+        self.policy.write().unwrap().local.remove(tag);
     }
 
     pub fn set_local(&self, local: HashSet<String>) {
@@ -2069,7 +2072,7 @@ impl Router {
                 Host::Ip(ip) => (String::new(), vec![*ip]),
             };
             let _ = self.routing_events.send(RoutingEvent {
-                inbound_tag: flow.inbound.to_owned(),
+                inbound_tag: crate::state::display_tag(flow.inbound).to_owned(),
                 network: network.to_owned(),
                 source_ips: vec![flow.peer.ip()],
                 target_ips,

@@ -71,8 +71,10 @@ impl Client {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
+    #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: Settings,
@@ -192,7 +194,8 @@ const MASQUERADE_SETTINGS: &[&str] = &[
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     pub socket_options: crate::config::SocketOptions,
     pub users: Arc<Users>,
     /// One password for everybody, used while there are no accounts.
@@ -208,6 +211,11 @@ pub struct Inbound {
     down: u64,
     quic: Params,
     udp_mask: UdpMask,
+}
+
+pub struct StartedInbound {
+    pub endpoints: Vec<quinn::Endpoint>,
+    pub tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl Inbound {
@@ -248,7 +256,7 @@ impl Inbound {
             matches!(stream.network.as_str(), "hysteria" | "hysteria2") && stream.security == "tls",
             "Hysteria needs the hysteria transport with TLS"
         );
-        ensure!(profile.port != 0, "inbound without a port");
+        ensure!(!profile.port.is_empty(), "inbound without a port");
         ensure!(
             matches!(settings.udp_idle_timeout, 0 | 2..=600),
             "udpIdleTimeout must be between 2 and 600"
@@ -275,16 +283,18 @@ impl Inbound {
             certificates.pop().unwrap(),
             stream.tls_settings.reject_unknown_sni,
         )?;
+        let listen =
+            crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                .context("invalid Hysteria listen address")?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen, *port))
+            .collect();
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(
-                crate::config::listen_ip(
-                    profile.listen.as_deref(),
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                )
-                .context("invalid Hysteria listen address")?,
-                profile.port,
-            ),
+            addresses,
             socket_options,
             users: Arc::new(RwLock::new(users.into())),
             auth: settings.auth,
@@ -362,83 +372,102 @@ impl Inbound {
         traffic: Arc<Traffic>,
     ) -> Result<()> {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = self.start_handle(backend, traffic, rx)?;
-        services.spawn(async move {
-            let _keep_tx = tx;
-            handle.await?
-        });
+        for handle in self.start_handles(backend, traffic, rx)?.tasks {
+            let tx = tx.clone();
+            services.spawn(async move {
+                let _keep_tx = tx;
+                handle.await?
+            });
+        }
         Ok(())
     }
 
-    pub fn start_handle(
+    pub fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let endpoint = quic::listen_with(
-            self.address,
-            self.server_config(Arc::default())?,
-            &self.udp_mask,
-            self.socket_options.mark as u32,
-            &self.socket_options.interface,
-        )?;
+    ) -> Result<StartedInbound> {
+        // Bind every QUIC endpoint before spawning any accept loop: a range
+        // that is only partially free must not leave half its ports listening.
+        let mut endpoints = Vec::new();
+        for address in &self.addresses {
+            endpoints.push(quic::listen_with(
+                *address,
+                self.server_config(Arc::default())?,
+                &self.udp_mask,
+                self.socket_options.mark as u32,
+                &self.socket_options.interface,
+                self.socket_options.v6only,
+            )?);
+        }
         let inbound = Arc::new(self);
-        Ok(tokio::spawn(async move {
-            crate::log::info(
-                "proxy/hysteria/inbound",
-                &format!(
-                    "listening UDP on {} [{}]",
-                    endpoint.local_addr()?,
-                    inbound.tag
-                ),
-            );
-            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-            let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
-            let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
-            loop {
-                let incoming = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return Ok(()),
-                    next = endpoint.accept() => {
-                        let Some(incoming) = next else {
-                            break;
-                        };
-                        incoming
+        let mut handles = Vec::new();
+        for endpoint in endpoints.clone() {
+            let inbound = inbound.clone();
+            let backend = backend.clone();
+            let traffic = traffic.clone();
+            let shutdown = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                crate::log::info(
+                    "proxy/hysteria/inbound",
+                    &format!(
+                        "listening UDP on {} [{}]",
+                        endpoint.local_addr()?,
+                        crate::state::display_tag(&inbound.tag)
+                    ),
+                );
+                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+                let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
+                let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+                loop {
+                    let incoming = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        next = endpoint.accept() => {
+                            let Some(incoming) = next else {
+                                break;
+                            };
+                            incoming
+                        }
+                    };
+                    let peer = canonical_address(incoming.remote_address());
+                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                        incoming.refuse();
+                        continue;
                     }
-                };
-                let peer = canonical_address(incoming.remote_address());
-                if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-                    incoming.refuse();
-                    continue;
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let active = traffic.metrics.track_connection(&counters);
+                    let (inbound, backend, traffic) =
+                        (inbound.clone(), backend.clone(), traffic.clone());
+                    let listener = canonical_address(endpoint.local_addr()?);
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let _active = active;
+                        let tag = inbound.tag.clone();
+                        if let Err(error) =
+                            connection(incoming, listener, inbound, backend, traffic).await
+                        {
+                            crate::inbound_pipeline::log_inbound_error(
+                                &tag,
+                                "hysteria2",
+                                Some(peer),
+                                "session",
+                                &error,
+                            );
+                        }
+                    });
                 }
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    incoming.refuse();
-                    continue;
-                };
-                let active = traffic.metrics.track_connection(&counters);
-                let (inbound, backend, traffic) =
-                    (inbound.clone(), backend.clone(), traffic.clone());
-                let listener = canonical_address(endpoint.local_addr()?);
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _active = active;
-                    let tag = inbound.tag.clone();
-                    if let Err(error) =
-                        connection(incoming, listener, inbound, backend, traffic).await
-                    {
-                        crate::inbound_pipeline::log_inbound_error(
-                            &tag,
-                            "hysteria2",
-                            Some(peer),
-                            "session",
-                            &error,
-                        );
-                    }
-                });
-            }
-            bail!("Hysteria endpoint closed")
-        }))
+                bail!("Hysteria endpoint closed")
+            }));
+        }
+        Ok(StartedInbound {
+            endpoints,
+            tasks: handles,
+        })
     }
 }
 
@@ -817,7 +846,7 @@ async fn tcp_stream(
 }
 
 /// One datagram of a UDP session, possibly a fragment of a packet.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Datagram {
     pub session: u32,
     pub packet: u16,
@@ -949,14 +978,25 @@ impl Datagram {
     }
 }
 
+const MAX_DEFRAG_BYTES: usize = 1 << 20;
+const DEFRAG_TTL: Duration = Duration::from_secs(5);
+
 /// Collects the fragments of one packet at a time, as Xray does.
 #[derive(Default)]
 pub(crate) struct Defragmenter {
     packet: u16,
     parts: Vec<Option<Bytes>>,
+    bytes: usize,
+    started: Option<tokio::time::Instant>,
 }
 
 impl Defragmenter {
+    fn reset(&mut self) {
+        self.parts.clear();
+        self.bytes = 0;
+        self.started = None;
+    }
+
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
         self.push_part(
             datagram.packet,
@@ -975,24 +1015,43 @@ impl Defragmenter {
         data: Bytes,
     ) -> Option<Bytes> {
         if count <= 1 {
+            // A whole datagram is not part of the packet being assembled;
+            // dropping the partial packet here would lose it for good.
             return Some(data);
         }
         if fragment >= count {
             return None;
         }
-        if packet != self.packet || self.parts.len() != usize::from(count) {
+        let now = tokio::time::Instant::now();
+        let stale = self
+            .started
+            .is_none_or(|started| now.duration_since(started) >= DEFRAG_TTL);
+        if stale || packet != self.packet || self.parts.len() != usize::from(count) {
             self.packet = packet;
             self.parts = vec![None; usize::from(count)];
+            self.bytes = 0;
+            self.started = Some(now);
         }
-        self.parts[usize::from(fragment)] = Some(data);
+        let index = usize::from(fragment);
+        if let Some(old) = &self.parts[index] {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        self.bytes += data.len();
+        if self.bytes > MAX_DEFRAG_BYTES {
+            self.reset();
+            return None;
+        }
+        self.parts[index] = Some(data);
         if self.parts.iter().any(Option::is_none) {
             return None;
         }
-        let total: usize = self.parts.iter().map(|p| p.as_ref().unwrap().len()).sum();
+        let total = self.bytes;
         let mut data = BytesMut::with_capacity(total);
         for part in self.parts.drain(..) {
             data.put_slice(&part.unwrap());
         }
+        self.bytes = 0;
+        self.started = None;
         Some(data.freeze())
     }
 }
@@ -1231,7 +1290,7 @@ mod tests {
         .unwrap();
         assert!(inbound.ignore_client_bandwidth);
         assert_eq!(inbound.udp_idle, Duration::from_secs(30));
-        assert_eq!(inbound.address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(inbound.addresses[0].ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]
@@ -1261,26 +1320,82 @@ mod tests {
     }
 
     #[test]
+    fn an_inbound_without_a_tag_gets_an_internal_key() {
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        value.as_object_mut().unwrap().remove("tag");
+        let inbound = Inbound::parse(value).unwrap();
+        assert!(inbound.tag.is_empty());
+    }
+
+    #[test]
+    fn a_port_spec_creates_one_listener_per_port() {
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        value["listen"] = serde_json::json!("127.0.0.1");
+        value["port"] = serde_json::json!("10443,10444");
+        let inbound = Inbound::parse(value).unwrap();
+        assert_eq!(inbound.addresses.len(), 2);
+        assert_eq!(inbound.addresses[0].port(), 10443);
+        assert_eq!(inbound.addresses[1].port(), 10444);
+    }
+
+    #[tokio::test]
+    async fn every_port_in_a_spec_is_bound_before_the_accept_loops() {
+        let sockets: Vec<std::net::UdpSocket> = (0..2)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<u16> = sockets
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        drop(sockets);
+        let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
+        value["listen"] = serde_json::json!("127.0.0.1");
+        value["port"] = serde_json::json!(format!("{},{}", ports[0], ports[1]));
+        let inbound = Inbound::parse(value).unwrap();
+        let outbounds: Vec<crate::routing::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router =
+            crate::routing::Router::new(Default::default(), outbounds, None, None).unwrap();
+        let backend = Arc::new(Backend::Native(router));
+        let traffic = Arc::new(crate::state::Traffic::default());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let started = inbound.start_handles(backend, traffic, rx).unwrap();
+        for port in ports {
+            assert!(
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+                "Hysteria endpoint must own UDP port {port}"
+            );
+        }
+        for handle in started.tasks {
+            handle.abort();
+        }
+        drop(started.endpoints);
+    }
+
+    #[test]
     fn listen_is_optional_empty_or_localhost() {
         let mut value = inbound_json(serde_json::json!({}), serde_json::json!({}));
         assert!(value.get("listen").is_none());
         let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        assert_eq!(
+            Inbound::parse(value.clone()).unwrap().addresses[0].ip(),
+            any
+        );
         value["listen"] = serde_json::json!("");
-        assert_eq!(Inbound::parse(value.clone()).unwrap().address.ip(), any);
+        assert_eq!(
+            Inbound::parse(value.clone()).unwrap().addresses[0].ip(),
+            any
+        );
         value["listen"] = serde_json::json!("localhost");
         assert!(
-            Inbound::parse(value.clone())
-                .unwrap()
-                .address
+            Inbound::parse(value.clone()).unwrap().addresses[0]
                 .ip()
                 .is_loopback()
         );
         value["listen"] = serde_json::json!("192.0.2.7");
         assert_eq!(
-            Inbound::parse(value.clone())
-                .unwrap()
-                .address
+            Inbound::parse(value.clone()).unwrap().addresses[0]
                 .ip()
                 .to_string(),
             "192.0.2.7"
@@ -1355,6 +1470,88 @@ mod tests {
             whole.unwrap(),
             (0..3000).map(|i| i as u8).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn unfinished_fragments_are_bounded_by_size() {
+        let mut defragmenter = Defragmenter::default();
+        let part = |index: u8, count: u8| Datagram {
+            session: 1,
+            packet: 7,
+            fragment: index,
+            count,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from(vec![0u8; 64 * 1024]),
+        };
+        let count = 20;
+        for index in 0..count {
+            assert!(defragmenter.push(&part(index, count)).is_none());
+            if index > 0 && defragmenter.parts.is_empty() {
+                break;
+            }
+        }
+        // The accumulated fragments exceeded the cap and were dropped.
+        assert!(defragmenter.parts.is_empty());
+        assert_eq!(defragmenter.bytes, 0);
+    }
+
+    #[test]
+    fn a_whole_datagram_between_fragments_does_not_drop_the_partial_packet() {
+        let mut defragmenter = Defragmenter::default();
+        let first = Datagram {
+            session: 1,
+            packet: 7,
+            fragment: 0,
+            count: 2,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(b"a"),
+        };
+        let whole = Datagram {
+            session: 1,
+            packet: 8,
+            fragment: 0,
+            count: 1,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(b"whole"),
+        };
+        let second = Datagram {
+            fragment: 1,
+            data: Bytes::from_static(b"b"),
+            ..first.clone()
+        };
+        assert_eq!(defragmenter.push(&first), None);
+        assert_eq!(
+            defragmenter.push(&whole),
+            Some(Bytes::from_static(b"whole"))
+        );
+        assert_eq!(
+            defragmenter.push(&second),
+            Some(Bytes::from_static(b"ab")),
+            "the whole datagram must not reset the fragments of another packet"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_fragments_expire_after_the_ttl() {
+        let mut defragmenter = Defragmenter::default();
+        let first = Datagram {
+            session: 1,
+            packet: 9,
+            fragment: 0,
+            count: 2,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(b"a"),
+        };
+        let second = Datagram {
+            fragment: 1,
+            data: Bytes::from_static(b"b"),
+            ..first.clone()
+        };
+        assert!(defragmenter.push(&first).is_none());
+        tokio::time::advance(DEFRAG_TTL + Duration::from_secs(1)).await;
+        // The stale first fragment is forgotten, so the second starts a new set.
+        assert!(defragmenter.push(&second).is_none());
+        assert_eq!(defragmenter.push(&first).unwrap().as_ref(), b"ab");
     }
 
     #[test]

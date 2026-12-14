@@ -1526,7 +1526,7 @@ mod tests {
         .unwrap();
         let inbound = Arc::new(crate::config::Inbound {
             tag: "test-in".into(),
-            address: "127.0.0.1:0".parse().unwrap(),
+            addresses: vec!["127.0.0.1:0".parse().unwrap()],
             unix: None,
             fallbacks: Vec::new(),
             fragment: None,

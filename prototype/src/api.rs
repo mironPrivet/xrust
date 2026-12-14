@@ -134,7 +134,8 @@ impl Api {
                 .map_err(|_| Status::invalid_argument("invalid Shadowsocks account"))?;
                 let mut client = client;
                 client.user = client.user.with_dynamic();
-                let same_email = || users.keys_with_email(&client.user.email, false);
+                // Xray validator.go: emails are compared case-insensitively.
+                let same_email = || users.keys_with_email(&client.user.email, true);
                 if same_email().any(|id| users[id].same_key(&client)) {
                     return Ok(Response::new(AlterInboundResponse {}));
                 }
@@ -152,14 +153,18 @@ impl Api {
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&operation.value)?.email;
+                require_remove_email(&email)?;
                 // Xray validator.go: emails are matched case-insensitively.
-                let id = users.keys_with_email(&email, true).next().copied();
-                if let Some(id) = id {
+                let removed = users
+                    .keys_with_email(&email, true)
+                    .next()
+                    .map(|id| (*id, users[id].user.email.clone()));
+                if let Some((id, stored)) = removed {
                     if let Some(client) = users.remove(&id) {
                         client.user.cancel();
                     }
+                    self.state.stats.remove_user(&stored);
                 }
-                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -210,12 +215,17 @@ impl Api {
                 let key = Client::key(&client.auth);
                 let mut users = users.write().unwrap();
                 if users.get(&key).is_some_and(|old| {
-                    old.user.email == client.user.email && old.auth == client.auth
+                    old.user.email.eq_ignore_ascii_case(&client.user.email)
+                        && old.auth == client.auth
                 }) {
                     return Ok(Response::new(AlterInboundResponse {}));
                 }
                 if users.contains_key(&key)
-                    || !client.user.email.is_empty() && users.has_email(&client.user.email)
+                    || !client.user.email.is_empty()
+                        && users
+                            .keys_with_email(&client.user.email, true)
+                            .next()
+                            .is_some()
                 {
                     return Err(Status::already_exists("user already exists"));
                 }
@@ -223,14 +233,20 @@ impl Api {
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
+                require_remove_email(&email)?;
                 let mut users = users.write().unwrap();
-                let keys: Vec<String> = users.keys_with_email(&email, false).cloned().collect();
+                let keys: Vec<String> = users.keys_with_email(&email, true).cloned().collect();
+                let mut removed = Vec::new();
                 for key in keys {
                     if let Some(client) = users.remove(&key) {
+                        removed.push(client.user.email.clone());
                         client.user.cancel();
                     }
                 }
-                self.state.stats.remove_user(&email);
+                drop(users);
+                for email in removed {
+                    self.state.stats.remove_user(&email);
+                }
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -303,6 +319,25 @@ impl Api {
     }
 }
 
+/// Untagged inbounds are kept under private keys, as Xray keeps them outside
+/// the tag-addressed handler list. The API must not let a caller address those
+/// keys directly.
+fn api_visible_tag(tag: &str) -> Result<(), Status> {
+    if tag.starts_with(crate::state::INTERNAL_TAG_PREFIX) {
+        return Err(Status::not_found("unknown inbound"));
+    }
+    Ok(())
+}
+
+/// Xray's `Del` validators refuse an empty email; `GetInboundUsers` uses it
+/// only as "all users", and that convention must not delete anybody.
+fn require_remove_email(email: &str) -> Result<(), Status> {
+    if email.trim().is_empty() {
+        return Err(Status::invalid_argument("email must not be empty"));
+    }
+    Ok(())
+}
+
 fn build_server(api: Api) -> tonic::transport::server::Router {
     tonic::transport::Server::builder()
         .add_service(HandlerServiceServer::new(api.clone()))
@@ -338,11 +373,17 @@ pub(crate) async fn serve_tcp_listener(
     state: Arc<State>,
     backend: Arc<Backend>,
 ) -> Result<()> {
+    let reloader = Arc::new(crate::reload::ConfigReloader::new(
+        Vec::new(),
+        state.clone(),
+        backend.clone(),
+        Arc::new(crate::cert_reload::CertReloader::new()),
+    ));
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let api = Api {
         state,
         backend,
-        reloader: None,
+        reloader: Some(reloader),
     };
     build_server(api).serve_with_incoming(incoming).await?;
     Ok(())
@@ -548,6 +589,260 @@ struct PbPortRange {
 struct PbPortList {
     #[prost(repeated, message, tag = "1")]
     range: Vec<PbPortRange>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum PbAddress {
+    #[prost(bytes, tag = "1")]
+    Ip(Vec<u8>),
+    #[prost(string, tag = "2")]
+    Domain(String),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbIpOrDomain {
+    #[prost(oneof = "PbAddress", tags = "1, 2")]
+    address: Option<PbAddress>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbUser {
+    #[prost(uint32, tag = "1")]
+    level: u32,
+    #[prost(string, tag = "2")]
+    email: String,
+    #[prost(message, optional, tag = "3")]
+    account: Option<TypedMessage>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbVlessAccount {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(string, tag = "2")]
+    flow: String,
+    #[prost(string, tag = "3")]
+    encryption: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbVlessFallback {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    alpn: String,
+    #[prost(string, tag = "3")]
+    path: String,
+    #[prost(string, tag = "4")]
+    r#type: String,
+    #[prost(string, tag = "5")]
+    dest: String,
+    #[prost(uint64, tag = "6")]
+    xver: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbVlessInbound {
+    #[prost(message, repeated, tag = "1")]
+    users: Vec<PbUser>,
+    #[prost(message, repeated, tag = "2")]
+    fallbacks: Vec<PbVlessFallback>,
+    #[prost(string, tag = "3")]
+    decryption: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSsAccount {
+    #[prost(string, tag = "1")]
+    password: String,
+    #[prost(int32, tag = "2")]
+    cipher_type: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSsInbound {
+    #[prost(message, repeated, tag = "1")]
+    users: Vec<PbUser>,
+    #[prost(int32, repeated, tag = "2")]
+    network: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022Server {
+    #[prost(string, tag = "1")]
+    method: String,
+    #[prost(string, tag = "2")]
+    key: String,
+    #[prost(string, tag = "3")]
+    email: String,
+    #[prost(int32, tag = "4")]
+    _level: i32,
+    #[prost(int32, repeated, tag = "5")]
+    network: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022MultiUser {
+    #[prost(string, tag = "1")]
+    method: String,
+    #[prost(string, tag = "2")]
+    key: String,
+    #[prost(message, repeated, tag = "3")]
+    users: Vec<PbUser>,
+    #[prost(int32, repeated, tag = "4")]
+    network: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022Account {
+    #[prost(string, tag = "1")]
+    key: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022RelayDestination {
+    #[prost(string, tag = "1")]
+    key: String,
+    #[prost(message, optional, tag = "2")]
+    address: Option<PbIpOrDomain>,
+    #[prost(uint32, tag = "3")]
+    port: u32,
+    #[prost(string, tag = "4")]
+    email: String,
+    #[prost(int32, tag = "5")]
+    level: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSs2022Relay {
+    #[prost(string, tag = "1")]
+    method: String,
+    #[prost(string, tag = "2")]
+    key: String,
+    #[prost(message, repeated, tag = "3")]
+    destinations: Vec<PbSs2022RelayDestination>,
+    #[prost(int32, repeated, tag = "4")]
+    network: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbDokodemo {
+    #[prost(message, optional, tag = "1")]
+    rewrite_address: Option<PbIpOrDomain>,
+    #[prost(uint32, tag = "2")]
+    rewrite_port: u32,
+    #[prost(map = "string, string", tag = "3")]
+    port_map: HashMap<String, String>,
+    #[prost(bool, tag = "5")]
+    follow_redirect: bool,
+    #[prost(int32, repeated, tag = "7")]
+    allowed_networks: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSocksServer {
+    #[prost(int32, tag = "1")]
+    auth_type: i32,
+    #[prost(map = "string, string", tag = "2")]
+    accounts: HashMap<String, String>,
+    #[prost(bool, tag = "4")]
+    udp_enabled: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbHttpServer {
+    #[prost(map = "string, string", tag = "2")]
+    accounts: HashMap<String, String>,
+    #[prost(bool, tag = "3")]
+    _allow_transparent: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSniffing {
+    #[prost(bool, tag = "1")]
+    enabled: bool,
+    #[prost(string, repeated, tag = "2")]
+    destination_override: Vec<String>,
+    #[prost(bool, tag = "4")]
+    metadata_only: bool,
+    #[prost(bool, tag = "5")]
+    route_only: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbSocketConfig {
+    #[prost(int32, tag = "1")]
+    mark: i32,
+    #[prost(int32, tag = "2")]
+    tfo: i32,
+    #[prost(int32, tag = "3")]
+    tproxy: i32,
+    #[prost(bool, tag = "7")]
+    accept_proxy_protocol: bool,
+    #[prost(int32, tag = "8")]
+    domain_strategy: i32,
+    #[prost(int32, tag = "10")]
+    tcp_keep_alive_interval: i32,
+    #[prost(int32, tag = "11")]
+    tcp_keep_alive_idle: i32,
+    #[prost(string, tag = "12")]
+    tcp_congestion: String,
+    #[prost(string, tag = "13")]
+    interface: String,
+    #[prost(bool, tag = "14")]
+    v6only: bool,
+    #[prost(int32, tag = "15")]
+    tcp_window_clamp: i32,
+    #[prost(int32, tag = "16")]
+    tcp_user_timeout: i32,
+    #[prost(int32, tag = "17")]
+    tcp_max_seg: i32,
+    #[prost(bool, tag = "19")]
+    tcp_mptcp: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbTransportConfig {
+    #[prost(string, tag = "3")]
+    protocol_name: String,
+    #[prost(message, optional, tag = "2")]
+    settings: Option<TypedMessage>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbTcpConfig {
+    #[prost(message, optional, tag = "2")]
+    header_settings: Option<TypedMessage>,
+    #[prost(bool, tag = "3")]
+    accept_proxy_protocol: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbStreamConfig {
+    #[prost(string, tag = "5")]
+    protocol_name: String,
+    #[prost(message, repeated, tag = "2")]
+    transport_settings: Vec<PbTransportConfig>,
+    #[prost(string, tag = "3")]
+    security_type: String,
+    #[prost(message, repeated, tag = "4")]
+    _security_settings: Vec<TypedMessage>,
+    #[prost(message, optional, tag = "6")]
+    socket_settings: Option<PbSocketConfig>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbReceiverConfig {
+    #[prost(message, optional, tag = "1")]
+    port_list: Option<PbPortList>,
+    #[prost(message, optional, tag = "2")]
+    listen: Option<PbIpOrDomain>,
+    #[prost(message, optional, tag = "3")]
+    stream_settings: Option<PbStreamConfig>,
+    #[prost(bool, tag = "4")]
+    _receive_original_destination: bool,
+    #[prost(message, optional, tag = "6")]
+    sniffing_settings: Option<PbSniffing>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1121,6 +1416,639 @@ impl RoutingService for Api {
     }
 }
 
+const VLESS_INBOUND_TYPE: &str = "xray.proxy.vless.inbound.Config";
+const SHADOWSOCKS_INBOUND_TYPE: &str = "xray.proxy.shadowsocks.ServerConfig";
+const SHADOWSOCKS_2022_INBOUND_TYPE: &str = "xray.proxy.shadowsocks_2022.ServerConfig";
+const SHADOWSOCKS_2022_MULTI_INBOUND_TYPE: &str =
+    "xray.proxy.shadowsocks_2022.MultiUserServerConfig";
+const SHADOWSOCKS_2022_RELAY_INBOUND_TYPE: &str = "xray.proxy.shadowsocks_2022.RelayServerConfig";
+const DOKODEMO_INBOUND_TYPE: &str = "xray.proxy.dokodemo.Config";
+const SOCKS_INBOUND_TYPE: &str = "xray.proxy.socks.ServerConfig";
+const HTTP_INBOUND_TYPE: &str = "xray.proxy.http.ServerConfig";
+
+struct DynamicInboundConfig {
+    tag: String,
+    raw: serde_json::Value,
+    receiver_type: String,
+    receiver_value: Vec<u8>,
+    proxy_type: String,
+    proxy_value: Vec<u8>,
+}
+
+fn dynamic_inbound_error(error: anyhow::Error) -> Status {
+    let message = format!("{error:#}");
+    if message.contains("already exists") {
+        Status::already_exists(message)
+    } else {
+        Status::invalid_argument(message)
+    }
+}
+
+fn pb_ip_or_domain(value: &PbIpOrDomain) -> Result<String, Status> {
+    match value.address.as_ref() {
+        Some(PbAddress::Ip(ip)) => {
+            if let Ok(octets) = <[u8; 4]>::try_from(ip.as_slice()) {
+                Ok(IpAddr::from(octets).to_string())
+            } else if let Ok(octets) = <[u8; 16]>::try_from(ip.as_slice()) {
+                Ok(IpAddr::from(octets).to_string())
+            } else {
+                Err(Status::invalid_argument("invalid receiver listen address"))
+            }
+        }
+        Some(PbAddress::Domain(domain)) => Ok(domain.clone()),
+        None => Err(Status::invalid_argument("receiver listen address missing")),
+    }
+}
+
+/// A receiver `PortList` in the same syntax the JSON config parser accepts.
+fn pb_receiver_port(list: &PbPortList) -> Result<String, Status> {
+    if list.range.is_empty() {
+        return Err(Status::invalid_argument("receiver port list is empty"));
+    }
+    let mut parts = Vec::with_capacity(list.range.len());
+    for range in &list.range {
+        if range.from == 0
+            || range.from > u32::from(u16::MAX)
+            || range.to > u32::from(u16::MAX)
+            || range.from > range.to
+        {
+            return Err(Status::invalid_argument("invalid receiver port"));
+        }
+        parts.push(if range.from == range.to {
+            range.from.to_string()
+        } else {
+            format!("{}-{}", range.from, range.to)
+        });
+    }
+    Ok(parts.join(","))
+}
+
+fn pb_sockopt_json(sock: &PbSocketConfig) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    let mut number = |key: &str, value: i32| {
+        if value != 0 {
+            out.insert(key.to_owned(), serde_json::json!(value));
+        }
+    };
+    number("mark", sock.mark);
+    number("tcpFastOpen", sock.tfo);
+    number("tcpKeepAliveInterval", sock.tcp_keep_alive_interval);
+    number("tcpKeepAliveIdle", sock.tcp_keep_alive_idle);
+    number("tcpWindowClamp", sock.tcp_window_clamp);
+    number("tcpUserTimeout", sock.tcp_user_timeout);
+    number("tcpMaxSeg", sock.tcp_max_seg);
+    if sock.tproxy != 0 {
+        out.insert(
+            "tproxy".to_owned(),
+            serde_json::json!(if sock.tproxy == 2 {
+                "redirect"
+            } else {
+                "tproxy"
+            }),
+        );
+    }
+    if sock.domain_strategy != 0 {
+        let strategy = match sock.domain_strategy {
+            1 => "UseIP",
+            2 => "UseIPv4",
+            3 => "UseIPv6",
+            4 => "UseIPv4v6",
+            5 => "UseIPv6v4",
+            6 => "ForceIP",
+            7 => "ForceIPv4",
+            8 => "ForceIPv6",
+            9 => "ForceIPv4v6",
+            10 => "ForceIPv6v4",
+            _ => "AsIs",
+        };
+        out.insert("domainStrategy".to_owned(), serde_json::json!(strategy));
+    }
+    if !sock.tcp_congestion.is_empty() {
+        out.insert(
+            "tcpCongestion".to_owned(),
+            serde_json::json!(sock.tcp_congestion),
+        );
+    }
+    if !sock.interface.is_empty() {
+        out.insert("interface".to_owned(), serde_json::json!(sock.interface));
+    }
+    if sock.v6only {
+        out.insert("v6only".to_owned(), serde_json::json!(true));
+    }
+    if sock.accept_proxy_protocol {
+        out.insert("acceptProxyProtocol".to_owned(), serde_json::json!(true));
+    }
+    if sock.tcp_mptcp {
+        out.insert("tcpMptcp".to_owned(), serde_json::json!(true));
+    }
+    serde_json::Value::Object(out)
+}
+
+fn pb_sniffing_json(sniffing: &PbSniffing) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": sniffing.enabled,
+        "destOverride": sniffing.destination_override,
+        "metadataOnly": sniffing.metadata_only,
+        "routeOnly": sniffing.route_only,
+    })
+}
+
+fn pb_stream_json(stream: &PbStreamConfig) -> Result<serde_json::Value, Status> {
+    if !stream.security_type.is_empty() && !stream.security_type.eq_ignore_ascii_case("none") {
+        return Err(Status::unimplemented(format!(
+            "dynamic inbound receiver settings with security {:?} are not supported; \
+             pass the full inbound JSON in proxy_settings",
+            stream.security_type
+        )));
+    }
+    let network = if stream.protocol_name.is_empty() {
+        "tcp"
+    } else {
+        stream.protocol_name.as_str()
+    };
+    if !matches!(network, "tcp" | "raw") {
+        return Err(Status::unimplemented(format!(
+            "dynamic inbound receiver transport {network:?} is not supported yet; \
+             pass the full inbound JSON in proxy_settings"
+        )));
+    }
+    let mut out = serde_json::Map::new();
+    for transport in &stream.transport_settings {
+        if !matches!(transport.protocol_name.as_str(), "tcp" | "raw") {
+            return Err(Status::unimplemented(format!(
+                "dynamic inbound receiver transport {:?} is not supported yet",
+                transport.protocol_name
+            )));
+        }
+        let Some(settings) = transport.settings.as_ref() else {
+            continue;
+        };
+        let tcp = PbTcpConfig::decode(settings.value.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid TCP transport settings"))?;
+        if let Some(header) = &tcp.header_settings
+            && !header.r#type.is_empty()
+            && !header.r#type.contains("noop")
+        {
+            return Err(Status::unimplemented(
+                "dynamic inbound TCP header obfuscation is not supported yet",
+            ));
+        }
+        if tcp.accept_proxy_protocol {
+            out.insert(
+                "tcpSettings".to_owned(),
+                serde_json::json!({"acceptProxyProtocol": true}),
+            );
+        }
+    }
+    if let Some(sock) = &stream.socket_settings {
+        out.insert("sockopt".to_owned(), pb_sockopt_json(sock));
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn pb_receiver_json(receiver: &PbReceiverConfig) -> Result<serde_json::Value, Status> {
+    let mut out = serde_json::Map::new();
+    if let Some(list) = &receiver.port_list {
+        out.insert(
+            "port".to_owned(),
+            serde_json::json!(pb_receiver_port(list)?),
+        );
+    }
+    if let Some(listen) = &receiver.listen {
+        let address = pb_ip_or_domain(listen)?;
+        if address.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "receiver listen address must not be empty",
+            ));
+        }
+        out.insert("listen".to_owned(), serde_json::json!(address));
+    }
+    if let Some(stream) = &receiver.stream_settings {
+        out.insert("streamSettings".to_owned(), pb_stream_json(stream)?);
+    }
+    if let Some(sniffing) = &receiver.sniffing_settings {
+        out.insert("sniffing".to_owned(), pb_sniffing_json(sniffing));
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn decode_receiver(
+    receiver_type: &str,
+    receiver_value: &[u8],
+) -> Result<Option<PbReceiverConfig>, Status> {
+    if receiver_type.is_empty() {
+        if receiver_value.is_empty() {
+            return Ok(None);
+        }
+        return Err(Status::invalid_argument(
+            "receiver settings have no protobuf type",
+        ));
+    }
+    if receiver_type.ends_with("PortList") {
+        let list = PbPortList::decode(receiver_value)
+            .map_err(|_| Status::invalid_argument("invalid receiver port list"))?;
+        return Ok(Some(PbReceiverConfig {
+            port_list: Some(list),
+            ..Default::default()
+        }));
+    }
+    if receiver_type.ends_with("ReceiverConfig") {
+        let config = PbReceiverConfig::decode(receiver_value)
+            .map_err(|_| Status::invalid_argument("invalid receiver config"))?;
+        return Ok(Some(config));
+    }
+    Err(Status::unimplemented(format!(
+        "unsupported receiver settings type {receiver_type:?}"
+    )))
+}
+
+fn typed_shadowsocks_method(cipher_type: i32) -> Result<&'static str, Status> {
+    match cipher_type {
+        0 | 7 => Ok("chacha20-poly1305"),
+        5 => Ok("aes-128-gcm"),
+        6 => Ok("aes-256-gcm"),
+        other => Err(Status::unimplemented(format!(
+            "unsupported Shadowsocks cipher type {other}"
+        ))),
+    }
+}
+
+fn pb_vless_inbound(config: &PbVlessInbound) -> Result<serde_json::Value, Status> {
+    let users = config
+        .users
+        .iter()
+        .map(|user| {
+            let account = user
+                .account
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("VLESS user account missing"))?;
+            let account = PbVlessAccount::decode(account.value.as_slice())
+                .map_err(|_| Status::invalid_argument("invalid VLESS user account"))?;
+            Ok(serde_json::json!({
+                "id": account.id,
+                "flow": account.flow,
+                "email": user.email,
+                "level": user.level,
+            }))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let fallbacks = config
+        .fallbacks
+        .iter()
+        .map(|fallback| {
+            let mut value = serde_json::json!({
+                "name": fallback.name,
+                "alpn": fallback.alpn,
+                "path": fallback.path,
+                "type": fallback.r#type,
+                "dest": fallback.dest,
+            });
+            if fallback.xver != 0 {
+                value["xver"] = serde_json::json!(fallback.xver);
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "protocol": "vless",
+        "settings": {
+            "decryption": config.decryption,
+            "clients": users,
+            "fallbacks": fallbacks,
+        },
+    }))
+}
+
+fn pb_shadowsocks_inbound(config: &PbSsInbound) -> Result<serde_json::Value, Status> {
+    let clients = config
+        .users
+        .iter()
+        .map(|user| {
+            let account = user
+                .account
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("Shadowsocks user account missing"))?;
+            let account = PbSsAccount::decode(account.value.as_slice())
+                .map_err(|_| Status::invalid_argument("invalid Shadowsocks user account"))?;
+            Ok(serde_json::json!({
+                "method": typed_shadowsocks_method(account.cipher_type)?,
+                "password": account.password,
+                "email": user.email,
+                "level": user.level,
+            }))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let mut settings = serde_json::json!({
+        "network": pb_networks(&config.network),
+        "clients": clients,
+    });
+    if config.users.is_empty() {
+        settings["method"] = serde_json::json!("chacha20-poly1305");
+        settings["password"] = serde_json::json!("");
+    }
+    Ok(serde_json::json!({
+        "protocol": "shadowsocks",
+        "settings": settings,
+    }))
+}
+
+fn pb_networks(networks: &[i32]) -> String {
+    let mut parts = Vec::new();
+    for network in networks {
+        match network {
+            2 if !parts.contains(&"tcp") => parts.push("tcp"),
+            3 if !parts.contains(&"udp") => parts.push("udp"),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        "tcp".to_owned()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Xray's 2022 server configs default an empty network list to both TCP and UDP.
+fn pb_networks_both(networks: &[i32]) -> String {
+    if networks.is_empty() {
+        "tcp,udp".to_owned()
+    } else {
+        pb_networks(networks)
+    }
+}
+
+fn ensure_2022_method(method: &str) -> Result<(), Status> {
+    if crate::ss2022::Method::parse(method).is_none() {
+        return Err(Status::unimplemented(
+            "Shadowsocks 2022 requires a 2022-blake3 method",
+        ));
+    }
+    Ok(())
+}
+
+fn pb_shadowsocks_2022_inbound(config: &PbSs2022Server) -> Result<serde_json::Value, Status> {
+    ensure_2022_method(&config.method)?;
+    Ok(serde_json::json!({
+        "protocol": "shadowsocks",
+        "settings": {
+            "method": config.method,
+            "password": config.key,
+            "email": config.email,
+            "network": pb_networks_both(&config.network),
+        },
+    }))
+}
+
+fn pb_shadowsocks_2022_multi_inbound(
+    config: &PbSs2022MultiUser,
+) -> Result<serde_json::Value, Status> {
+    ensure_2022_method(&config.method)?;
+    let clients = config
+        .users
+        .iter()
+        .map(|user| {
+            let account = user
+                .account
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("Shadowsocks 2022 user account missing"))?;
+            let account = PbSs2022Account::decode(account.value.as_slice())
+                .map_err(|_| Status::invalid_argument("invalid Shadowsocks 2022 user account"))?;
+            Ok(serde_json::json!({
+                "password": account.key,
+                "email": user.email,
+                "level": user.level,
+            }))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    Ok(serde_json::json!({
+        "protocol": "shadowsocks",
+        "settings": {
+            "method": config.method,
+            "password": config.key,
+            "network": pb_networks_both(&config.network),
+            "clients": clients,
+        },
+    }))
+}
+
+fn pb_shadowsocks_2022_relay_inbound(config: &PbSs2022Relay) -> Result<serde_json::Value, Status> {
+    ensure_2022_method(&config.method)?;
+    if config.destinations.is_empty() {
+        return Err(Status::invalid_argument(
+            "Shadowsocks 2022 relay needs at least one destination",
+        ));
+    }
+    let clients = config
+        .destinations
+        .iter()
+        .map(|destination| {
+            let address = destination
+                .address
+                .as_ref()
+                .map(pb_ip_or_domain)
+                .transpose()?
+                .ok_or_else(|| {
+                    Status::invalid_argument("Shadowsocks 2022 relay destination missing address")
+                })?;
+            if destination.port == 0 || destination.port > u32::from(u16::MAX) {
+                return Err(Status::invalid_argument(
+                    "invalid Shadowsocks 2022 relay destination port",
+                ));
+            }
+            if destination.level != 0 {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 relay destination levels are not supported",
+                ));
+            }
+            Ok(serde_json::json!({
+                "password": destination.key,
+                "email": destination.email,
+                "address": address,
+                "port": destination.port,
+                "level": destination.level,
+            }))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let network = if config.network.is_empty() {
+        "tcp,udp".to_owned()
+    } else {
+        pb_networks(&config.network)
+    };
+    Ok(serde_json::json!({
+        "protocol": "shadowsocks",
+        "settings": {
+            "method": config.method,
+            "password": config.key,
+            "network": network,
+            "clients": clients,
+        },
+    }))
+}
+
+fn pb_dokodemo_inbound(config: &PbDokodemo) -> Result<serde_json::Value, Status> {
+    let address = config
+        .rewrite_address
+        .as_ref()
+        .map(pb_ip_or_domain)
+        .transpose()?
+        .unwrap_or_default();
+    let mut settings = serde_json::json!({
+        "address": address,
+        "port": config.rewrite_port,
+        "network": pb_networks(&config.allowed_networks),
+        "followRedirect": config.follow_redirect,
+    });
+    if !config.port_map.is_empty() {
+        settings["portMap"] = serde_json::to_value(&config.port_map)
+            .map_err(|_| Status::internal("invalid portMap"))?;
+    }
+    Ok(serde_json::json!({
+        "protocol": "dokodemo-door",
+        "settings": settings,
+    }))
+}
+
+fn pb_socks_inbound(config: &PbSocksServer) -> Result<serde_json::Value, Status> {
+    let accounts = config
+        .accounts
+        .iter()
+        .map(|(user, pass)| serde_json::json!({"user": user, "pass": pass}))
+        .collect::<Vec<_>>();
+    let auth = if config.auth_type == 1 {
+        "password"
+    } else {
+        "noauth"
+    };
+    Ok(serde_json::json!({
+        "protocol": "socks",
+        "settings": {
+            "auth": auth,
+            "accounts": accounts,
+            "udp": config.udp_enabled,
+        },
+    }))
+}
+
+fn pb_http_inbound(config: &PbHttpServer) -> Result<serde_json::Value, Status> {
+    let accounts = config
+        .accounts
+        .iter()
+        .map(|(user, pass)| serde_json::json!({"user": user, "pass": pass}))
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "protocol": "http",
+        "settings": {
+            "auth": if accounts.is_empty() { "noauth" } else { "password" },
+            "accounts": accounts,
+        },
+    }))
+}
+
+fn typed_inbound_json(proxy_type: &str, proxy_value: &[u8]) -> Result<serde_json::Value, Status> {
+    match proxy_type {
+        VLESS_INBOUND_TYPE | "" => {
+            let config = PbVlessInbound::decode(proxy_value)
+                .map_err(|_| Status::invalid_argument("invalid VLESS inbound config"))?;
+            pb_vless_inbound(&config)
+        }
+        SHADOWSOCKS_INBOUND_TYPE => {
+            let config = PbSsInbound::decode(proxy_value)
+                .map_err(|_| Status::invalid_argument("invalid Shadowsocks inbound config"))?;
+            pb_shadowsocks_inbound(&config)
+        }
+        SHADOWSOCKS_2022_INBOUND_TYPE => {
+            let config = PbSs2022Server::decode(proxy_value)
+                .map_err(|_| Status::invalid_argument("invalid Shadowsocks 2022 inbound config"))?;
+            pb_shadowsocks_2022_inbound(&config)
+        }
+        SHADOWSOCKS_2022_MULTI_INBOUND_TYPE => {
+            let config = PbSs2022MultiUser::decode(proxy_value).map_err(|_| {
+                Status::invalid_argument("invalid Shadowsocks 2022 multi-user inbound config")
+            })?;
+            pb_shadowsocks_2022_multi_inbound(&config)
+        }
+        SHADOWSOCKS_2022_RELAY_INBOUND_TYPE => {
+            let config = PbSs2022Relay::decode(proxy_value).map_err(|_| {
+                Status::invalid_argument("invalid Shadowsocks 2022 relay inbound config")
+            })?;
+            pb_shadowsocks_2022_relay_inbound(&config)
+        }
+        DOKODEMO_INBOUND_TYPE => {
+            let config = PbDokodemo::decode(proxy_value)
+                .map_err(|_| Status::invalid_argument("invalid dokodemo-door inbound config"))?;
+            pb_dokodemo_inbound(&config)
+        }
+        SOCKS_INBOUND_TYPE => {
+            let config = PbSocksServer::decode(proxy_value)
+                .map_err(|_| Status::invalid_argument("invalid SOCKS inbound config"))?;
+            pb_socks_inbound(&config)
+        }
+        HTTP_INBOUND_TYPE => {
+            let config = PbHttpServer::decode(proxy_value)
+                .map_err(|_| Status::invalid_argument("invalid HTTP inbound config"))?;
+            pb_http_inbound(&config)
+        }
+        other => Err(Status::unimplemented(format!(
+            "unsupported inbound proxy type {other:?}; pass JSON in proxy_settings"
+        ))),
+    }
+}
+
+fn dynamic_inbound_json(config: InboundHandlerConfig) -> Result<DynamicInboundConfig, Status> {
+    let tag = config.tag.clone();
+    let (receiver_type, receiver_value) = config
+        .receiver_settings
+        .map(|m| (m.r#type, m.value))
+        .unwrap_or_default();
+    let (proxy_type, proxy_value) = config
+        .proxy_settings
+        .map(|m| (m.r#type, m.value))
+        .unwrap_or_default();
+    let is_json = proxy_type.eq_ignore_ascii_case("json")
+        || proxy_type.contains("json")
+        || proxy_value.first() == Some(&b'{');
+    let (mut raw, proxy_type) = if is_json {
+        let value: serde_json::Value = serde_json::from_slice(&proxy_value)
+            .map_err(|err| Status::invalid_argument(format!("invalid inbound JSON: {err}")))?;
+        if !value.is_object() {
+            return Err(Status::invalid_argument("inbound JSON must be an object"));
+        }
+        // The JSON is validated by `config::parse_inbound`, which supports
+        // every runtime protocol, including Hysteria, WireGuard and TUN.
+        // The value is still JSON, so keep the type honest for ListInbounds
+        // instead of labelling JSON bytes with a protobuf type.
+        (value, "json".to_owned())
+    } else {
+        let value = typed_inbound_json(&proxy_type, &proxy_value)?;
+        (value, proxy_type)
+    };
+
+    if let Some(receiver) = decode_receiver(&receiver_type, &receiver_value)? {
+        let receiver = pb_receiver_json(&receiver)?;
+        let object = raw
+            .as_object_mut()
+            .ok_or_else(|| Status::invalid_argument("inbound JSON must be an object"))?;
+        for (key, value) in receiver.as_object().into_iter().flatten() {
+            if key == "streamSettings" && object.contains_key(key) {
+                continue;
+            }
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    let object = raw
+        .as_object_mut()
+        .ok_or_else(|| Status::invalid_argument("inbound JSON must be an object"))?;
+    object.insert("tag".to_owned(), serde_json::json!(tag));
+    Ok(DynamicInboundConfig {
+        tag,
+        raw,
+        receiver_type,
+        receiver_value,
+        proxy_type,
+        proxy_value,
+    })
+}
+
 fn parse_dynamic_outbound(config: OutboundHandlerConfig) -> Result<Outbound, Status> {
     if config.tag.is_empty() {
         return Err(Status::invalid_argument("outbound tag is empty"));
@@ -1179,142 +2107,59 @@ impl HandlerService for Api {
         &self,
         request: Request<AddInboundRequest>,
     ) -> Result<Response<AddInboundResponse>, Status> {
-        let inbound = request
+        let mut inbound = request
             .into_inner()
             .inbound
             .ok_or_else(|| Status::invalid_argument("inbound config missing"))?;
+        if inbound.tag.starts_with(crate::state::INTERNAL_TAG_PREFIX) {
+            return Err(Status::invalid_argument(
+                "inbound tag uses a reserved prefix",
+            ));
+        }
         if inbound.tag.is_empty() {
-            return Err(Status::invalid_argument("inbound tag is empty"));
+            // Xray keeps untagged handlers in a separate list; here the map
+            // key is private and `display_tag` reports the empty tag.
+            inbound.tag = crate::state::new_untagged_tag();
         }
         let _guard = self.state.mutations.lock().await;
+        if self.is_removed(&inbound.tag) {
+            // The profile still defines this tag. Adding a dynamic inbound on
+            // top would make the next reload see the tag twice.
+            return Err(Status::failed_precondition(
+                "inbound is defined in the profile; reload the config to restore it",
+            ));
+        }
         if self.is_inbound_active(&inbound.tag) {
             return Err(Status::already_exists("inbound already exists"));
         }
-        let (receiver_type, receiver_value) = inbound
-            .receiver_settings
-            .map(|m| (m.r#type, m.value))
-            .unwrap_or_default();
-        let (mut proxy_type, proxy_value) = inbound
-            .proxy_settings
-            .map(|m| (m.r#type, m.value))
-            .unwrap_or_default();
+        let reloader = self
+            .reloader
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("inbound manager is not attached"))?;
+        let config = dynamic_inbound_json(inbound)?;
+        let tag = config.tag;
+        reloader
+            .add_dynamic_inbound(config.raw.clone())
+            .await
+            .map_err(dynamic_inbound_error)?;
 
-        let mut users: Option<Arc<Users>> = None;
-        let mut ss_users: Option<Arc<crate::shadowsocks::Users>> = None;
-        let mut ss2022: Option<crate::ss2022::Method> = None;
-
-        let is_json = proxy_type.eq_ignore_ascii_case("json")
-            || proxy_type.contains("json")
-            || proxy_value.first() == Some(&b'{');
-        if is_json {
-            let val: serde_json::Value = serde_json::from_slice(&proxy_value)
-                .map_err(|err| Status::invalid_argument(format!("invalid inbound JSON: {err}")))?;
-            let protocol = val
-                .get("protocol")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            match protocol.as_str() {
-                "vless" => {
-                    proxy_type = "xray.proxy.vless.inbound.Config".to_owned();
-                    let mut map = HashMap::new();
-                    if let Some(clients) = val
-                        .get("settings")
-                        .and_then(|s| s.get("clients"))
-                        .and_then(|c| c.as_array())
-                    {
-                        for c in clients {
-                            let id_str = c.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
-                                Status::invalid_argument("vless client missing id")
-                            })?;
-                            let id = uuid::Uuid::parse_str(id_str)
-                                .map_err(|_| Status::invalid_argument("invalid vless uuid"))?;
-                            let email = c
-                                .get("email")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_owned();
-                            let flow = c.get("flow").and_then(|v| v.as_str()).unwrap_or_default();
-                            let client = Client::new(email, flow)
-                                .map_err(|e| Status::invalid_argument(e.to_string()))?
-                                .with_id(id);
-                            map.insert(user_key(id), client);
-                        }
-                    }
-                    users = Some(Arc::new(std::sync::RwLock::new(map.into())));
-                }
-                "shadowsocks" => {
-                    let method_str = val
-                        .get("settings")
-                        .and_then(|s| s.get("method"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or_default();
-                    let parsed_ss2022 = crate::ss2022::Method::parse(method_str);
-                    proxy_type = if parsed_ss2022.is_some() {
-                        "xray.proxy.shadowsocks_2022.ServerConfig".to_owned()
-                    } else {
-                        "xray.proxy.shadowsocks.ServerConfig".to_owned()
-                    };
-                    ss2022 = parsed_ss2022;
-                    ss_users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
-                }
-                "dokodemo-door" => {
-                    proxy_type = "xray.proxy.dokodemo.Config".to_owned();
-                }
-                "socks" => {
-                    proxy_type = "xray.proxy.socks.ServerConfig".to_owned();
-                }
-                "http" => {
-                    proxy_type = "xray.proxy.http.ServerConfig".to_owned();
-                }
-                other => {
-                    return Err(Status::unimplemented(format!(
-                        "unsupported dynamic inbound protocol {other:?}"
-                    )));
-                }
-            }
-        } else {
-            match proxy_type.as_str() {
-                "xray.proxy.vless.inbound.Config" | "" => {
-                    if proxy_type.is_empty() {
-                        proxy_type = "xray.proxy.vless.inbound.Config".to_owned();
-                    }
-                    users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
-                }
-                "xray.proxy.shadowsocks.ServerConfig" => {
-                    ss_users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
-                }
-                "xray.proxy.shadowsocks_2022.ServerConfig"
-                | "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => {
-                    ss_users = Some(Arc::new(std::sync::RwLock::new(Default::default())));
-                }
-                "xray.proxy.dokodemo.Config"
-                | "xray.proxy.socks.ServerConfig"
-                | "xray.proxy.http.ServerConfig" => {}
-                other => {
-                    return Err(Status::unimplemented(format!(
-                        "unsupported inbound proxy type {other:?}"
-                    )));
-                }
-            }
-        }
-
-        self.state
-            .removed_inbounds
-            .write()
-            .unwrap()
-            .remove(&inbound.tag);
+        // The listener owns the user maps now, so point the API view at the
+        // same Arcs it serves from instead of a separate copy.
+        let users = self.state.inbounds.read().unwrap().get(&tag).cloned();
+        let ss_users = self.state.shadowsocks.read().unwrap().get(&tag).cloned();
+        let ss2022 = self.state.ss2022.read().unwrap().get(&tag).copied();
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state.dynamic_inbounds.write().unwrap().insert(
-            inbound.tag,
+            tag,
             DynamicInbound {
-                receiver_type,
-                receiver_value,
-                proxy_type,
-                proxy_value,
+                receiver_type: config.receiver_type,
+                receiver_value: config.receiver_value,
+                proxy_type: config.proxy_type,
+                proxy_value: config.proxy_value,
+                config: config.raw,
                 users,
                 ss_users,
                 ss2022,
-                task: None,
             },
         );
         Ok(Response::new(AddInboundResponse {}))
@@ -1325,49 +2170,63 @@ impl HandlerService for Api {
         request: Request<RemoveInboundRequest>,
     ) -> Result<Response<RemoveInboundResponse>, Status> {
         let tag = request.into_inner().tag;
-        let _guard = self.state.mutations.lock().await;
-        if let Some(dyn_in) = self.state.dynamic_inbounds.write().unwrap().remove(&tag) {
-            if let Some(handle) = dyn_in.task {
-                handle.abort();
-            }
-            if let Some(users) = dyn_in.users {
-                for user in users.read().unwrap().values() {
-                    user.cancel();
-                }
-            }
-            if let Some(users) = dyn_in.ss_users {
-                for client in users.read().unwrap().values() {
-                    client.user.cancel();
-                }
-            }
-            return Ok(Response::new(RemoveInboundResponse {}));
-        }
-        if self.is_removed(&tag) {
+        // Xray's inbound manager cannot address an untagged handler.
+        if tag.is_empty() {
             return Err(Status::not_found("unknown inbound"));
         }
-        let mut existed = false;
-        if let Some(users) = self.state.inbounds.read().unwrap().get(&tag).cloned() {
-            for user in users.read().unwrap().values() {
-                user.cancel();
+        api_visible_tag(&tag)?;
+        let _guard = self.state.mutations.lock().await;
+        let dynamic = self.state.dynamic_inbounds.write().unwrap().remove(&tag);
+        let is_dynamic = dynamic.is_some();
+        let mut users_to_cancel: Vec<Arc<Users>> = Vec::new();
+        let mut ss_to_cancel: Vec<Arc<crate::shadowsocks::Users>> = Vec::new();
+        if let Some(dynamic) = dynamic {
+            if let Some(users) = dynamic.users {
+                users_to_cancel.push(users);
             }
-            existed = true;
+            if let Some(users) = dynamic.ss_users {
+                ss_to_cancel.push(users);
+            }
+        }
+        if let Some(users) = self.state.inbounds.read().unwrap().get(&tag).cloned() {
+            users_to_cancel.push(users);
         }
         if let Some(users) = self.state.shadowsocks.read().unwrap().get(&tag).cloned() {
-            for client in users.read().unwrap().values() {
-                client.user.cancel();
-            }
-            existed = true;
+            ss_to_cancel.push(users);
         }
-        if let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned() {
-            for client in users.read().unwrap().values() {
-                client.user.cancel();
-            }
-            existed = true;
-        }
+        let hysteria = self.state.hysteria.read().unwrap().get(&tag).cloned();
+        let stopped = match &self.reloader {
+            Some(reloader) => reloader.stop_inbound(&tag).await,
+            None => false,
+        };
+        let existed = is_dynamic
+            || stopped
+            || !users_to_cancel.is_empty()
+            || !ss_to_cancel.is_empty()
+            || hysteria.is_some();
         if !existed {
             return Err(Status::not_found("unknown inbound"));
         }
-        self.state.removed_inbounds.write().unwrap().insert(tag);
+        for users in users_to_cancel {
+            for user in users.read().unwrap().values() {
+                user.cancel();
+            }
+        }
+        for users in ss_to_cancel {
+            for client in users.read().unwrap().values() {
+                client.user.cancel();
+            }
+        }
+        if let Some(users) = hysteria {
+            for client in users.read().unwrap().values() {
+                client.user.cancel();
+            }
+        }
+        if !is_dynamic {
+            // A configured inbound is still in the file, so a later reload
+            // starts it again; until then ListInbounds must hide it.
+            self.state.removed_inbounds.write().unwrap().insert(tag);
+        }
         Ok(Response::new(RemoveInboundResponse {}))
     }
 
@@ -1384,7 +2243,7 @@ impl HandlerService for Api {
         for (tag, dyn_in) in dyn_inbounds.iter() {
             seen.insert(tag.clone());
             inbounds.push(InboundHandlerConfig {
-                tag: tag.clone(),
+                tag: crate::state::display_tag(tag).to_owned(),
                 receiver_settings: if is_only_tags || dyn_in.receiver_type.is_empty() {
                     None
                 } else {
@@ -1403,10 +2262,37 @@ impl HandlerService for Api {
                 },
             });
         }
+        {
+            let configured = self.state.configured_inbounds.read().unwrap();
+            for (tag, view) in configured.iter() {
+                if removed.contains(tag) || !seen.insert(tag.clone()) {
+                    continue;
+                }
+                inbounds.push(InboundHandlerConfig {
+                    tag: crate::state::display_tag(tag).to_owned(),
+                    receiver_settings: if is_only_tags || view.receiver_type.is_empty() {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: view.receiver_type.clone(),
+                            value: view.receiver_value.clone(),
+                        })
+                    },
+                    proxy_settings: if is_only_tags {
+                        None
+                    } else {
+                        Some(TypedMessage {
+                            r#type: view.proxy_type.clone(),
+                            value: view.proxy_value.clone(),
+                        })
+                    },
+                });
+            }
+        }
         for tag in self.state.inbounds.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
-                    tag: tag.clone(),
+                    tag: crate::state::display_tag(tag).to_owned(),
                     receiver_settings: None,
                     proxy_settings: if is_only_tags {
                         None
@@ -1420,16 +2306,33 @@ impl HandlerService for Api {
             }
         }
         {
-            let ss2022 = self.state.ss2022.read().unwrap();
-            for tag in self.state.shadowsocks.read().unwrap().keys() {
-                if !removed.contains(tag) && seen.insert(tag.clone()) {
-                    let kind = if ss2022.contains_key(tag) {
-                        "xray.proxy.shadowsocks_2022.ServerConfig"
+            let shadowsocks: Vec<(String, Arc<crate::shadowsocks::Users>)> = self
+                .state
+                .shadowsocks
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(tag, users)| (tag.clone(), users.clone()))
+                .collect();
+            let ss2022 = self.state.ss2022.read().unwrap().clone();
+            for (tag, users) in shadowsocks {
+                if !removed.contains(&tag) && seen.insert(tag.clone()) {
+                    let relay = users
+                        .read()
+                        .unwrap()
+                        .values()
+                        .any(|client| client.is_relay());
+                    let kind = if ss2022.contains_key(&tag) {
+                        if relay {
+                            SHADOWSOCKS_2022_RELAY_INBOUND_TYPE
+                        } else {
+                            SHADOWSOCKS_2022_INBOUND_TYPE
+                        }
                     } else {
-                        "xray.proxy.shadowsocks.ServerConfig"
+                        SHADOWSOCKS_INBOUND_TYPE
                     };
                     inbounds.push(InboundHandlerConfig {
-                        tag: tag.clone(),
+                        tag: crate::state::display_tag(&tag).to_owned(),
                         receiver_settings: None,
                         proxy_settings: if is_only_tags {
                             None
@@ -1446,7 +2349,7 @@ impl HandlerService for Api {
         for tag in self.state.hysteria.read().unwrap().keys() {
             if !removed.contains(tag) && seen.insert(tag.clone()) {
                 inbounds.push(InboundHandlerConfig {
-                    tag: tag.clone(),
+                    tag: crate::state::display_tag(tag).to_owned(),
                     receiver_settings: None,
                     proxy_settings: if is_only_tags {
                         None
@@ -1573,6 +2476,7 @@ impl HandlerService for Api {
         request: Request<AlterInboundRequest>,
     ) -> Result<Response<AlterInboundResponse>, Status> {
         let request = request.into_inner();
+        api_visible_tag(&request.tag)?;
         let op = request
             .operation
             .ok_or_else(|| Status::invalid_argument("operation missing"))?;
@@ -1583,9 +2487,15 @@ impl HandlerService for Api {
                 .and_then(|user| user.account)
                 .and_then(|account| crate::retired::named(&account.r#type))
         {
-            crate::log::warn(
+            crate::log::emit_inbound(
+                &request.tag,
+                crate::log::Level::Warning,
                 "app/proxyman/command",
-                &format!("inbound {}: {}", request.tag, crate::retired::message(name)),
+                &format!(
+                    "inbound {}: {}",
+                    crate::state::display_tag(&request.tag),
+                    crate::retired::message(name)
+                ),
             );
             return Err(Status::unimplemented(crate::retired::message(name)));
         }
@@ -1633,14 +2543,14 @@ impl HandlerService for Api {
                 let key = user_key(id);
                 {
                     let users = users.read().unwrap();
-                    if users
-                        .get(&key)
-                        .is_some_and(|old| old.email == client.email && old.vision == client.vision)
-                    {
+                    if users.get(&key).is_some_and(|old| {
+                        old.email.eq_ignore_ascii_case(&client.email) && old.vision == client.vision
+                    }) {
                         return Ok(Response::new(AlterInboundResponse {}));
                     }
                     if users.contains_key(&key)
-                        || !client.email.is_empty() && users.has_email(&client.email)
+                        || !client.email.is_empty()
+                            && users.keys_with_email(&client.email, true).next().is_some()
                     {
                         return Err(Status::already_exists("user already exists"));
                     }
@@ -1657,19 +2567,21 @@ impl HandlerService for Api {
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
-                let id = users
-                    .read()
-                    .unwrap()
-                    .keys_with_email(&email, false)
-                    .next()
-                    .copied();
-                if let Some(id) = id {
+                require_remove_email(&email)?;
+                let id = {
+                    let users = users.read().unwrap();
+                    users
+                        .keys_with_email(&email, true)
+                        .next()
+                        .map(|id| (*id, users[id].email.clone()))
+                };
+                if let Some((id, email)) = id {
                     self.forward(&request.tag, &op.r#type, op.value).await?;
                     if let Some(user) = users.write().unwrap().remove(&id) {
                         user.cancel();
                     }
+                    self.state.stats.remove_user(&email);
                 }
-                self.state.stats.remove_user(&email);
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
         }
@@ -1681,12 +2593,26 @@ impl HandlerService for Api {
         request: Request<GetInboundUserRequest>,
     ) -> Result<Response<GetInboundUserResponse>, Status> {
         let request = request.into_inner();
+        api_visible_tag(&request.tag)?;
         if let Some((users, _)) = self.shadowsocks_inbound(&request.tag) {
+            if users
+                .read()
+                .unwrap()
+                .values()
+                .any(|client| client.is_relay())
+            {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 relay inbound does not support user listing",
+                ));
+            }
             let users = users
                 .read()
                 .unwrap()
                 .values()
-                .filter(|client| request.email.is_empty() || client.user.email == request.email)
+                .filter(|client| {
+                    request.email.is_empty()
+                        || client.user.email.eq_ignore_ascii_case(&request.email)
+                })
                 .map(|client| User {
                     level: 0,
                     email: client.user.email.clone(),
@@ -1714,7 +2640,10 @@ impl HandlerService for Api {
                 .read()
                 .unwrap()
                 .values()
-                .filter(|client| request.email.is_empty() || client.user.email == request.email)
+                .filter(|client| {
+                    request.email.is_empty()
+                        || client.user.email.eq_ignore_ascii_case(&request.email)
+                })
                 .map(|client| User {
                     level: 0,
                     email: client.user.email.clone(),
@@ -1733,7 +2662,9 @@ impl HandlerService for Api {
         let inbound = inbound_arc.read().unwrap();
         let users = inbound
             .iter()
-            .filter(|(_, user)| request.email.is_empty() || user.email == request.email)
+            .filter(|(_, user)| {
+                request.email.is_empty() || user.email.eq_ignore_ascii_case(&request.email)
+            })
             .map(|(_, user)| {
                 let account = Account {
                     id: user.id.to_string(),
@@ -1762,7 +2693,18 @@ impl HandlerService for Api {
         request: Request<GetInboundUserRequest>,
     ) -> Result<Response<GetInboundUsersCountResponse>, Status> {
         let tag = request.into_inner().tag;
+        api_visible_tag(&tag)?;
         let count = if let Some((users, _)) = self.shadowsocks_inbound(&tag) {
+            if users
+                .read()
+                .unwrap()
+                .values()
+                .any(|client| client.is_relay())
+            {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 relay inbound does not support user listing",
+                ));
+            }
             users.read().unwrap().len()
         } else if !self.is_removed(&tag)
             && let Some(users) = self.state.hysteria.read().unwrap().get(&tag).cloned()
@@ -2357,6 +3299,17 @@ mod tests {
         }
     }
 
+    fn free_tcp_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(23_000);
+        loop {
+            let port = NEXT.fetch_add(1, Ordering::Relaxed);
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
     fn test_api(users: HashMap<uuid::Uuid, Client>) -> Api {
         let outbounds: Vec<Outbound> =
             serde_json::from_value(serde_json::json!([{"tag": "DIRECT", "protocol": "freedom"}]))
@@ -2370,6 +3323,7 @@ mod tests {
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),
             hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -2380,6 +3334,653 @@ mod tests {
             state,
             backend: Arc::new(Backend::Native(router)),
             reloader: None,
+        }
+    }
+
+    fn listener_api() -> (Api, Arc<crate::reload::ConfigReloader>) {
+        let outbounds: Vec<Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "DIRECT", "protocol": "freedom"}]))
+                .unwrap();
+        let router = Router::new(RoutingConfig::default(), outbounds, None, None).unwrap();
+        let state = Arc::new(State {
+            inbounds: RwLock::new(HashMap::new()),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
+            dynamic_inbounds: RwLock::new(HashMap::new()),
+            removed_inbounds: RwLock::new(HashSet::new()),
+            mutations: tokio::sync::Mutex::new(()),
+            stats: Arc::new(Traffic::default()),
+            started: Instant::now(),
+        });
+        let backend = Arc::new(Backend::Native(router));
+        let reloader = Arc::new(crate::reload::ConfigReloader::new(
+            Vec::new(),
+            state.clone(),
+            backend.clone(),
+            Arc::new(crate::cert_reload::CertReloader::new()),
+        ));
+        (
+            Api {
+                state,
+                backend,
+                reloader: Some(reloader.clone()),
+            },
+            reloader,
+        )
+    }
+
+    fn inbound_request(tag: &str, config: serde_json::Value) -> AddInboundRequest {
+        AddInboundRequest {
+            inbound: Some(InboundHandlerConfig {
+                tag: tag.to_owned(),
+                receiver_settings: None,
+                proxy_settings: Some(TypedMessage {
+                    r#type: "json".into(),
+                    value: serde_json::to_vec(&config).unwrap(),
+                }),
+            }),
+        }
+    }
+
+    async fn assert_refused(port: u16) {
+        // A connection that was already queued in the accept backlog can finish
+        // just after the listener closes; retry briefly instead of failing on
+        // that one stale handshake.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            {
+                Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(stream)) => drop(stream),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener on port {port} must be closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn add_inbound_starts_listener_survives_reload_and_remove_stops_it() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let id = uuid::Uuid::new_v4();
+        let config = serde_json::json!({
+            "protocol": "vless",
+            "listen": "127.0.0.1",
+            "port": port,
+            "settings": {
+                "decryption": "none",
+                "clients": [{"id": id.to_string(), "email": "dyn@test"}],
+            },
+        });
+        api.add_inbound(Request::new(inbound_request("dyn", config)))
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("AddInbound must start a listener");
+
+        // A config reload that does not mention the API inbound must keep it.
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("an API inbound must survive a reload");
+
+        api.remove_inbound(Request::new(RemoveInboundRequest { tag: "dyn".into() }))
+            .await
+            .unwrap();
+        assert_refused(port).await;
+        assert_eq!(
+            api.remove_inbound(Request::new(RemoveInboundRequest { tag: "dyn".into() }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_dynamic_shadowsocks_is_not_recreated_by_its_first_reload() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        // Nulls and a capitalised protocol used to make the first reload see a
+        // different fingerprint and recreate a listener that had not changed.
+        let config = serde_json::json!({
+            "protocol": "Shadowsocks",
+            "listen": "127.0.0.1",
+            "port": port,
+            "settings": {
+                "method": "chacha20-ietf-poly1305",
+                "password": "test-password",
+                "clients": serde_json::Value::Null,
+            },
+        });
+        api.add_inbound(Request::new(inbound_request("", config)))
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("AddInbound must start the Shadowsocks listener");
+
+        let summary = reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.inbounds_added, 0,
+            "an unchanged dynamic inbound was recreated: {summary:?}"
+        );
+        assert_eq!(summary.inbounds_updated, 1, "{summary:?}");
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the dynamic Shadowsocks listener must survive its first reload");
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn untagged_inbounds_do_not_collide_and_list_as_empty_tags() {
+        let (api, reloader) = listener_api();
+        let user = uuid::Uuid::new_v4();
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            let port = free_tcp_port();
+            ports.push(port);
+            let config = serde_json::json!({
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "u@test"}],
+                },
+            });
+            api.add_inbound(Request::new(inbound_request("", config)))
+                .await
+                .unwrap();
+        }
+        for port in &ports {
+            tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                .await
+                .expect("untagged AddInbound must start a listener");
+        }
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .expect("the private tags of untagged dynamic inbounds must survive replay");
+        for port in &ports {
+            tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                .await
+                .expect("an untagged API inbound must survive a reload");
+        }
+        let list = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.inbounds.len(), 2);
+        assert!(list.inbounds.iter().all(|inbound| inbound.tag.is_empty()));
+        assert_eq!(
+            api.remove_inbound(Request::new(RemoveInboundRequest { tag: String::new() }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+        let keys: Vec<String> = api
+            .state
+            .dynamic_inbounds
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for key in keys {
+            assert!(reloader.stop_inbound(&key).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_user_rejects_an_empty_email() {
+        let id = uuid::Uuid::new_v4();
+        let user = Client::new(String::new(), "").unwrap().with_id(id);
+        let api = test_api(HashMap::from([(user_key(id), user)]));
+        let error = api
+            .alter_inbound(Request::new(remove_user_req("vless-in", "")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            api.state.inbounds.read().unwrap()["vless-in"]
+                .read()
+                .unwrap()
+                .len(),
+            1,
+            "an empty email must not delete a user"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_remove_user_survives_a_reload() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let id = uuid::Uuid::new_v4();
+        api.add_inbound(Request::new(inbound_request(
+            "dyn",
+            serde_json::json!({
+                "protocol": "vless", "listen": "127.0.0.1", "port": port,
+                "settings": {"decryption": "none",
+                    "clients": [{"id": id.to_string(), "email": "d@test"}]},
+            }),
+        )))
+        .await
+        .unwrap();
+        api.alter_inbound(Request::new(remove_user_req("dyn", "d@test")))
+            .await
+            .unwrap();
+        assert!(
+            api.state.inbounds.read().unwrap()["dyn"]
+                .read()
+                .unwrap()
+                .is_empty()
+        );
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        assert!(
+            api.state.inbounds.read().unwrap()["dyn"]
+                .read()
+                .unwrap()
+                .is_empty(),
+            "a reload must not resurrect a user removed through the API"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn api_cannot_address_private_untagged_keys() {
+        let api = test_api(HashMap::new());
+        let reserved = format!("{}x", crate::state::INTERNAL_TAG_PREFIX);
+        let error = api
+            .add_inbound(Request::new(inbound_request(
+                &reserved,
+                serde_json::json!({
+                    "protocol": "vless", "port": 18449,
+                    "settings": {"decryption": "none", "clients": []},
+                }),
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+        let error = api
+            .get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: reserved.clone(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+
+        let error = api
+            .remove_inbound(Request::new(RemoveInboundRequest {
+                tag: reserved.clone(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+
+        let error = api
+            .alter_inbound(Request::new(add_vless_req(
+                &reserved,
+                "x@test",
+                uuid::Uuid::new_v4(),
+                "",
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn remove_inbound_stops_a_configured_listener_and_reload_restores_it() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let dokodemo_port = free_tcp_port();
+        let id = uuid::Uuid::new_v4();
+        let config = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "configured",
+                    "protocol": "vless",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": id.to_string(), "email": "cfg@test"}],
+                    },
+                },
+                {
+                    "tag": "dokodemo",
+                    "protocol": "dokodemo-door",
+                    "listen": "127.0.0.1",
+                    "port": dokodemo_port,
+                    "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"},
+                },
+            ],
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        reloader
+            .reload_from_json(&config.to_string())
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("configured listener must be up");
+
+        let listed = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        for tag in ["configured", "dokodemo"] {
+            let handler = listed
+                .inbounds
+                .iter()
+                .find(|inbound| inbound.tag == tag)
+                .unwrap_or_else(|| panic!("{tag} missing from ListInbounds"));
+            let proxy = handler.proxy_settings.as_ref().expect("proxy settings");
+            assert_eq!(proxy.r#type, "json", "{tag}");
+            let value: serde_json::Value = serde_json::from_slice(&proxy.value).unwrap();
+            assert_eq!(value["tag"], tag);
+        }
+        let dokodemo = listed
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == "dokodemo")
+            .and_then(|inbound| inbound.proxy_settings.as_ref())
+            .map(|proxy| serde_json::from_slice::<serde_json::Value>(&proxy.value).unwrap())
+            .unwrap();
+        assert_eq!(dokodemo["protocol"], "dokodemo-door");
+
+        api.remove_inbound(Request::new(RemoveInboundRequest {
+            tag: "configured".into(),
+        }))
+        .await
+        .unwrap();
+        assert_refused(port).await;
+        let error = api
+            .add_inbound(Request::new(inbound_request(
+                "configured",
+                config["inbounds"][0].clone(),
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "a tag still present in the profile must not be re-added through the API"
+        );
+        let listed = api
+            .list_inbounds(Request::new(ListInboundsRequest { is_only_tags: true }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !listed
+                .inbounds
+                .iter()
+                .any(|inbound| inbound.tag == "configured")
+        );
+
+        reloader
+            .reload_from_json(&config.to_string())
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("a reload must restore a configured inbound");
+    }
+
+    #[test]
+    fn typed_vless_receiver_settings_build_a_startable_config() {
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange {
+                    from: 18443,
+                    to: 18443,
+                }],
+            }),
+            listen: Some(PbIpOrDomain {
+                address: Some(PbAddress::Ip(vec![127, 0, 0, 1])),
+            }),
+            ..Default::default()
+        };
+        let proxy = PbVlessInbound {
+            users: Vec::new(),
+            fallbacks: Vec::new(),
+            decryption: "none".into(),
+        };
+        let built = dynamic_inbound_json(InboundHandlerConfig {
+            tag: "typed".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: receiver.encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: VLESS_INBOUND_TYPE.into(),
+                value: proxy.encode_to_vec(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(built.tag, "typed");
+        assert_eq!(built.raw["port"], "18443");
+        assert_eq!(built.raw["listen"], "127.0.0.1");
+        let parsed = crate::config::parse_inbound(built.raw, &[]).unwrap();
+        assert_eq!(parsed.tag(), "typed");
+    }
+
+    #[test]
+    fn typed_receiver_port_ranges_are_accepted_and_tls_is_rejected() {
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange {
+                    from: 18443,
+                    to: 18444,
+                }],
+            }),
+            ..Default::default()
+        };
+        let proxy = PbVlessInbound {
+            users: Vec::new(),
+            fallbacks: Vec::new(),
+            decryption: "none".into(),
+        };
+        let request = || InboundHandlerConfig {
+            tag: "typed".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: receiver.encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: VLESS_INBOUND_TYPE.into(),
+                value: proxy.encode_to_vec(),
+            }),
+        };
+        let built = dynamic_inbound_json(request()).unwrap();
+        assert_eq!(built.raw["port"], "18443-18444");
+        match crate::config::parse_inbound(built.raw, &[]).unwrap() {
+            crate::config::ParsedInbound::Vless(inbound) => {
+                assert_eq!(inbound.addresses.len(), 2)
+            }
+            _ => panic!("typed VLESS inbound parsed as another protocol"),
+        }
+
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange {
+                    from: 18443,
+                    to: 18443,
+                }],
+            }),
+            stream_settings: Some(PbStreamConfig {
+                security_type: "tls".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            dynamic_inbound_json(InboundHandlerConfig {
+                tag: "typed".into(),
+                receiver_settings: Some(TypedMessage {
+                    r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                    value: receiver.encode_to_vec(),
+                }),
+                proxy_settings: Some(TypedMessage {
+                    r#type: VLESS_INBOUND_TYPE.into(),
+                    value: proxy.encode_to_vec(),
+                }),
+            })
+            .err()
+            .unwrap()
+            .code(),
+            tonic::Code::Unimplemented
+        );
+    }
+
+    const RELAY_SERVER_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    const RELAY_USER_KEY: &str = "ZmVkY2JhOTg3NjU0MzIxMA==";
+
+    fn relay_inbound() -> crate::shadowsocks::Inbound {
+        crate::shadowsocks::Inbound::parse(serde_json::json!({
+            "tag": "relay",
+            "port": 1,
+            "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": RELAY_SERVER_KEY,
+                "clients": [{
+                    "password": RELAY_USER_KEY,
+                    "email": "relay@test",
+                    "address": "192.0.2.10",
+                    "port": 1080,
+                }],
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn typed_relay_inbound_builds_relay_json() {
+        let config = PbSs2022Relay {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            destinations: vec![PbSs2022RelayDestination {
+                key: RELAY_USER_KEY.into(),
+                address: Some(PbIpOrDomain {
+                    address: Some(PbAddress::Domain("relay.test".into())),
+                }),
+                port: 1080,
+                email: "relay@test".into(),
+                level: 0,
+            }],
+            network: vec![2, 3],
+        };
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange { from: 1, to: 1 }],
+            }),
+            ..Default::default()
+        };
+        let built = dynamic_inbound_json(InboundHandlerConfig {
+            tag: "relay".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: receiver.encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: SHADOWSOCKS_2022_RELAY_INBOUND_TYPE.into(),
+                value: config.encode_to_vec(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(built.proxy_type, SHADOWSOCKS_2022_RELAY_INBOUND_TYPE);
+        let parsed = crate::config::parse_inbound(built.raw, &[]).unwrap();
+        let crate::config::ParsedInbound::Shadowsocks(inbound) = parsed else {
+            panic!("typed relay parsed as another protocol");
+        };
+        assert!(
+            inbound
+                .users
+                .read()
+                .unwrap()
+                .values()
+                .any(|client| client.is_relay())
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_inbound_rejects_user_listing_and_lists_as_relay() {
+        let api = test_api(HashMap::new());
+        let inbound = relay_inbound();
+        api.state
+            .shadowsocks
+            .write()
+            .unwrap()
+            .insert("relay".into(), inbound.users.clone());
+        api.state
+            .ss2022
+            .write()
+            .unwrap()
+            .insert("relay".into(), crate::ss2022::Method::Aes128);
+
+        let list = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let relay = list
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == "relay")
+            .expect("relay inbound listed");
+        assert_eq!(
+            relay.proxy_settings.as_ref().unwrap().r#type,
+            SHADOWSOCKS_2022_RELAY_INBOUND_TYPE
+        );
+
+        for error in [
+            api.get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "relay".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+            api.get_inbound_users_count(Request::new(GetInboundUserRequest {
+                tag: "relay".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
         }
     }
 
@@ -2423,6 +4024,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vless_user_emails_are_case_insensitive_for_add_list_and_remove() {
+        let api = test_api(HashMap::new());
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        api.alter_inbound(Request::new(add_vless_req(
+            "vless-in",
+            "Alice@Test",
+            first,
+            "",
+        )))
+        .await
+        .unwrap();
+        let duplicate = api
+            .alter_inbound(Request::new(add_vless_req(
+                "vless-in",
+                "alice@test",
+                second,
+                "",
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+
+        let listed = api
+            .get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "alice@test".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.users.len(), 1);
+        assert_eq!(listed.users[0].email, "Alice@Test");
+
+        api.alter_inbound(Request::new(remove_user_req("vless-in", "ALICE@TEST")))
+            .await
+            .unwrap();
+        assert!(
+            api.state
+                .inbounds
+                .read()
+                .unwrap()
+                .get("vless-in")
+                .unwrap()
+                .read()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn shadowsocks_remove_user_ignores_case_and_chacha2022_refuses_add_user() {
         let api = test_api(HashMap::new());
         let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -2441,10 +4093,24 @@ mod tests {
             .write()
             .unwrap()
             .insert("ss-in".to_owned(), users.clone());
+        api.state.stats.shaper.configure_user(
+            "Alice@Test",
+            0,
+            Some(crate::shaper::SpeedLimit {
+                uplink_bps: 8_000,
+                downlink_bps: 8_000,
+                burst_bytes: 1_000,
+            }),
+        );
+        assert!(api.state.stats.shaper.has_user("Alice@Test"));
         api.alter_inbound(Request::new(remove_user_req("ss-in", "alice@test")))
             .await
             .unwrap();
         assert!(users.read().unwrap().is_empty());
+        assert!(
+            !api.state.stats.shaper.has_user("Alice@Test"),
+            "stats must be removed under the stored spelling"
+        );
 
         // chacha20 2022 has no user list: AddUser is unimplemented, as in Xray.
         api.state.shadowsocks.write().unwrap().insert(
@@ -2479,6 +4145,79 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_api_user_is_not_carried_across_a_method_change() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let cfg = |method: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": method,
+                        "password": "config-password",
+                        "email": "cfg@test",
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        reloader
+            .reload_from_json(&cfg("chacha20-ietf-poly1305").to_string())
+            .await
+            .unwrap();
+
+        let account = crate::shadowsocks::Account {
+            password: "api-password".into(),
+            cipher_type: 7,
+            iv_check: false,
+        };
+        let operation = AddUserOperation {
+            user: Some(User {
+                level: 0,
+                email: "api@test".into(),
+                account: Some(TypedMessage {
+                    r#type: crate::shadowsocks::ACCOUNT_TYPE.into(),
+                    value: account.encode_to_vec(),
+                }),
+            }),
+        };
+        api.alter_inbound(Request::new(AlterInboundRequest {
+            tag: "ss".into(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: operation.encode_to_vec(),
+            }),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            api.state.shadowsocks.read().unwrap()["ss"]
+                .read()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        reloader
+            .reload_from_json(&cfg("aes-256-gcm").to_string())
+            .await
+            .unwrap();
+        let users = api.state.shadowsocks.read().unwrap()["ss"].clone();
+        let users = users.read().unwrap();
+        assert_eq!(
+            users.len(),
+            1,
+            "an API user with the old cipher must not be carried into the new method"
+        );
+        assert!(users.values().any(|client| client.user.email == "cfg@test"));
+        drop(users);
+        reloader.stop_all().await;
     }
 
     #[tokio::test]
@@ -2527,6 +4266,7 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_grpc_all_services_and_reflection() {
+        let _log = crate::log::test_log_guard();
         let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
             {"tag": "DIRECT", "protocol": "freedom"},
             {"tag": "PROXY_A", "protocol": "blackhole"},
@@ -2555,6 +4295,7 @@ mod tests {
             ss2022: RwLock::new(HashMap::new()),
             shadowsocks: RwLock::new(HashMap::new()),
             hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -2562,6 +4303,12 @@ mod tests {
             started: Instant::now(),
         });
         let backend = Arc::new(Backend::Native(router));
+        let reloader = Arc::new(crate::reload::ConfigReloader::new(
+            Vec::new(),
+            state.clone(),
+            backend.clone(),
+            Arc::new(crate::cert_reload::CertReloader::new()),
+        ));
 
         // Bind a real loopback TCP listener for full end-to-end gRPC tests.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2570,7 +4317,7 @@ mod tests {
         let api = Api {
             state: state.clone(),
             backend: backend.clone(),
-            reloader: None,
+            reloader: Some(reloader),
         };
         let server_task = tokio::spawn(async move {
             let _ = build_server(api).serve_with_incoming(incoming).await;
@@ -2616,9 +4363,15 @@ mod tests {
         assert!(list.inbounds[0].proxy_settings.is_none());
 
         let dyn_uid = uuid::Uuid::new_v4();
+        let dyn_port = free_tcp_port();
         let dyn_json = serde_json::json!({
             "protocol": "vless",
-            "settings": { "clients": [{ "id": dyn_uid.to_string(), "email": "dyn@test" }] }
+            "listen": "127.0.0.1",
+            "port": dyn_port,
+            "settings": {
+                "decryption": "none",
+                "clients": [{ "id": dyn_uid.to_string(), "email": "dyn@test" }],
+            }
         })
         .to_string();
         h_client
@@ -2634,6 +4387,9 @@ mod tests {
             })
             .await
             .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", dyn_port))
+            .await
+            .expect("AddInbound must start a listener");
         let full_list = h_client
             .list_inbounds(ListInboundsRequest {
                 is_only_tags: false,
@@ -2648,6 +4404,15 @@ mod tests {
                 .iter()
                 .all(|i| i.proxy_settings.is_some())
         );
+        let dynamic = full_list
+            .inbounds
+            .iter()
+            .find(|i| i.tag == "dyn-vless")
+            .and_then(|i| i.proxy_settings.as_ref())
+            .unwrap();
+        assert_eq!(dynamic.r#type, "json");
+        let dynamic_json: serde_json::Value = serde_json::from_slice(&dynamic.value).unwrap();
+        assert_eq!(dynamic_json["protocol"], "vless");
 
         let cnt = h_client
             .get_inbound_users_count(GetInboundUserRequest {
@@ -2665,6 +4430,16 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::net::TcpStream::connect(("127.0.0.1", dyn_port))
+            )
+            .await
+            .map(|result| result.is_err())
+            .unwrap_or(true),
+            "RemoveInbound must stop the listener"
+        );
         assert!(
             h_client
                 .remove_inbound(RemoveInboundRequest {

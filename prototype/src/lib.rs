@@ -84,7 +84,7 @@ use anyhow::{Context, Result, bail, ensure};
 use backend::{Backend, Flow, Tunnel};
 use config::{Inbound, RealityTarget, SocketOptions, Transport, VerifyServerName};
 use rustls::server::RealityClientHelloProbe;
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use state::{Meter, Metered, Traffic};
 use subtle::ConstantTimeEq;
 use tls_stream::{DirectWrite, SpliceReader, TlsStream};
@@ -579,7 +579,7 @@ pub async fn run_cli() -> Result<()> {
     {
         config.state.stats.load_sampler.set_draining(true);
         let _ = shutdown_tx.send(true);
-        reloader.stop_all().await;
+        let quic_endpoints = reloader.stop_all().await;
         let drain_secs = std::env::var("XRUST_DRAIN_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -608,6 +608,9 @@ pub async fn run_cli() -> Result<()> {
                 );
             }
         }
+        for endpoint in quic_endpoints {
+            endpoint.close(0u32.into(), b"shutdown");
+        }
         services.abort_all();
     }
     if let Some(mut child) = config.companion.take() {
@@ -634,9 +637,12 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
-    let mut address = inbound.address;
-    if address.is_ipv4() && address.ip().is_unspecified() {
+pub(crate) fn bind(inbound: &Inbound, address: SocketAddr) -> Result<TcpListener> {
+    let mut address = address;
+    // A config that names 0.0.0.0 asks for IPv4; the dual-stack socket is an
+    // implementation detail and must not become IPv6-only through v6only.
+    let ipv4_wildcard = address.is_ipv4() && address.ip().is_unspecified();
+    if ipv4_wildcard {
         address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()));
     }
     let socket = Socket::new(
@@ -644,13 +650,14 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
-    if address.is_ipv6()
-        && let Err(error) = socket.set_only_v6(inbound.socket_options.v6only)
-    {
-        warn_sockopt(error, "v6only");
+    if address.is_ipv6() {
+        let only_v6 = !ipv4_wildcard && inbound.socket_options.v6only;
+        if let Err(error) = socket.set_only_v6(only_v6) {
+            warn_sockopt(error, "v6only");
+        }
     }
     socket.set_reuse_address(true)?;
-    apply_listen_sockopt(&socket, &inbound.socket_options);
+    apply_listen_sockopt(&socket, &inbound.socket_options)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if inbound.socket_options.tcp_fast_open_enabled() {
         use std::os::fd::AsRawFd;
@@ -675,26 +682,35 @@ pub(crate) fn bind(inbound: &Inbound) -> Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into())?)
 }
 
-/// Listener socket options Xray applies through `sockopt` before binding.
-/// Failures are logged and the listener keeps going, as `getControlFunc` does.
-#[cfg(target_os = "linux")]
-fn apply_listen_sockopt(socket: &Socket, options: &SocketOptions) {
-    let raw = SockRef::from(socket);
-    if options.mark != 0
-        && let Err(error) = raw.set_mark(options.mark as u32)
+/// Binds a TCP listener with inbound `sockopt` for protocols whose listener is
+/// created outside the VLESS path.
+pub(crate) fn bind_tcp_listener(
+    address: SocketAddr,
+    options: &SocketOptions,
+) -> Result<TcpListener> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6()
+        && let Err(error) = socket.set_only_v6(options.v6only)
     {
-        warn_sockopt(error, "mark");
+        warn_sockopt(error, "v6only");
     }
-    if !options.interface.is_empty()
-        && let Err(error) = socket.bind_device(Some(options.interface.as_bytes()))
-    {
-        warn_sockopt(error, "interface");
-    }
-    if !options.tcp_congestion().is_empty()
-        && let Err(error) = raw.set_tcp_congestion(options.tcp_congestion().as_bytes())
-    {
-        warn_sockopt(error, "tcpCongestion");
-    }
+    socket.set_reuse_address(true)?;
+    crate::address::apply_tcp_listener_options(&socket, options)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    Ok(TcpListener::from_std(socket.into())?)
+}
+
+/// Listener socket options applied before binding. `interface` is fatal, as
+/// for every other inbound listener; mark and congestion failures only warn.
+fn apply_listen_sockopt(socket: &Socket, options: &SocketOptions) -> Result<()> {
+    crate::address::apply_tcp_listener_options(socket, options)?;
+    Ok(())
 }
 
 fn warn_sockopt(error: std::io::Error, what: &str) {
@@ -703,9 +719,6 @@ fn warn_sockopt(error: std::io::Error, what: &str) {
         &format!("inbound sockopt: {what} failed: {error}"),
     );
 }
-
-#[cfg(not(target_os = "linux"))]
-fn apply_listen_sockopt(_socket: &Socket, _options: &SocketOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn bind_unix(unix: &config::UnixListen) -> Result<UnixListener> {
@@ -800,7 +813,7 @@ async fn unix_session(
         )
         .await??;
     }
-    cleartext_session(socket, true, peer, listener, inbound, backend, traffic).await
+    cleartext_session(socket, peer, listener, inbound, backend, traffic).await
 }
 
 /// XHTTP over HTTP/3.
@@ -857,7 +870,8 @@ pub(crate) async fn serve_http3(
                 let connection = timeout(CONNECT_TIMEOUT, incoming).await??;
                 let peer = canonical_address(connection.remote_address());
                 let (owner, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
-                let session = move |stream, _| {
+                let session = move |stream, forwarded: Option<std::net::IpAddr>| {
+                    let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
                     let (inbound, backend, traffic) =
                         (owner.clone(), backend.clone(), traffic.clone());
                     async move {
@@ -865,7 +879,13 @@ pub(crate) async fn serve_http3(
                             .await
                     }
                 };
-                xhttp::serve_h3(connection, xhttp, &[], session).await
+                xhttp::serve_h3(
+                    connection,
+                    xhttp,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    session,
+                )
+                .await
             };
             if let Err(error) = served.await {
                 log::emit(
@@ -882,7 +902,6 @@ pub(crate) async fn serve_http3(
 /// gRPC, XHTTP and WebSocket without TLS of their own.
 async fn cleartext_session(
     socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    trusted_proxy: bool,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -894,7 +913,7 @@ async fn cleartext_session(
             grpc_session(
                 socket,
                 settings,
-                trusted_proxy,
+                &inbound.socket_options.trusted_x_forwarded_for,
                 peer,
                 listener,
                 inbound,
@@ -907,7 +926,7 @@ async fn cleartext_session(
             xhttp_session(
                 socket,
                 settings,
-                trusted_proxy,
+                &inbound.socket_options.trusted_x_forwarded_for,
                 peer,
                 listener,
                 inbound,
@@ -978,14 +997,14 @@ async fn upgrade_session(
 async fn grpc_session(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     settings: &grpc::Settings,
-    trusted_proxy: bool,
+    trusted: &[String],
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    grpc::serve(stream, settings, trusted_proxy, |stream, forwarded| {
+    grpc::serve(stream, settings, trusted, |stream, forwarded| {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
         let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
         async move {
@@ -999,19 +1018,13 @@ async fn grpc_session(
 async fn xhttp_session(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     settings: &Arc<xhttp::Settings>,
-    trusted_proxy: bool,
+    trusted: &[String],
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    // Only a reverse proxy may name the client.
-    let trusted: &[String] = if trusted_proxy {
-        &inbound.socket_options.trusted_x_forwarded_for
-    } else {
-        &[]
-    };
     let (inbound, backend) = (inbound.clone(), backend.clone());
     xhttp::serve(stream, settings, trusted, move |stream, forwarded| {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
@@ -1230,11 +1243,21 @@ async fn session(
         );
     }
     let (peer, listener) = if inbound.socket_options.accept_proxy_protocol {
+        // Trust is decided by the configured listener, not by the accepted
+        // socket's local address: a wildcard 0.0.0.0 listener must not trust a
+        // loopback peer just because this connection arrived on loopback.
+        let listen_address = inbound
+            .addresses
+            .iter()
+            .find(|address| address.port() == local_listener.port())
+            .copied()
+            .or_else(|| inbound.addresses.first().copied())
+            .unwrap_or(local_listener);
         inbound_pipeline::read_proxy_protocol(
             &mut socket,
             peer,
             local_listener,
-            inbound.address,
+            listen_address,
             &inbound.socket_options.trusted_proxy_protocol_sources,
         )
         .await?
@@ -1349,13 +1372,27 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             };
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 ))
                 .await;
             }
             if let Some(settings) = grpc {
                 return Box::pin(grpc_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 ))
                 .await;
             }
@@ -1371,9 +1408,8 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         | Transport::Xhttp(_)
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
-            let trusted = peer.ip().is_loopback();
             Box::pin(cleartext_session(
-                socket, trusted, peer, listener, inbound, backend, traffic,
+                socket, peer, listener, inbound, backend, traffic,
             ))
             .await
         }
@@ -1439,13 +1475,27 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await??;
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 ))
                 .await;
             }
             if let Some(settings) = grpc {
                 return Box::pin(grpc_session(
-                    stream, settings, false, peer, listener, inbound, backend, traffic,
+                    stream,
+                    settings,
+                    &inbound.socket_options.trusted_x_forwarded_for,
+                    peer,
+                    listener,
+                    inbound,
+                    backend,
+                    traffic,
                 ))
                 .await;
             }
@@ -3331,6 +3381,7 @@ mod vision_prefix_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod listen_sockopt_tests {
     use super::*;
+    use socket2::SockRef;
 
     #[tokio::test]
     async fn inbound_sockopt_reaches_the_listener() {
@@ -3338,19 +3389,21 @@ mod listen_sockopt_tests {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
         };
-        let parts = crate::config::parse_reload_parts(serde_json::json!({
-            "inbounds": [{
-                "tag": "v", "listen": "0.0.0.0", "port": port, "protocol": "vless",
-                "settings": {"decryption": "none", "clients": []},
-                "streamSettings": {
-                    "network": "raw", "security": "none",
-                    "sockopt": {"v6only": true, "tcpCongestion": "cubic"}
-                }
-            }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
-        }))
-        .unwrap();
-        let listener = bind(&parts.inbounds[0]).unwrap();
+        let profile = |listen: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "v", "listen": listen, "port": port, "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {
+                        "network": "raw", "security": "none",
+                        "sockopt": {"v6only": true, "tcpCongestion": "cubic"}
+                    }
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            })
+        };
+        let parts = crate::config::parse_reload_parts(profile("::")).unwrap();
+        let listener = bind(&parts.inbounds[0], parts.inbounds[0].addresses[0]).unwrap();
         let raw = SockRef::from(&listener);
         assert!(raw.only_v6().unwrap());
         let mut congestion = raw.tcp_congestion().unwrap();
@@ -3358,5 +3411,11 @@ mod listen_sockopt_tests {
             congestion.pop();
         }
         assert_eq!(congestion, b"cubic");
+        drop(listener);
+
+        // `0.0.0.0` names IPv4; the dual-stack socket must keep accepting it.
+        let parts = crate::config::parse_reload_parts(profile("0.0.0.0")).unwrap();
+        let listener = bind(&parts.inbounds[0], parts.inbounds[0].addresses[0]).unwrap();
+        assert!(!SockRef::from(&listener).only_v6().unwrap());
     }
 }

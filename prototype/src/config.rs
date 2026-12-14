@@ -30,8 +30,9 @@ use crate::state::{State, Traffic, User, Users, VISION, user_key};
 
 pub struct Inbound {
     pub tag: String,
-    /// 0.0.0.0:0 for a unix socket.
-    pub address: SocketAddr,
+    /// Every TCP/QUIC listener, in ascending port order. Empty for a unix
+    /// socket inbound.
+    pub addresses: Vec<SocketAddr>,
     pub unix: Option<UnixListen>,
     pub fallbacks: Vec<Fallback>,
     pub fragment: Option<crate::finalmask::Fragment>,
@@ -139,22 +140,130 @@ fn de_string_list<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-/// An inbound port: a number or its decimal string. Xray also takes ranges and
-/// lists there, which would open several listeners; they are refused by name.
-fn de_port<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<u16, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Port {
-        Number(u16),
-        Text(String),
+/// Upper bound on listeners one inbound may open from a port range/list.
+/// A config with `"port": "1-65535"` must not create 65k sockets.
+pub const MAX_INBOUND_PORTS: usize = 1024;
+
+/// Xray's inbound `port`: a number, `"1000-2000"`, `"443,8443"`, or a list of
+/// those. Ports are normalised to an ascending, duplicate-free list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortSpec {
+    ports: Vec<u16>,
+}
+
+impl PortSpec {
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
     }
-    match Port::deserialize(input)? {
-        Port::Number(port) => Ok(port),
-        Port::Text(text) => text.trim().parse().map_err(|_| {
-            serde::de::Error::custom(format!(
-                "unsupported inbound port {text:?}: only a single port number is supported"
-            ))
-        }),
+
+    pub fn is_empty(&self) -> bool {
+        self.ports.is_empty()
+    }
+
+    fn push_number(&mut self, port: u64) -> Result<()> {
+        ensure!(
+            (1..=u64::from(u16::MAX)).contains(&port),
+            "invalid inbound port {port}"
+        );
+        let port = port as u16;
+        if self.ports.contains(&port) {
+            return Ok(());
+        }
+        ensure!(
+            self.ports.len() < MAX_INBOUND_PORTS,
+            "too many inbound ports (limit {MAX_INBOUND_PORTS})"
+        );
+        self.ports.push(port);
+        Ok(())
+    }
+
+    fn push_text(&mut self, text: &str) -> Result<()> {
+        for part in text.split(',') {
+            let part = part.trim();
+            ensure!(!part.is_empty(), "empty inbound port");
+            if let Some((from, to)) = part.split_once('-') {
+                let from: u64 = from
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid inbound port range {part:?}"))?;
+                let to: u64 = to
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid inbound port range {part:?}"))?;
+                ensure!(from <= to, "reversed inbound port range {part:?}");
+                ensure!(
+                    (1..=u64::from(u16::MAX)).contains(&from)
+                        && (1..=u64::from(u16::MAX)).contains(&to),
+                    "invalid inbound port range {part:?}"
+                );
+                let count = (to - from) as usize + 1;
+                ensure!(
+                    count <= MAX_INBOUND_PORTS,
+                    "too many inbound ports (limit {MAX_INBOUND_PORTS})"
+                );
+                for port in from..=to {
+                    self.push_number(port)?;
+                }
+            } else {
+                self.push_number(
+                    part.parse()
+                        .with_context(|| format!("invalid inbound port {part:?}"))?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        ensure!(!self.ports.is_empty(), "inbound port list is empty");
+        self.ports.sort_unstable();
+        self.ports.dedup();
+        ensure!(
+            self.ports.len() <= MAX_INBOUND_PORTS,
+            "too many inbound ports (limit {MAX_INBOUND_PORTS})"
+        );
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for PortSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Item {
+            Number(u64),
+            Text(String),
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(u64),
+            Text(String),
+            List(Vec<Item>),
+        }
+        let raw = Raw::deserialize(input)?;
+        let mut spec = Self::default();
+        let result = match raw {
+            Raw::Number(port) => spec.push_number(port),
+            Raw::Text(text) => spec.push_text(&text),
+            Raw::List(items) => {
+                let mut result = Ok(());
+                for item in items {
+                    result = match item {
+                        Item::Number(port) => spec.push_number(port),
+                        Item::Text(text) => spec.push_text(&text),
+                    };
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                result
+            }
+        };
+        result
+            .and_then(|()| spec.finish())
+            .map(|()| spec)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -172,7 +281,10 @@ pub(crate) fn listen_ip(listen: Option<&str>, default: IpAddr) -> Result<IpAddr>
     }
 }
 
-fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option<UnixListen>)> {
+fn listen_addresses(
+    listen: Option<&str>,
+    ports: &PortSpec,
+) -> Result<(Vec<SocketAddr>, Option<UnixListen>)> {
     let any = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let listen = listen.unwrap_or_default();
     if listen.starts_with('/') {
@@ -187,11 +299,18 @@ fn listen_address(listen: Option<&str>, port: u16) -> Result<(SocketAddr, Option
             path: path.into(),
             mode,
         };
-        return Ok((SocketAddr::new(any, 0), Some(unix)));
+        return Ok((Vec::new(), Some(unix)));
     }
     let ip = listen_ip(Some(listen), any)?;
-    ensure!(port != 0, "inbound without a port");
-    Ok((SocketAddr::new(ip, port), None))
+    ensure!(!ports.is_empty(), "inbound without a port");
+    Ok((
+        ports
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(ip, *port))
+            .collect(),
+        None,
+    ))
 }
 
 pub struct Config {
@@ -277,8 +396,38 @@ struct ApiConfig {
     tag: String,
     #[serde(default)]
     listen: String,
+    /// XRUST extension: the gRPC API has no authentication, so a non-loopback
+    /// `listen` needs this explicit opt-in (or `XRUST_API_ALLOW_REMOTE=1`).
+    #[serde(default, rename = "allowRemote")]
+    allow_remote: bool,
     #[serde(default)]
     _services: Vec<String>,
+}
+
+fn api_remote_allowed(config: bool) -> bool {
+    config
+        || std::env::var("XRUST_API_ALLOW_REMOTE").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn check_api_tcp(address: SocketAddr, allow_remote: bool) -> Result<()> {
+    if address.ip().is_loopback() {
+        return Ok(());
+    }
+    ensure!(
+        allow_remote,
+        "api.listen {address} is not loopback; the gRPC API has no authentication. \
+         Set api.allowRemote=true or XRUST_API_ALLOW_REMOTE=1 to expose it deliberately"
+    );
+    crate::log::warn(
+        "app/commander",
+        &format!("gRPC API is exposed on {address} without authentication"),
+    );
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -466,9 +615,10 @@ struct Profile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VlessInbound {
+    #[serde(default)]
     tag: String,
-    #[serde(default, deserialize_with = "de_port")]
-    port: u16,
+    #[serde(default)]
+    port: PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: VlessSettings,
@@ -1227,10 +1377,26 @@ pub(crate) const SOCKOPT_FIELDS: &[&str] = &[
     "trustedProxyProtocolSources",
 ];
 
+/// The subset of `streamSettings` an inbound other than VLESS needs: only
+/// `sockopt` is applied to its listener.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InboundStreamSettings {
+    #[serde(default)]
+    pub sockopt: SocketOptions,
+}
+
+fn de_mark<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<i32, D::Error> {
+    let mark = i32::deserialize(input)?;
+    if mark < 0 {
+        return Err(serde::de::Error::custom("sockopt.mark must be >= 0"));
+    }
+    Ok(mark)
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SocketOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_mark")]
     pub mark: i32,
     // Accepted for Xray config compatibility; Nagle is always off, as in Go.
     #[serde(default, rename = "tcpNoDelay")]
@@ -1282,6 +1448,19 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// Warn when an option that changes the wire framing is accepted but not
+    /// implemented for this inbound type.
+    pub(crate) fn warn_unimplemented_inbound(&self, what: &str) {
+        if self.accept_proxy_protocol {
+            crate::log::warn(
+                "infra/conf",
+                &format!(
+                    "{what}: acceptProxyProtocol is not implemented; the PROXY header will be parsed as payload"
+                ),
+            );
+        }
+    }
+
     /// The congestion control name, whichever spelling the profile used.
     pub fn tcp_congestion(&self) -> &str {
         if self.tcp_congestion_lower.is_empty() {
@@ -1734,6 +1913,13 @@ pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::V
     Ok(merged.expect("non-empty arguments"))
 }
 
+/// Applies the same normalisation a profile gets before its fingerprints are
+/// compared: nulls are not settings, and Xray lower-cases `protocol`.
+pub(crate) fn normalize_inbound(value: &mut serde_json::Value) {
+    strip_nulls(value);
+    lowercase_protocol(value);
+}
+
 fn strip_nulls(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
@@ -1773,21 +1959,30 @@ pub async fn load_many_with<T>(
     Ok((load_value(value).await?, seen))
 }
 
-async fn load_value(mut value: serde_json::Value) -> Result<Config> {
-    strip_nulls(&mut value);
-    if let Some(env_map) = value.get("env").and_then(|v| v.as_object()) {
-        // Xray's `env` is a map of strings; anything else is refused before it is applied.
+/// Xray applies `env` by mutating the process environment, but config loading
+/// happens after Tokio has started its worker threads. `setenv` would race with
+/// any concurrent `getenv` in this process or its libraries, so a non-empty
+/// block is refused on startup and reload alike; the service environment is
+/// the safe place for these variables.
+fn reject_env(value: &serde_json::Value) -> Result<()> {
+    if let Some(env) = value.get("env") {
+        let env_map = env
+            .as_object()
+            .context("env must be an object of string values")?;
         for (k, v) in env_map {
             ensure!(v.is_string(), "env.{k} must be a string");
         }
-        for (k, v) in env_map {
-            if let Some(s) = v.as_str() {
-                // SAFETY: Xray applies `env` with os.Setenv at the same point; XRUST has
-                // no code reading the environment concurrently during config load.
-                unsafe { std::env::set_var(k, s) };
-            }
-        }
+        ensure!(
+            env_map.is_empty(),
+            "`env` cannot be applied after startup; set these variables in the service environment"
+        );
     }
+    Ok(())
+}
+
+async fn load_value(mut value: serde_json::Value) -> Result<Config> {
+    strip_nulls(&mut value);
+    reject_env(&value)?;
     refuse_retired(&value)?;
     if is_legacy_fixture(&value) {
         from_legacy(serde_json::from_value(value).context("decode legacy test fixture config")?)
@@ -2040,7 +2235,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
     Ok(assemble(
         vec![Inbound {
             tag: "test".into(),
-            address: config.listen,
+            addresses: vec![config.listen],
             unix: None,
             fallbacks: Vec::new(),
             fragment: None,
@@ -2093,6 +2288,8 @@ pub(crate) struct ReloadConfig {
     pub tun: Vec<crate::tun::Inbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
+    /// Handlers as written in the profile, for `HandlerService.ListInbounds`.
+    pub inbound_views: HashMap<String, crate::state::InboundView>,
     pub routing: RoutingConfig,
     pub outbounds: Vec<Outbound>,
     pub dns: Option<crate::dns::Config>,
@@ -2102,6 +2299,67 @@ pub(crate) struct ReloadConfig {
     /// Built here so an invalid `hints` section fails before anything changes.
     pub hints: crate::hints::NodeLoadSampler,
     pub client_hints: bool,
+}
+
+/// One inbound parsed outside the full profile, for `HandlerService.AddInbound`.
+pub(crate) enum ParsedInbound {
+    Vless(Inbound),
+    Shadowsocks(crate::shadowsocks::Inbound),
+    Hysteria(crate::hysteria::Inbound),
+    Wireguard(crate::wireguard::Inbound),
+    Local(crate::client::Inbound),
+    Dokodemo(crate::dokodemo::Inbound),
+    Tun(crate::tun::Inbound),
+}
+
+impl ParsedInbound {
+    #[cfg(test)]
+    pub(crate) fn tag(&self) -> &str {
+        match self {
+            Self::Vless(inbound) => &inbound.tag,
+            Self::Shadowsocks(inbound) => &inbound.tag,
+            Self::Hysteria(inbound) => &inbound.tag,
+            Self::Wireguard(inbound) => &inbound.tag,
+            Self::Local(inbound) => &inbound.tag,
+            Self::Dokodemo(inbound) => &inbound.tag,
+            Self::Tun(inbound) => &inbound.tag,
+        }
+    }
+}
+
+/// Parses one inbound object exactly as a config profile would, so a dynamic
+/// inbound and a configured one go through the same validation.
+pub(crate) fn parse_inbound(
+    mut value: serde_json::Value,
+    existing: &[Inbound],
+) -> Result<ParsedInbound> {
+    strip_nulls(&mut value);
+    refuse_retired(&value)?;
+    lowercase_protocol(&mut value);
+    match value["protocol"].as_str() {
+        Some("vless") => Ok(ParsedInbound::Vless(parse_vless_inbound(value, existing)?)),
+        Some("hysteria" | "hysteria2") => Ok(ParsedInbound::Hysteria(
+            crate::hysteria::Inbound::parse(value)?,
+        )),
+        Some("wireguard") => Ok(ParsedInbound::Wireguard(crate::wireguard::Inbound::parse(
+            value,
+        )?)),
+        Some("shadowsocks") => Ok(ParsedInbound::Shadowsocks(
+            crate::shadowsocks::Inbound::parse(value)?,
+        )),
+        Some("socks" | "http" | "mixed") => {
+            Ok(ParsedInbound::Local(crate::client::Inbound::parse(value)?))
+        }
+        Some("dokodemo-door" | "tunnel") => Ok(ParsedInbound::Dokodemo(
+            crate::dokodemo::Inbound::parse(value)?,
+        )),
+        Some("tun") => Ok(ParsedInbound::Tun(crate::tun::Inbound::parse(value)?)),
+        Some(other) => match crate::retired::named(other) {
+            Some(name) => bail!("{}", crate::retired::message(name)),
+            None => bail!("unsupported inbound protocol {other}"),
+        },
+        None => bail!("inbound without a protocol"),
+    }
 }
 
 /// Parses and validates an Xray/XRUST JSON profile for hot-reload without
@@ -2127,8 +2385,115 @@ fn api_inbound_tags(
         .collect()
 }
 
-pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadConfig> {
+/// Xray allows inbounds without a tag and keeps them in an untagged list.
+/// This core keys its maps by tag, so an untagged inbound gets a private key
+/// that `state::display_tag` maps back to `""` for the API and logs. Explicit
+/// tags are still unique; only the empty ones may repeat.
+fn name_inbounds<'a>(
+    tags: impl Iterator<Item = &'a mut String>,
+    allowed_internal: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashSet<String>> {
+    let tags: Vec<&mut String> = tags.collect();
+    let mut seen = std::collections::HashSet::new();
+    for tag in &tags {
+        if !tag.is_empty() {
+            // Dynamic inbounds keep the private key they were added under, so
+            // replaying their JSON must not fail the reserved-prefix check.
+            ensure!(
+                !tag.starts_with(crate::state::INTERNAL_TAG_PREFIX)
+                    || allowed_internal.contains(tag.as_str()),
+                "inbound tag uses a reserved prefix"
+            );
+            ensure!(seen.insert((*tag).clone()), "duplicate inbound tag");
+        }
+    }
+    let mut next = 0usize;
+    for tag in tags {
+        if tag.is_empty() {
+            loop {
+                let candidate = format!("{}untagged-{next}", crate::state::INTERNAL_TAG_PREFIX);
+                next += 1;
+                if seen.insert(candidate.clone()) {
+                    *tag = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(seen)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RawInboundKind {
+    Vless,
+    Shadowsocks,
+    Hysteria,
+    Wireguard,
+    Local,
+    Dokodemo,
+    Tun,
+}
+
+/// The profile's own JSON for every inbound, keyed by the tag the runtime
+/// assigned. `ListInbounds` returns it as the `json` proxy settings, so a
+/// panel sees the handler it configured rather than an empty typed message.
+#[allow(clippy::too_many_arguments)]
+fn configured_inbound_views(
+    raw: Vec<(serde_json::Value, RawInboundKind)>,
+    inbounds: &[Inbound],
+    shadowsocks: &[crate::shadowsocks::Inbound],
+    hysteria: &[crate::hysteria::Inbound],
+    wireguard: &[crate::wireguard::Inbound],
+    local: &[crate::client::Inbound],
+    dokodemo: &[crate::dokodemo::Inbound],
+    tun: &[crate::tun::Inbound],
+) -> Result<HashMap<String, crate::state::InboundView>> {
+    let mut next: HashMap<RawInboundKind, usize> = HashMap::new();
+    let mut views = HashMap::new();
+    for (mut value, kind) in raw {
+        let index = next.entry(kind).or_default();
+        let tag = match kind {
+            RawInboundKind::Vless => &inbounds[*index].tag,
+            RawInboundKind::Shadowsocks => &shadowsocks[*index].tag,
+            RawInboundKind::Hysteria => &hysteria[*index].tag,
+            RawInboundKind::Wireguard => &wireguard[*index].tag,
+            RawInboundKind::Local => &local[*index].tag,
+            RawInboundKind::Dokodemo => &dokodemo[*index].tag,
+            RawInboundKind::Tun => &tun[*index].tag,
+        };
+        *index += 1;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "tag".to_owned(),
+                serde_json::Value::String(crate::state::display_tag(tag).to_owned()),
+            );
+        }
+        views.insert(
+            tag.clone(),
+            crate::state::InboundView {
+                proxy_type: "json".to_owned(),
+                proxy_value: serde_json::to_vec(&value)?,
+                ..Default::default()
+            },
+        );
+    }
+    Ok(views)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_reload_parts(value: serde_json::Value) -> Result<ReloadConfig> {
+    parse_reload_parts_allowing(value, &std::collections::HashSet::new())
+}
+
+/// Parses a reload profile, allowing the private tags of dynamic inbounds that
+/// `ConfigReloader` replayed into it. Every other tag still may not use the
+/// reserved prefix.
+pub(crate) fn parse_reload_parts_allowing(
+    mut value: serde_json::Value,
+    allowed_internal: &std::collections::HashSet<String>,
+) -> Result<ReloadConfig> {
     strip_nulls(&mut value);
+    reject_env(&value)?;
     refuse_retired(&value)?;
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
@@ -2142,6 +2507,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
+    let mut raw_kinds = Vec::new();
     let api_tag = profile
         .api
         .as_ref()
@@ -2158,18 +2524,33 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
                     .as_str()
                     .is_some_and(|tag| api_inbounds.contains(tag)) => {}
             Some("vless") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Vless));
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
             Some("hysteria" | "hysteria2") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Hysteria));
                 hysteria.push(crate::hysteria::Inbound::parse(value)?)
             }
-            Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
-            Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
-            Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("wireguard") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Wireguard));
+                wireguard.push(crate::wireguard::Inbound::parse(value)?)
+            }
+            Some("shadowsocks") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Shadowsocks));
+                shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?)
+            }
+            Some("socks" | "http" | "mixed") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Local));
+                local.push(crate::client::Inbound::parse(value)?)
+            }
             Some("dokodemo-door" | "tunnel") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Dokodemo));
                 dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
             }
-            Some("tun") => tun.push(crate::tun::Inbound::parse(value)?),
+            Some("tun") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Tun));
+                tun.push(crate::tun::Inbound::parse(value)?)
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -2193,20 +2574,31 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         (Vec::new(), Vec::new())
     };
     // As Xray, a profile may have no inbounds at all: the core then only idles.
-    let mut tags = std::collections::HashSet::new();
-    for tag in inbounds
-        .iter()
-        .map(|inbound| &inbound.tag)
-        .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
-        .chain(local.iter().map(|inbound| &inbound.tag))
-        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
-        .chain(tun.iter().map(|inbound| &inbound.tag))
-        .chain(hysteria.iter().map(|inbound| &inbound.tag))
-        .chain(wireguard.iter().map(|inbound| &inbound.tag))
-        .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
-    {
-        ensure!(tags.insert(tag), "duplicate inbound tag");
+    let mut tags = name_inbounds(
+        inbounds
+            .iter_mut()
+            .map(|inbound| &mut inbound.tag)
+            .chain(shadowsocks.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(local.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+        allowed_internal,
+    )?;
+    for bridge in &reverse_bridges {
+        ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
+    let inbound_views = configured_inbound_views(
+        raw_kinds,
+        &inbounds,
+        &shadowsocks,
+        &hysteria,
+        &wireguard,
+        &local,
+        &dokodemo,
+        &tun,
+    )?;
     let policy = compile_policy(profile.policy.as_ref())?;
     let mut routing_val = profile.routing;
     if let Some(tag) = api_tag.as_deref()
@@ -2241,6 +2633,7 @@ pub(crate) fn parse_reload_parts(mut value: serde_json::Value) -> Result<ReloadC
         tun,
         reverse_bridges,
         reverse_portals,
+        inbound_views,
         routing,
         outbounds,
         dns,
@@ -2278,8 +2671,17 @@ fn lowercase_protocol(value: &mut serde_json::Value) {
     }
 }
 
-fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
+fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
     warn_vless_inbound_fields(&value);
+    // A unix listener has no port; Xray profiles often still write `"port": 0`.
+    // It must not fail PortSpec's positive-port check before `listen` is read.
+    if value["listen"]
+        .as_str()
+        .is_some_and(|listen| listen.starts_with('/'))
+        && let Some(object) = value.as_object_mut()
+    {
+        object.remove("port");
+    }
     let config: VlessInbound =
         serde_json::from_value(value).context("unsupported VLESS inbound")?;
     let decryption = crate::vless_enc::ServerInstance::parse(&config.settings.decryption)?;
@@ -2297,9 +2699,9 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         matches!(default_flow.as_str(), "" | VISION),
         "unsupported inbound flow"
     );
-    let (address, unix) = listen_address(config.listen.as_deref(), config.port)?;
+    let (addresses, unix) = listen_addresses(config.listen.as_deref(), &config.port)?;
     let mut stream = config.stream_settings;
-    let transport = stream.transport(address)?;
+    let transport = stream.transport(&addresses)?;
     let mut users = HashMap::new();
     let mut emails = std::collections::HashSet::new();
     // Xray: `clients` takes the place of `users` when both are present.
@@ -2370,11 +2772,18 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
         "a unix socket inbound carries a cleartext transport"
     );
     ensure!(
-        !existing.iter().any(|old: &Inbound| old.tag == config.tag
-            || unix.is_none() && old.unix.is_none() && old.address == address
-                // One port may serve TCP and QUIC at once.
-                && matches!(old.transport, Transport::Http3 { .. })
-                    == matches!(transport, Transport::Http3 { .. })),
+        !existing.iter().any(|old: &Inbound| {
+            (!config.tag.is_empty() && old.tag == config.tag)
+                || (unix.is_none()
+                    && old.unix.is_none()
+                    && old
+                        .addresses
+                        .iter()
+                        .any(|address| addresses.contains(address))
+                    // One port may serve TCP and QUIC at once.
+                    && matches!(old.transport, Transport::Http3 { .. })
+                        == matches!(transport, Transport::Http3 { .. }))
+        }),
         "duplicate or invalid inbound"
     );
     let fallbacks = config
@@ -2411,7 +2820,7 @@ fn parse_vless_inbound(value: serde_json::Value, existing: &[Inbound]) -> Result
     );
     Ok(Inbound {
         tag: config.tag,
-        address,
+        addresses,
         unix,
         fallbacks,
         fragment,
@@ -2431,6 +2840,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
     if let Some(log) = &profile.log {
+        #[cfg(test)]
+        let _log = crate::log::test_log_guard();
         crate::log::init(log)?;
     }
     let mut inbounds = Vec::new();
@@ -2440,6 +2851,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
+    let mut raw_kinds = Vec::new();
     let mut api = None;
     let mut api_tcp: Option<SocketAddr> = None;
     let api_tag = profile
@@ -2448,6 +2860,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         .map(|a| a.tag.as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let api_allow_remote = profile.api.as_ref().is_some_and(|api| api.allow_remote);
     let api_inbounds = api_inbound_tags(api_tag.as_deref(), &profile.routing);
     if let Some(api_cfg) = &profile.api
         && !api_cfg.listen.is_empty()
@@ -2455,12 +2868,12 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         if api_cfg.listen.starts_with('@') {
             api = Some(api_cfg.listen.clone());
         } else {
-            api_tcp = Some(
-                api_cfg
-                    .listen
-                    .parse::<SocketAddr>()
-                    .with_context(|| format!("invalid api.listen address: {}", api_cfg.listen))?,
-            );
+            let address = api_cfg
+                .listen
+                .parse::<SocketAddr>()
+                .with_context(|| format!("invalid api.listen address: {}", api_cfg.listen))?;
+            check_api_tcp(address, api_remote_allowed(api_cfg.allow_remote))?;
+            api_tcp = Some(address);
         }
     }
     for mut value in profile.inbounds {
@@ -2485,26 +2898,45 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                     IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 )
                 .context("invalid API inbound listen IP")?;
-                let port = value["port"]
-                    .as_u64()
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p != 0)
-                    .context("invalid API inbound port")?;
-                api_tcp = Some(SocketAddr::new(listen_ip, port));
+                let ports: PortSpec =
+                    serde_json::from_value(value.get("port").cloned().unwrap_or_default())
+                        .context("invalid API inbound port")?;
+                ensure!(
+                    ports.ports().len() == 1,
+                    "API inbound needs exactly one port"
+                );
+                let address = SocketAddr::new(listen_ip, ports.ports()[0]);
+                check_api_tcp(address, api_remote_allowed(api_allow_remote))?;
+                api_tcp = Some(address);
             }
             Some("vless") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Vless));
                 inbounds.push(parse_vless_inbound(value, &inbounds)?);
             }
             Some("hysteria" | "hysteria2") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Hysteria));
                 hysteria.push(crate::hysteria::Inbound::parse(value)?)
             }
-            Some("wireguard") => wireguard.push(crate::wireguard::Inbound::parse(value)?),
-            Some("shadowsocks") => shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?),
-            Some("socks" | "http" | "mixed") => local.push(crate::client::Inbound::parse(value)?),
+            Some("wireguard") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Wireguard));
+                wireguard.push(crate::wireguard::Inbound::parse(value)?)
+            }
+            Some("shadowsocks") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Shadowsocks));
+                shadowsocks.push(crate::shadowsocks::Inbound::parse(value)?)
+            }
+            Some("socks" | "http" | "mixed") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Local));
+                local.push(crate::client::Inbound::parse(value)?)
+            }
             Some("dokodemo-door" | "tunnel") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Dokodemo));
                 dokodemo.push(crate::dokodemo::Inbound::parse(value)?)
             }
-            Some("tun") => tun.push(crate::tun::Inbound::parse(value)?),
+            Some("tun") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Tun));
+                tun.push(crate::tun::Inbound::parse(value)?)
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -2528,20 +2960,31 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         (Vec::new(), Vec::new())
     };
     // As Xray, a profile may have no inbounds at all: the core then only idles.
-    let mut tags = std::collections::HashSet::new();
-    for tag in inbounds
-        .iter()
-        .map(|inbound| &inbound.tag)
-        .chain(shadowsocks.iter().map(|inbound| &inbound.tag))
-        .chain(local.iter().map(|inbound| &inbound.tag))
-        .chain(dokodemo.iter().map(|inbound| &inbound.tag))
-        .chain(tun.iter().map(|inbound| &inbound.tag))
-        .chain(hysteria.iter().map(|inbound| &inbound.tag))
-        .chain(wireguard.iter().map(|inbound| &inbound.tag))
-        .chain(reverse_bridges.iter().map(|bridge| &bridge.tag))
-    {
-        ensure!(tags.insert(tag), "duplicate inbound tag");
+    let mut tags = name_inbounds(
+        inbounds
+            .iter_mut()
+            .map(|inbound| &mut inbound.tag)
+            .chain(shadowsocks.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(local.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+        &std::collections::HashSet::new(),
+    )?;
+    for bridge in &reverse_bridges {
+        ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
+    let inbound_views = configured_inbound_views(
+        raw_kinds,
+        &inbounds,
+        &shadowsocks,
+        &hysteria,
+        &wireguard,
+        &local,
+        &dokodemo,
+        &tun,
+    )?;
     let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
     let compiled_policy = compile_policy(profile.policy.as_ref())?;
     if let Some(path) = companion_path {
@@ -2567,6 +3010,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some(child),
         );
         config.metrics_listen = metrics_listen;
+        *config.state.configured_inbounds.write().unwrap() = inbound_views;
         compiled_policy.apply(&config.state.stats);
         Ok(config)
     } else {
@@ -2639,6 +3083,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         }
         config.hysteria = hysteria;
         config.wireguard = wireguard;
+        *config.state.configured_inbounds.write().unwrap() = inbound_views;
         Ok(config)
     }
 }
@@ -2715,7 +3160,12 @@ impl StreamSettings {
         serde_json::from_value(raw).context("invalid tlsSettings")
     }
 
-    fn transport(&mut self, address: SocketAddr) -> Result<Transport> {
+    fn transport(&mut self, addresses: &[SocketAddr]) -> Result<Transport> {
+        // A unix listener has no address; every TCP/QUIC listener must satisfy
+        // the transport's exposure checks.
+        let all_loopback = addresses
+            .iter()
+            .all(|address| address.port() == 0 || address.ip().is_loopback());
         // Xray lower-cases network and security, lets `method` replace `network`,
         // and reads only the settings block of the chosen network.
         let network = self
@@ -2770,9 +3220,7 @@ impl StreamSettings {
                 "" | "none" => {
                     ensure!(self.tls_settings.is_none(), "tlsSettings without TLS");
                     ensure!(
-                        !self.sockopt.accept_proxy_protocol
-                            || address.port() == 0
-                            || address.ip().is_loopback(),
+                        !self.sockopt.accept_proxy_protocol || all_loopback,
                         "PROXY protocol requires a loopback HTTPUpgrade listener"
                     );
                     Ok(Transport::HttpUpgrade(settings))
@@ -2780,8 +3228,7 @@ impl StreamSettings {
                 "tls" => {
                     ensure!(
                         !self.sockopt.accept_proxy_protocol
-                            || address.port() == 0
-                            || address.ip().is_loopback()
+                            || all_loopback
                             || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                         "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                     );
@@ -2811,9 +3258,7 @@ impl StreamSettings {
                 );
                 self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
                 ensure!(
-                    !self.sockopt.accept_proxy_protocol
-                        || address.port() == 0
-                        || address.ip().is_loopback(),
+                    !self.sockopt.accept_proxy_protocol || all_loopback,
                     "PROXY protocol requires a loopback WebSocket listener"
                 );
                 Ok(Transport::WebSocket(settings))
@@ -2833,8 +3278,7 @@ impl StreamSettings {
                 self.sockopt.accept_proxy_protocol |= settings.accept_proxy_protocol;
                 ensure!(
                     !self.sockopt.accept_proxy_protocol
-                        || address.port() == 0
-                        || address.ip().is_loopback()
+                        || all_loopback
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                 );
@@ -2843,13 +3287,13 @@ impl StreamSettings {
             }
             ("grpc", "" | "none") => {
                 ensure!(
-                    (address.port() == 0 || address.ip().is_loopback())
+                    all_loopback
                         && self.reality_settings.is_none()
                         && self.tls_settings.is_none()
                         && self.ws_settings.is_none()
                         && self.xhttp_settings.is_none()
                         // A unix socket's peer is the proxy on this host, which may name the client.
-                        && (address.port() == 0 || !self.sockopt.accept_proxy_protocol),
+                        && (addresses.is_empty() || !self.sockopt.accept_proxy_protocol),
                     "cleartext gRPC requires a loopback listener behind a TLS reverse proxy"
                 );
                 let settings = self.grpc_settings.take().unwrap_or_default();
@@ -2884,7 +3328,7 @@ impl StreamSettings {
                 );
                 ensure!(
                     !self.sockopt.accept_proxy_protocol
-                        || address.ip().is_loopback()
+                        || all_loopback
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "public REALITY PROXY protocol requires trustedProxyProtocolSources"
                 );
@@ -2901,7 +3345,9 @@ impl StreamSettings {
                     "unsupported REALITY proxy protocol version"
                 );
                 ensure!(
-                    !reality.target.points_to(address),
+                    addresses
+                        .iter()
+                        .all(|address| !reality.target.points_to(*address)),
                     "REALITY fallback points to its own listener"
                 );
                 let (tls, verifier) = reality_tls(
@@ -3302,6 +3748,7 @@ fn assemble(
                 .collect(),
         ),
         hysteria: RwLock::new(HashMap::new()),
+        configured_inbounds: std::sync::RwLock::new(HashMap::new()),
         dynamic_inbounds: std::sync::RwLock::new(HashMap::new()),
         removed_inbounds: std::sync::RwLock::new(std::collections::HashSet::new()),
         mutations: tokio::sync::Mutex::new(()),
@@ -3561,6 +4008,14 @@ mod client_profile_tests {
         })
     }
 
+    #[test]
+    fn a_negative_sockopt_mark_is_rejected() {
+        let error = serde_json::from_value::<super::SocketOptions>(json!({"mark": -1}))
+            .expect_err("negative mark must be rejected");
+        assert!(error.to_string().contains("mark"), "{error}");
+        assert!(serde_json::from_value::<super::SocketOptions>(json!({"mark": 0})).is_ok());
+    }
+
     fn flat(mut profile: Value) -> Value {
         profile["outbounds"][0]["settings"] = json!({"address": "192.0.2.1", "port": 443,
             "id": "ff207bb7-09ae-41ee-9a93-1da42158174c", "encryption": "none",
@@ -3578,6 +4033,66 @@ mod client_profile_tests {
 
     // As in Xray: an application on this host may reach the local network through
     // `freedom`; a user of a server inbound may not.
+    #[tokio::test]
+    async fn untagged_inbounds_get_private_keys_and_keep_empty_display_tags() {
+        let value = json!({
+            "inbounds": [
+                {"protocol": "vless", "port": 10001,
+                 "settings": {"decryption": "none", "clients": []}},
+                {"protocol": "vless", "port": 10002,
+                 "settings": {"decryption": "none", "clients": []}},
+                {"protocol": "shadowsocks", "port": 10003,
+                 "settings": {"method": "aes-256-gcm", "password": "pw"}},
+                {"protocol": "socks", "port": 10004, "settings": {"auth": "noauth"}},
+                {"protocol": "dokodemo-door", "port": 10005,
+                 "settings": {"address": "127.0.0.1", "port": 9, "network": "tcp"}},
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let config = super::from_profile(value).await.unwrap();
+        assert_eq!(config.inbounds.len(), 2);
+        assert_eq!(config.shadowsocks.len(), 1);
+        assert_eq!(config.local.len(), 1);
+        assert_eq!(config.dokodemo.len(), 1);
+        let tags: Vec<&str> = config
+            .inbounds
+            .iter()
+            .map(|inbound| inbound.tag.as_str())
+            .chain(
+                config
+                    .shadowsocks
+                    .iter()
+                    .map(|inbound| inbound.tag.as_str()),
+            )
+            .chain(config.local.iter().map(|inbound| inbound.tag.as_str()))
+            .chain(config.dokodemo.iter().map(|inbound| inbound.tag.as_str()))
+            .collect();
+        assert_eq!(
+            tags.iter()
+                .filter(|tag| crate::state::display_tag(tag).is_empty())
+                .count(),
+            tags.len()
+        );
+        let mut unique = tags.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), tags.len());
+    }
+
+    #[tokio::test]
+    async fn duplicate_explicit_inbound_tags_are_still_rejected() {
+        let value = json!({
+            "inbounds": [
+                {"tag": "same", "protocol": "vless", "port": 10011,
+                 "settings": {"decryption": "none", "clients": []}},
+                {"tag": "same", "protocol": "socks", "port": 10012},
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let error = super::from_profile(value).await.err().unwrap();
+        assert!(format!("{error:#}").contains("duplicate inbound tag"));
+    }
+
     #[tokio::test]
     async fn private_destinations_are_open_to_local_inbounds_only() {
         let value = json!({
@@ -3814,6 +4329,8 @@ mod client_profile_tests {
 
 #[cfg(test)]
 mod api_inbound_tests {
+    use serde_json::json;
+
     /// Old-style Xray API: any dokodemo inbound routed to `api.tag` serves the
     /// API, whatever the inbound itself is called.
     #[tokio::test]
@@ -3831,6 +4348,39 @@ mod api_inbound_tests {
         .unwrap();
         assert_eq!(config.api_tcp, Some("127.0.0.1:10090".parse().unwrap()));
         assert!(config.dokodemo.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_loopback_api_tcp_requires_an_explicit_opt_in() {
+        let refused = json!({
+            "api": {"listen": "0.0.0.0:10085"},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        let error = super::load_json(&refused.to_string()).await.err().unwrap();
+        assert!(format!("{error:#}").contains("not loopback"), "{error:#}");
+
+        let allowed = json!({
+            "api": {"listen": "0.0.0.0:10085", "allowRemote": true},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        let config = super::load_json(&allowed.to_string()).await.unwrap();
+        assert_eq!(config.api_tcp, Some("0.0.0.0:10085".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn non_empty_env_is_refused_after_startup() {
+        let refused = json!({
+            "env": {"XRUST_TEST_VALUE": "1"},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        let error = super::load_json(&refused.to_string()).await.err().unwrap();
+        assert!(format!("{error:#}").contains("env"), "{error:#}");
+
+        let empty = json!({
+            "env": {},
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        super::load_json(&empty.to_string()).await.unwrap();
     }
 }
 
@@ -3865,5 +4415,163 @@ mod read_and_merge_tests {
             .collect();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(tags, ["h", "a", "z"]);
+    }
+}
+
+#[cfg(test)]
+mod port_spec_tests {
+    use super::PortSpec;
+    use serde_json::json;
+
+    fn spec(value: serde_json::Value) -> PortSpec {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn port_spec_accepts_numbers_ranges_lists_and_mixed_values() {
+        assert_eq!(spec(json!(8080)).ports(), [8080]);
+        assert_eq!(spec(json!("8080")).ports(), [8080]);
+        assert_eq!(
+            spec(json!("1000-1002,1002,2000")).ports(),
+            [1000, 1001, 1002, 2000]
+        );
+        assert_eq!(
+            spec(json!(["443", "8443,9443", 10443])).ports(),
+            [443, 8443, 9443, 10443]
+        );
+        assert_eq!(spec(json!(" 10 , 20-21 ")).ports(), [10, 20, 21]);
+        // The cap bounds the normalised set, not duplicate pushes.
+        assert_eq!(spec(json!("1-1024,1")).ports().len(), 1024);
+        assert_eq!(spec(json!("1-700,700-1024")).ports().len(), 1024);
+        assert!(serde_json::from_value::<PortSpec>(json!("1-1024,1025")).is_err());
+    }
+
+    #[test]
+    fn port_spec_rejects_zero_reversed_empty_and_excessive_lists() {
+        for value in [
+            json!(0),
+            json!("0"),
+            json!("5-3"),
+            json!(""),
+            json!(","),
+            json!([]),
+            json!("65536"),
+            json!("1-1025"),
+        ] {
+            assert!(
+                serde_json::from_value::<PortSpec>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+        assert_eq!(spec(json!("1-1024")).ports().len(), 1024);
+    }
+}
+
+#[cfg(test)]
+mod inbound_view_tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::json;
+
+    #[test]
+    fn every_inbound_kind_gets_the_profile_json_as_its_view() {
+        let (wireguard_key, _) = crate::wireguard::noise::generate_keypair().unwrap();
+        let key = rcgen::generate_simple_self_signed(vec!["hy2.test".into()]).unwrap();
+        let pem = |text: String| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let hysteria = json!({
+            "tag": "hy2", "port": 18443, "protocol": "hysteria",
+            "settings": {"version": 2, "clients": [{"auth": "pw", "email": "a@b"}]},
+            "streamSettings": {"network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [{
+                    "certificate": pem(key.cert.pem()),
+                    "key": pem(key.signing_key.serialize_pem()),
+                    "usage": "encipherment"}]},
+                "hysteriaSettings": {"version": 2}},
+        });
+        let profile = json!({"inbounds": [
+            {"tag": "vless", "port": 18441, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []}},
+            {"tag": "ss", "port": 18442, "protocol": "shadowsocks",
+                "settings": {"method": "chacha20-poly1305", "password": "pw", "network": "tcp"}},
+            {"tag": "socks", "port": 18444, "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": false}},
+            {"tag": "dk", "port": 18445, "protocol": "dokodemo-door",
+                "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"}},
+            {"tag": "wg", "port": 18446, "protocol": "wireguard",
+                "settings": {"secretKey": STANDARD.encode(wireguard_key),
+                    "address": ["10.99.0.1/32"], "peers": []}},
+            {"tag": "tun0", "protocol": "tun",
+                "settings": {"name": "xrust0", "address": ["10.98.0.1/24"]}},
+            {"port": 18447, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []}},
+            hysteria,
+        ]});
+        let parts = parse_reload_parts(profile).unwrap();
+        let expected = ["vless", "ss", "socks", "dk", "wg", "tun0", "hy2"];
+        assert_eq!(parts.inbound_views.len(), expected.len() + 1);
+        let (internal, untagged) = parts
+            .inbound_views
+            .iter()
+            .find(|(tag, _)| tag.starts_with('\0'))
+            .expect("an untagged handler is kept under an internal key");
+        assert!(internal.starts_with(crate::state::INTERNAL_TAG_PREFIX));
+        let untagged: serde_json::Value = serde_json::from_slice(&untagged.proxy_value).unwrap();
+        assert_eq!(untagged["tag"], "");
+        for tag in expected {
+            let view = parts
+                .inbound_views
+                .get(tag)
+                .unwrap_or_else(|| panic!("missing {tag}"));
+            assert_eq!(view.proxy_type, "json", "{tag}");
+            let value: serde_json::Value = serde_json::from_slice(&view.proxy_value).unwrap();
+            assert_eq!(value["tag"], tag);
+        }
+        let dokodemo: serde_json::Value =
+            serde_json::from_slice(&parts.inbound_views["dk"].proxy_value).unwrap();
+        assert_eq!(dokodemo["protocol"], "dokodemo-door");
+    }
+
+    #[test]
+    fn a_reload_with_non_empty_env_is_refused() {
+        let error = parse_reload_parts(json!({"env": {"X": "1"}}))
+            .err()
+            .expect("a reload must not apply env");
+        assert!(format!("{error:#}").contains("env"), "{error:#}");
+        assert!(parse_reload_parts(json!({"env": {}})).is_ok());
+    }
+
+    #[test]
+    fn an_inbound_tag_cannot_use_the_private_prefix() {
+        let profile = json!({"inbounds": [{
+            "tag": "\0xrust-untagged-0", "port": 18448, "protocol": "vless",
+            "settings": {"decryption": "none", "clients": []},
+        }]});
+        let error = parse_reload_parts(profile)
+            .err()
+            .expect("a reserved tag must be rejected");
+        assert!(
+            format!("{error:#}").contains("reserved prefix"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_startup_loader_publishes_the_same_views() {
+        let profile = json!({"inbounds": [
+            {"tag": "v", "port": 18451, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []}},
+            {"tag": "dk", "port": 18452, "protocol": "dokodemo-door",
+                "settings": {"address": "127.0.0.1", "port": 80, "network": "tcp"}},
+        ]});
+        let config = load_json(&profile.to_string()).await.unwrap();
+        let views = config.state.configured_inbounds.read().unwrap();
+        assert_eq!(views.len(), 2);
+        for tag in ["v", "dk"] {
+            let view = views.get(tag).unwrap_or_else(|| panic!("missing {tag}"));
+            assert_eq!(view.proxy_type, "json", "{tag}");
+            let value: serde_json::Value = serde_json::from_slice(&view.proxy_value).unwrap();
+            assert_eq!(value["tag"], tag);
+        }
     }
 }

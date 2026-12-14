@@ -595,7 +595,7 @@ impl Outbound {
                     )
                     .await
                     {
-                        crate::log::warn(
+                        crate::log::error(
                             "proxy/wireguard/outbound",
                             &format!("actor stopped: {err:#}"),
                         );
@@ -1178,18 +1178,24 @@ async fn handle_outbound_wire_packet(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawInboundProfile {
+    #[serde(default)]
     tag: String,
-    port: u16,
+    #[serde(default)]
+    port: crate::config::PortSpec,
     #[serde(default)]
     listen: Option<String>,
     settings: serde_json::Value,
+    #[serde(default, rename = "streamSettings")]
+    stream_settings: crate::config::InboundStreamSettings,
     sniffing: Option<Sniffing>,
 }
 
 pub struct Inbound {
     pub tag: String,
-    pub address: SocketAddr,
+    /// Every listener, in ascending port order.
+    pub addresses: Vec<SocketAddr>,
     pub config: Arc<DeviceConfig>,
+    socket_options: crate::config::SocketOptions,
     pub sniffing: Sniffing,
 }
 
@@ -1197,14 +1203,23 @@ impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let profile: RawInboundProfile =
             serde_json::from_value(value).context("invalid WireGuard inbound")?;
-        ensure!(profile.port != 0, "WireGuard inbound without a port");
+        ensure!(!profile.port.is_empty(), "WireGuard inbound without a port");
         let config = DeviceConfig::parse(profile.settings, false)?;
         let listen_ip =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
+        let addresses = profile
+            .port
+            .ports()
+            .iter()
+            .map(|port| SocketAddr::new(listen_ip, *port))
+            .collect();
+        let socket_options = profile.stream_settings.sockopt;
+        socket_options.warn_unimplemented_inbound("WireGuard inbound");
         Ok(Self {
             tag: profile.tag,
-            address: SocketAddr::new(listen_ip, profile.port),
+            addresses,
             config: Arc::new(config),
+            socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
@@ -1217,36 +1232,58 @@ impl Inbound {
         traffic: Arc<Traffic>,
     ) -> Result<()> {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = self.start_handle(backend, traffic, rx)?;
-        services.spawn(async move {
-            let _keep_tx = tx;
-            handle.await?
-        });
+        for handle in self.start_handles(backend, traffic, rx)? {
+            let tx = tx.clone();
+            services.spawn(async move {
+                let _keep_tx = tx;
+                handle.await?
+            });
+        }
         Ok(())
     }
 
-    pub fn start_handle(
+    pub fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let socket = bind_inbound_udp(self.address)?;
-        let local_addr = socket.local_addr()?;
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        // Bind every socket before spawning any actor: a range that is only
+        // partially free must not leave half its ports listening.
+        let mut sockets = Vec::new();
+        for address in &self.addresses {
+            sockets.push(bind_inbound_udp(*address, &self.socket_options)?);
+        }
         let inbound = Arc::new(self);
-        Ok(tokio::spawn(async move {
-            crate::log::info(
-                "proxy/wireguard/inbound",
-                &format!("listening udp on {local_addr} [{}]", inbound.tag),
-            );
-            run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
-        }))
+        let mut handles = Vec::new();
+        for socket in sockets {
+            let local_addr = socket.local_addr()?;
+            let inbound = inbound.clone();
+            let backend = backend.clone();
+            let traffic = traffic.clone();
+            let shutdown = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                crate::log::info(
+                    "proxy/wireguard/inbound",
+                    &format!(
+                        "listening udp on {local_addr} [{}]",
+                        crate::state::display_tag(&inbound.tag)
+                    ),
+                );
+                run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
+            }));
+        }
+        Ok(handles)
     }
 }
 
-fn bind_inbound_udp(address: SocketAddr) -> Result<UdpSocket> {
+fn bind_inbound_udp(
+    address: SocketAddr,
+    options: &crate::config::SocketOptions,
+) -> Result<UdpSocket> {
     let mut addr = address;
-    if addr.is_ipv4() && addr.ip().is_unspecified() {
+    let ipv4_wildcard = addr.is_ipv4() && addr.ip().is_unspecified();
+    if ipv4_wildcard {
         addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, addr.port()));
     }
     let sock = socket2::Socket::new(
@@ -1254,10 +1291,10 @@ fn bind_inbound_udp(address: SocketAddr) -> Result<UdpSocket> {
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    if addr.is_ipv6() && addr.ip().is_unspecified() {
-        sock.set_only_v6(false)?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(!ipv4_wildcard && options.v6only)?;
     }
-    sock.set_reuse_address(true)?;
+    crate::address::apply_udp_socket_options(&sock, options)?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     Ok(UdpSocket::from_std(sock.into())?)

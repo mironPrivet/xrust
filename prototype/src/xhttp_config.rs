@@ -7,6 +7,11 @@ use anyhow::{Context, Result, bail, ensure};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
+/// Upper bounds on values that allocate per request/response. Xray's
+/// defaults are 100-1000 padding bytes and 8192 header bytes.
+const MAX_XHTTP_PADDING_BYTES: u32 = 64 * 1024;
+const MAX_XHTTP_HEADER_BYTES: u32 = 64 * 1024;
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Range {
     pub from: u32,
@@ -299,6 +304,11 @@ impl Config {
             padding == Range::default() || padding.from > 0,
             "xPaddingBytes cannot be disabled"
         );
+        let padding = padding.or(100, 1000);
+        ensure!(
+            padding.to <= MAX_XHTTP_PADDING_BYTES,
+            "xPaddingBytes must be at most {MAX_XHTTP_PADDING_BYTES}"
+        );
         use Place::*;
         let anywhere = [Path, Query, Header, Cookie];
         let session_place = place(&raw.session_placement, &anywhere, Path)?;
@@ -380,6 +390,16 @@ impl Config {
                 "sessionIDTable or sessionIDLength is too small"
             );
         }
+        let max_header = match raw.server_max_header_bytes {
+            0 => 8192,
+            bytes => {
+                ensure!(
+                    bytes <= MAX_XHTTP_HEADER_BYTES,
+                    "serverMaxHeaderBytes must be at most {MAX_XHTTP_HEADER_BYTES}"
+                );
+                bytes as usize
+            }
+        };
         Ok(Self {
             mode,
             xmux: raw.xmux.checked()?,
@@ -397,7 +417,7 @@ impl Config {
             stream_one: auto || matches!(raw.mode.as_str(), "stream-one" | "stream-up"),
             stream_up: auto || raw.mode == "stream-up",
             packet_up: auto || raw.mode == "packet-up",
-            padding: padding.or(100, 1000),
+            padding,
             padding_obfs: raw.x_padding_obfs_mode,
             padding_key: or(raw.x_padding_key, "x_padding"),
             padding_header: or(raw.x_padding_header, "X-Padding"),
@@ -422,10 +442,7 @@ impl Config {
                 count => count.min(1024) as usize,
             },
             stream_up_secs: raw.sc_stream_up_server_secs.or(20, 80),
-            max_header: match raw.server_max_header_bytes {
-                0 => 8192,
-                bytes => bytes as usize,
-            },
+            max_header,
         })
     }
 
@@ -758,6 +775,14 @@ mod tests {
             config.metadata(&uri, &HeaderMap::new()),
             ("sid".into(), "12".into())
         );
+    }
+
+    #[test]
+    fn padding_and_header_sizes_are_capped() {
+        assert!(Config::parse(json!({"xPaddingBytes": "1-65537"})).is_err());
+        assert!(Config::parse(json!({"xPaddingBytes": "1-65536"})).is_ok());
+        assert!(Config::parse(json!({"serverMaxHeaderBytes": 65537})).is_err());
+        assert!(Config::parse(json!({"serverMaxHeaderBytes": 65536})).is_ok());
     }
 
     #[test]

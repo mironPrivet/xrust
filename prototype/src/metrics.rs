@@ -87,6 +87,7 @@ impl MetricsRegistry {
     /// Registers (or fetches) the lock-free counter handle for an `(inbound, transport)` pair.
     /// Call once per listener startup so the accept loop does zero locking.
     pub fn inbound_counters(&self, inbound: &str, transport: &'static str) -> Arc<InboundCounters> {
+        let inbound = crate::state::display_tag(inbound);
         let key = (inbound.to_owned(), transport);
         if let Some(existing) = self.inbounds.read().unwrap().get(&key) {
             return existing.clone();

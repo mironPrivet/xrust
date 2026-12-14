@@ -557,6 +557,11 @@ impl UserShaper {
         self.recompute_enabled();
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_user(&self, user_key: &str) -> bool {
+        self.buckets.read().unwrap().contains_key(user_key)
+    }
+
     /// Prunes idle buckets that have no active connection references and no per-user override.
     pub fn prune_idle(&self, max_idle: Duration) {
         let now = now_ns();

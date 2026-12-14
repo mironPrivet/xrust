@@ -45,6 +45,7 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
         &UdpMask::default(),
         0,
         "",
+        false,
     )
     .unwrap();
     let address = server.local_addr().unwrap();

@@ -14,6 +14,49 @@ use serde::Deserialize;
 
 use crate::routing::StringList;
 
+/// Serializes tests that replace the process-global logger. Several modules
+/// configure it (`log::init`, `reload`, the gRPC API), so the lock has to be
+/// shared rather than local to one test module.
+///
+/// It is re-entrant for the current thread: config loading applies `log` too,
+/// and callers such as the reload tests already hold the guard around it.
+#[cfg(test)]
+mod test_log_guard {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) struct TestLogGuard {
+        guard: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Drop for TestLogGuard {
+        fn drop(&mut self) {
+            if self.guard.is_some() {
+                HELD.with(|held| held.set(false));
+            }
+        }
+    }
+
+    pub(crate) fn test_log_guard() -> TestLogGuard {
+        HELD.with(|held| {
+            if held.get() {
+                return TestLogGuard { guard: None };
+            }
+            let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            held.set(true);
+            TestLogGuard { guard: Some(guard) }
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_log_guard::test_log_guard;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     None = 0,
@@ -417,6 +460,8 @@ pub fn access(
     if !access_enabled() {
         return;
     }
+    // Untagged inbounds have a private map key; Xray logs an empty tag.
+    let inbound = crate::state::display_tag(inbound);
     // Only pick the sink under the lock; formatting and I/O happen after it.
     let (sink, mask) = {
         let guard = logger_read();
@@ -510,6 +555,7 @@ fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
     let Some(tag) = level_tag(level) else {
         return;
     };
+    let inbound = inbound.map(crate::state::display_tag);
     let target = {
         let guard = logger_read();
         guard.as_ref().map(|logger| {
@@ -612,9 +658,6 @@ pub fn session_level(error: &anyhow::Error) -> Level {
 mod tests {
     use super::*;
 
-    /// The logger is process-global: tests that install one must not overlap.
-    static LOGGER_TESTS: Mutex<()> = Mutex::new(());
-
     #[test]
     fn normal_session_closures_are_debug() {
         for text in [
@@ -687,7 +730,7 @@ mod tests {
 
     #[test]
     fn module_and_level_reach_the_error_log() {
-        let _serial = LOGGER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _log = crate::log::test_log_guard();
         let file = std::env::temp_dir().join(format!("xrust-log-fmt-{}.log", uuid::Uuid::new_v4()));
         let cfg: LogConfig = serde_json::from_value(serde_json::json!({
             "error": file.to_str().unwrap(),
@@ -791,6 +834,53 @@ mod tests {
     }
 
     #[test]
+    fn emitted_messages_follow_level_mask_and_inbound_override() {
+        let _log = crate::log::test_log_guard();
+        let dir = std::env::temp_dir();
+        let global = dir.join(format!("xrust-emit-global-{}.log", uuid::Uuid::new_v4()));
+        let inbound = dir.join(format!("xrust-emit-inbound-{}.log", uuid::Uuid::new_v4()));
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": global.to_str().unwrap(),
+            "loglevel": "warning",
+            "maskAddress": "half",
+            "inbounds": [{
+                "inboundTag": ["edge"],
+                "error": inbound.to_str().unwrap(),
+                "loglevel": "debug"
+            }]
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+        emit(Level::Warning, "proxy", "peer 203.0.113.42 closed");
+        emit(Level::Info, "proxy", "info is filtered out");
+        emit_inbound("edge", Level::Debug, "proxy", "debug for 203.0.113.42");
+        emit_inbound(
+            "missing",
+            Level::Debug,
+            "proxy",
+            "debug without a matching override",
+        );
+        clear();
+
+        let global_log = std::fs::read_to_string(&global).unwrap();
+        let inbound_log = std::fs::read_to_string(&inbound).unwrap();
+        let _ = std::fs::remove_file(&global);
+        let _ = std::fs::remove_file(&inbound);
+
+        assert!(
+            global_log.contains("[Warning] proxy: peer 203.0.*.* closed"),
+            "{global_log}"
+        );
+        assert!(!global_log.contains("info is filtered out"), "{global_log}");
+        assert!(
+            inbound_log.contains("[Debug] proxy: debug for 203.0.*.*"),
+            "{inbound_log}"
+        );
+        assert!(!inbound_log.contains("debug without a matching override"));
+    }
+
+    #[test]
     fn log_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let path =
@@ -804,7 +894,7 @@ mod tests {
 
     #[test]
     fn parses_xray_log_config_and_per_inbound_overrides() {
-        let _serial = LOGGER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _log = crate::log::test_log_guard();
         let dir = std::env::temp_dir();
         let file_12 = dir.join(format!("xrust-log-12-{}.log", uuid::Uuid::new_v4()));
         let file_global = dir.join(format!("xrust-log-global-{}.log", uuid::Uuid::new_v4()));

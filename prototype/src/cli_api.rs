@@ -1425,8 +1425,11 @@ async fn cmd_add_rules(args: &[String]) -> Result<String> {
         if let Some(routing) = doc.get("routing").and_then(Value::as_object) {
             for key in ["balancers", "domainStrategy", "domainMatcher"] {
                 if routing.contains_key(key) {
-                    eprintln!(
-                        "warning: routing.{key} in {file} is ignored by adrules (only rules are sent)"
+                    crate::log::warn(
+                        "infra/conf",
+                        &format!(
+                            "routing.{key} in {file} is ignored by adrules (only rules are sent)"
+                        ),
                     );
                 }
             }
@@ -1693,6 +1696,39 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use std::time::Instant;
 
+    fn free_tcp_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(23_100);
+        loop {
+            let port = NEXT.fetch_add(1, Ordering::Relaxed);
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
+    async fn assert_tcp_port_closed(port: u16) {
+        // A handshake already queued in the accept backlog may finish just after
+        // the listener closes; retry briefly rather than failing on that one.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            {
+                Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(stream)) => drop(stream),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener on port {port} must be closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -1745,6 +1781,7 @@ mod tests {
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),
             hysteria: RwLock::default(),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),
@@ -1765,6 +1802,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_cli_end_to_end_stats_users_inbounds_outbounds_routing_logger() {
+        let _log = crate::log::test_log_guard();
         let (addr, _state, server_task) = spawn_test_api_server().await;
         let sflag = format!("--server={addr}");
 
@@ -1889,14 +1927,20 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xrust-cli-api-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let ib_file = tmp.join("ib.json");
+        let dyn_port = free_tcp_port();
         std::fs::write(
             &ib_file,
-            r#"{"inbounds":[{"tag":"dyn-in","protocol":"vless","settings":{"clients":[]}}]}"#,
+            format!(
+                r#"{{"inbounds":[{{"tag":"dyn-in","protocol":"vless","listen":"127.0.0.1","port":{dyn_port},"settings":{{"decryption":"none","clients":[]}}}}]}}"#
+            ),
         )
         .unwrap();
         execute_api(&sv(&["adi", &sflag, ib_file.to_str().unwrap()]))
             .await
             .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", dyn_port))
+            .await
+            .expect("adi must start the listener");
         let out = execute_api(&sv(&["lsi", &sflag])).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["inbounds"]
@@ -1906,6 +1950,7 @@ mod tests {
             2
         );
         execute_api(&sv(&["rmi", &sflag, "dyn-in"])).await.unwrap();
+        assert_tcp_port_closed(dyn_port).await;
 
         let ob_file = tmp.join("ob.json");
         std::fs::write(
@@ -2021,6 +2066,7 @@ mod tests {
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),
             hysteria: RwLock::default(),
+            configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
             mutations: tokio::sync::Mutex::new(()),

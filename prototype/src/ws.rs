@@ -215,14 +215,29 @@ where
 }
 
 pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String]) -> Option<IpAddr> {
-    let forwarded = headers.get("x-forwarded-for")?.to_str().ok()?;
-    if !trusted
-        .iter()
-        .any(|name| headers.contains_key(name.as_str()))
+    if trusted.is_empty()
+        || !trusted
+            .iter()
+            .any(|name| headers.contains_key(name.as_str()))
     {
         return None;
     }
-    forwarded.split(',').next()?.trim().parse().ok()
+    // Xray prefers X-Real-IP when it is present; X-Forwarded-For stays the
+    // fallback. This core keeps XFF first so the existing local nginx setup
+    // (which puts the client first and the CDN edge in X-Real-IP) does not
+    // regress; X-Real-IP is used when XFF is absent or unparseable.
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .and_then(|value| value.trim().parse().ok())
+    {
+        return Some(ip);
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1028,29 @@ mod tests {
         assert_eq!(
             forwarded_client_ip(&headers, &["X-Forwarded-For".into()]),
             Some("2001:db8::3".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn x_real_ip_is_used_when_xff_is_absent() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            forwarded_client_ip(&headers, &["X-Real-IP".into()]),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert_eq!(forwarded_client_ip(&headers, &[]), None);
+        assert_eq!(forwarded_client_ip(&headers, &["X-Proxy".into()]), None);
+    }
+
+    #[test]
+    fn xff_stays_first_when_both_headers_exist() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.9, 192.0.2.1".parse().unwrap());
+        headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            forwarded_client_ip(&headers, &["X-Real-IP".into()]),
+            Some("203.0.113.9".parse().unwrap())
         );
     }
 

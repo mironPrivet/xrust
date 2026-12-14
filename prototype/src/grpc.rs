@@ -217,7 +217,7 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
 pub async fn serve<S, F, R>(
     stream: S,
     settings: &Settings,
-    trusted_proxy: bool,
+    trusted: &[String],
     handle: F,
 ) -> Result<()>
 where
@@ -228,7 +228,7 @@ where
     serve_with_keepalive(
         stream,
         settings,
-        trusted_proxy,
+        trusted,
         settings.server_keepalive(),
         handle,
     )
@@ -238,7 +238,7 @@ where
 async fn serve_with_keepalive<S, F, R>(
     stream: S,
     settings: &Settings,
-    trusted_proxy: bool,
+    trusted: &[String],
     keepalive: Option<bdp::Keepalive>,
     handle: F,
 ) -> Result<()>
@@ -331,16 +331,7 @@ where
         ) else {
             continue;
         };
-        let forwarded = if trusted_proxy {
-            request
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .and_then(|s| s.trim().parse().ok())
-        } else {
-            None
-        };
+        let forwarded = crate::ws::forwarded_client_ip(request.headers(), trusted);
         let tunnel = Stream::server(request.into_body(), send, received.clone(), stream_multi);
         let run = handle(tunnel, forwarded);
         // `map` holds one copy of `run`; an async block holding the slot kept two
@@ -1294,7 +1285,7 @@ mod tests {
                 service_name: "svc".into(),
                 ..Settings::default()
             };
-            serve(server_io, &settings, false, |mut tunnel, _| async move {
+            serve(server_io, &settings, &[], |mut tunnel, _| async move {
                 let mut got = [0u8; 10];
                 tunnel.read_exact(&mut got).await?;
                 assert_eq!(&got, b"helloearth");
@@ -1358,7 +1349,7 @@ mod tests {
                 service_name: "s".into(),
                 ..Settings::default()
             };
-            serve(server, &settings, false, |mut tunnel, _| async move {
+            serve(server, &settings, &[], |mut tunnel, _| async move {
                 tokio::io::copy(&mut tunnel, &mut tokio::io::sink()).await?;
                 Ok(())
             })
@@ -1715,7 +1706,7 @@ mod tests {
                 multi_mode: true,
                 ..Settings::default()
             };
-            serve(server_io, &settings, false, |mut tunnel, _| async move {
+            serve(server_io, &settings, &[], |mut tunnel, _| async move {
                 assert!(tunnel.is_write_vectored());
                 let mut head = [0u8; 9];
                 tunnel.read_exact(&mut head).await?;
@@ -1786,7 +1777,7 @@ mod tests {
                 multi_mode: true,
                 ..Settings::default()
             };
-            serve(server_io, &settings, false, move |mut tunnel, _| {
+            serve(server_io, &settings, &[], move |mut tunnel, _| {
                 let payload = payload.clone();
                 async move {
                     tunnel.write_all(&payload).await?;
@@ -1875,7 +1866,7 @@ mod tests {
                 authority: "custom.auth.test".into(),
                 ..Settings::default()
             };
-            serve(server_io, &settings, false, |mut tunnel, _| async move {
+            serve(server_io, &settings, &[], |mut tunnel, _| async move {
                 tunnel.write_all(b"ok-auth").await?;
                 tunnel.shutdown().await?;
                 Ok(())
@@ -1932,7 +1923,7 @@ mod tests {
                 authority: "pinned.test:8443".into(),
                 ..Settings::default()
             };
-            serve(server_io, &settings, false, |mut tunnel, _| async move {
+            serve(server_io, &settings, &[], |mut tunnel, _| async move {
                 tunnel.write_all(b"port-ok").await?;
                 tunnel.shutdown().await?;
                 Ok(())
@@ -1988,7 +1979,7 @@ mod tests {
                 service_name: "svc".into(),
                 ..Settings::default()
             };
-            serve_with_keepalive(server_io, &settings, false, keepalive, |_, _| async {
+            serve_with_keepalive(server_io, &settings, &[], keepalive, |_, _| async {
                 Ok(())
             })
             .await
@@ -2058,7 +2049,7 @@ mod tests {
                 initial_windows_size: 196_608,
                 ..Settings::default()
             };
-            serve(server_io, &settings, false, |_, _| async { Ok(()) }).await
+            serve(server_io, &settings, &[], |_, _| async { Ok(()) }).await
         });
         peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
             .await

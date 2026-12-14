@@ -190,7 +190,11 @@ pub unsafe extern "C" fn xrust_abi_hysteria_inbound_json(json: *const c_char) ->
             Ok(inbound) => into_c_string(
                 serde_json::json!({
                     "ok": true,
-                    "address": inbound.address.to_string(),
+                    "address": inbound
+                        .addresses
+                        .first()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
                     "udpIdleSeconds": inbound.udp_idle_seconds(),
                     "ignoreClientBandwidth": inbound.ignore_client_bandwidth(),
                 })
