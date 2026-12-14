@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -269,8 +269,27 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The path under the root, with every ".." resolved inside it.
-fn clean(path: &str) -> Vec<String> {
+/// One plain path component: no separator, drive designator, root, or
+/// platform-specific prefix can hide in it.
+fn is_plain_component(part: &str) -> bool {
+    if part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.contains(['/', '\\', ':', '\0'])
+        || part.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut components = Path::new(part).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None) if name == std::ffi::OsStr::new(part)
+    )
+}
+
+/// The path under the root, with every ".." resolved inside it. A component
+/// that can change the root on any supported platform rejects the whole path.
+fn clean(path: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -278,10 +297,15 @@ fn clean(path: &str) -> Vec<String> {
             ".." => {
                 parts.pop();
             }
-            part => parts.push(part.to_owned()),
+            part => {
+                if !is_plain_component(part) {
+                    return None;
+                }
+                parts.push(part.to_owned());
+            }
         }
     }
-    parts
+    Some(parts)
 }
 
 fn redirect(to: String) -> Result<Response<Body>> {
@@ -377,17 +401,31 @@ async fn listing(directory: &Path) -> Result<Response<Body>> {
 /// Go's `http.FileServer`.
 async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
     let raw = request.uri().path();
-    // A backslash is a path separator on Windows; a decoded `%5c..` must not
-    // escape the root there. Refusing it everywhere keeps one code path.
-    let Some(path) = percent_decode(raw).filter(|path| !path.contains(['\0', '\\'])) else {
+    // A backslash is a path separator on Windows and a colon can introduce a
+    // drive-relative path (`C:..`). Refusing them everywhere keeps one code
+    // path on every platform.
+    let Some(path) = percent_decode(raw).filter(|path| !path.contains(['\0', '\\', ':'])) else {
         return not_found();
     };
     if path.ends_with("/index.html") {
         return redirect("./".into());
     }
-    let parts = clean(&path);
-    let mut file = root.to_path_buf();
-    file.extend(&parts);
+    let Some(parts) = clean(&path) else {
+        return not_found();
+    };
+    let Ok(root) = tokio::fs::canonicalize(root).await else {
+        return not_found();
+    };
+    let mut candidate = root.clone();
+    candidate.extend(&parts);
+    // Canonicalize before serving so a symlink below the root cannot lead
+    // outside it, and require the final target to remain under the root.
+    let Ok(mut file) = tokio::fs::canonicalize(&candidate).await else {
+        return not_found();
+    };
+    if !file.starts_with(&root) {
+        return not_found();
+    }
     let Ok(mut about) = tokio::fs::metadata(&file).await else {
         return not_found();
     };
@@ -402,14 +440,17 @@ async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
             return redirect(format!("{name}/"));
         }
         let index = file.join("index.html");
-        match tokio::fs::metadata(&index).await {
-            Ok(found) if found.is_file() => (file, about) = (index, found),
+        match tokio::fs::canonicalize(&index).await {
+            Ok(found) if found.starts_with(&root) => match tokio::fs::metadata(&found).await {
+                Ok(found_meta) if found_meta.is_file() => (file, about) = (found, found_meta),
+                _ => return listing(&file).await,
+            },
             _ => return listing(&file).await,
         }
     } else if slash {
         return redirect(format!("../{name}"));
     }
-    if !about.is_file() {
+    if !about.is_file() || !file.starts_with(&root) {
         return not_found();
     }
     let modified = about.modified().ok();
@@ -748,9 +789,42 @@ mod tests {
             "/%2e%2e/secret",
             "/sub/..%2f..%2fsecret",
             "/%5c..%5csecret",
+            "/C:../secret",
+            "/C:/Windows/win.ini",
+            "/%43:..%2fsecret",
+            "/sub/%2e%2e/C:../secret",
         ] {
             assert_eq!(get(&masquerade, escape).await.0, 404, "{escape}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_paths_allow_only_plain_components() {
+        assert_eq!(clean("/sub/a%20b.txt").unwrap(), ["sub", "a%20b.txt"]);
+        assert_eq!(clean("/sub/../file.txt").unwrap(), ["file.txt"]);
+        for invalid in [
+            "/C:../secret",
+            "/C:/Windows/win.ini",
+            "/sub/a:b",
+            "/sub\\secret",
+            "/sub\0secret",
+            "/sub/evil\nname",
+        ] {
+            assert!(clean(invalid).is_none(), "{invalid:?} was accepted");
+        }
+        assert_eq!(percent_decode("/%43:..%2fsecret").unwrap(), "/C:../secret");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_symlinks_cannot_escape_the_root() {
+        let root = std::env::temp_dir().join(format!("masq-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("site")).unwrap();
+        std::fs::write(root.join("secret"), "no").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("site/leak")).unwrap();
+        let masquerade = Masquerade::Files(root.join("site"));
+        assert_eq!(get(&masquerade, "/leak").await.0, 404);
         std::fs::remove_dir_all(root).unwrap();
     }
 
