@@ -500,10 +500,11 @@ async fn relay_packets_inner(
     loop {
         if let Some(direct) = direct {
             direct.done(std::mem::take(&mut taken));
-            if let Some(target) = direct.take_broken()
-                && let Some((_, _, _, abort)) = sockets.remove(&target)
-            {
-                abort.abort();
+            if let Some(target) = direct.take_broken() {
+                // The direct shortcut carries a BitTorrent route just like any
+                // other one; withdraw the owning entry from whichever table
+                // holds it, not only from `sockets`.
+                withdraw_route(&target, &mut sockets, &mut torrent_sockets, Some(direct));
             }
         }
         let route_count = sockets.len() + torrent_sockets.len();
@@ -644,6 +645,28 @@ async fn relay_packets_inner(
 /// Packets taken from the queue in one turn of [`relay_packets_inner`].
 const DRAIN_LIMIT: usize = 32;
 
+/// Stops a route's receiver task and removes it from whichever destination
+/// table owns it. The direct shortcut, when present, must never survive its
+/// backing route.
+fn withdraw_route(
+    target: &Target,
+    sockets: &mut HashMap<Target, RouteEntry>,
+    torrent_sockets: &mut HashMap<Target, RouteEntry>,
+    direct: Option<&Direct>,
+) -> bool {
+    let mut removed = false;
+    for routes in [sockets, torrent_sockets] {
+        if let Some((_, _, _, abort)) = routes.remove(target) {
+            abort.abort();
+            removed = true;
+        }
+    }
+    if let Some(direct) = direct {
+        direct.forget(Some(target));
+    }
+    removed
+}
+
 /// Sends `packet` on its destination's route, if it has one (one lookup);
 /// gives the packet back otherwise. A failed send drops the route, as in
 /// [`classify`].
@@ -653,18 +676,44 @@ async fn send_routed(
     torrent_sockets: &mut HashMap<Target, RouteEntry>,
     direct: Option<&Direct>,
 ) -> Result<(), Packet> {
-    for routes in [sockets, torrent_sockets] {
-        if let Some(entry) = routes.get_mut(&packet.target) {
-            if !send_on(entry, &packet.data).await
-                && let Some((_, _, _, abort)) = routes.remove(&packet.target)
-            {
-                abort.abort();
-                if let Some(direct) = direct {
-                    direct.forget(Some(&packet.target));
-                }
-            }
-            return Ok(());
+    if sockets.contains_key(&packet.target) {
+        let sent = send_on(
+            sockets.get_mut(&packet.target).expect("checked route"),
+            &packet.data,
+        )
+        .await;
+        if !sent {
+            withdraw_route(&packet.target, sockets, torrent_sockets, direct);
+        } else if let Some(direct) = direct {
+            // A shortcut may have been withdrawn after a transient direct
+            // failure while the relay route stayed healthy. A successful send
+            // through that route makes it eligible again.
+            direct.publish(
+                &packet.target,
+                sockets.get(&packet.target).expect("route still present"),
+            );
         }
+        return Ok(());
+    }
+    if torrent_sockets.contains_key(&packet.target) {
+        let sent = send_on(
+            torrent_sockets
+                .get_mut(&packet.target)
+                .expect("checked route"),
+            &packet.data,
+        )
+        .await;
+        if !sent {
+            withdraw_route(&packet.target, sockets, torrent_sockets, direct);
+        } else if let Some(direct) = direct {
+            direct.publish(
+                &packet.target,
+                torrent_sockets
+                    .get(&packet.target)
+                    .expect("route still present"),
+            );
+        }
+        return Ok(());
     }
     Err(packet)
 }
@@ -1350,6 +1399,81 @@ mod sender_tests {
             host: Host::Ip(std::net::Ipv4Addr::new(1, 2, 3, 4).into()),
             port: 53,
         }
+    }
+
+    #[tokio::test]
+    async fn direct_shortcut_is_republished_and_broken_torrent_route_is_withdrawn() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::socket(receiver.local_addr().unwrap());
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let socket = Arc::new(socket);
+        let traffic = Arc::new(Traffic::default());
+        let meter = Meter::new(
+            traffic,
+            "in",
+            Some("direct"),
+            "udp@test",
+            "127.0.0.1".parse().unwrap(),
+        );
+        let pending_task = tokio::spawn(std::future::pending::<()>());
+        let entry: RouteEntry = (
+            Sender::Datagram(socket),
+            meter,
+            Arc::new(AtomicBool::new(false)),
+            pending_task.abort_handle(),
+        );
+        let mut sockets = HashMap::new();
+        let mut torrent_sockets = HashMap::new();
+        let direct = Direct::default();
+        direct.publish(&target, &entry);
+        assert!(direct.route.lock().unwrap().is_some());
+        torrent_sockets.insert(target.clone(), entry);
+        // Simulate a transiently withdrawn shortcut while the BitTorrent route
+        // itself is still healthy and handled by the relay.
+        direct.forget(Some(&target));
+        assert!(direct.route.lock().unwrap().is_none());
+        let sent = send_routed(
+            Packet {
+                target: target.clone(),
+                data: b"bt".to_vec(),
+            },
+            &mut sockets,
+            &mut torrent_sockets,
+            Some(&direct),
+        )
+        .await;
+        assert!(
+            sent.is_ok(),
+            "existing torrent route must accept the packet"
+        );
+        assert!(
+            direct
+                .route
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|route| route.target == target),
+            "a successful relayed send must republish the direct shortcut"
+        );
+
+        assert!(withdraw_route(
+            &target,
+            &mut sockets,
+            &mut torrent_sockets,
+            Some(&direct)
+        ));
+        assert!(sockets.is_empty());
+        assert!(torrent_sockets.is_empty());
+        assert!(direct.route.lock().unwrap().is_none());
+        tokio::task::yield_now().await;
+        assert!(
+            pending_task.await.unwrap_err().is_cancelled(),
+            "receiver task behind the broken BitTorrent route must be aborted"
+        );
     }
 
     #[tokio::test]
