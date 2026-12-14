@@ -165,9 +165,16 @@ for k, v in carry.items():
 out += ['    depends_on:', '      %s:' % updater, '        condition: service_healthy']
 for n, c in dep_other.items():
     out.append('      %s: %s' % (n, j(c)))
+# The node gets only the data it needs, with executables/checksums read-only.
+# The updater owns the full data directory and the host-only state is never
+# mounted into either container.
 out += ['    volumes:',
         '      - ./xrust-auto/xray-wrapper.sh:/usr/local/bin/xray:ro',
-        '      - ./xrust-auto/data:/opt/xrust-auto']
+        '      - ./xrust-auto/data/bin:/opt/xrust-auto/bin:ro',
+        '      - ./xrust-auto/data/stock:/opt/xrust-auto/stock:ro',
+        '      - ./xrust-auto/data/trusted:/opt/xrust-auto/trusted:ro',
+        '      - ./xrust-auto/data/state:/opt/xrust-auto/state',
+        '      - ./xrust-auto/data/bad:/opt/xrust-auto/bad']
 for x in vol_other:
     out.append('      - %s' % j(x))
 env = {'XRUST_REPO': os.environ['XD_REPO'], 'XRUST_CHECK_EVERY': os.environ['XD_EVERY']}
@@ -369,11 +376,18 @@ dc() { ( cd "$DIR" && docker compose $COMPOSE_ARGS "$@" ); }
 if [ "$ACTION" = status ]; then
     [ "$installed" = 1 ] || die "в $DIR xrust-auto не установлен"
     S=$X/data/state
+    H=$X/host
     say "Каталог: $DIR  (сервис $SERVICE)"
     say "Режим применения: ${MODE:-?}${AT:+ в $AT}"
-    for f in pending good prev running last-failure; do printf '  %-13s %s\n' "$f" "$(cat "$S/$f" 2>/dev/null || echo -)"; done
+    for f in pending good prev running last-failure; do
+        v=-
+        if [ -f "$S/$f" ] && [ ! -L "$S/$f" ]; then IFS= read -r v < "$S/$f" || :; fi
+        [ -n "$v" ] || v=-
+        printf '  %-13s %s\n' "$f" "$v"
+    done
+    printf '  %-13s %s\n' applied "$(cat "$H/applied" 2>/dev/null || echo -)"
     say "  bad:          $(ls "$X/data/bad" 2>/dev/null | tr '\n' ' ')"
-    say "Последние строки $X/apply.log:"; tail -n 8 "$X/apply.log" 2>/dev/null | sed 's/^/  /'
+    say "Последние строки $H/apply.log:"; tail -n 8 "$H/apply.log" 2>/dev/null | sed 's/^/  /'
     for u in "$UNIT" xrust-apply; do unit_is_ours "$u" && { command -v systemctl >/dev/null 2>&1 && systemctl list-timers "$u.timer" --no-pager 2>/dev/null | head -n 3; break; }; done
     exit 0
 fi
@@ -427,7 +441,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     [ "$DRY" = 1 ] || docker pull "$image" >/dev/null || die "docker pull $image не удался"
 fi
 if docker image inspect "$image" >/dev/null 2>&1; then
-    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
+    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp flock; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
     [ -z "$miss" ] || die "в образе $image нет утилит: $miss (проверено на remnawave/node 3.4.3 и 3.4.6)"
     lnk=$(docker run --rm --network none --entrypoint sh "$image" -c 'readlink /usr/local/bin/rw-core' 2>/dev/null)
     [ "$lnk" = /usr/local/bin/xray ] || die "в образе rw-core указывает на '$lnk', а не на /usr/local/bin/xray: схема подмены неприменима"
@@ -500,7 +514,10 @@ avail=$(df -Pk "$DIR" | awk 'NR==2 {print $4}')
 [ "${avail:-0}" -gt 512000 ] || die "на разделе с $DIR меньше 500 МБ свободного места"
 
 # ---------------------------------------------------------------- установка
+[ -L "$X/host" ] && die "$X/host не должен быть symlink"
 mkdir -p "$X/orig" "$X/data" || die "не создать $X"
+(umask 077; mkdir -p "$X/host") || die "не создать host-only каталог $X/host"
+chmod 700 "$X/host" || die "не выставить права 0700 на $X/host"
 if [ -n "$OLD" ] && [ "$OLD" != "$X/orig/override.yml" ]; then
     cp -p "$OLD" "$X/orig/override.yml"; say "копия прежнего override: $X/orig/override.yml"
 fi
@@ -510,22 +527,17 @@ cp "$OURS_FILE" "$X/orig/last-ours.bak" 2>/dev/null
 write_payloads() {
 cat > "$X/xray-wrapper.sh" <<'XRUST_PAYLOAD_WRAPPER'
 #!/bin/sh
-# xray-wrapper.sh: монтируется поверх /usr/local/bin/xray в контейнере remnanode
-# (rw-core в образе - симлинк на него). POSIX sh (dash из образа).
+# xray-wrapper.sh: обёртка /usr/local/bin/xray в контейнере remnanode.
+# Заменяет оригинальный бинарь через read-only bind mount; rw-core в образе —
+# симлинк на /usr/local/bin/xray.
 #
-# Почему фоллбек здесь, а не в s6: Remnawave Node запускает ядро через `s6-svc -o` (однократно),
-# упавшее ядро s6 САМ не поднимает, а Node при старте сверяет pid процесса. Для s6 и Node обёртка
-# остаётся ОДНИМ непрерывным процессом, внутри неё ядра сменяют друг друга по цепочке:
-#   pending (свежескачанный, на испытании) -> good (проверенный) -> prev (прошлый good) -> stock (ядро из образа)
-#
-# Испытание pending: preflight `-test` на реальном конфиге ноды, затем API-сокет Remnawave должен
-# открыться за XRUST_PROBE_API с и ядро проработать XRUST_PROBE_OK с. Прошло: pending -> good,
-# прежний good -> prev. Не прошло: бинарь уходит в bad/, стартует следующий в цепочке.
-# Рантайм-краши good/prev считаются; XRUST_CRASH_MAX падений за XRUST_CRASH_WINDOW с = бинарь bad.
-# Падение ядра ПОСЛЕ испытания обёртка сама не лечит (конфиг мог потерять пользователей, добавленных
-# через API): код выхода отдаётся наверх, как у штатного ядра, дальше рестарт делает панель.
-#
-# Вызовы без -config (`version` и т.п.) идут в бинарь, который запущен сейчас или запустится первым.
+# Цепочка запуска: pending -> good -> prev -> stock. Для каждого кандидата
+# проверяются: строгий id, отсутствие bad-маркера, обычный исполняемый файл
+# (не symlink) в read-only bin/ и sha256, совпадающий с read-only trusted/<id>,
+# который пишет только updater. Только после этого выполняется preflight -test
+# и запуск. Успешное испытание pending повышает его в good; снятие pending
+# выполняется под state-lock и только если там всё ещё именно этот id, чтобы
+# не потерять уже опубликованный более новый кандидат.
 
 D=${XRUST_DIR:-/opt/xrust-auto}
 PROBE_API=${XRUST_PROBE_API:-30}
@@ -535,12 +547,62 @@ CRASH_MAX=${XRUST_CRASH_MAX:-2}
 CRASH_WINDOW=${XRUST_CRASH_WINDOW:-3600}
 STOCK=$D/stock/xray
 S=$D/state
+TRUSTED=$D/trusted
 
 log() { echo "[xrust-wrapper] $*" >&2; }
 rd() { [ -r "$1" ] && IFS= read -r _v < "$1" && printf '%s' "$_v"; }
-wr() { printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"; }
-binp() { [ -n "$1" ] && [ -x "$D/bin/$1" ] && printf '%s' "$D/bin/$1"; }
-usable() { [ -n "$1" ] && [ ! -e "$D/bad/$1" ] && [ -x "$D/bin/$1" ]; }
+
+valid_id() {
+    case "$1" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+
+wr() {
+    _tmp=$1.tmp.$$
+    rm -f "$_tmp"
+    ( set -C; printf '%s\n' "$2" > "$_tmp" ) || { rm -f "$_tmp"; return 1; }
+    mv -f "$_tmp" "$1" || { rm -f "$_tmp"; return 1; }
+}
+
+have_flock() { command -v flock >/dev/null 2>&1; }
+lock_state() {
+    have_flock || return 0
+    exec 8<> "$S/state.lock" || return 1
+    flock 8 || return 1
+}
+unlock_state() {
+    if have_flock; then
+        flock -u 8 2>/dev/null || :
+        exec 8>&- 2>/dev/null || :
+    fi
+}
+
+trusted_hash() {
+    id=$1
+    valid_id "$id" || return 1
+    f=$TRUSTED/$id
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    want=$(rd "$f")
+    case "$want" in *[!0-9a-f]*|'') return 1 ;; esac
+    [ "${#want}" = 64 ] || return 1
+    printf '%s' "$want"
+}
+
+verified_bin() {
+    id=$1
+    valid_id "$id" || return 1
+    f=$D/bin/$id
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] || return 1
+    want=$(trusted_hash "$id") || return 1
+    got=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$got" ] && [ "$got" = "$want" ]
+}
+
+usable() {
+    [ -n "$1" ] && valid_id "$1" || return 1
+    [ ! -e "$D/bad/$1" ] || return 1
+    verified_bin "$1"
+}
 
 is_run=0
 for a in "$@"; do
@@ -548,19 +610,28 @@ for a in "$@"; do
 done
 
 if [ "$is_run" = 0 ]; then
-    b=$(rd "$S/running")
-    if [ ! -x "$b" ]; then
+    # Only a verified candidate id under our own bin/ is accepted from the
+    # container-writable running marker; otherwise fall back to pending/good.
+    b=
+    raw=$(rd "$S/running")
+    case "$raw" in
+        "$D/bin/"*)
+            t=${raw#"$D/bin/"}
+            usable "$t" && b=$D/bin/$t
+            ;;
+    esac
+    if [ -z "$b" ]; then
         for t in "$(rd "$S/pending")" "$(rd "$S/good")"; do
             usable "$t" && { b=$D/bin/$t; break; }
         done
     fi
-    [ -x "$b" ] || b=$STOCK
+    [ -n "$b" ] || b=$STOCK
     [ -x "$b" ] || { echo "xray-wrapper: нет бинаря ядра ($STOCK)" >&2; exit 127; }
     exec "$b" "$@"
 fi
 
-mkdir -p "$S" "$D/bad" 2>/dev/null
-term=0 child= mon= RC=0 OUT=
+mkdir -p "$S" "$D/bad" 2>/dev/null || :
+term=0 child= mon= RC=0 OUT=skip
 trap 'term=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null' TERM INT QUIT
 trap 'rm -f "$S/running"' EXIT
 
@@ -572,21 +643,28 @@ api_up() {
 config_ok() { timeout 20 "$STOCK" -test "$@" >/dev/null 2>&1; }
 
 crashes() { # $1 tag: число падений в окне
+    valid_id "$1" || { echo 0; return; }
     [ -r "$S/crash.$1" ] || { echo 0; return; }
     awk -v now="$(date +%s)" -v w="$CRASH_WINDOW" '$1 >= now - w { n++ } END { print n + 0 }' "$S/crash.$1"
 }
 note_crash() { date +%s >> "$S/crash.$1"; }
 
 mark_bad() { # $1 tag $2 причина
-    : > "$D/bad/$1"
-    wr "$S/last-failure" "$(date -u +%FT%TZ) $1: $2"
-    [ "$(rd "$S/pending")" = "$1" ] && rm -f "$S/pending"
-    [ "$(rd "$S/good")" = "$1" ] && rm -f "$S/good"
-    [ "$(rd "$S/prev")" = "$1" ] && rm -f "$S/prev"
-    log "$1 -> bad: $2"
+    id=$1
+    valid_id "$id" || return 0
+    if lock_state; then
+        wr "$D/bad/$id" "" || :
+        wr "$S/last-failure" "$(date -u +%FT%TZ) $id: $2" || :
+        [ "$(rd "$S/pending")" = "$id" ] && rm -f "$S/pending"
+        [ "$(rd "$S/good")" = "$id" ] && rm -f "$S/good"
+        [ "$(rd "$S/prev")" = "$id" ] && rm -f "$S/prev"
+        unlock_state
+    fi
+    log "$id -> bad: $2"
 }
 
-# фоновый наблюдатель за кандидатом: API-сокет, затем стабильная работа, затем повышение
+# Фоновый наблюдатель за кандидатом: API-сокет, затем стабильная работа, затем
+# повышение. Все изменения state/pending/good/prev — под общим state-lock.
 monitor() { # $1 kind $2 tag
     t=0
     while [ "$t" -lt "$PROBE_API" ]; do
@@ -595,7 +673,7 @@ monitor() { # $1 kind $2 tag
         sleep 1; t=$((t + 1))
     done
     if ! api_up; then
-        : > "$S/probe-fail"
+        wr "$S/probe-fail" "" || :
         log "$2: API-сокет не открылся за ${PROBE_API}с, останавливаю"
         kill -TERM "$child" 2>/dev/null
         exit 0
@@ -605,30 +683,47 @@ monitor() { # $1 kind $2 tag
         sleep 1; t=$((t + 1))
     done
     if [ "$1" = cand ]; then
-        old=$(rd "$S/good")
-        [ -n "$old" ] && [ "$old" != "$2" ] && wr "$S/prev" "$old"
-        wr "$S/good" "$2"
-        rm -f "$S/pending" "$S/crash.$2"
-        log "$2: испытание пройдено, теперь good (prev=${old:-нет})"
+        if lock_state; then
+            old=$(rd "$S/good")
+            [ -n "$old" ] && [ "$old" != "$2" ] && wr "$S/prev" "$old" && :
+            if wr "$S/good" "$2"; then
+                # Compare-and-clear under the lock: a newer pending must survive.
+                [ "$(rd "$S/pending")" = "$2" ] && rm -f "$S/pending"
+                rm -f "$S/crash.$2"
+                log "$2: испытание пройдено, теперь good (prev=${old:-нет})"
+            else
+                log "$2: не удалось записать good; pending оставлен для повтора"
+            fi
+            unlock_state
+        else
+            log "$2: не удалось взять state-lock; повышение отложено"
+        fi
     fi
     exit 0
 }
 
-# $1 kind(cand|good|prev|stock) $2 tag $3 bin, остальное - аргументы ядра. Итог: OUT=term|early|ran|skip, RC
+# $1 kind(cand|good|prev|stock) $2 tag $3 bin, остальное — аргументы ядра.
 attempt() {
     kind=$1 tag=$2 bin=$3; shift 3
     OUT=skip
+    if [ "$kind" != stock ] && ! usable "$tag"; then
+        log "$tag: кандидат отсутствует/bad/не прошёл проверку sha256, пропускаю"
+        return
+    fi
     if [ "$kind" != stock ] && [ "$PREFLIGHT" = 1 ]; then
         if ! timeout 20 "$bin" -test "$@" >"$S/preflight.err" 2>&1; then
             if config_ok "$@"; then
                 mark_bad "$tag" "preflight -test: $(tail -n 1 "$S/preflight.err" | cut -c1-200)"
                 return
             fi
-            log "$tag: -test не прошёл и у штатного ядра, виноват конфиг, а не бинарь"
+            log "$tag: -test не прошёл и с штатным ядром, виноват конфиг, а не бинарь"
         fi
     fi
     rm -f "$S/probe-fail"
-    wr "$S/running" "$bin"
+    if ! wr "$S/running" "$bin"; then
+        log "$tag: не удалось записать state/running, пропускаю"
+        return
+    fi
     log "старт $kind $tag"
     start=$(date +%s)
     setpriv --pdeathsig KILL -- "$bin" "$@" &
@@ -669,8 +764,9 @@ attempt() {
 seen=" "
 for pair in "cand:$(rd "$S/pending")" "good:$(rd "$S/good")" "prev:$(rd "$S/prev")"; do
     kind=${pair%%:*} tag=${pair#*:}
+    valid_id "$tag" || continue
     case "$seen" in *" $tag "*) continue ;; esac
-    [ -n "$tag" ] && seen="$seen$tag "
+    seen="$seen$tag "
     usable "$tag" || continue
     if [ "$kind" != cand ] && [ "$(crashes "$tag")" -ge "$CRASH_MAX" ]; then
         mark_bad "$tag" "$CRASH_MAX падения за ${CRASH_WINDOW}с"
@@ -690,39 +786,26 @@ exit "$RC"
 XRUST_PAYLOAD_WRAPPER
 cat > "$X/xrust-updater.sh" <<'XRUST_PAYLOAD_UPDATER'
 #!/bin/sh
-# xrust-updater.sh: сервис xrust-updater в compose (тот же образ, что у remnanode, entrypoint = этот скрипт).
-# Раз в XRUST_CHECK_EVERY секунд смотрит последний релиз XRUST на GitHub, скачивает, сверяет sha256,
-# проверяет бинарь и кладёт его в очередь "pending". Дальше решает xray-wrapper.sh внутри remnanode:
-# испытание на реальном конфиге, повышение до good или откат. Сам updater remnanode не трогает.
+# xrust-updater.sh: сервис xrust-updater в compose (entrypoint = этот скрипт).
+# Раз в XRUST_CHECK_EVERY секунд смотрит последний релиз XRUST на GitHub, качает,
+# сверяет sha256, проверяет `version` и кладёт бинарь в bin/ с записью pending.
+# Дальше xray-wrapper.sh внутри remnanode: испытание на реальном конфиге, затем
+# good/prev или bad. Updater сам remnanode не трогает.
 #
-# Что делает по порядку:
-#   1. копирует штатное ядро образа в $D/stock/xray (это конечная точка отката; обновляется вместе с образом);
-#   2. создаёт $S/ready (на него смотрит healthcheck, remnanode ждёт его, чтобы стартовать уже с готовым stock);
-#   3. цикл: latest release -> тег пропускаем, если уже есть/был bad/выкачан -> скачивание -> sha256 -> `version` -> pending.
+# Целостность: node-контейнер НЕ монтирует весь data/ на запись. Только updater
+# (и host xrust-apply.sh через selftest) видит bin/, stock/ и trusted/ на запись;
+# node получает bin/stock/trusted read-only и пишет лишь state/ и bad/. Каждому
+# исполняемому кандидату соответствует $D/trusted/<id> с sha256, записанный
+# только updater'ом. И selftest, и wrapper перед запуском перепроверяют sha256.
 #
-# Подкоманда: `xrust-updater.sh selftest [тег]` (см. ниже).
+# Состояние: state/pending, good, prev, applied(host-only), recreate(host-only).
+# Переходы pending/good/prev сериализуются flock на state/state.lock (короткие
+# критические секции); временные файлы создаются с noclobber и не следуют symlink.
 #
-# Переменные (все необязательные):
-#   XRUST_REPO          mironPrivet/xrust
-#   XRUST_ASSET         шаблон имени ассета, %TAG% подставляется: xrust-%TAG%-linux-x86_64 (по uname -m)
-#   XRUST_CHECK_EVERY   21600 (6 ч; у GitHub API без токена 60 запросов/час на IP)
-#   XRUST_KEEP          3, сколько старых бинарей хранить кроме good/prev/pending
-#   XRUST_PIN_TAG       если задан, ставится только этот тег (замораживание обновлений)
-#   XRUST_PIN_SHA256    эталонный sha256 вместо файла .sha256 из релиза (жёсткая привязка к тегу)
-#   XRUST_MAX_BYTES     лимит размера бинаря, по умолчанию 134217728 (128 МиБ)
-#   XRUST_RESTART_URL   например https://panel.example/api/nodes/<uuid>/actions/restart: после появления
-#   XRUST_RESTART_TOKEN pending дёргается POST панели, чтобы Node заново стартовал ядро через свой startXray
-#                       (без этого новый бинарь подхватится при ближайшем штатном старте ядра: рестарт ноды
-#                       из панели, смена профиля, перезапуск контейнера)
-#   XRUST_GH_TOKEN      токен GitHub (поднимает лимит API), необязательно
-#   XRUST_API_BASE      https://api.github.com/repos/<repo> (зеркало или тестовый сервер)
-#   XRUST_DL_BASE       https://github.com/<repo>/releases/download
-#   XRUST_ONCE=1        один проход и выход (для тестов и cron)
-#
-# Горячей подмены без рестарта через Node сознательно нет: пользователей, добавленных в Xray через gRPC
-# после старта, новое ядро не знает (Node держит их только у себя), они пропали бы до следующего полного старта.
-# Целостность: sha256 берётся из того же релиза, поэтому защищает от битой загрузки, но не от
-# подмены релиза. Для жёсткой привязки используйте XRUST_PIN_TAG и свой хеш в XRUST_PIN_SHA256.
+# Переменные (необязательно):
+#   XRUST_REPO, XRUST_ASSET, XRUST_CHECK_EVERY, XRUST_KEEP, XRUST_PIN_TAG,
+#   XRUST_PIN_SHA256, XRUST_MAX_BYTES, XRUST_RESTART_URL, XRUST_RESTART_TOKEN,
+#   XRUST_GH_TOKEN, XRUST_API_BASE, XRUST_DL_BASE, XRUST_ONCE=1
 
 D=${XRUST_DIR:-/opt/xrust-auto}
 REPO=${XRUST_REPO:-mironPrivet/xrust}
@@ -733,7 +816,33 @@ S=$D/state
 
 log() { echo "[xrust-updater] $(date -u +%FT%TZ) $*"; }
 rd() { [ -r "$1" ] && IFS= read -r _v < "$1" && printf '%s' "$_v"; }
-wr() { printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"; }
+
+valid_id() {
+    case "$1" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+
+# Atomic replacement; noclobber refuses to open an existing/symlink temp path,
+# so a hostile shared-directory entry cannot redirect the write.
+wr() {
+    _tmp=$1.tmp.$$
+    rm -f "$_tmp"
+    ( set -C; printf '%s\n' "$2" > "$_tmp" ) || { rm -f "$_tmp"; return 1; }
+    mv -f "$_tmp" "$1" || { rm -f "$_tmp"; return 1; }
+}
+
+have_flock() { command -v flock >/dev/null 2>&1; }
+lock_state() {
+    have_flock || return 0
+    exec 8<> "$S/state.lock" || return 1
+    flock 8 || return 1
+}
+unlock_state() {
+    if have_flock; then
+        flock -u 8 2>/dev/null || :
+        exec 8>&- 2>/dev/null || :
+    fi
+}
 
 case "$(uname -m)" in
     x86_64) ARCH=x86_64 ;;
@@ -746,9 +855,9 @@ API=${XRUST_API_BASE:-https://api.github.com/repos/$REPO}
 DL=${XRUST_DL_BASE:-https://github.com/$REPO/releases/download}
 FIRST=1
 
-mkdir -p "$D/bin" "$D/bad" "$D/stock" "$S" "$D/tmp" || exit 1
+mkdir -p "$D/bin" "$D/bad" "$D/stock" "$D/trusted" "$S" "$D/tmp" || exit 1
 
-fetch() { # $1 url $2 файл|- ; возвращает код wget
+fetch() { # $1 url $2 файл|- ; авторизация для wget
     if [ -n "${XRUST_GH_TOKEN:-}" ] && case "$1" in "$API"/*) true ;; *) false ;; esac; then
         timeout 120 wget -q -T 20 -t 2 --header="Authorization: Bearer $XRUST_GH_TOKEN" \
             --header="Accept: application/vnd.github+json" -O "$2" "$1"
@@ -761,32 +870,124 @@ sync_stock() {
     src=/usr/local/bin/xray
     [ -x "$src" ] || return 0
     if ! cmp -s "$src" "$D/stock/xray" 2>/dev/null; then
-        cp "$src" "$D/stock/xray.new" && chmod 755 "$D/stock/xray.new" && mv -f "$D/stock/xray.new" "$D/stock/xray"
-        log "штатное ядро образа: $("$D/stock/xray" version 2>/dev/null | head -n 1)"
+        cp "$src" "$D/stock/xray.new" && chmod 755 "$D/stock/xray.new" \
+            && mv -f "$D/stock/xray.new" "$D/stock/xray" \
+            || { rm -f "$D/stock/xray.new"; return 1; }
+        log "стоковый xray обновлён: $("$D/stock/xray" version 2>/dev/null | head -n 1)"
     fi
 }
 
-json_field() { # $1 имя поля, stdin: JSON одной строкой; первое вхождение
+json_field() { # $1 имя поля, stdin: JSON релиза строкой; вывод: значение
     tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
 }
 
-in_use() { # тег закреплён за good/prev/pending
+# The only accepted checksum for an id is the one updater wrote into trusted/.
+trusted_hash() {
+    id=$1
+    valid_id "$id" || return 1
+    f=$D/trusted/$id
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    want=$(rd "$f")
+    want=$(printf '%s' "$want" | tr 'A-F' 'a-f')
+    case "$want" in *[!0-9a-f]*|'') return 1 ;; esac
+    [ "${#want}" = 64 ] || return 1
+    printf '%s' "$want"
+}
+
+verified_bin() {
+    id=$1
+    valid_id "$id" || return 1
+    f=$D/bin/$id
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] || return 1
+    want=$(trusted_hash "$id") || return 1
+    got=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$got" ] && [ "$got" = "$want" ]
+}
+
+in_use() { # тег занят как good/prev/pending
     [ "$1" = "$(rd "$S/good")" ] || [ "$1" = "$(rd "$S/prev")" ] || [ "$1" = "$(rd "$S/pending")" ]
 }
 
+# Recovers the queue after a crash between mv bin and writing pending, and
+# re-adopts an unchanged downloaded candidate. Must run after every start and
+# before network work. Never steals an already valid pending candidate.
+reconcile_pending() {
+    lock_state || { log "не удалось взять state/state.lock"; return 1; }
+    cur=$(rd "$S/pending")
+    if valid_id "$cur" && [ ! -e "$D/bad/$cur" ] && verified_bin "$cur"; then
+        unlock_state
+        return 0
+    fi
+    [ -n "$cur" ] && log "снимаю невалидный/непроверенный pending '$cur'"
+    rc=0
+    chosen=
+    for id in $(ls -1t "$D/bin" 2>/dev/null); do
+        valid_id "$id" || continue
+        [ -e "$D/bad/$id" ] && continue
+        verified_bin "$id" || continue
+        p=$(rd "$S/good"); [ "$p" = "$id" ] && continue
+        p=$(rd "$S/prev"); [ "$p" = "$id" ] && continue
+        p=$(rd "$S/running"); [ "$p" = "$D/bin/$id" ] && continue
+        chosen=$id
+        break
+    done
+    if [ -n "$chosen" ]; then
+        if wr "$S/pending" "$chosen"; then
+            log "reconcile: $chosen возвращён в очередь pending"
+        else
+            log "reconcile: не удалось записать pending для $chosen"; rc=1
+        fi
+    elif [ -n "$cur" ]; then
+        rm -f "$S/pending" || rc=1
+    fi
+    unlock_state
+    return $rc
+}
+
 prune() {
-    # старые бинари: оставляем good/prev/pending/running и KEEP самых свежих по mtime
+    # Храним newest KEEP бинарей, не занятых good/prev/pending/running.
     n=0
     for f in $(ls -1t "$D/bin" 2>/dev/null); do
         in_use "$f" && continue
         run=$(rd "$S/running"); [ "$D/bin/$f" = "$run" ] && continue
         n=$((n + 1))
-        [ "$n" -gt "$KEEP" ] && { rm -f "$D/bin/$f"; log "удалён старый бинарь $f"; }
+        [ "$n" -gt "$KEEP" ] && { rm -f "$D/bin/$f"; rm -f "$D/trusted/$f"; log "удалён старый бинарь $f"; }
     done
     find "$D/tmp" -type f -mmin +60 -exec rm -f {} + 2>/dev/null
 }
 
+# Verifies and atomically publishes a freshly downloaded binary. Trusted hash is
+# written before the binary becomes visible under bin; pending is written last.
+install_candidate() {
+    id=$1 want=$2 src=$3
+    lock_state || { log "$id: не взять state lock"; return 1; }
+    if [ -e "$D/bad/$id" ]; then
+        unlock_state; rm -f "$src"
+        log "$id помечен bad во время загрузки, не ставлю"
+        return 0
+    fi
+    if ! wr "$D/trusted/$id" "$want"; then
+        unlock_state; rm -f "$src"
+        log "$id: не записать доверенный sha256"
+        return 1
+    fi
+    if ! mv -f "$src" "$D/bin/$id"; then
+        unlock_state; rm -f "$src"
+        log "$id: не переместить бинарь в bin"
+        return 1
+    fi
+    chmod 755 "$D/bin/$id" || { unlock_state; log "$id: chmod не удался"; return 1; }
+    if ! wr "$S/pending" "$id"; then
+        unlock_state
+        log "$id: бинарь установлен, но pending не записан; reconcile повторит"
+        return 1
+    fi
+    unlock_state
+    return 0
+}
+
 update_once() {
+    reconcile_pending || return 1
     if [ -n "${XRUST_PIN_TAG:-}" ]; then
         tag=$XRUST_PIN_TAG
         json=$(fetch "$API/releases/tags/$tag" - 2>/dev/null) || { log "не получил релиз $tag"; return 1; }
@@ -795,18 +996,18 @@ update_once() {
         tag=$(printf '%s' "$json" | json_field tag_name)
     fi
     case "$tag" in
-        ''|*[!A-Za-z0-9._-]*) log "странный тег '$tag', пропускаю"; return 1 ;;
+        ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) log "негодный тег '$tag', пропускаю"; return 1 ;;
     esac
+    valid_id "$tag" || { log "слишком длинный/негодный тег '$tag', пропускаю"; return 1; }
     name=$(printf '%s' "$ASSET_TPL" | sed "s/%TAG%/$tag/g")
     base="$DL/$tag"
     flat=$(printf '%s' "$json" | tr -d '\n')
-    printf '%s' "$flat" | grep -q "\"name\"[[:space:]]*:[[:space:]]*\"$name\"" || { log "$tag: ассета $name нет в релизе"; return 1; }
-    # digest и размер этого ассета из JSON релиза
+    printf '%s' "$flat" | grep -q "\"name\"[[:space:]]*:[[:space:]]*\"$name\"" \
+        || { log "$tag: ассета $name нет в релизе"; return 1; }
     api_digest=$(printf '%s' "$flat" | sed -n "s/.*\"name\"[[:space:]]*:[[:space:]]*\"$name\"[^}]*\"digest\"[[:space:]]*:[[:space:]]*\"sha256:\([0-9a-fA-F]\{64\}\)\".*/\1/p" | tr 'A-F' 'a-f')
     api_size=$(printf '%s' "$flat" | sed -n "s/.*\"name\"[[:space:]]*:[[:space:]]*\"$name\"[^}]*\"size\"[[:space:]]*:[[:space:]]*\([0-9]\{1,\}\).*/\1/p")
-    [ -n "$api_size" ] && [ "$api_size" -gt "$MAXSIZE" ] && { log "$tag: $api_size байт больше лимита $MAXSIZE"; return 1; }
+    [ -n "$api_size" ] && [ "$api_size" -gt "$MAXSIZE" ] && { log "$tag: $api_size больше лимита $MAXSIZE"; return 1; }
 
-    # эталонный sha256: XRUST_PIN_SHA256, иначе файл .sha256 из релиза (89 байт), иначе digest из API
     want=${XRUST_PIN_SHA256:-}
     if [ -z "$want" ]; then
         sf=$D/tmp/$name.sha256.$$
@@ -816,63 +1017,93 @@ update_once() {
     want=$(printf '%s' "$want" | tr 'A-F' 'a-f')
     [ -z "$want" ] && want=$api_digest
     case "$want" in
-        *[!0-9a-f]*|'') log "$tag: нет корректного эталонного sha256 (ни .sha256, ни digest), не ставлю"; return 1 ;;
+        *[!0-9a-f]*|'') log "$tag: нет корректного sha256 (.sha256/digest), не ставлю"; return 1 ;;
     esac
-    [ "${#want}" = 64 ] || { log "$tag: эталонный sha256 не 64 символа, не ставлю"; return 1; }
+    [ "${#want}" = 64 ] || { log "$tag: sha256 не 64 символа, не ставлю"; return 1; }
     if [ -n "$api_digest" ] && [ "$api_digest" != "$want" ]; then
-        log "$tag: .sha256 ($want) расходится с digest в API ($api_digest), релиз, видимо, перезаливают, проверю в следующий раз"
+        log "$tag: .sha256 ($want) расходится с digest API ($api_digest), релиз/зеркало не приняты"
         return 1
     fi
 
-    # версия = тег + хеш: релиз можно перезалить под тем же тегом, это новая версия
     id=$tag-$(printf '%s' "$want" | cut -c1-12)
-    [ -e "$D/bad/$id" ] && { log "$id помечен bad, не ставлю (снять метку: rm $D/bad/$id)"; return 0; }
-    for f in "$D"/bin/*; do
-        [ -f "$f" ] || continue
-        [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$want" ] && return 0
-    done
+    valid_id "$id" || { log "$tag: получен негодный id '$id'"; return 1; }
+    [ -e "$D/bad/$id" ] && { log "$id помечен bad, не ставлю (снять: rm $D/bad/$id)"; return 0; }
 
-    log "нашёл $tag ($name, sha256 ${want%"${want#????????????}"}...), скачиваю"
+    # Already downloaded by an earlier pass/version. Re-adopt only if its bytes
+    # still match the release hash, then make sure trusted metadata exists.
+    if [ -f "$D/bin/$id" ] && [ ! -L "$D/bin/$id" ]; then
+        got=$(sha256sum "$D/bin/$id" 2>/dev/null | cut -d' ' -f1)
+        if [ "$got" = "$want" ]; then
+            lock_state || return 1
+            if [ "$(trusted_hash "$id" 2>/dev/null)" != "$want" ] && ! wr "$D/trusted/$id" "$want"; then
+                unlock_state; log "$id: не записать trusted sha256"; return 1
+            fi
+            p=$(rd "$S/pending"); g=$(rd "$S/good"); pr=$(rd "$S/prev"); run=$(rd "$S/running")
+            if [ "$p" = "$id" ] || [ "$g" = "$id" ] || [ "$pr" = "$id" ] || [ "$run" = "$D/bin/$id" ]; then
+                unlock_state
+                return 0
+            fi
+            if ! wr "$S/pending" "$id"; then
+                unlock_state; log "$id: не записать pending"; return 1
+            fi
+            unlock_state
+            log "$id уже в bin и sha256 совпал; возвращён в pending"
+            restart_node
+            return 0
+        fi
+    fi
+
+    log "вижу $tag ($name, sha256 ${want%"${want#????????????}"}...), качаю"
     t=$D/tmp/$name.$$
-    fetch "$base/$name" "$t" || { log "$tag: скачивание не удалось"; rm -f "$t"; return 1; }
+    ( umask 022; fetch "$base/$name" "$t" ) || { log "$tag: скачивание не удалось"; rm -f "$t"; return 1; }
     got=$(sha256sum "$t" | cut -d' ' -f1)
     size=$(wc -c < "$t")
-    [ "$size" -gt "$MAXSIZE" ] && { log "$tag: файл $size байт больше лимита"; rm -f "$t"; return 1; }
-    if [ "$got" != "$want" ]; then log "$tag: sha256 не совпал (получено $got, ожидалось $want)"; rm -f "$t"; return 1; fi
+    [ "$size" -gt "$MAXSIZE" ] && { log "$tag: файл $size больше лимита"; rm -f "$t"; return 1; }
+    if [ "$got" != "$want" ]; then log "$tag: sha256 не совпал (получен $got, ожидался $want)"; rm -f "$t"; return 1; fi
 
     chmod 755 "$t"
     ver=$(timeout 5 "$t" version 2>&1 | head -n 1)
     case "$ver" in
         *XRUST*|*Xray*) ;;
-        *) log "$id: 'version' вернул '$ver', не ставлю"; : > "$D/bad/$id"; rm -f "$t"; return 1 ;;
+        *) log "$id: 'version' выдал '$ver', не ставлю"; wr "$D/bad/$id" "" || :; rm -f "$t"; return 1 ;;
     esac
-    mv -f "$t" "$D/bin/$id"
-    wr "$S/pending" "$id"
-    log "$id принят ($ver, sha256 $got), стоит в очереди pending"
+    install_candidate "$id" "$want" "$t" || return 1
+    log "$id принят ($ver, sha256 $got), стоит в pending"
     restart_node
     return 0
 }
 
 restart_node() {
-    [ "$FIRST" = 1 ] && { log "первый проход: нода ещё не стартовала, рестарт не нужен"; return; }
-    [ -n "${XRUST_RESTART_URL:-}" ] || { log "активируется при следующем старте ядра (рестарт ноды из панели)"; return; }
+    [ "$FIRST" = 1 ] && { log "первый проход: нода сама подхватит, если контейнер запущен/перезапущен"; return; }
+    [ -n "${XRUST_RESTART_URL:-}" ] || { log "RESTART_URL не задан (перезапуск делает таймер/оператор)"; return; }
     if timeout 30 wget -q -T 20 -O /dev/null --method=POST \
         --header="Authorization: Bearer ${XRUST_RESTART_TOKEN:-}" --header="Content-Type: application/json" \
         --body-data='{"forceRestart":false}' "$XRUST_RESTART_URL"; then
-        log "рестарт ядра запрошен через панель"
+        log "сигнал на перезапуск через панель отправлен"
     else
-        log "рестарт через панель не удался, подхватится при следующем старте ядра"
+        log "сигнал перезапуска не ушёл, применю позже по таймеру"
     fi
 }
 
-# xrust-updater.sh selftest [тег]: проверка ядра ДО перезапуска ноды (её зовёт install.sh через docker exec).
-# `-test` на синтетическом конфиге той же формы, что отдаёт Node (API-inbound REMNAWAVE_API_INBOUND + vless-inbound).
-# Код: 0 ядро принято, 1 ядро не принимает конфиг (тег уходит в bad/, pending снимается),
-# 2 проверка неинформативна (штатное ядро тот же конфиг не принимает), 3 нечего проверять.
+# xrust-updater.sh selftest [тег]: проверка кандидата перед применением.
+# Сначала сверяет $D/bin/<id> с trusted sha256 (exec только после проверки),
+# затем запускает `-test` с синтетическим конфигом, без Node/сети.
+# Коды: 0 принят, 1 не принят (bad/), 2 стенд недостоверен, 3 нет кандидата.
 selftest() {
     id=${1:-$(rd "$S/pending")}
     [ -n "$id" ] || id=$(rd "$S/good")
-    [ -n "$id" ] && [ -x "$D/bin/$id" ] || { echo "нет ядра для проверки (pending/good пусты)"; return 3; }
+    valid_id "$id" || { echo "некорректный id кандидата"; return 3; }
+    [ -f "$D/bin/$id" ] && [ ! -L "$D/bin/$id" ] && [ -x "$D/bin/$id" ] \
+        || { echo "нет бинаря $id в bin/"; return 3; }
+    if ! verified_bin "$id"; then
+        echo "$id: sha256 не совпадает с доверенным $D/trusted/$id"
+        if lock_state; then
+            wr "$D/bad/$id" "" 2>/dev/null || :
+            [ "$(rd "$S/pending")" = "$id" ] && rm -f "$S/pending"
+            unlock_state
+        fi
+        return 1
+    fi
     cfg=$D/tmp/selftest.$$.json
     cat > "$cfg" <<'JSON'
 {"log":{"loglevel":"none"},"stats":{},
@@ -887,13 +1118,17 @@ selftest() {
  "routing":{"rules":[{"inboundTag":["REMNAWAVE_API_INBOUND"],"outboundTag":"REMNAWAVE_API"}]}}
 JSON
     if [ ! -x "$D/stock/xray" ] || ! timeout 20 "$D/stock/xray" -test -config "$cfg" >/dev/null 2>&1; then
-        echo "штатное ядро не принимает тестовый конфиг, проверка $id неинформативна"; rm -f "$cfg"; return 2
+        echo "стоковый xray не принимает тестовый конфиг, проверка $id недостоверна"; rm -f "$cfg"; return 2
     fi
     if timeout 20 "$D/bin/$id" -test -config "$cfg" > "$D/tmp/selftest.out.$$" 2>&1; then
         echo "$id: -test прошёл ($(head -n 1 "$D/tmp/selftest.out.$$"))"; rm -f "$cfg" "$D/tmp/selftest.out.$$"; return 0
     fi
     echo "$id: -test не прошёл: $(tail -n 1 "$D/tmp/selftest.out.$$" | cut -c1-200)"
-    : > "$D/bad/$id"; [ "$(rd "$S/pending")" = "$id" ] && rm -f "$S/pending"
+    if lock_state; then
+        wr "$D/bad/$id" "" || :
+        [ "$(rd "$S/pending")" = "$id" ] && rm -f "$S/pending"
+        unlock_state
+    fi
     rm -f "$cfg" "$D/tmp/selftest.out.$$"; return 1
 }
 
@@ -903,10 +1138,11 @@ esac
 
 rm -f "$S/ready"
 sync_stock
+reconcile_pending || log "reconcile завершился с ошибкой"
 update_once
 prune
 FIRST=0
-wr "$S/ready" "$(date -u +%FT%TZ)"
+wr "$S/ready" "$(date -u +%FT%TZ)" || { log "не удалось записать state/ready"; exit 1; }
 [ "${XRUST_ONCE:-0}" = 1 ] && exit 0
 
 while :; do
@@ -919,85 +1155,176 @@ done
 XRUST_PAYLOAD_UPDATER
 cat > "$X/xrust-apply.sh" <<'XRUST_PAYLOAD_APPLY'
 #!/bin/sh
-# xrust-apply.sh: работает НА ХОСТЕ (его запускает таймер, который ставит install.sh; можно и вручную).
-# Применяет ядро из очереди: проверяет pending (`-test`) и перезапускает ноду.
+# xrust-apply.sh: применяет проверенный кандидат на хосте (ставится таймером,
+# короче: ставится из install.sh, а не запускается из контейнера).
 #
-# Почему на хосте, а не в updater: перезапуск контейнера требует docker.sock, а updater запускает скачанные
-# бинари (`version`, `-test`). Пробросить в него docker.sock значило бы отдать хост любому бинарю из релиза.
+# Запускается от root. Всё, что лежит в data/ (bin, stock, state, bad, trusted),
+# доступно контейнерам, поэтому НИ ОДИН файл блокировки, журнала, applied или
+# recreate не хранится там. Host-only состояние живёт в $DIR/host (0700):
+# apply.lock, apply.log, applied, recreate. Из data/ хост только читает
+# pending/good как недоверенные данные: проверяет обычный файл, не symlink,
+# и строгий формат id. Запись туда выполняет только updater в контейнере.
 #
-# Порядок: есть pending -> selftest (`-test` внутри updater) -> не прошёл: ноду НЕ трогаем ->
-# прошёл: `docker restart` (или `docker compose up -d`, если обёртка ещё не подключена: флаг state/recreate) ->
-# ждём, пока обёртка повысит ядро до good либо откатится; итог в apply.log.
-# Один и тот же pending применяется один раз (state/applied), чтобы не крутить перезапуски. Повторить: `--force`.
-# Когда запускать (сразу / в HH:MM / вручную), решает install.sh через таймер; сам скрипт время не проверяет.
-# Параметры берёт из policy.conf рядом (его пишет install.sh).
+# Алгоритм: pending -> selftest (docker exec в updater, с проверкой sha256) ->
+# перезапуск/пересоздание контейнера -> applied. Флаг recreate снимается только
+# после реального изменения контейнера (id/start time), иначе выполняется
+# docker restart. applied пишется только после подтверждённого перезапуска.
 
-DIR=$(cd "$(dirname "$0")" && pwd)
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 # shellcheck disable=SC1091
 . "$DIR/policy.conf" || { echo "нет $DIR/policy.conf" >&2; exit 1; }
 S=$DIR/data/state
-LOG=$DIR/apply.log
+HOST=$DIR/host
 WAIT=${XRUST_APPLY_WAIT:-240}
 FORCE=0
 for a in "$@"; do [ "$a" = --force ] && FORCE=1; done
 
-log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; [ -t 1 ] && printf '%s\n' "$*"; return 0; }
-rd() { [ -r "$1" ] && IFS= read -r _v < "$1" && printf '%s' "$_v"; }
-wr() { printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"; }
+umask 077
+[ -L "$HOST" ] && { echo "host-state $HOST is a symlink" >&2; exit 1; }
+mkdir -p "$HOST" || exit 1
+chmod 700 "$HOST" 2>/dev/null || { echo "cannot secure $HOST" >&2; exit 1; }
+[ -L "$HOST/apply.lock" ] && { echo "refusing symlink $HOST/apply.lock" >&2; exit 1; }
+exec 9>>"$HOST/apply.lock" || exit 1
+command -v flock >/dev/null 2>&1 && { flock -n 9 || exit 0; }
+
+LOG=$HOST/apply.log
+log() {
+    printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
+    [ -t 1 ] && printf '%s\n' "$*"
+    return 0
+}
+
+# Only the id grammar produced by xrust-updater is accepted. No slash, dot-dot,
+# whitespace, leading dot/dash, or control characters.
+valid_id() {
+    case "$1" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+
+# Reads a small id from a container-writable location without trusting it.
+read_state_id() {
+    _file=$1
+    [ -f "$_file" ] && [ ! -L "$_file" ] || return 1
+    _id=
+    IFS= read -r _id < "$_file" || [ -n "$_id" ] || return 1
+    valid_id "$_id" || return 1
+    printf '%s' "$_id"
+}
+
+# Atomically writes host-only state. The temporary name is in a 0700 directory
+# that is never mounted into a container, and noclobber avoids following any
+# pre-existing entry. Failure is reported to the caller, never ignored.
+wr_host() {
+    _target=$1
+    _value=$2
+    _tmp="$HOST/.${_target##*/}.tmp.$$"
+    rm -f "$_tmp"
+    ( set -C; printf '%s\n' "$_value" > "$_tmp" ) || { rm -f "$_tmp"; return 1; }
+    mv -f "$_tmp" "$_target" || { rm -f "$_tmp"; return 1; }
+}
+
 # shellcheck disable=SC2086
 dc() { ( cd "$PROJECT_DIR" && docker compose $COMPOSE_ARGS "$@" ); }
 cid() { dc ps -a -q "$1" 2>/dev/null | head -n 1; }
+running() { [ -n "$1" ] && [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+identity() { [ -n "$1" ] && docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$1" 2>/dev/null; }
 
-mkdir -p "$S" 2>/dev/null
-exec 9> "$S/apply.lock"
-command -v flock >/dev/null 2>&1 && { flock -n 9 || exit 0; }
-
-pending=$(rd "$S/pending")
-if [ "$FORCE" = 0 ] && [ -n "$pending" ] && [ "$(rd "$S/applied")" = "$pending" ]; then pending=; fi
-recreate=0; [ -e "$S/recreate" ] && recreate=1
-# нечего делать: очереди нет, а пересоздание ради обёртки без готового ядра бессмысленно
-[ -n "$pending" ] || { [ "$recreate" = 1 ] && [ -n "$(rd "$S/good")" ]; } || exit 0
+pending=$(read_state_id "$S/pending" || :)
+applied=$(read_state_id "$HOST/applied" || :)
+recreate=0
+[ -f "$HOST/recreate" ] && [ ! -L "$HOST/recreate" ] && recreate=1
+if [ "$FORCE" = 0 ] && [ -n "$pending" ] && [ "$applied" = "$pending" ]; then pending=; fi
+good=$(read_state_id "$S/good" || :)
+# Nothing queued: a fresh install may still need one recreate to attach the
+# wrapper. A stale recreate is reconciled with a real restart below.
+[ -n "$pending" ] || { [ "$recreate" = 1 ] && [ -n "$good" ]; } || exit 0
 
 upd=$(cid "$UPDATER_SERVICE")
-[ -n "$upd" ] && [ "$(docker inspect -f '{{.State.Running}}' "$upd" 2>/dev/null)" = true ] \
-    || { log "контейнер $UPDATER_SERVICE не запущен, пропускаю"; exit 0; }
+running "$upd" || { log "контейнер $UPDATER_SERVICE не запущен, пропускаю"; exit 0; }
 
 if [ -n "$pending" ]; then
     out=$(docker exec "$upd" sh /xrust-updater.sh selftest "$pending" 2>&1); rc=$?
     case $rc in
         0) log "selftest: $out" ;;
-        2) log "selftest неинформативен ($out), решит испытание в обёртке" ;;
-        1) log "ядро $pending не прошло -test, нода не перезапускается: $out"; exit 0 ;;
+        2) log "selftest недостоверен ($out), это не приговор бинарю" ;;
+        1) log "кандидат $pending не прошёл -test, перезапуск не выполняется: $out"; exit 0 ;;
         *) log "selftest не выполнился (код $rc): $out"; exit 0 ;;
     esac
 fi
 
-old_good=$(rd "$S/good")
+old_good=$(read_state_id "$S/good" || :)
 node=$(cid "$SERVICE")
+restarted=0
 if [ "$recreate" = 1 ] || [ -z "$node" ]; then
-    log "создаю/пересоздаю $SERVICE (подключение обёртки): docker compose up -d $SERVICE"
-    if dc up -d "$SERVICE" >> "$LOG" 2>&1; then rm -f "$S/recreate"
-    else log "docker compose up -d не удался, см. $LOG"; exit 1; fi
+    before=$(identity "$node")
+    log "создание/пересоздание $SERVICE (подключение обёртки): docker compose up -d $SERVICE"
+    if ! dc up -d "$SERVICE" >> "$LOG" 2>&1; then
+        log "docker compose up -d не удался, см. $LOG"
+        exit 1
+    fi
+    node=$(cid "$SERVICE")
+    after=$(identity "$node")
+    if running "$node" && [ -n "$after" ] && [ "$after" != "$before" ]; then
+        restarted=1
+    else
+        # The compose project may already have been recreated by the operator;
+        # `up -d` is then a no-op. Do not claim the candidate was applied: do a
+        # real restart so the wrapper picks it up and startedAt changes.
+        log "compose up не изменил контейнер $SERVICE (уже актуален?), выполняю docker restart"
+        before_restart=$(identity "$node")
+        if [ -n "$node" ] && docker restart "$node" >> "$LOG" 2>&1 \
+            && running "$node" && [ -n "$(identity "$node")" ] \
+            && [ "$(identity "$node")" != "$before_restart" ]; then
+            restarted=1
+        fi
+    fi
+    if [ "$restarted" = 1 ]; then
+        if ! rm -f "$HOST/recreate"; then
+            log "не удалось снять $HOST/recreate после перезапуска $SERVICE"
+            exit 1
+        fi
+    fi
 else
+    before=$(identity "$node")
     log "перезапускаю $SERVICE для применения $pending"
-    docker restart "$node" >> "$LOG" 2>&1 || { log "docker restart не удался"; exit 1; }
+    if ! docker restart "$node" >> "$LOG" 2>&1; then
+        log "docker restart не удался"
+        exit 1
+    fi
+    if running "$node" && [ -n "$before" ] && [ "$(identity "$node")" != "$before" ]; then
+        restarted=1
+    fi
 fi
-# метка ставится только после успешного перезапуска, иначе неудачная попытка заблокировала бы повтор
-[ -n "$pending" ] && wr "$S/applied" "$pending"
+if [ "$restarted" != 1 ]; then
+    log "перезапуск $SERVICE не подтверждён (контейнер не изменился или не running); applied не записан"
+    exit 1
+fi
 
-[ -n "$pending" ] || { log "готово (в очереди ядра не было, нода работает на good=${old_good:-штатное})"; exit 0; }
+if [ -n "$pending" ]; then
+    if ! wr_host "$HOST/applied" "$pending"; then
+        log "не удалось атомарно записать $HOST/applied для $pending"
+        exit 1
+    fi
+fi
+
+if [ -z "$pending" ]; then
+    log "готово (в очереди ничего не было; контейнер перезапущен, good=${old_good:-нет})"
+    exit 0
+fi
 t=0
 while [ "$t" -lt "$WAIT" ]; do
     sleep 5; t=$((t + 5))
-    [ -e "$S/pending" ] || break
+    [ "$(read_state_id "$S/pending" || :)" = "$pending" ] || break
 done
-good=$(rd "$S/good")
-if [ -e "$S/pending" ]; then
-    log "через ${WAIT}с $pending всё ещё на испытании (нода, возможно, не получила конфиг от панели), good=$good"
+cur_pending=$(read_state_id "$S/pending" || :)
+good=$(read_state_id "$S/good" || :)
+if [ "$cur_pending" = "$pending" ]; then
+    log "через ${WAIT}с $pending всё ещё не снят с испытания (ещё работает, завис, или конфиг не принят), good=${good:-нет}"
 elif [ "$good" = "$pending" ]; then
-    log "готово: $pending прошло испытание и стало good (прежнее: ${old_good:-нет})"
+    log "готово: $pending прошёл испытание и стал good (прежний: ${old_good:-нет})"
 else
-    log "ВНИМАНИЕ: $pending не прошло испытание, обёртка откатилась. good=$good, причина: $(rd "$S/last-failure")"
+    # last-failure is container-writable; do not copy its text into the host log.
+    log "кандидат $pending снят с испытания без успеха, проверьте причину в state/last-failure. good=${good:-нет}"
 fi
 exit 0
 XRUST_PAYLOAD_APPLY
@@ -1027,13 +1354,27 @@ if ! dc config -q >/dev/null 2>"$TMP/cfg.err"; then
 fi
 say "override записан и проверен: $OURS_FILE"
 
-# нужен ли пересоздание ноды для подключения обёртки
+# Нужно ли пересоздание ноды: old override монтировал весь data/, новая схема
+# монтирует data/trusted read-only и data/bin/stock read-only. Считаем обёртку
+# подключённой только если видны все новые точки монтирования.
 cid=$(node_container "$SERVICE")
-mounted=0; [ -n "$cid" ] && docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -q '/opt/xrust-auto' && mounted=1
-# каталог состояния создаём ДО записи флага: `: > файл` в несуществующий каталог в dash завершает весь скрипт
-mkdir -p "$X/data/state" "$X/data/bin" "$X/data/bad" "$X/data/stock" "$X/data/tmp" || die "не создать $X/data"
-if [ -n "$cid" ] && [ "$mounted" = 0 ]; then : > "$X/data/state/recreate"
-elif [ -z "$cid" ]; then rm -f "$X/data/state/recreate"; fi
+mounted=0
+if [ -n "$cid" ]; then
+    dests=$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" 2>/dev/null)
+    case " $dests " in
+        *" /opt/xrust-auto/trusted "*" /opt/xrust-auto/bin "*" /opt/xrust-auto/stock "*) mounted=1 ;;
+    esac
+fi
+# Каталоги данных создаём до запуска updater и до записи host-флага.
+mkdir -p "$X/data/state" "$X/data/bin" "$X/data/bad" "$X/data/stock" "$X/data/trusted" "$X/data/tmp" || die "не создать $X/data"
+# Убираем legacy-маркеры из container-writable state: авторитетный applied и
+# recreate теперь только в host-only $X/host.
+rm -f "$X/data/state/recreate" "$X/data/state/applied" "$X/data/state/apply.lock" 2>/dev/null
+if [ -n "$cid" ] && [ "$mounted" = 0 ]; then
+    (umask 077; : > "$X/host/recreate") || die "не записать $X/host/recreate"
+elif [ -z "$cid" ]; then
+    rm -f "$X/host/recreate"
+fi
 
 # updater: только он, нода не трогается
 say "Запускаю $UPDATER (скачивание и проверка ядра)..."
@@ -1049,7 +1390,11 @@ if [ "$(docker inspect -f '{{.State.Health.Status}}' "$ucid" 2>/dev/null)" != he
 fi
 docker logs "$ucid" 2>&1 | sed 's/^/  updater: /' | tail -n 5
 S=$X/data/state
-pend=$(cat "$S/pending" 2>/dev/null)
+pend=
+if [ -f "$S/pending" ] && [ ! -L "$S/pending" ]; then
+    IFS= read -r pend < "$S/pending" || :
+fi
+case "$pend" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) pend= ;; esac
 if [ -n "$pend" ]; then
     out=$(docker exec "$ucid" sh /xrust-updater.sh selftest "$pend" 2>&1); rc=$?
     say "Тест ядра $pend: $out (код $rc)"
@@ -1120,14 +1465,14 @@ case "$MODE" in
         if [ "$NOSCHED" = 1 ]; then say "Запустите: sh $X/xrust-apply.sh"
         else
             say "Применяю сейчас: тест ядра, пересоздание ноды, ожидание испытания (до 4 минут)..."
-            sh "$X/xrust-apply.sh"; tail -n 4 "$X/apply.log" 2>/dev/null | sed 's/^/  apply: /'
+            sh "$X/xrust-apply.sh"; tail -n 4 "$X/host/apply.log" 2>/dev/null | sed 's/^/  apply: /'
         fi ;;
     time) say "Ядро будет применено ежедневно в $AT (время сервера), если в очереди будет проверенное ядро. Нода сейчас НЕ перезапускалась." ;;
     manual)
         say "Нода НЕ перезапущена. Чтобы применить ядро, когда вам удобно:"
-        if [ -e "$S/recreate" ]; then say "  cd $DIR && docker compose ${COMPOSE_ARGS} up -d $SERVICE      # один раз: пересоздаст ноду с обёрткой"
+        if [ -e "$X/host/recreate" ]; then say "  cd $DIR && docker compose ${COMPOSE_ARGS} up -d $SERVICE      # один раз: пересоздаст ноду с обёрткой"
         else say "  Restart ноды в панели Remnawave или: docker restart \$(cd $DIR && docker compose ${COMPOSE_ARGS} ps -q $SERVICE)"; fi
         say "  либо с проверкой ядра перед перезапуском: sh $X/xrust-apply.sh" ;;
 esac
 say ""
-say "Состояние: sh install.sh --status --dir $DIR   Журнал: $X/apply.log   Снять: sh install.sh --uninstall --dir $DIR"
+say "Состояние: sh install.sh --status --dir $DIR   Журнал: $X/host/apply.log   Снять: sh install.sh --uninstall --dir $DIR"
