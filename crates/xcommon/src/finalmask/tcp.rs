@@ -1,34 +1,50 @@
 //! `finalmask.tcp[]` masks other than `fragment`, as a sans-IO session.
 //!
 //! On the wire one direction of a masked connection is
-//! `[preamble][codecs(payload)...]`:
+//! `[raw preamble][handshake][codecs(payload)...]`:
 //!
-//! - the preamble is what `noise` (both sides), `header-custom` (each side its
-//!   own list) and `header/http` / `header/dns` (client only) write before the
-//!   first payload byte, as `(bytes, delay-after)` segments;
-//! - the codecs (`sudoku`, `realm`, `xmc`) transform every payload write, in
-//!   mask order, and every read in reverse order.
+//! - the raw preamble is what `noise` (both sides) and `header/http` /
+//!   `header/dns` (client only) write before everything else, as
+//!   `(bytes, delay-after)` segments; a `proxy-protocol` header precedes it;
+//! - the handshake is `header-custom`, a multi-round exchange run by a
+//!   sans-IO engine ([`TcpHeaderEngine`]) per mask: it writes, then reads the
+//!   peer's items, and the payload may start only after it ended (see
+//!   [`TcpSession::handshake_pending`]);
+//! - the codecs (`sudoku`, `realm`, `xmc`) transform every payload write.
 //!
-//! The reader removes the peer's preamble before decoding: by length for
-//! `noise` and `header-custom`, up to the blank line for `header/http`, by
-//! the 2-byte length for `header/dns`. So TCP `noise` must have a fixed
-//! length (a `packet`, or `rand` with equal bounds).
+//! Layer order is Go's (`finalmask.go`): the FIRST entry of the list is
+//! innermost, next to the payload, the LAST next to the socket. Payload goes
+//! through the entries in list order; what a `header-custom` at position k
+//! writes (its handshake) goes through the codecs at positions > k only, so
+//! `[header-custom, sudoku]` writes the header sudoku-encoded and
+//! `[sudoku, header-custom]` writes it raw. On read the outer layers decode
+//! first, then the engine consumes the decoded bytes. The outermost
+//! unfinished engine runs first (as in Go, where the outer conn's handshake
+//! has to finish before the inner one can write). `noise`, `header/http`,
+//! `header/dns` and `proxy-protocol` are xrust-only and stay raw and first
+//! whatever their position.
+//!
+//! The reader removes the peer's raw preamble before decoding: by length for
+//! `noise`, up to the blank line for `header/http`, by the 2-byte length for
+//! `header/dns`. So TCP `noise` must have a fixed length (a `packet`, or
+//! `rand` with equal bounds).
 //!
 //! `fragment` is not here: it splits what a core finally writes to the
 //! socket, which is I/O (crust's `tls-fragment` layer, xrust's
 //! `finalmask::Fragment`). `filter` only answers [`TcpMasks::permits_peer`].
 //!
 //! Moved from xrust `prototype/src/finalmask/mod.rs`. Of these, only
-//! `filter`, `sudoku` and (in its simpler, all-at-once form) `header-custom`
-//! exist for TCP in Go Xray.
+//! `filter`, `sudoku` and `header-custom` exist for TCP in Go Xray.
 
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::header_custom_tcp::{Step, TcpHeaderConfig, TcpHeaderEngine};
+use super::proxy_protocol::{self, ProxyProtocolConfig, ProxyState};
 use super::realm::{RealmConfig, RealmTcpState};
 use super::sudoku::{SudokuConfig, SudokuTcpState};
 use super::xmc::{XmcConfig, XmcTcpState};
@@ -62,39 +78,6 @@ struct NoiseItemRaw {
     packet: serde_json::Value,
     #[serde(default)]
     delay: Range,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HeaderCustomSettings {
-    #[serde(default)]
-    clients: Vec<Vec<CustomTcpItemRaw>>,
-    #[serde(default)]
-    servers: Vec<Vec<CustomTcpItemRaw>>,
-    #[serde(default)]
-    errors: Vec<Vec<CustomTcpItemRaw>>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CustomTcpItemRaw {
-    #[serde(default)]
-    delay: Range,
-    #[serde(default)]
-    rand: usize,
-    #[serde(default)]
-    rand_range: Option<Range>,
-    #[serde(default, rename = "type")]
-    kind: String,
-    #[serde(default)]
-    packet: serde_json::Value,
-    /// Xray variable features that this single-round implementation lacks.
-    #[serde(default)]
-    capture: String,
-    #[serde(default)]
-    reuse: String,
-    #[serde(default)]
-    transform: serde_json::Value,
 }
 
 #[derive(Default, Deserialize)]
@@ -155,10 +138,9 @@ fn delay(c: CryptoRef, range: Range) -> Duration {
 #[derive(Clone, Debug)]
 pub enum TcpMask {
     Noise(Vec<PreambleItem>),
-    HeaderCustom {
-        clients: Vec<Vec<PreambleItem>>,
-        servers: Vec<Vec<PreambleItem>>,
-    },
+    /// Multi-round handshake (Go's TCP `header-custom`), run by a
+    /// [`TcpSession`] as a sans-IO engine; see the module docs.
+    HeaderCustom(TcpHeaderConfig),
     HeaderHttp {
         preamble: Vec<u8>,
     },
@@ -169,6 +151,9 @@ pub enum TcpMask {
     Sudoku(SudokuConfig),
     Realm(RealmConfig),
     Xmc(XmcConfig),
+    /// PROXY protocol header, written raw before everything else; must be
+    /// the last entry (see [`proxy_protocol`]).
+    ProxyProtocol(ProxyProtocolConfig),
 }
 
 fn build_dns_preamble(domain: &str) -> Vec<u8> {
@@ -227,49 +212,10 @@ impl TcpMask {
                 }
                 Self::Noise(items)
             }
-            "header-custom" => {
-                let s: HeaderCustomSettings = parse(kind, settings)?;
-                // Xray sends each sequence as its own round (reading the peer
-                // in between) and supports errors/capture/reuse/transform;
-                // this implementation flattens to one round, so anything else
-                // would silently produce a different wire format.
-                ensure!(
-                    s.clients.len() <= 1 && s.servers.len() <= 1,
-                    "header-custom: multi-round sequences are not supported"
-                );
-                ensure!(
-                    s.errors.is_empty(),
-                    "header-custom: errors sequences are not supported"
-                );
-                ensure!(
-                    s.clients.iter().chain(&s.servers).flatten().all(|item| {
-                        item.capture.is_empty() && item.reuse.is_empty() && item.transform.is_null()
-                    }),
-                    "header-custom: capture/reuse/transform are not supported"
-                );
-                let convert = |seqs: Vec<Vec<CustomTcpItemRaw>>| -> Result<Vec<Vec<PreambleItem>>> {
-                    seqs.into_iter()
-                        .map(|seq| {
-                            seq.into_iter()
-                                .map(|raw| {
-                                    let (min, max) = byte_range(raw.rand_range, "header-custom")?;
-                                    Ok(PreambleItem {
-                                        static_bytes: parse_packet_bytes(&raw.kind, &raw.packet)?,
-                                        rand_len: raw.rand,
-                                        rand_byte_min: min,
-                                        rand_byte_max: max,
-                                        delay: raw.delay,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .collect()
-                };
-                Self::HeaderCustom {
-                    clients: convert(s.clients)?,
-                    servers: convert(s.servers)?,
-                }
-            }
+            "header-custom" => Self::HeaderCustom(
+                TcpHeaderConfig::from_value(settings)
+                    .map_err(|e| super::Error::new(format!("header-custom: {e}")))?,
+            ),
             "header/http" => {
                 let s: HeaderHttpSettings = parse(kind, settings)?;
                 let or = |v: &str, d: &'static str| if v.is_empty() { d } else { v }.to_string();
@@ -301,6 +247,7 @@ impl TcpMask {
             "sudoku" => Self::Sudoku(SudokuConfig::from_value(c, settings)?),
             "realm" => Self::Realm(RealmConfig::from_value(c, settings)?),
             "xmc" => Self::Xmc(XmcConfig::from_value(c, settings, true)?),
+            "proxy-protocol" => Self::ProxyProtocol(ProxyProtocolConfig::from_value(settings)?),
             _ => return Ok(None),
         }))
     }
@@ -319,6 +266,13 @@ impl TcpMasks {
             masks: masks.into(),
             crypto: c,
         }
+    }
+
+    /// Like [`Self::new`], refusing a `proxy-protocol` that is repeated or not
+    /// the last entry (see [`proxy_protocol::validate_order`]).
+    pub fn try_new(c: CryptoRef, masks: Vec<TcpMask>) -> Result<Self> {
+        proxy_protocol::validate_order(&masks)?;
+        Ok(Self::new(c, masks))
     }
 
     pub fn masks(&self) -> &[TcpMask] {
@@ -343,28 +297,34 @@ impl TcpMasks {
     }
 
     pub fn session(&self, is_server: bool) -> TcpSession {
-        let mut codecs = Vec::new();
+        let mut layers = Vec::new();
         let mut strip = VecDeque::new();
-        for mask in self.masks.iter() {
+        let mut proxy = None;
+        for (at, mask) in self.masks.iter().enumerate() {
             match mask {
-                TcpMask::Sudoku(cfg) => codecs.push(Codec::Sudoku(cfg.new_tcp_state(is_server))),
-                TcpMask::Realm(cfg) => {
-                    codecs.push(Codec::Realm(RealmTcpState::new(cfg.clone(), is_server)));
+                TcpMask::ProxyProtocol(cfg) => proxy = Some(ProxyState::new(*cfg, is_server)),
+                TcpMask::Sudoku(cfg) => {
+                    layers.push(Layer::Codec(Codec::Sudoku(cfg.new_tcp_state(is_server))));
                 }
+                TcpMask::Realm(cfg) => layers.push(Layer::Codec(Codec::Realm(RealmTcpState::new(
+                    cfg.clone(),
+                    is_server,
+                )))),
                 TcpMask::Xmc(cfg) => {
                     // Compile already required a profile.
                     if let Ok(state) = XmcTcpState::new(cfg.clone(), is_server) {
-                        codecs.push(Codec::Xmc(state));
+                        layers.push(Layer::Codec(Codec::Xmc(state)));
                     }
                 }
                 TcpMask::Noise(items) => {
                     strip.push_back(Strip::Fixed(items.iter().map(PreambleItem::len).sum()));
                 }
-                TcpMask::HeaderCustom { clients, servers } => {
-                    let peer = if is_server { clients } else { servers };
-                    strip.push_back(Strip::Fixed(
-                        peer.iter().flatten().map(PreambleItem::len).sum(),
-                    ));
+                TcpMask::HeaderCustom(cfg) => {
+                    // No sequences at all: nothing to run (Go would only
+                    // pass the bytes through).
+                    if !cfg.clients.is_empty() || !cfg.servers.is_empty() {
+                        layers.push(Layer::Header(Box::new(HeaderLayer::new(at))));
+                    }
                 }
                 TcpMask::HeaderHttp { .. } if is_server => {
                     strip.push_back(Strip::Http(Vec::new()));
@@ -380,10 +340,27 @@ impl TcpMasks {
             masks: self.clone(),
             is_server,
             preamble_sent: false,
-            codecs,
+            proxy,
+            layers,
             strip,
+            addrs: (None, None),
+            started: false,
+            failed: false,
+            hs_out: Vec::new(),
         }
     }
+}
+
+fn encode_codec(codec: &mut Codec, data: &[u8]) -> Result<Vec<u8>> {
+    Ok(match codec {
+        Codec::Sudoku(s) => s.encode_write(data),
+        Codec::Realm(r) => {
+            let mut out = r.take_outgoing_punch()?.unwrap_or_default();
+            out.extend_from_slice(data);
+            out
+        }
+        Codec::Xmc(x) => x.encode_write(data),
+    })
 }
 
 #[derive(Debug)]
@@ -391,6 +368,40 @@ enum Codec {
     Sudoku(SudokuTcpState),
     Realm(RealmTcpState),
     Xmc(XmcTcpState),
+}
+
+/// One position of the mask list that sits on the payload path.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum Layer {
+    Codec(Codec),
+    Header(Box<HeaderLayer>),
+}
+
+/// `(bytes, delay after)`.
+type Segment = (Vec<u8>, Duration);
+
+/// The failure message of a `header-custom` handshake, as in Go.
+const AUTH_FAILED: &str = "header auth failed";
+
+/// A `header-custom` mask at one position: its engine (created at the first
+/// need, when the addresses are known).
+#[derive(Debug)]
+struct HeaderLayer {
+    /// Index of the mask in [`TcpMasks::masks`].
+    mask: usize,
+    engine: Option<TcpHeaderEngine>,
+    done: bool,
+}
+
+impl HeaderLayer {
+    fn new(mask: usize) -> Self {
+        Self {
+            mask,
+            engine: None,
+            done: false,
+        }
+    }
 }
 
 /// Removing one item of the peer's preamble.
@@ -409,36 +420,109 @@ pub struct TcpSession {
     masks: TcpMasks,
     is_server: bool,
     preamble_sent: bool,
-    codecs: Vec<Codec>,
+    proxy: Option<ProxyState>,
+    /// Codecs and `header-custom` engines in mask order (index 0 is the
+    /// innermost, next to the payload; the last is next to the socket).
+    layers: Vec<Layer>,
     strip: VecDeque<Strip>,
+    /// Local and remote socket address for the engines.
+    addrs: (Option<SocketAddr>, Option<SocketAddr>),
+    started: bool,
+    failed: bool,
+    /// Handshake writes already passed through the outer layers, not yet
+    /// taken by the caller.
+    hs_out: Vec<(Vec<u8>, Duration)>,
 }
 
 impl TcpSession {
     /// Whether writes need [`Self::encode`] (otherwise they pass as they are).
     pub fn has_codecs(&self) -> bool {
-        !self.codecs.is_empty()
+        self.layers.iter().any(|l| matches!(l, Layer::Codec(_)))
     }
 
-    /// Whether reads need [`Self::decode`].
+    /// Whether reads need [`Self::decode`]; true while a `header-custom`
+    /// handshake is pending.
     pub fn transforms_reads(&self) -> bool {
-        !self.codecs.is_empty() || !self.strip.is_empty()
+        self.has_codecs()
+            || !self.strip.is_empty()
+            || self.proxy_header_pending()
+            || self.handshake_pending()
     }
 
-    /// The preamble as `(bytes, delay after)` segments; empty after the
-    /// first call. Write it before the first encoded payload.
+    /// A `header-custom` handshake is not finished (not started counts, and
+    /// so do writes not yet taken by [`Self::take_handshake_writes`]): the
+    /// caller must hold payload writes ([`Self::encode`] refuses them) and
+    /// keep feeding reads to [`Self::decode`]. False without that mask and
+    /// after a failure (see [`Self::handshake_failed`]).
+    pub fn handshake_pending(&self) -> bool {
+        !self.failed
+            && (!self.hs_out.is_empty()
+                || self
+                    .layers
+                    .iter()
+                    .any(|l| matches!(l, Layer::Header(h) if !h.done)))
+    }
+
+    /// The `header-custom` handshake failed (a mismatch, a failed item or a
+    /// read that ended early). The connection must be dropped after the last
+    /// [`Self::take_handshake_writes`] (a server's `errors[i]` sequence).
+    pub fn handshake_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// `proxy-protocol` client: the addresses of the outbound connection.
+    /// Call before [`Self::take_preamble`]; ignored without that mask, on a
+    /// server, or once the header is out. `local` and `remote` are the
+    /// socket's own addresses; `source` is the original inbound source when
+    /// known (Xray's `Dialer.Source`) and then replaces `local` as the
+    /// header's source. Without this call the header says `UNKNOWN`/`LOCAL`.
+    ///
+    /// With `header-custom` the same addresses feed its variables (`local` /
+    /// `remote`, state key); the engines read them when they are created, at
+    /// the first [`Self::take_preamble`] / [`Self::decode`] /
+    /// [`Self::on_read_closed`], so call this before those.
+    pub fn set_addrs(&mut self, local: SocketAddr, remote: SocketAddr, source: Option<SocketAddr>) {
+        self.addrs = (Some(local), Some(remote));
+        if let Some(proxy) = &mut self.proxy {
+            proxy.set_addrs(local, remote, source);
+        }
+    }
+
+    /// `proxy-protocol` server: the source address from the peer's header,
+    /// which replaces the connection's remote address. `None` until the header
+    /// is read, without the mask, or for `LOCAL`/`UNSPEC`/`UNKNOWN` headers
+    /// (keep the socket's peer address then).
+    pub fn peer_source(&self) -> Option<SocketAddr> {
+        self.proxy.as_ref().and_then(ProxyState::peer_source)
+    }
+
+    /// `proxy-protocol` server: the header is not complete yet. EOF while this
+    /// is true is a protocol error.
+    pub fn proxy_header_pending(&self) -> bool {
+        self.proxy.as_ref().is_some_and(ProxyState::pending)
+    }
+
+    /// What can be written now, as `(bytes, delay after)` segments; empty
+    /// after the first call. Write it before any payload. It is, in order:
+    /// the PROXY header, the raw `noise` / `header/http` / `header/dns`
+    /// preambles in mask order, then what the `header-custom` engines write
+    /// up to the first read (encoded by the masks closer to the socket;
+    /// nothing when it starts with a read, as on a server whose list begins
+    /// with `clients`). With `header-custom` call [`Self::set_addrs`] first and
+    /// then keep going as described at [`Self::take_handshake_writes`].
     pub fn take_preamble(&mut self) -> Vec<(Vec<u8>, Duration)> {
         if std::mem::replace(&mut self.preamble_sent, true) {
             return Vec::new();
         }
         let c = self.masks.crypto;
         let mut out = Vec::new();
+        if let Some(header) = self.proxy.as_mut().and_then(ProxyState::take_header) {
+            out.push((header, Duration::ZERO));
+        }
+        self.start();
         for mask in self.masks.masks.iter() {
             match mask {
                 TcpMask::Noise(items) => out.extend(items.iter().map(|i| i.segment(c))),
-                TcpMask::HeaderCustom { clients, servers } => {
-                    let own = if self.is_server { servers } else { clients };
-                    out.extend(own.iter().flatten().map(|i| i.segment(c)));
-                }
                 TcpMask::HeaderHttp { preamble } | TcpMask::HeaderDns { preamble }
                     if !self.is_server =>
                 {
@@ -447,48 +531,200 @@ impl TcpSession {
                 _ => {}
             }
         }
+        // The raw preambles are the first thing on the wire whatever their
+        // position; the handshake (a Go mask) follows them.
+        out.append(&mut self.hs_out);
         out.retain(|(bytes, delay)| !bytes.is_empty() || !delay.is_zero());
         out
     }
 
-    /// Encodes one payload write through the codecs, in mask order.
+    /// The `header-custom` writes produced since the last call, as
+    /// `(bytes, delay after)` segments, already encoded by the masks closer
+    /// to the socket. The caller must call this after every [`Self::decode`]
+    /// (also after one that returned `Err`: a server's `errors[i]` sequence is
+    /// in it, then drop the connection) and after [`Self::on_read_closed`].
+    ///
+    /// If [`Self::take_preamble`] has not run yet, its segments come first
+    /// (the raw preamble always precedes the handshake on the wire).
+    pub fn take_handshake_writes(&mut self) -> Vec<(Vec<u8>, Duration)> {
+        if !self.preamble_sent {
+            return self.take_preamble();
+        }
+        std::mem::take(&mut self.hs_out)
+    }
+
+    /// The read side ended (EOF, timeout or I/O error) while a
+    /// `header-custom` read was pending: the engine fails, a server queues
+    /// `errors[i]` for [`Self::take_handshake_writes`]. No-op otherwise.
+    pub fn on_read_closed(&mut self) {
+        self.start();
+        if self.failed {
+            return;
+        }
+        let Some(idx) = self.active_header() else {
+            return;
+        };
+        if let Layer::Header(h) = &mut self.layers[idx] {
+            if let Some(engine) = h.engine.as_mut() {
+                engine.read_failed();
+            }
+        }
+        self.advance();
+        self.failed = true;
+    }
+
+    /// Encodes one payload write through the codecs, in mask order. `Err`
+    /// while a `header-custom` handshake is pending or after it failed: hold
+    /// the payload until [`Self::handshake_pending`] is false.
     pub fn encode(&mut self, buf: &[u8]) -> Result<Vec<u8>> {
+        ensure!(!self.failed, "{AUTH_FAILED}");
+        ensure!(
+            !self.handshake_pending(),
+            "header-custom handshake is not finished"
+        );
         let mut data = buf.to_vec();
-        for codec in &mut self.codecs {
-            data = match codec {
-                Codec::Sudoku(s) => s.encode_write(&data),
-                Codec::Realm(r) => {
-                    let mut out = r.take_outgoing_punch()?.unwrap_or_default();
-                    out.extend_from_slice(&data);
-                    out
-                }
-                Codec::Xmc(x) => x.encode_write(&data),
-            };
+        for layer in &mut self.layers {
+            if let Layer::Codec(codec) = layer {
+                data = encode_codec(codec, &data)?;
+            }
         }
         Ok(data)
     }
 
-    /// Decodes bytes read from the peer, appending payload to `out`.
+    /// Decodes bytes read from the peer, appending payload to `out`. While a
+    /// `header-custom` handshake runs the bytes feed its engine (after the
+    /// outer codecs decoded them); bytes after its end go on as payload.
+    /// Call [`Self::take_handshake_writes`] afterwards. `Err("header auth
+    /// failed")` when the handshake failed.
     pub fn decode(&mut self, wire: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.start();
+        ensure!(!self.failed, "{AUTH_FAILED}");
+        let wire = match &mut self.proxy {
+            Some(proxy) => proxy.feed(wire)?,
+            None => wire,
+        };
         let wire = self.strip_preamble(wire)?;
         if wire.is_empty() {
             return Ok(());
         }
         let mut cur = wire.to_vec();
-        for codec in self.codecs.iter_mut().rev() {
-            let mut next = Vec::with_capacity(cur.len());
-            match codec {
-                Codec::Sudoku(s) => s.decode_read(&cur, &mut next)?,
-                Codec::Realm(r) => r.decode_read(&cur, &mut next)?,
-                Codec::Xmc(x) => x.decode_read(&cur, &mut next)?,
-            }
-            cur = next;
+        for idx in (0..self.layers.len()).rev() {
+            cur = match &mut self.layers[idx] {
+                Layer::Codec(codec) => {
+                    let mut next = Vec::with_capacity(cur.len());
+                    match codec {
+                        Codec::Sudoku(s) => s.decode_read(&cur, &mut next)?,
+                        Codec::Realm(r) => r.decode_read(&cur, &mut next)?,
+                        Codec::Xmc(x) => x.decode_read(&cur, &mut next)?,
+                    }
+                    next
+                }
+                Layer::Header(h) if h.done => cur,
+                Layer::Header(_) => self.feed_header(idx, &cur)?,
+            };
             if cur.is_empty() {
                 return Ok(());
             }
         }
         out.extend_from_slice(&cur);
         Ok(())
+    }
+
+    /// Runs the engines once, at the first need.
+    fn start(&mut self) {
+        if !std::mem::replace(&mut self.started, true) {
+            self.advance();
+        }
+    }
+
+    /// The header layer whose engine runs now: the outermost unfinished one
+    /// (Go's outer conn finishes its handshake before the inner one starts).
+    fn active_header(&self) -> Option<usize> {
+        self.layers
+            .iter()
+            .rposition(|l| matches!(l, Layer::Header(h) if !h.done))
+    }
+
+    fn ensure_engine(&mut self, idx: usize) {
+        let (local, remote) = self.addrs;
+        let (crypto, server) = (self.masks.crypto, self.is_server);
+        let masks = Arc::clone(&self.masks.masks);
+        if let Layer::Header(h) = &mut self.layers[idx] {
+            if h.engine.is_none() {
+                match masks.get(h.mask) {
+                    Some(TcpMask::HeaderCustom(cfg)) => {
+                        h.engine = Some(TcpHeaderEngine::new(cfg, server, local, remote, crypto));
+                    }
+                    _ => h.done = true,
+                }
+            }
+        }
+    }
+
+    /// Drives the active engine until it needs a read, finishes (then the
+    /// next inner one starts) or fails; its writes go to `hs_out`.
+    fn advance(&mut self) {
+        while !self.failed {
+            let Some(idx) = self.active_header() else {
+                return;
+            };
+            self.ensure_engine(idx);
+            let Layer::Header(h) = &mut self.layers[idx] else {
+                return;
+            };
+            let Some(engine) = h.engine.as_mut() else {
+                continue;
+            };
+            match engine.next() {
+                Step::Write(chunks) => match self.route_out(idx, chunks) {
+                    Ok(mut routed) => self.hs_out.append(&mut routed),
+                    Err(_) => self.failed = true,
+                },
+                Step::NeedRead(_) => return,
+                Step::Done => h.done = true,
+                Step::Failed(_) => self.failed = true,
+            }
+        }
+    }
+
+    /// Passes what layer `from` wrote through the codecs closer to the socket.
+    fn route_out(&mut self, from: usize, chunks: Vec<Segment>) -> Result<Vec<Segment>> {
+        let mut out = Vec::with_capacity(chunks.len());
+        for (mut bytes, delay) in chunks {
+            if !bytes.is_empty() {
+                for layer in &mut self.layers[from + 1..] {
+                    if let Layer::Codec(codec) = layer {
+                        bytes = encode_codec(codec, &bytes)?;
+                    }
+                }
+            }
+            out.push((bytes, delay));
+        }
+        Ok(out)
+    }
+
+    /// Feeds decoded bytes to the engine of layer `idx` (the active one);
+    /// returns what is left after its handshake ended.
+    fn feed_header(&mut self, idx: usize, data: &[u8]) -> Result<Vec<u8>> {
+        let mut pos = 0;
+        while pos < data.len() {
+            self.ensure_engine(idx);
+            let Layer::Header(h) = &mut self.layers[idx] else {
+                break;
+            };
+            let Some(engine) = h.engine.as_mut().filter(|_| !h.done) else {
+                break;
+            };
+            let used = engine.feed(&data[pos..]).unwrap_or(0);
+            pos += used;
+            self.advance();
+            let finished = matches!(&self.layers[idx], Layer::Header(h) if h.done);
+            if self.failed || (used == 0 && !finished) {
+                self.failed = true;
+                bail!("{AUTH_FAILED}");
+            }
+        }
+        Ok(data[pos..].to_vec())
     }
 
     fn strip_preamble<'a>(&mut self, mut wire: &'a [u8]) -> Result<&'a [u8]> {
@@ -558,6 +794,39 @@ mod tests {
         )
     }
 
+    fn wire(segments: Vec<(Vec<u8>, Duration)>) -> Vec<u8> {
+        segments.into_iter().flat_map(|s| s.0).collect()
+    }
+
+    /// Exchanges the preambles and runs the `header-custom` handshake of a
+    /// fresh pair over in-memory buffers (reads in `chunk`-byte pieces) and
+    /// asserts that both sides are done and no payload came out.
+    fn handshake(client: &mut TcpSession, server: &mut TcpSession, chunk: usize) {
+        let mut to_server = wire(client.take_preamble());
+        let mut to_client = wire(server.take_preamble());
+        let mut sink = Vec::new();
+        for _ in 0..64 {
+            if to_server.is_empty() && to_client.is_empty() {
+                break;
+            }
+            for piece in std::mem::take(&mut to_server).chunks(chunk) {
+                server.decode(piece, &mut sink).unwrap();
+                to_client.extend(wire(server.take_handshake_writes()));
+            }
+            for piece in std::mem::take(&mut to_client).chunks(chunk) {
+                client.decode(piece, &mut sink).unwrap();
+                to_server.extend(wire(client.take_handshake_writes()));
+            }
+        }
+        assert!(sink.is_empty(), "payload during handshake");
+        assert!(
+            !client.handshake_pending() && !server.handshake_pending(),
+            "pending: client {} server {} (chunk {chunk})",
+            client.handshake_pending(),
+            server.handshake_pending()
+        );
+    }
+
     /// Writes `msg` from `from` to `to` in `chunk`-byte reads, preamble first.
     fn send(from: &mut TcpSession, to: &mut TcpSession, msg: &[u8], chunk: usize) -> Vec<u8> {
         let mut wire: Vec<u8> = from.take_preamble().into_iter().flat_map(|s| s.0).collect();
@@ -573,6 +842,7 @@ mod tests {
         let m = masks(list);
         for chunk in [1, 3, 7, 4096] {
             let (mut client, mut server) = (m.session(false), m.session(true));
+            handshake(&mut client, &mut server, chunk);
             let up: Vec<u8> = (0..700).map(|i| (i * 37 + 13) as u8).collect();
             let down: Vec<u8> = (0..900).map(|i| (i * 53 + 7) as u8).collect();
             assert_eq!(
@@ -622,6 +892,19 @@ mod tests {
         ] {
             round_trip(serde_json::json!([one]));
         }
+        for tail in [
+            vec![&sudoku],
+            vec![&realm],
+            vec![&xmc],
+            vec![&http, &dns],
+            vec![&dns, &sudoku],
+            vec![&sudoku, &realm],
+            vec![&realm, &xmc],
+        ] {
+            let mut list = vec![&custom];
+            list.extend(tail);
+            round_trip(serde_json::json!(list));
+        }
         round_trip(serde_json::json!([
             filter, noise, custom, http, dns, sudoku, realm, xmc
         ]));
@@ -631,18 +914,20 @@ mod tests {
     }
 
     #[test]
-    fn header_custom_rejects_what_it_cannot_reproduce() {
+    fn header_custom_accepts_what_the_engine_supports() {
         let compile =
             |settings: serde_json::Value| TcpMask::compile(&CRYPTO, "header-custom", &settings);
         let item = serde_json::json!({"type": "str", "packet": "C"});
         assert!(compile(serde_json::json!({"clients": [[item]]})).is_ok());
-        assert!(compile(serde_json::json!({"clients": [[item], [item]]})).is_err());
-        assert!(compile(serde_json::json!({"servers": [[item], [item]]})).is_err());
-        assert!(compile(serde_json::json!({"errors": [[item]]})).is_err());
+        assert!(compile(serde_json::json!({"clients": [[item], [item]]})).is_ok());
+        assert!(compile(serde_json::json!({"errors": [[item]]})).is_ok());
+        assert!(compile(serde_json::json!({"clients": null, "servers": null})).is_ok());
+        assert!(compile(serde_json::Value::Null).is_ok());
         assert!(compile(
             serde_json::json!({"clients": [[{"type": "str", "packet": "C", "capture": "x"}]]})
         )
-        .is_err());
+        .is_ok());
+        assert!(compile(serde_json::json!({"clients": 3})).is_err());
     }
 
     #[test]
@@ -661,7 +946,8 @@ mod tests {
             b"NGET /p HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\nC"
         );
         assert!(client.take_preamble().is_empty());
-        assert_eq!(wire(&mut m.session(true)), b"NS");
+        // A server waits for the client's `C` before it writes `S`.
+        assert_eq!(wire(&mut m.session(true)), b"N");
     }
 
     #[test]
@@ -693,5 +979,390 @@ mod tests {
         assert!(server
             .decode(&vec![b'a'; MAX_HTTP_PREAMBLE + 1], &mut out)
             .is_err());
+    }
+
+    fn sa(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    /// A fresh client/server pair with addresses set.
+    fn pair(m: &TcpMasks) -> (TcpSession, TcpSession) {
+        let (mut c, mut s) = (m.session(false), m.session(true));
+        c.set_addrs(sa("10.0.0.1:40000"), sa("10.0.0.2:443"), None);
+        s.set_addrs(sa("10.0.0.2:443"), sa("10.0.0.1:40000"), None);
+        (c, s)
+    }
+
+    /// What a handshake pump saw: wire bytes each way, the first `decode`
+    /// error per side, and the payload each side decoded.
+    #[derive(Default, Debug)]
+    struct Pumped {
+        to_server: Vec<u8>,
+        to_client: Vec<u8>,
+        client_err: Option<String>,
+        server_err: Option<String>,
+        client_payload: Vec<u8>,
+        server_payload: Vec<u8>,
+    }
+
+    /// Pumps preambles and handshake writes between the pair, feeding reads
+    /// in `chunk`-byte pieces, until nothing moves. A side that failed stops.
+    fn pump(c: &mut TcpSession, s: &mut TcpSession, chunk: usize) -> Pumped {
+        let mut r = Pumped::default();
+        let mut qs = wire(c.take_preamble());
+        let mut qc = wire(s.take_preamble());
+        // `take_preamble` may already have run (the caller's own call).
+        r.to_server.extend(&qs);
+        r.to_client.extend(&qc);
+        for _ in 0..256 {
+            if qs.is_empty() && qc.is_empty() {
+                break;
+            }
+            for piece in std::mem::take(&mut qs).chunks(chunk) {
+                if r.server_err.is_none() {
+                    if let Err(e) = s.decode(piece, &mut r.server_payload) {
+                        r.server_err = Some(e.to_string());
+                    }
+                }
+                let w = wire(s.take_handshake_writes());
+                r.to_client.extend(&w);
+                qc.extend(w);
+            }
+            for piece in std::mem::take(&mut qc).chunks(chunk) {
+                if r.client_err.is_none() {
+                    if let Err(e) = c.decode(piece, &mut r.client_payload) {
+                        r.client_err = Some(e.to_string());
+                    }
+                }
+                let w = wire(c.take_handshake_writes());
+                r.to_server.extend(&w);
+                qs.extend(w);
+            }
+        }
+        r
+    }
+
+    fn item(packet: &str) -> serde_json::Value {
+        serde_json::json!({"type": "str", "packet": packet})
+    }
+
+    fn custom(settings: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"type": "header-custom", "settings": settings})
+    }
+
+    #[test]
+    fn single_round_header_custom_keeps_the_old_wire_bytes() {
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[{"type": "hex", "packet": "cafe"}, {"type": "str", "packet": "REQ"}]],
+            "servers": [[item("OK")]]}))]));
+        for chunk in [1, 2, 4096] {
+            let (mut c, mut s) = pair(&m);
+            assert!(c.handshake_pending() && s.handshake_pending());
+            let r = pump(&mut c, &mut s, chunk);
+            assert_eq!(r.to_server, b"\xca\xfeREQ");
+            assert_eq!(r.to_client, b"OK");
+            assert!(r.client_err.is_none() && r.server_err.is_none());
+            assert!(!c.handshake_pending() && !s.handshake_pending());
+            assert!(!c.handshake_failed() && !s.handshake_failed());
+            // Payload is untouched afterwards.
+            assert_eq!(c.encode(b"data").unwrap(), b"data");
+            let mut out = Vec::new();
+            s.decode(b"data", &mut out).unwrap();
+            assert_eq!(out, b"data");
+            assert!(!c.transforms_reads());
+        }
+    }
+
+    #[test]
+    fn client_writes_up_to_the_first_read_only() {
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("a")], [item("b")]], "servers": [[item("X")]]}))]));
+        let (mut c, mut s) = pair(&m);
+        assert_eq!(wire(c.take_preamble()), b"a");
+        assert!(c.take_preamble().is_empty());
+        assert!(s.take_preamble().is_empty());
+        assert!(c.transforms_reads());
+        // The server reads "a" and answers "X"; the client then sends "b".
+        let mut sink = Vec::new();
+        s.decode(b"a", &mut sink).unwrap();
+        assert_eq!(wire(s.take_handshake_writes()), b"X");
+        c.decode(b"X", &mut sink).unwrap();
+        assert_eq!(wire(c.take_handshake_writes()), b"b");
+        assert!(!c.handshake_pending() && s.handshake_pending());
+        s.decode(b"b", &mut sink).unwrap();
+        assert!(!s.handshake_pending() && sink.is_empty());
+    }
+
+    #[test]
+    fn multi_round_capture_reuse_and_transform() {
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[{"rand": 4, "capture": "r"}],
+                        [{"reuse": "r"},
+                         {"transform": {"op": "be16", "args": [{"u64": 443}]}}]],
+            "servers": [[{"reuse": "r"}], [item("done")]]}))]));
+        for chunk in [1, 3, 4096] {
+            let (mut c, mut s) = pair(&m);
+            let r = pump(&mut c, &mut s, chunk);
+            assert!(r.client_err.is_none() && r.server_err.is_none(), "{r:?}");
+            assert!(!c.handshake_pending() && !s.handshake_pending());
+            assert_eq!(r.to_server.len(), 4 + 4 + 2);
+            assert_eq!(r.to_server[..4], r.to_server[4..8]);
+            assert_eq!(r.to_server[8..], [0x01, 0xBB]);
+            assert_eq!(r.to_client.len(), 4 + 4);
+            assert_eq!(r.to_client[..4], r.to_server[..4]);
+            assert_eq!(&r.to_client[4..], b"done");
+            assert!(r.client_payload.is_empty() && r.server_payload.is_empty());
+        }
+    }
+
+    #[test]
+    fn mismatch_writes_errors_and_fails_decode() {
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("hello")], [item("again")]],
+            "servers": [[item("ok")]],
+            "errors": [[item("E0")], [item("E1")]]}))]));
+        // A wrong first round: errors[0], then every decode fails.
+        let (mut c, mut s) = pair(&m);
+        let mut sink = Vec::new();
+        let e = s.decode(b"hellX", &mut sink).unwrap_err();
+        assert_eq!(e.to_string(), "header auth failed");
+        assert_eq!(wire(s.take_handshake_writes()), b"E0");
+        assert!(s.handshake_failed() && !s.handshake_pending());
+        assert!(s.decode(b"x", &mut sink).is_err());
+        assert!(s.encode(b"x").is_err());
+        assert!(s.take_handshake_writes().is_empty());
+        // A wrong second round picks errors[1].
+        let (_, mut s) = pair(&m);
+        s.decode(b"hello", &mut sink).unwrap();
+        assert_eq!(wire(s.take_handshake_writes()), b"ok");
+        assert!(s.decode(b"agaiX", &mut sink).is_err());
+        assert_eq!(wire(s.take_handshake_writes()), b"E1");
+        // The client side just fails when the server's answer is wrong.
+        let _ = c.take_preamble();
+        assert!(c.decode(b"no", &mut sink).is_err());
+        assert!(c.handshake_failed() && c.take_handshake_writes().is_empty());
+        assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn read_closed_mid_handshake_emits_errors() {
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("hello")]], "errors": [[item("E0")]]}))]));
+        let (mut c, mut s) = pair(&m);
+        let mut sink = Vec::new();
+        s.decode(b"he", &mut sink).unwrap();
+        s.on_read_closed();
+        assert!(s.handshake_failed());
+        assert_eq!(wire(s.take_handshake_writes()), b"E0");
+        // A client that is done writing has no read pending: no-op.
+        let _ = c.take_preamble();
+        c.on_read_closed();
+        assert!(!c.handshake_failed() && !c.handshake_pending());
+        // A client waiting for the server: EOF just fails (no output).
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("hello")]], "servers": [[item("ok")]]}))]));
+        let (mut c, _) = pair(&m);
+        let _ = c.take_preamble();
+        c.on_read_closed();
+        assert!(c.handshake_failed() && c.take_handshake_writes().is_empty());
+        // Without the mask it is a no-op.
+        let plain = masks(serde_json::json!([item_mask()]));
+        let mut p = plain.session(true);
+        p.on_read_closed();
+        assert!(!p.handshake_failed());
+    }
+
+    fn item_mask() -> serde_json::Value {
+        serde_json::json!({"type": "noise", "settings": {"noise": [item("N")]}})
+    }
+
+    #[test]
+    fn null_and_empty_lists_are_a_passthrough() {
+        for settings in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"clients": null, "servers": null, "errors": null}),
+        ] {
+            let m = masks(serde_json::json!([custom(settings)]));
+            let (mut c, mut s) = pair(&m);
+            assert!(!c.handshake_pending() && !s.handshake_pending());
+            assert!(!c.transforms_reads());
+            assert!(c.take_preamble().is_empty() && s.take_preamble().is_empty());
+            let mut out = Vec::new();
+            s.decode(b"payload", &mut out).unwrap();
+            assert_eq!(out, b"payload");
+        }
+        // One side empty: only the client writes, the server only reads.
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("hi")]], "servers": null}))]));
+        let (mut c, mut s) = pair(&m);
+        let r = pump(&mut c, &mut s, 1);
+        assert_eq!((&r.to_server[..], &r.to_client[..]), (&b"hi"[..], &b""[..]));
+        assert!(!c.handshake_pending() && !s.handshake_pending());
+    }
+
+    fn sudoku_json() -> serde_json::Value {
+        serde_json::json!({"type": "sudoku", "settings": {
+            "password": "pw", "paddingMin": 0, "paddingMax": 0}})
+    }
+
+    /// An independent sudoku state of the list's sudoku mask.
+    fn sudoku_state(m: &TcpMasks, server: bool) -> SudokuTcpState {
+        m.masks()
+            .iter()
+            .find_map(|x| match x {
+                TcpMask::Sudoku(cfg) => Some(cfg.new_tcp_state(server)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn sudoku_decode(state: &mut SudokuTcpState, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        state.decode_read(bytes, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn stacking_header_custom_below_sudoku_encodes_the_header() {
+        // Go: the first entry is innermost, so [header-custom, sudoku]
+        // writes its handshake through sudoku.
+        let hc = custom(serde_json::json!({
+            "clients": [[item("REQ")]], "servers": [[item("OK")]]}));
+        let m = masks(serde_json::json!([hc, sudoku_json()]));
+        for chunk in [1, 5, 4096] {
+            let (mut c, mut s) = pair(&m);
+            let r = pump(&mut c, &mut s, chunk);
+            assert!(r.client_err.is_none() && r.server_err.is_none(), "{r:?}");
+            // No padding: 4 hint bytes per plaintext byte, none of them the text.
+            assert_eq!(r.to_server.len(), 4 * 3);
+            assert_eq!(r.to_client.len() % 4, 0);
+            assert_ne!(&r.to_server[..3], b"REQ");
+            let mut peer = sudoku_state(&m, true);
+            assert_eq!(sudoku_decode(&mut peer, &r.to_server), b"REQ");
+            let mut peer = sudoku_state(&m, false);
+            assert_eq!(sudoku_decode(&mut peer, &r.to_client), b"OK");
+            assert!(!c.handshake_pending() && !s.handshake_pending());
+            // The payload continues the same sudoku stream (table index).
+            let wire = c.encode(b"x").unwrap();
+            let mut out = Vec::new();
+            s.decode(&wire, &mut out).unwrap();
+            assert_eq!(out, b"x");
+        }
+    }
+
+    #[test]
+    fn stacking_header_custom_above_sudoku_writes_the_header_raw() {
+        let hc = custom(serde_json::json!({
+            "clients": [[item("REQ")]], "servers": [[item("OK")]]}));
+        let m = masks(serde_json::json!([sudoku_json(), hc]));
+        let (mut c, mut s) = pair(&m);
+        let r = pump(&mut c, &mut s, 2);
+        assert!(r.client_err.is_none() && r.server_err.is_none(), "{r:?}");
+        assert_eq!(r.to_server, b"REQ");
+        assert_eq!(r.to_client, b"OK");
+        let wire = c.encode(b"x").unwrap();
+        assert_eq!(wire.len(), 4);
+        let mut out = Vec::new();
+        s.decode(&wire, &mut out).unwrap();
+        assert_eq!(out, b"x");
+    }
+
+    #[test]
+    fn handshake_bytes_that_are_not_sudoku_fail_when_sudoku_is_outer() {
+        // [header-custom, sudoku]: the server decodes the wire as sudoku
+        // first, so a raw header cannot satisfy it.
+        let hc = custom(serde_json::json!({"clients": [[item("REQ")]]}));
+        let m = masks(serde_json::json!([hc, sudoku_json()]));
+        let (_, mut s) = pair(&m);
+        let mut out = Vec::new();
+        let raw = s.decode(b"REQ", &mut out);
+        assert!(raw.is_err() || (s.handshake_pending() && out.is_empty()));
+    }
+
+    #[test]
+    fn payload_is_held_until_the_handshake_is_done() {
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("hi")]], "servers": [[item("yo")]]}))]));
+        let (mut c, mut s) = pair(&m);
+        assert!(c.handshake_pending() && c.transforms_reads());
+        assert!(c.encode(b"early").is_err());
+        assert_eq!(wire(c.take_preamble()), b"hi");
+        assert!(c.handshake_pending() && c.encode(b"early").is_err());
+        let mut out = Vec::new();
+        s.decode(b"hi", &mut out).unwrap();
+        // Its answer is queued: still no payload before it is taken.
+        assert!(s.handshake_pending() && s.encode(b"early").is_err());
+        assert_eq!(wire(s.take_handshake_writes()), b"yo");
+        // The server is done after its last write is taken.
+        assert!(!s.handshake_pending());
+        // Bytes after the handshake in the same read are payload.
+        c.decode(b"yoPAYLOAD", &mut out).unwrap();
+        assert_eq!(out, b"PAYLOAD");
+        assert!(!c.handshake_pending() && !c.transforms_reads());
+        assert_eq!(c.encode(b"late").unwrap(), b"late");
+        assert!(c.take_handshake_writes().is_empty());
+    }
+
+    #[test]
+    fn proxy_header_stays_first_and_raw() {
+        let hc = custom(serde_json::json!({
+            "clients": [[item("REQ")]], "servers": [[item("OK")]]}));
+        let proxy = serde_json::json!({"type": "proxy-protocol", "settings": {"version": 1}});
+        let m = masks(serde_json::json!([hc, sudoku_json(), proxy]));
+        let (mut c, mut s) = pair(&m);
+        let r = pump(&mut c, &mut s, 3);
+        assert!(r.client_err.is_none() && r.server_err.is_none(), "{r:?}");
+        assert!(r
+            .to_server
+            .starts_with(b"PROXY TCP4 10.0.0.1 10.0.0.2 40000 443\r\n"));
+        let header_len = r.to_server.iter().position(|&b| b == b'\n').unwrap() + 1;
+        // The handshake follows the header, sudoku-encoded.
+        assert_eq!(r.to_server.len() - header_len, 12);
+        let mut peer = sudoku_state(&m, true);
+        assert_eq!(sudoku_decode(&mut peer, &r.to_server[header_len..]), b"REQ");
+        assert_eq!(s.peer_source(), Some(sa("10.0.0.1:40000")));
+        assert!(!c.handshake_pending() && !s.handshake_pending());
+        assert!(!s.proxy_header_pending());
+    }
+
+    #[test]
+    fn hostile_input_does_not_panic_or_grow_unbounded() {
+        let m = masks(serde_json::json!([
+            custom(serde_json::json!({
+                "clients": [[{"rand": 8}], [item("again")]], "servers": [[item("ok")]],
+                "errors": [[item("E")]]})),
+            sudoku_json()
+        ]));
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        for round in 0..64 {
+            let (mut c, mut s) = pair(&m);
+            let _ = c.take_preamble();
+            let junk: Vec<u8> = (0..300)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (seed >> 33) as u8
+                })
+                .collect();
+            let mut out = Vec::new();
+            for piece in junk.chunks(1 + round % 7) {
+                let _ = s.decode(piece, &mut out);
+                let _ = s.take_handshake_writes();
+                let _ = c.decode(piece, &mut out);
+                let _ = c.take_handshake_writes();
+            }
+            s.on_read_closed();
+            c.on_read_closed();
+        }
+        // A server that is handed an endless payload stream keeps no state.
+        let m = masks(serde_json::json!([custom(serde_json::json!({
+            "clients": [[item("hi")]]}))]));
+        let (_, mut s) = pair(&m);
+        let mut out = Vec::new();
+        s.decode(b"hi", &mut out).unwrap();
+        s.decode(&vec![7; 100_000], &mut out).unwrap();
+        assert_eq!(out.len(), 100_000);
     }
 }
