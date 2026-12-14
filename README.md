@@ -247,7 +247,7 @@ docker compose up -d --no-deps remnanode
 Скрипт [`deploy/xrust-auto/install.sh`](deploy/xrust-auto/install.sh) ставит XRUST на уже работающую Remnanode и дальше сам подтягивает свежие релизы. Образ не нужно обновлять (`docker compose pull`), compose-файл ноды не правится: скрипт создаёт `docker-compose.override.yml`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/xrust-auto/install.sh -o /tmp/xrust-install.sh && sh /tmp/xrust-install.sh; rm -f /tmp/xrust-install.sh
+(umask 077; tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/xrust-auto/install.sh -o "$tmp" && sh "$tmp")
 ```
 
 Запускать от root. Скрипт:

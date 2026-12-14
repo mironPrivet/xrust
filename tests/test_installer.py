@@ -95,6 +95,27 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(install.InstallError, 'не распознано'):
                     install.preflight(project)
 
+    def test_install_confirms_hash_before_executing_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            candidate = project / 'candidate'
+            observed = []
+
+            def answer(_prompt):
+                observed.append(validate_binary.called)
+                return 'нет'
+
+            with patch.object(install.os, 'geteuid', return_value=0, create=True), \
+                 patch.object(install, 'preflight', return_value={'image': 'remnawave/node:3.4.6'}), \
+                 patch.object(install, 'validate_elf') as static_check, \
+                 patch.object(install, 'sha256', return_value='a' * 64), \
+                 patch.object(install, 'validate_binary') as validate_binary, \
+                 patch('builtins.input', side_effect=answer):
+                install.install(project, candidate)
+            static_check.assert_called_once_with(candidate)
+            validate_binary.assert_not_called()
+            self.assertEqual(observed, [False], 'candidate was executed before confirmation')
+
     def test_override_mount_is_read_only(self):
         output = install.render_override(Path('/opt/xrust-xray/hash/xray'))
         self.assertIn('/usr/local/bin/xray:ro', output)
