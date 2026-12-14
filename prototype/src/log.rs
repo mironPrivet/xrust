@@ -261,6 +261,43 @@ fn parse_mask(text: &str) -> Result<MaskAddress> {
     })
 }
 
+/// What a log block resolves to without opening any file: the access and the
+/// error sink (`"none"`, `"console"` or `"file"`) and the error level. Fails as
+/// `prepare` does on a bad level or mask.
+#[cfg(test)]
+pub(crate) fn describe(config: &LogConfig) -> Result<(&'static str, &'static str, &'static str)> {
+    let level = parse_level(&config.loglevel)?;
+    parse_mask(&config.mask_address)?;
+    for rule in &config.inbounds {
+        if let Some(text) = &rule.loglevel {
+            parse_level(text)?;
+        }
+        if let Some(text) = &rule.mask_address {
+            parse_mask(text)?;
+        }
+    }
+    let sink = |path: &str| {
+        if level == Level::None || path.eq_ignore_ascii_case("none") {
+            "none"
+        } else if path.is_empty()
+            || path.eq_ignore_ascii_case("stdout")
+            || path.eq_ignore_ascii_case("stderr")
+        {
+            "console"
+        } else {
+            "file"
+        }
+    };
+    let name = match level {
+        Level::None => "none",
+        Level::Error => "error",
+        Level::Warning => "warning",
+        Level::Info => "info",
+        Level::Debug => "debug",
+    };
+    Ok((sink(&config.access), sink(&config.error), name))
+}
+
 pub struct PreparedLog {
     logger: Logger,
     config: LogConfig,

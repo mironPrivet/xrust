@@ -1,0 +1,156 @@
+{
+  "area": "xhttp",
+  "cases": [
+    {
+      "id": "xhttp-defaults",
+      "kind": "xhttp",
+      "input": {},
+      "expect": "accept",
+      "effective": {"mode": "auto", "path": "/", "query": "",
+        "xPaddingBytes": {"from": 100, "to": 1000}, "xPaddingObfsMode": false,
+        "xPaddingKey": "x_padding", "xPaddingHeader": "X-Padding", "xPaddingPlacement": "queryInHeader",
+        "xPaddingMethod": "repeat-x", "uplinkHTTPMethod": "POST",
+        "sessionIDPlacement": "path", "sessionIDKey": "", "seqPlacement": "path", "seqKey": "",
+        "uplinkDataPlacement": "auto", "uplinkDataKey": "X-Data",
+        "noGRPCHeader": false, "noSSEHeader": false,
+        "scMaxEachPostBytes": {"from": 1000000, "to": 1000000}, "scMinPostsIntervalMs": {"from": 30, "to": 30},
+        "scMaxBufferedPosts": 30, "scStreamUpServerSecs": {"from": 20, "to": 80}, "serverMaxHeaderBytes": 8192,
+        "xmux": {"maxConcurrency": {"from": 0, "to": 0}, "maxConnections": {"from": 3, "to": 3},
+          "cMaxReuseTimes": {"from": 0, "to": 0}, "hMaxRequestTimes": {"from": 600, "to": 900},
+          "hMaxReusableSecs": {"from": 1800, "to": 3000}, "hKeepAlivePeriod": 0}}
+    },
+    {
+      "id": "xhttp-path-query-and-slash",
+      "kind": "xhttp",
+      "input": {"path": "api/v2?ed=2560", "host": "example.com"},
+      "expect": "accept",
+      "effective": {"path": "/api/v2/", "query": "ed=2560", "host": "example.com"}
+    },
+    {
+      "id": "xhttp-no-trailing-slash-without-path-placement",
+      "kind": "xhttp",
+      "input": {"path": "/api", "sessionIDPlacement": "query", "seqPlacement": "header"},
+      "expect": "accept",
+      "effective": {"path": "/api", "sessionIDKey": "x_session", "seqKey": "X-Seq"}
+    },
+    {
+      "id": "xhttp-extra-keeps-host-path-mode",
+      "kind": "xhttp",
+      "input": {"host": "a.example", "path": "/x", "mode": "stream-up",
+        "noSSEHeader": true, "extra": {"host": "ignored", "path": "/ignored", "mode": "packet-up", "scMaxBufferedPosts": 7}},
+      "expect": "accept",
+      "effective": {"host": "a.example", "path": "/x/", "mode": "stream-up", "noSSEHeader": false, "scMaxBufferedPosts": 7}
+    },
+    {
+      "id": "xhttp-packet-up-header-placement",
+      "kind": "xhttp",
+      "input": {"mode": "packet-up", "uplinkDataPlacement": "header", "uplinkHTTPMethod": "get"},
+      "expect": "accept",
+      "effective": {"uplinkDataPlacement": "header", "uplinkDataKey": "X-Data", "uplinkHTTPMethod": "GET"}
+    },
+    {
+      "id": "xhttp-cookie-placement-key",
+      "kind": "xhttp",
+      "input": {"mode": "packet-up", "uplinkDataPlacement": "cookie"},
+      "expect": "accept",
+      "effective": {"uplinkDataKey": "x_data"}
+    },
+    {
+      "id": "xhttp-body-placement-has-no-key",
+      "kind": "xhttp",
+      "input": {"uplinkDataPlacement": "body"},
+      "expect": "accept",
+      "effective": {"uplinkDataPlacement": "body", "uplinkDataKey": ""}
+    },
+    {
+      "id": "xhttp-header-placement-needs-packet-up",
+      "kind": "xhttp",
+      "input": {"mode": "stream-up", "uplinkDataPlacement": "header"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-get-needs-packet-up",
+      "kind": "xhttp",
+      "input": {"uplinkHTTPMethod": "get"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-host-header-refused",
+      "kind": "xhttp",
+      "input": {"headers": {"Host": "x"}},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-unknown-mode",
+      "kind": "xhttp",
+      "input": {"mode": "bogus"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-padding-zero-is-default",
+      "kind": "xhttp",
+      "note": "\"0\" decodes to the empty range, which means 'use the default'.",
+      "input": {"xPaddingBytes": "0", "scMaxBufferedPosts": 0, "serverMaxHeaderBytes": 0},
+      "expect": "accept",
+      "effective": {"xPaddingBytes": {"from": 100, "to": 1000}, "scMaxBufferedPosts": 30, "serverMaxHeaderBytes": 8192}
+    },
+    {
+      "id": "xhttp-padding-range-string",
+      "kind": "xhttp",
+      "input": {"xPaddingBytes": "2000-200"},
+      "expect": "accept",
+      "effective": {"xPaddingBytes": {"from": 200, "to": 2000}}
+    },
+    {
+      "id": "xhttp-padding-negative",
+      "kind": "xhttp",
+      "input": {"xPaddingBytes": "-1"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-padding-over-cap",
+      "kind": "xhttp",
+      "input": {"xPaddingBytes": 100000},
+      "expect": "accept",
+      "effective": {"xPaddingBytes": {"from": 100000, "to": 100000}},
+      "divergence": "xhttp-allocation-caps",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "xhttp-negative-max-header",
+      "kind": "xhttp",
+      "input": {"serverMaxHeaderBytes": -1},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-xmux-connections-and-concurrency",
+      "kind": "xhttp",
+      "input": {"xmux": {"maxConnections": 4, "maxConcurrency": "16-32"}},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "xhttp-xmux-set-disables-defaults",
+      "kind": "xhttp",
+      "note": "Any xmux field turns the built-in xmux defaults off.",
+      "input": {"xmux": {"maxConcurrency": "16-32", "hKeepAlivePeriod": -1}},
+      "expect": "accept",
+      "effective": {"xmux": {"maxConcurrency": {"from": 16, "to": 32}, "maxConnections": {"from": 0, "to": 0},
+        "cMaxReuseTimes": {"from": 0, "to": 0}, "hMaxRequestTimes": {"from": 0, "to": 0},
+        "hMaxReusableSecs": {"from": 0, "to": 0}, "hKeepAlivePeriod": -1}}
+    },
+    {
+      "id": "xhttp-download-settings-in-stream-one",
+      "kind": "xhttp",
+      "input": {"mode": "stream-one", "downloadSettings": {"network": "xhttp"}},
+      "expect": "reject",
+      "category": "value"
+    }
+  ]
+}

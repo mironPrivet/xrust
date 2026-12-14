@@ -1,0 +1,78 @@
+{
+  "area": "log",
+  "cases": [
+    {
+      "id": "log-empty-block",
+      "kind": "log",
+      "note": "An explicit log block with nothing in it writes both streams to the console.",
+      "input": {},
+      "expect": "accept",
+      "effective": {"access": "console", "error": "console", "level": "warning"}
+    },
+    {
+      "id": "log-level-alias-and-case",
+      "kind": "log",
+      "input": {"logLevel": "DEBUG"},
+      "expect": "accept",
+      "effective": {"level": "debug"}
+    },
+    {
+      "id": "log-none-disables-both",
+      "kind": "log",
+      "input": {"loglevel": "none"},
+      "expect": "accept",
+      "effective": {"access": "none", "error": "none"}
+    },
+    {
+      "id": "log-access-none",
+      "kind": "log",
+      "input": {"access": "none", "loglevel": "error"},
+      "expect": "accept",
+      "effective": {"access": "none", "error": "console", "level": "error"}
+    },
+    {
+      "id": "log-unknown-level",
+      "kind": "log",
+      "input": {"loglevel": "verbose"},
+      "expect": "accept",
+      "effective": {"level": "warning"},
+      "divergence": "log-unknown-level",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "log-mask-half",
+      "kind": "log",
+      "input": {"maskAddress": "half"},
+      "expect": "accept",
+      "effective": {"level": "warning"}
+    },
+    {
+      "id": "log-mask-custom",
+      "kind": "log",
+      "input": {"maskAddress": "/16+/64"},
+      "expect": "accept",
+      "effective": {"level": "warning"}
+    },
+    {
+      "id": "log-mask-ipv4-not-octet",
+      "kind": "log",
+      "input": {"maskAddress": "/12"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "log-mask-garbage",
+      "kind": "log",
+      "input": {"maskAddress": "most"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "log-dnslog-string",
+      "kind": "log",
+      "input": {"dnsLog": "yes"},
+      "expect": "reject",
+      "category": "type"
+    }
+  ]
+}

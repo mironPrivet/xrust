@@ -1,0 +1,110 @@
+{
+  "area": "policy",
+  "cases": [
+    {
+      "id": "policy-omitted",
+      "kind": "policy",
+      "note": "No policy section: Xray's default session policy.",
+      "input": null,
+      "level": 0,
+      "expect": "accept",
+      "effective": {"handshake": 60, "connIdle": 300, "uplinkOnly": 1, "downlinkOnly": 1,
+        "statsUserUplink": false, "statsUserDownlink": false, "statsUserOnline": false,
+        "statsInboundUplink": false, "statsOutboundDownlink": false}
+    },
+    {
+      "id": "policy-empty-object",
+      "kind": "policy",
+      "input": {},
+      "level": 0,
+      "expect": "accept",
+      "effective": {"handshake": 60, "connIdle": 300, "uplinkOnly": 1, "downlinkOnly": 1,
+        "statsInboundUplink": false, "statsInboundDownlink": false}
+    },
+    {
+      "id": "policy-explicit-zero-timeouts",
+      "kind": "policy",
+      "note": "0 is a value, not 'unset': the timeouts become zero.",
+      "input": {"levels": {"0": {"handshake": 0, "connIdle": 0, "uplinkOnly": 0, "downlinkOnly": 0}}},
+      "level": 0,
+      "expect": "accept",
+      "effective": {"handshake": 0, "connIdle": 0, "uplinkOnly": 0, "downlinkOnly": 0}
+    },
+    {
+      "id": "policy-null-means-omitted",
+      "kind": "policy",
+      "input": {"levels": {"0": {"handshake": null, "connIdle": 120, "uplinkOnly": null}}},
+      "level": 0,
+      "expect": "accept",
+      "effective": {"handshake": 60, "connIdle": 120, "uplinkOnly": 1, "downlinkOnly": 1}
+    },
+    {
+      "id": "policy-buffer-size-zero",
+      "kind": "policy",
+      "input": {"levels": {"0": {"bufferSize": 0}}},
+      "level": 0,
+      "expect": "accept",
+      "effective": {"bufferSize": 0}
+    },
+    {
+      "id": "policy-buffer-size-kib",
+      "kind": "policy",
+      "input": {"levels": {"0": {"bufferSize": 4}}},
+      "level": 0,
+      "expect": "accept",
+      "effective": {"bufferSize": 4096}
+    },
+    {
+      "id": "policy-buffer-size-negative-is-unlimited",
+      "kind": "policy",
+      "input": {"levels": {"0": {"bufferSize": -5}}},
+      "level": 0,
+      "expect": "accept",
+      "effective": {"bufferSize": -1}
+    },
+    {
+      "id": "policy-unconfigured-level-uses-defaults",
+      "kind": "policy",
+      "note": "A level that is not listed gets the defaults, not level 0's overrides.",
+      "input": {"levels": {"0": {"handshake": 4, "statsUserUplink": true}}},
+      "level": 7,
+      "expect": "accept",
+      "effective": {"handshake": 60, "connIdle": 300, "statsUserUplink": false}
+    },
+    {
+      "id": "policy-stats-flags",
+      "kind": "policy",
+      "input": {"levels": {"1": {"statsUserUplink": true, "statsUserDownlink": false, "statsUserOnline": true}},
+        "system": {"statsInboundUplink": true, "statsInboundDownlink": false, "statsOutboundUplink": false, "statsOutboundDownlink": true}},
+      "level": 1,
+      "expect": "accept",
+      "effective": {"statsUserUplink": true, "statsUserDownlink": false, "statsUserOnline": true,
+        "statsInboundUplink": true, "statsInboundDownlink": false, "statsOutboundUplink": false, "statsOutboundDownlink": true}
+    },
+    {
+      "id": "policy-handshake-string-is-type-error",
+      "kind": "policy",
+      "input": {"levels": {"0": {"handshake": "60"}}},
+      "level": 0,
+      "expect": "reject",
+      "category": "type"
+    },
+    {
+      "id": "policy-handshake-negative-is-type-error",
+      "kind": "policy",
+      "input": {"levels": {"0": {"handshake": -1}}},
+      "level": 0,
+      "expect": "reject",
+      "category": "type"
+    },
+    {
+      "id": "policy-handshake-over-uint32",
+      "kind": "policy",
+      "note": "Timeouts are uint32 seconds in Xray.",
+      "input": {"levels": {"0": {"handshake": 5000000000}}},
+      "level": 0,
+      "expect": "reject",
+      "category": "type"
+    }
+  ]
+}
