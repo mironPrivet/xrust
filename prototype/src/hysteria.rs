@@ -1443,8 +1443,8 @@ mod tests {
             serde_json::json!({"congestion": "force-brutal", "brutalUp": "100 mbps"}),
         ))
         .unwrap();
-        // 100 mbps = 100 * 2^20 / 8 (Go Bandwidth.Bps uses binary multiples).
-        assert_eq!(forced.brutal_rate(0), 13_107_200);
+        // 100 mbps = 100 * 1000^2 / 8 (Go `Bandwidth.Bps`: decimal multiples, bits to bytes).
+        assert_eq!(forced.brutal_rate(0), 12_500_000);
     }
 
     #[test]
