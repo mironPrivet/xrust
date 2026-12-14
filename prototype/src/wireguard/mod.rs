@@ -595,9 +595,9 @@ impl Outbound {
                     )
                     .await
                     {
-                        crate::log::emit(
-                            crate::log::Level::Error,
-                            &format!("WireGuard outbound actor stopped: {err:#}"),
+                        crate::log::error(
+                            "proxy/wireguard/outbound",
+                            &format!("actor stopped: {err:#}"),
                         );
                     }
                 });
@@ -1044,9 +1044,9 @@ async fn handle_outbound_cmd(
                     rebind_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(err) => {
-                    crate::log::emit(
-                        crate::log::Level::Warning,
-                        &format!("WireGuard outbound UDP rebind failed: {err:#}"),
+                    crate::log::warn(
+                        "proxy/wireguard/outbound",
+                        &format!("UDP rebind failed: {err:#}"),
                     );
                 }
             }
@@ -1263,7 +1263,13 @@ impl Inbound {
             let traffic = traffic.clone();
             let shutdown = shutdown.clone();
             handles.push(tokio::spawn(async move {
-                println!("WireGuard listener ready on {local_addr}");
+                crate::log::info(
+                    "proxy/wireguard/inbound",
+                    &format!(
+                        "listening udp on {local_addr} [{}]",
+                        crate::state::display_tag(&inbound.tag)
+                    ),
+                );
                 run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
             }));
         }

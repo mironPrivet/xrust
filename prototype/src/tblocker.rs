@@ -214,10 +214,7 @@ impl BanRegistry {
             table.sweep(now);
             if table.ips.len() >= MAX_BAN_ENTRIES {
                 drop(table);
-                crate::log::emit(
-                    crate::log::Level::Warning,
-                    "tblocker: ban table full, IP ban dropped",
-                );
+                crate::log::warn("app/tblocker", "ban table full, IP ban dropped");
                 return;
             }
         }
@@ -239,9 +236,9 @@ impl BanRegistry {
         // parallel flows of one IP must not flood the log.
         drop(table);
         if changed {
-            crate::log::emit(
-                crate::log::Level::Warning,
-                &format!("tblocker: banned IP {ip} for {}s", duration.as_secs()),
+            crate::log::warn(
+                "app/tblocker",
+                &format!("banned IP {ip} for {}s", duration.as_secs()),
             );
         }
     }
@@ -289,9 +286,9 @@ impl BanRegistry {
         } else {
             email.to_owned()
         };
-        crate::log::emit(
-            crate::log::Level::Warning,
-            &format!("tblocker: banned user {label} for {}s", duration.as_secs()),
+        crate::log::warn(
+            "app/tblocker",
+            &format!("banned user {label} for {}s", duration.as_secs()),
         );
     }
 

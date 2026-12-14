@@ -8,7 +8,7 @@ use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use aws_lc_rs::{aead, digest, hkdf, rand};
+use aws_lc_rs::{aead, digest, rand};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -101,7 +101,7 @@ impl Modern {
     }
 }
 
-pub type Users = RwLock<HashMap<Uuid, Client>>;
+pub type Users = RwLock<crate::state::UserMap<Uuid, Client>>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -258,6 +258,11 @@ impl Client {
 
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// A digest of the key: equal keys give equal scopes (indexed by `UserMap`).
+    pub(crate) fn key_scope(&self) -> &[u8; 16] {
+        &self.salt_scope
     }
 
     pub fn same_key(&self, other: &Self) -> bool {
@@ -490,10 +495,10 @@ impl Inbound {
                 client.id = Uuid::parse_str(&id).context("invalid Shadowsocks user ID")?;
             }
             if config.address.is_some() && method.is_none() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "proxy/shadowsocks/inbound",
                     &format!(
-                        "Shadowsocks user {:?}: relay address is only used for 2022 methods",
+                        "user {:?}: relay address is only used for 2022 methods",
                         client.user.email
                     ),
                 );
@@ -529,7 +534,7 @@ impl Inbound {
             method: method_name,
             addresses,
             socket_options,
-            users: Arc::new(RwLock::new(users)),
+            users: Arc::new(RwLock::new(users.into())),
             // A relay only sees ciphertext, so there is nothing to sniff.
             sniffing: if relay {
                 Sniffing::default()
@@ -687,26 +692,78 @@ impl Salts {
     }
 }
 
-struct KeyLength(usize);
-impl hkdf::KeyType for KeyLength {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
-
 fn session_key(client: &Client, salt: &Salt) -> aead::LessSafeKey {
     let key_len = client.cipher.key_len();
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY, &salt[..key_len])
-        .extract(&client.master[..key_len]);
     let mut key = [0; 32];
-    prk.expand(&[b"ss-subkey"], KeyLength(key_len))
-        .expect("valid Shadowsocks HKDF length")
-        .fill(&mut key[..key_len])
-        .expect("fixed key length");
+    subkey(
+        &salt[..key_len],
+        &client.master[..key_len],
+        &mut key[..key_len],
+    );
     aead::LessSafeKey::new(
         aead::UnboundKey::new(client.cipher.algorithm(), &key[..key_len])
             .expect("fixed AEAD key length"),
     )
+}
+
+/// HKDF-SHA1(salt, master, "ss-subkey") into `out` (at most 40 bytes).
+///
+/// A legacy datagram has a salt of its own, so every one of them derives a
+/// key: this runs on SHA-1's compression function, as all inputs fit one
+/// block (8 compressions, no allocation), where aws-lc's HKDF costs half as
+/// much again (HMAC contexts, two heap keys).
+fn subkey(salt: &[u8], master: &[u8], out: &mut [u8]) {
+    use sha1::digest::generic_array::GenericArray;
+    const IV: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    const INFO: &[u8] = b"ss-subkey";
+    // HMAC states after the inner and outer key blocks; keys are <= 64 bytes.
+    fn hmac_key(key: &[u8]) -> ([u32; 5], [u32; 5]) {
+        let mut block = [0x36; 64];
+        block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+        let mut inner = IV;
+        sha1::compress(&mut inner, &[*GenericArray::from_slice(&block)]);
+        block.iter_mut().for_each(|b| *b ^= 0x36 ^ 0x5c);
+        let mut outer = IV;
+        sha1::compress(&mut outer, &[*GenericArray::from_slice(&block)]);
+        (inner, outer)
+    }
+    // Completes a hash of one 64-byte block plus `tail` (< 56 bytes).
+    fn finish(mut state: [u32; 5], tail: &[u8]) -> [u8; 20] {
+        let mut block = [0; 64];
+        block[..tail.len()].copy_from_slice(tail);
+        block[tail.len()] = 0x80;
+        block[56..].copy_from_slice(&((64 + tail.len() as u64) * 8).to_be_bytes());
+        sha1::compress(&mut state, &[*GenericArray::from_slice(&block)]);
+        let mut digest = [0; 20];
+        for (bytes, word) in digest.chunks_exact_mut(4).zip(state) {
+            bytes.copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+    fn hmac(key: &([u32; 5], [u32; 5]), message: &[u8]) -> [u8; 20] {
+        finish(key.1, &finish(key.0, message))
+    }
+    debug_assert!(salt.len() <= 64 && master.len() < 56 && out.len() <= 40);
+    let prk = hmac_key(&hmac(&hmac_key(salt), master));
+    // T(1) = HMAC(PRK, info ‖ 1), T(2) = HMAC(PRK, T(1) ‖ info ‖ 2).
+    let mut message = [0; 20 + INFO.len() + 1];
+    message[..INFO.len()].copy_from_slice(INFO);
+    message[INFO.len()] = 1;
+    let first = hmac(&prk, &message[..INFO.len() + 1]);
+    let (head, rest) = out.split_at_mut(out.len().min(20));
+    head.copy_from_slice(&first[..head.len()]);
+    if !rest.is_empty() {
+        message[..20].copy_from_slice(&first);
+        message[20..20 + INFO.len()].copy_from_slice(INFO);
+        message[20 + INFO.len()] = 2;
+        rest.copy_from_slice(&hmac(&prk, &message)[..rest.len()]);
+    }
 }
 
 /// Authentication work each source address may cause per tick, so one flooder
@@ -856,8 +913,33 @@ fn seal(key: &aead::LessSafeKey, sequence: u64, data: &mut Vec<u8>) -> Result<()
 /// ours only holds what clients sent.
 fn response_salt(_client: &Client, _salts: &Mutex<Salts>) -> Result<Salt> {
     let mut salt = [0; SALT_SIZE];
-    rand::fill(&mut salt).map_err(|_| anyhow::anyhow!("Shadowsocks random salt failed"))?;
+    fill_random(&mut salt)?;
     Ok(salt)
+}
+
+/// Random bytes drawn from the system CSPRNG in blocks: a salt or nonce for
+/// every datagram costs a few nanoseconds instead of a CSPRNG call each.
+/// Every byte is handed out once and wiped from the pool.
+pub(crate) fn fill_random(out: &mut [u8]) -> Result<()> {
+    const POOL: usize = 1024;
+    thread_local! {
+        static RANDOM: std::cell::RefCell<([u8; POOL], usize)> =
+            const { std::cell::RefCell::new(([0; POOL], POOL)) };
+    }
+    if out.len() > POOL / 4 {
+        return rand::fill(out).map_err(|_| anyhow::anyhow!("random generator failed"));
+    }
+    RANDOM.with_borrow_mut(|(pool, used)| {
+        if POOL - *used < out.len() {
+            rand::fill(pool).map_err(|_| anyhow::anyhow!("random generator failed"))?;
+            *used = 0;
+        }
+        let taken = &mut pool[*used..*used + out.len()];
+        out.copy_from_slice(taken);
+        taken.fill(0);
+        *used += out.len();
+        Ok(())
+    })
 }
 
 async fn serve_tcp(
@@ -879,9 +961,14 @@ async fn serve_tcp(
         traffic.clone(),
         shutdown,
     );
-    println!(
-        "Shadowsocks TCP listener ready on {}",
-        acceptor.local_addr()?
+    crate::log::info(
+        "transport/internet/tcp",
+        &format!(
+            "listening tcp on {} [{}, {}]",
+            acceptor.local_addr()?,
+            acceptor.tag(),
+            acceptor.protocol(),
+        ),
     );
     while let Some(accepted) = acceptor.next().await? {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
@@ -1324,7 +1411,7 @@ enum WriterMode<'a> {
     },
 }
 
-const SS_WIRE_POOL_LIMIT: usize = 4;
+const SS_WIRE_POOL_LIMIT: usize = 2;
 const SS_WIRE_BUF_CAP: usize = BATCH + 4 * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64;
 
 thread_local! {
@@ -1736,11 +1823,18 @@ async fn serve_udp(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let listener = canonical_address(socket.local_addr()?);
-    println!("Shadowsocks UDP listener ready on {listener}");
+    crate::log::info(
+        "transport/internet/udp",
+        &format!("listening udp on {listener} [{}]", inbound.tag),
+    );
     let mut data = vec![0; MAX_DATAGRAM];
-    let mut sessions = HashMap::<(SocketAddr, Uuid), mpsc::Sender<Packet>>::new();
-    // Whom each peer last authenticated as: its next packets try that user first.
-    let mut known = HashMap::<SocketAddr, Uuid>::new();
+    let mut sessions = HashMap::<(SocketAddr, Uuid), Uplink>::new();
+    // Whom each peer last authenticated as, with that session: its next packets
+    // try that user first, and a live session is found with one lookup.
+    let mut known = HashMap::<SocketAddr, (Uuid, Option<Uplink>)>::new();
+    // Ciphertext copy for the known-peer path: a failed open leaves the buffer
+    // unspecified, and the full search needs the original.
+    let mut scratch = Vec::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cleanup.tick().await;
@@ -1753,8 +1847,8 @@ async fn serve_udp(
                 continue;
             }
             _ = cleanup.tick() => {
-                sessions.retain(|_, sender| !sender.is_closed());
-                known.retain(|peer, id| sessions.contains_key(&(*peer, *id)));
+                sessions.retain(|_, uplink| !uplink.is_closed());
+                known.retain(|peer, (id, _)| sessions.contains_key(&(*peer, *id)));
                 inbound.salts.lock().unwrap().prune();
                 continue;
             }
@@ -1767,54 +1861,100 @@ async fn serve_udp(
         if size < SALT_SIZE + TAG_SIZE + 1 {
             continue;
         }
-        let salt = data[..SALT_SIZE].try_into()?;
+        let salt: Salt = data[..SALT_SIZE].try_into()?;
+        let hint = known.get(&peer);
+        if let Some((id, Some(sender))) = hint
+            && !sender.is_closed()
+            && let Some(length) =
+                open_as(&inbound, *id, &salt, &data[SALT_SIZE..size], &mut scratch)
+        {
+            // The peer's current user and session: no search, no clone of the user.
+            if let Ok(packet) = parse_datagram(&mut scratch[..length]).await {
+                sender.try_send(packet);
+            }
+            continue;
+        }
+        // Not this user's key any more (or tampered, or no live session): the
+        // full search decides, on the untouched ciphertext.
         let Ok((client, _, mut plaintext)) = authenticate(
             &inbound,
             peer.ip(),
             salt,
             &data[SALT_SIZE..size],
             false,
-            known.get(&peer).copied(),
+            hint.map(|(id, _)| *id),
         ) else {
             continue;
         };
-        if known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer) {
-            known.insert(peer, client.id);
+        let fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
+        if fits {
+            known.insert(peer, (client.id, None));
         }
-        plaintext[0] &= 0x0f;
-        let mut body = plaintext.as_slice();
-        let Ok(target) = read_socks_target(&mut body).await else {
+        let Ok(packet) = parse_datagram(&mut plaintext).await else {
             continue;
         };
         let key = (peer, client.id);
-        if sessions.get(&key).is_some_and(mpsc::Sender::is_closed) {
+        if sessions.get(&key).is_some_and(Uplink::is_closed) {
             sessions.remove(&key);
         }
         if sessions.len() >= MAX_UDP_SESSIONS && !sessions.contains_key(&key) {
             continue;
         }
         let sender = sessions.entry(key).or_insert_with(|| {
-            let (sender, input) = mpsc::channel(32);
+            let (uplink, input, activity) = Uplink::new();
             let (socket, inbound, backend, traffic) = (
                 socket.clone(),
                 inbound.clone(),
                 backend.clone(),
                 traffic.clone(),
             );
+            let client = client.clone();
             tokio::spawn(async move {
                 let answers = Answers::Legacy(peer);
                 let _ = udp_session(
-                    socket, answers, listener, &inbound, &backend, traffic, client, input,
+                    socket, answers, listener, &inbound, &backend, traffic, client, input, activity,
                 )
                 .await;
             });
-            sender
+            uplink
         });
-        let _ = sender.try_send(Packet {
-            target,
-            data: body.to_vec(),
-        });
+        if fits {
+            known.insert(peer, (client.id, Some(sender.clone())));
+        }
+        sender.try_send(packet);
     }
+}
+
+/// Opens a legacy datagram with user `id`'s key into `scratch`; the plaintext length.
+fn open_as(
+    inbound: &Inbound,
+    id: Uuid,
+    salt: &Salt,
+    ciphertext: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<usize> {
+    let users = inbound.users.read().unwrap();
+    let client = users.get(&id).filter(|client| client.psk.is_none())?;
+    scratch.clear();
+    scratch.extend_from_slice(ciphertext);
+    session_key(client, salt)
+        .open_in_place(nonce(0), aead::Aad::empty(), &mut scratch[..])
+        .ok()
+        .map(|plain| plain.len())
+}
+
+/// Parses an opened legacy datagram: address, then payload.
+async fn parse_datagram(plaintext: &mut [u8]) -> Result<Packet> {
+    let first = plaintext
+        .first_mut()
+        .context("empty Shadowsocks datagram")?;
+    *first &= 0x0f;
+    let mut body = &plaintext[..];
+    let target = read_socks_target(&mut body).await?;
+    Ok(Packet {
+        target,
+        data: body.to_vec(),
+    })
 }
 
 /// How a UDP session's replies are sealed and where they go.
@@ -1835,9 +1975,39 @@ impl Answers {
     }
 }
 
+/// The listener's end of a UDP session: packets go straight to the session's
+/// relay, and count as its activity.
+#[derive(Clone)]
+struct Uplink {
+    packets: mpsc::Sender<Packet>,
+    activity: Arc<udp::Activity>,
+}
+
+impl Uplink {
+    fn new() -> (Self, mpsc::Receiver<Packet>, Arc<udp::Activity>) {
+        let (packets, input) = mpsc::channel(32);
+        let activity = Arc::new(udp::Activity::new());
+        let uplink = Self {
+            packets,
+            activity: activity.clone(),
+        };
+        (uplink, input, activity)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.packets.is_closed()
+    }
+
+    /// Queues `packet` for the relay; a full queue drops it.
+    fn try_send(&self, packet: Packet) {
+        self.activity.touch();
+        let _ = self.packets.try_send(packet);
+    }
+}
+
 /// One 2022 client session, known by the id in its packets.
 struct Session {
-    sender: mpsc::Sender<Packet>,
+    sender: Uplink,
     peer: Arc<Mutex<SocketAddr>>,
     client: Client,
 }
@@ -1851,7 +2021,10 @@ async fn serve_modern_udp(
 ) -> Result<()> {
     let modern = inbound.modern.clone().context("not a 2022 inbound")?;
     let listener = canonical_address(socket.local_addr()?);
-    println!("Shadowsocks UDP listener ready on {listener}");
+    crate::log::info(
+        "transport/internet/udp",
+        &format!("listening udp on {listener} [{}]", inbound.tag),
+    );
     let mut data = vec![0; MAX_DATAGRAM];
     let mut sessions = HashMap::<u64, Session>::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
@@ -1904,7 +2077,7 @@ async fn serve_modern_udp(
                 if sessions.len() >= MAX_UDP_SESSIONS {
                     continue;
                 }
-                let (sender, input) = mpsc::channel(32);
+                let (sender, input, activity) = Uplink::new();
                 let at = Arc::new(Mutex::new(peer));
                 let answers = Answers::Relay(at.clone());
                 let (socket, inbound, backend, traffic, owner) = (
@@ -1917,6 +2090,7 @@ async fn serve_modern_udp(
                 tokio::spawn(async move {
                     let _ = udp_session(
                         socket, answers, listener, &inbound, &backend, traffic, owner, input,
+                        activity,
                     )
                     .await;
                 });
@@ -1998,7 +2172,7 @@ async fn serve_modern_udp(
             if sessions.len() >= MAX_UDP_SESSIONS {
                 continue;
             }
-            let (sender, input) = mpsc::channel(32);
+            let (sender, input, activity) = Uplink::new();
             let at = Arc::new(Mutex::new(peer));
             let Ok(replies) = ss2022::Replies::new(modern.method, &psk, id) else {
                 continue;
@@ -2013,7 +2187,7 @@ async fn serve_modern_udp(
             );
             tokio::spawn(async move {
                 let _ = udp_session(
-                    socket, answers, listener, &inbound, &backend, traffic, owner, input,
+                    socket, answers, listener, &inbound, &backend, traffic, owner, input, activity,
                 )
                 .await;
             });
@@ -2028,25 +2202,43 @@ async fn serve_modern_udp(
         }
         let session = sessions.get_mut(&id).context("session just inserted")?;
         *session.peer.lock().unwrap() = peer;
-        let _ = session.sender.try_send(Packet {
+        session.sender.try_send(Packet {
             target,
             data: payload,
         });
     }
 }
 
+/// `salt ‖ seal(address ‖ payload)` built in one buffer and sealed in place.
+fn seal_legacy_reply(
+    client: &Client,
+    salt: &Salt,
+    reply: &Packet,
+    wire: &mut Vec<u8>,
+) -> Result<()> {
+    wire.clear();
+    wire.reserve(SALT_SIZE + 1 + 1 + 255 + 2 + reply.data.len() + TAG_SIZE);
+    wire.extend_from_slice(salt);
+    put_socks_target(wire, &reply.target)?;
+    wire.extend_from_slice(&reply.data);
+    let tag = session_key(client, salt)
+        .seal_in_place_separate_tag(nonce(0), aead::Aad::empty(), &mut wire[SALT_SIZE..])
+        .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))?;
+    wire.extend_from_slice(tag.as_ref());
+    Ok(())
+}
+
 async fn udp_session(
     socket: Arc<UdpSocket>,
-    mut answers: Answers,
+    answers: Answers,
     listener: SocketAddr,
     inbound: &Inbound,
     backend: &Backend,
     traffic: Arc<Traffic>,
     client: Client,
-    mut input: mpsc::Receiver<Packet>,
+    input: mpsc::Receiver<Packet>,
+    activity: Arc<udp::Activity>,
 ) -> Result<()> {
-    let (packets, packet_rx) = mpsc::channel(32);
-    let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
     let ctx = ContextInfo {
         backend,
         traffic,
@@ -2060,42 +2252,42 @@ async fn udp_session(
             listener,
         },
     };
-    let send = async {
-        while let Ok(Some(packet)) = timeout(UDP_IDLE, input.recv()).await {
-            if packets.send(packet).await.is_err() {
-                break;
-            }
+    // Replies are sealed and sent by the task that receives them from the
+    // destination, with no hop through this one.
+    let seal: Box<udp::Seal> = match answers {
+        Answers::Legacy(peer) => {
+            let client = client.clone();
+            Box::new(move |reply, wire| {
+                let mut salt = [0; SALT_SIZE];
+                fill_random(&mut salt).ok()?;
+                seal_legacy_reply(&client, &salt, reply, wire).ok()?;
+                (wire.len() <= MAX_DATAGRAM).then_some(peer)
+            })
         }
-        Ok::<_, anyhow::Error>(())
-    };
-    let recv = async {
-        while let Some(reply) = replies.recv().await {
-            let peer = answers.peer();
-            let wire = match &mut answers {
-                Answers::Modern(sealer, _) => sealer.seal(&reply.target, &reply.data)?,
-                Answers::Relay(_) => reply.data,
-                Answers::Legacy(_) => {
-                    let mut packet = Vec::new();
-                    put_socks_target(&mut packet, &reply.target)?;
-                    packet.extend_from_slice(&reply.data);
-                    let salt = response_salt(&client, &inbound.salts)?;
-                    seal(&session_key(&client, &salt), 0, &mut packet)?;
-                    let mut wire = salt.to_vec();
-                    wire.extend_from_slice(&packet);
-                    wire
-                }
-            };
-            if wire.len() <= MAX_DATAGRAM {
-                // One unreachable reply must not end the session.
-                let _ = socket.send_to(&wire, peer).await;
-            }
+        Answers::Modern(sealer, peer) => {
+            let sealer = Mutex::new(sealer);
+            Box::new(move |reply, wire| {
+                *wire = sealer
+                    .lock()
+                    .unwrap()
+                    .seal(&reply.target, &reply.data)
+                    .ok()?;
+                (wire.len() <= MAX_DATAGRAM).then(|| *peer.lock().unwrap())
+            })
         }
-        Ok::<_, anyhow::Error>(())
+        // A relay passes the next hop's packets back as they are.
+        Answers::Relay(peer) => Box::new(move |reply, wire| {
+            wire.clear();
+            wire.extend_from_slice(&reply.data);
+            (wire.len() <= MAX_DATAGRAM).then(|| *peer.lock().unwrap())
+        }),
     };
+    let replies = udp::Replies::Datagram(Arc::new(udp::DatagramSink::new(socket, seal)));
+    // The listener hands packets straight to the relay and counts them as
+    // activity; the session ends after UDP_IDLE without uplink packets.
     tokio::select! {
-        result = send => result,
-        result = recv => result,
-        result = udp::relay_packets(packet_rx, reply_tx, &ctx) => result,
+        () = udp::until_idle(&activity, UDP_IDLE) => Ok(()),
+        result = udp::relay_packets(input, replies, &ctx) => result,
         _ = client.user.revoked() => Ok(()),
     }
 }
@@ -2289,10 +2481,7 @@ impl Remote {
                 None => relay_client(socket, remote, header, client).await,
             };
             if let Err(error) = relayed {
-                crate::log::emit(
-                    crate::log::Level::Debug,
-                    &format!("Shadowsocks outbound closed: {error:#}"),
-                );
+                crate::log::debug("proxy/shadowsocks/outbound", &format!("closed: {error:#}"));
             }
         });
         Ok(local)
@@ -2305,7 +2494,7 @@ impl Remote {
             return keys.seal_datagram(self.session.0, packet, target, data);
         }
         let mut salt = [0; SALT_SIZE];
-        rand::fill(&mut salt).map_err(|_| anyhow::anyhow!("Shadowsocks random salt failed"))?;
+        fill_random(&mut salt)?;
         let mut body = Vec::new();
         put_socks_target(&mut body, target)?;
         body.extend_from_slice(data);
@@ -2578,6 +2767,71 @@ mod audit_fix_tests {
 
     const KEY32: &str = "c2VydmVyIGtleSBvZiB0aGlydHktdHdvIGJ5dGVzISE=";
 
+    /// The compression-function HKDF gives what aws-lc's HKDF-SHA1 gives,
+    /// for every legacy key size and any salt.
+    #[test]
+    fn subkey_matches_aws_lc_hkdf_sha1() {
+        use aws_lc_rs::hkdf;
+        struct Length(usize);
+        impl hkdf::KeyType for Length {
+            fn len(&self) -> usize {
+                self.0
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        for round in 0..200 {
+            for len in [16, 24, 32, 1 + round % 40] {
+                let salt: Vec<u8> = (0..len).map(|_| next()).collect();
+                let master: Vec<u8> = (0..len.min(55)).map(|_| next()).collect();
+                let mut ours = [0; 40];
+                subkey(&salt, &master, &mut ours[..len]);
+                let mut expected = [0; 40];
+                hkdf::Salt::new(hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY, &salt)
+                    .extract(&master)
+                    .expand(&[b"ss-subkey"], Length(len))
+                    .unwrap()
+                    .fill(&mut expected[..len])
+                    .unwrap();
+                assert_eq!(ours[..len], expected[..len], "length {len}");
+            }
+        }
+        // A known answer (Shadowsocks' chacha20-ietf-poly1305 with an all-zero
+        // salt, password "bench-password"), from aws-lc before the switch.
+        let client = Client::new(Uuid::nil(), "a".into(), "bench-password".into()).unwrap();
+        let mut key = [0; 32];
+        subkey(&[0; 32], &client.master, &mut key);
+        let mut expected = [0; 32];
+        hkdf::Salt::new(hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY, &[0; 32])
+            .extract(&client.master)
+            .expand(&[b"ss-subkey"], Length(32))
+            .unwrap()
+            .fill(&mut expected)
+            .unwrap();
+        assert_eq!(key, expected);
+    }
+
+    #[test]
+    fn pooled_random_bytes_do_not_repeat() {
+        let mut seen = HashSet::new();
+        // Several pool refills, salts and nonces of different sizes.
+        for size in [32, 24, 8, 32, 16].into_iter().cycle().take(2000) {
+            let mut bytes = vec![0; size];
+            fill_random(&mut bytes).unwrap();
+            assert!(bytes.iter().any(|&b| b != 0));
+            assert!(seen.insert(bytes), "random bytes handed out twice");
+        }
+        // Larger requests skip the pool.
+        let mut big = [0; 4096];
+        fill_random(&mut big).unwrap();
+        assert!(big.iter().filter(|&&b| b == 0).count() < 100);
+    }
+
     fn parse(settings: serde_json::Value) -> Result<Inbound> {
         Inbound::parse(serde_json::json!({
             "protocol": "shadowsocks", "tag": "ss", "port": 1, "settings": settings}))
@@ -2683,6 +2937,72 @@ mod audit_fix_tests {
     }
 
     #[test]
+    fn known_peer_path_opens_only_with_its_users_key() {
+        let inbound = parse(serde_json::json!({
+            "method": METHOD, "clients": [
+                {"password": "one", "email": "a", "method": METHOD},
+                {"password": "two", "email": "b", "method": METHOD}]}))
+        .unwrap();
+        let users: Vec<Client> = inbound.users.read().unwrap().values().cloned().collect();
+        let (a, b) = (&users[0], &users[1]);
+        let salt = [3; SALT_SIZE];
+        let wire = packet(a, salt, b"\x01\x7f\x00\x00\x01\x00\x35hello");
+        let mut scratch = Vec::new();
+        let length = open_as(&inbound, a.id, &salt, &wire, &mut scratch).unwrap();
+        assert_eq!(&scratch[..length], b"\x01\x7f\x00\x00\x01\x00\x35hello");
+        // Another user's key, a tampered packet or a removed user fall through
+        // to the full search, which costs budget.
+        assert!(open_as(&inbound, b.id, &salt, &wire, &mut scratch).is_none());
+        let mut tampered = wire.clone();
+        tampered[0] ^= 1;
+        assert!(open_as(&inbound, a.id, &salt, &tampered, &mut scratch).is_none());
+        inbound.users.write().unwrap().remove(&a.id);
+        assert!(open_as(&inbound, a.id, &salt, &wire, &mut scratch).is_none());
+        assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_reply_is_salt_then_sealed_address_and_payload() {
+        let client = Client::new(Uuid::nil(), "u".into(), "p".into()).unwrap();
+        let salt = [5; SALT_SIZE];
+        let reply = Packet {
+            target: Target {
+                host: crate::routing::Host::Ip("198.51.100.7".parse().unwrap()),
+                port: 53,
+            },
+            data: b"answer".to_vec(),
+        };
+        let mut wire = vec![1, 2, 3];
+        seal_legacy_reply(&client, &salt, &reply, &mut wire).unwrap();
+        assert_eq!(&wire[..SALT_SIZE], &salt);
+        let mut body = wire[SALT_SIZE..].to_vec();
+        let length = open(&session_key(&client, &salt), 0, &mut body).unwrap();
+        let mut plain = &body[..length];
+        assert_eq!(read_socks_target(&mut plain).await.unwrap(), reply.target);
+        assert_eq!(plain, b"answer");
+        // The same as the previous construction (seal, then prefix the salt).
+        let mut old = Vec::new();
+        put_socks_target(&mut old, &reply.target).unwrap();
+        old.extend_from_slice(&reply.data);
+        seal(&session_key(&client, &salt), 0, &mut old).unwrap();
+        assert_eq!(&wire[SALT_SIZE..], &old[..]);
+    }
+
+    #[tokio::test]
+    async fn parsed_datagram_keeps_payload_and_strips_flags() {
+        let mut plain = b"\x31\x7f\x00\x00\x01\x00\x35hello".to_vec();
+        let packet = parse_datagram(&mut plain).await.unwrap();
+        assert_eq!(packet.target.port, 53);
+        assert_eq!(
+            packet.target.host,
+            crate::routing::Host::Ip("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(packet.data, b"hello");
+        assert!(parse_datagram(&mut []).await.is_err());
+        assert!(parse_datagram(&mut [0x09, 1]).await.is_err());
+    }
+
+    #[test]
     fn the_auth_budget_is_kept_per_source_address() {
         let mut budget = AuthBudget::default();
         let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
@@ -2710,7 +3030,7 @@ mod audit_fix_tests {
             tag: "ss".into(),
             method: METHOD.to_owned(),
             addresses: Vec::new(),
-            users: Arc::new(RwLock::new(users)),
+            users: Arc::new(RwLock::new(users.into())),
             sniffing: Sniffing::default(),
             tcp: true,
             udp: false,
@@ -2764,7 +3084,7 @@ mod audit_fix_tests {
             tag: "ss".into(),
             method: METHOD.to_owned(),
             addresses: Vec::new(),
-            users: Arc::new(RwLock::new(users)),
+            users: Arc::new(RwLock::new(users.into())),
             sniffing: Sniffing::default(),
             tcp: true,
             udp: false,

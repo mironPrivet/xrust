@@ -219,8 +219,9 @@ impl Inbound {
             crate::log::emit_inbound(
                 &inbound.tag,
                 crate::log::Level::Warning,
+                "proxy/dokodemo",
                 &format!(
-                    "dokodemo-door {}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
+                    "{}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
                     crate::state::display_tag(&inbound.tag)
                 ),
             );
@@ -402,6 +403,15 @@ async fn serve_tcp(
         "dokodemo",
         traffic.clone(),
         shutdown,
+    );
+    crate::log::info(
+        "transport/internet/tcp",
+        &format!(
+            "listening tcp on {} [{}, {}]",
+            acceptor.local_addr()?,
+            acceptor.tag(),
+            acceptor.protocol(),
+        ),
     );
     while let Some(accepted) = acceptor.next().await? {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());

@@ -236,38 +236,16 @@ impl UdpMask {
 
     /// Encodes a single UDP payload through all configured layers (and `salamander` if present).
     /// Returns `(noise_packets_to_send_first, encoded_packet)`.
+    #[cfg(test)]
     pub fn seal_packet(&self, peer: SocketAddr, payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
-        let (mut noise_out, mut buf) = self.layers.seal(peer, payload)?;
-        if let Some(obfs) = &self.obfs {
-            // Noise sits above salamander in the list, so it is obfuscated too.
-            for noise in &mut noise_out {
-                let mut sealed = Vec::with_capacity(SALT + noise.len());
-                obfs.seal(noise, &mut sealed);
-                *noise = sealed;
-            }
-            let mut sealed = Vec::with_capacity(SALT + buf.len());
-            obfs.seal(&buf, &mut sealed);
-            buf = sealed;
-        }
-        Ok((noise_out, buf))
+        seal_packet(self.obfs.as_ref(), &self.layers, peer, payload)
     }
 
     /// Decodes a single incoming UDP wire datagram through `salamander` and all configured layers
     /// in reverse order. Returns `None` if the packet should be dropped (filter / bad auth / punch).
+    #[cfg(test)]
     pub fn open_packet(&self, peer: SocketAddr, wire: &[u8]) -> Option<Vec<u8>> {
-        if !self.layers.permits(peer.ip()) {
-            return None;
-        }
-        let mut buf = wire.to_vec();
-        if let Some(obfs) = &self.obfs {
-            let len = buf.len();
-            let opened = obfs.open(&mut buf, 0, len, 0);
-            if opened == 0 {
-                return None;
-            }
-            buf.truncate(opened);
-        }
-        self.layers.open(peer, &buf)
+        open_packet(self.obfs.as_ref(), &self.layers, peer, wire)
     }
 
     /// Puts the mask on `socket`. `peer` is the server a client dials, and
@@ -310,8 +288,8 @@ impl UdpMask {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
                     let Some(masked) = weak.upgrade() else { break };
                     if let Err(error) = masked.hop(&hop, &reopen) {
-                        crate::log::emit(
-                            crate::log::Level::Warning,
+                        crate::log::warn(
+                            "transport/internet/finalmask",
                             &format!("udphop failed: {error:#}"),
                         );
                     }
@@ -472,6 +450,51 @@ impl Reassembly {
     }
 }
 
+/// [`UdpMask::seal_packet`] on borrowed parts (the masked socket calls it per packet).
+fn seal_packet(
+    obfs: Option<&Obfs>,
+    layers: &UdpLayers,
+    peer: SocketAddr,
+    payload: &[u8],
+) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
+    let (mut noise_out, mut buf) = layers.seal(peer, payload)?;
+    if let Some(obfs) = obfs {
+        // Noise sits above salamander in the list, so it is obfuscated too.
+        for noise in &mut noise_out {
+            let mut sealed = Vec::with_capacity(SALT + noise.len());
+            obfs.seal(noise, &mut sealed);
+            *noise = sealed;
+        }
+        let mut sealed = Vec::with_capacity(SALT + buf.len());
+        obfs.seal(&buf, &mut sealed);
+        buf = sealed;
+    }
+    Ok((noise_out, buf))
+}
+
+/// [`UdpMask::open_packet`] on borrowed parts.
+fn open_packet(
+    obfs: Option<&Obfs>,
+    layers: &UdpLayers,
+    peer: SocketAddr,
+    wire: &[u8],
+) -> Option<Vec<u8>> {
+    if !layers.permits(peer.ip()) {
+        return None;
+    }
+    if let Some(obfs) = obfs {
+        let mut buf = wire.to_vec();
+        let len = buf.len();
+        let opened = obfs.open(&mut buf, 0, len, 0);
+        if opened == 0 {
+            return None;
+        }
+        buf.truncate(opened);
+        return layers.open(peer, &buf);
+    }
+    layers.open(peer, wire)
+}
+
 struct Sockets {
     current: Arc<dyn AsyncUdpSocket>,
     /// Still answered on until the next hop.
@@ -510,14 +533,6 @@ impl Masked {
     /// with gecko only a filter can be present (see `compile`).
     fn layered(&self) -> bool {
         !self.layers.is_empty() && self.obfs.as_ref().is_none_or(|obfs| obfs.gecko.is_none())
-    }
-
-    fn mask_view(&self) -> UdpMask {
-        UdpMask {
-            obfs: self.obfs.clone(),
-            hop: None,
-            layers: self.layers.clone(),
-        }
     }
 
     fn hop(&self, hop: &Hop, reopen: &impl Fn() -> Result<std::net::UdpSocket>) -> Result<()> {
@@ -631,11 +646,11 @@ impl Masked {
 
     fn unmask_layers(&self, buffer: &mut [u8], meta: &mut RecvMeta) {
         let stride = meta.stride.max(1);
-        let mask = self.mask_view();
         let mut ready = Vec::new();
         for at in (0..meta.len).step_by(stride) {
             let length = stride.min(meta.len - at);
-            if let Some(plain) = mask.open_packet(meta.addr, &buffer[at..at + length]) {
+            let wire = &buffer[at..at + length];
+            if let Some(plain) = open_packet(self.obfs.as_ref(), &self.layers, meta.addr, wire) {
                 ready.push(plain);
             }
         }
@@ -700,11 +715,10 @@ impl AsyncUdpSocket for Masked {
             .max(1);
 
         if self.layered() {
-            let mask = self.mask_view();
             for packet in transmit.contents.chunks(segment) {
-                let (noises, wire) = mask
-                    .seal_packet(layer_peer, packet)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let (noises, wire) =
+                    seal_packet(self.obfs.as_ref(), &self.layers, layer_peer, packet)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
                 for n in noises {
                     let _ = socket.try_send(&Transmit {
                         destination: transmit.destination,
@@ -962,6 +976,61 @@ mod tests {
                     .contains(&to.ip())
             );
         }
+    }
+
+    // The masked socket seals and opens through borrowed layers (no copy of
+    // the layer list per packet); the wire is the same as `seal_packet`'s.
+    #[tokio::test]
+    async fn masked_socket_carries_layered_datagrams() {
+        let cfg = serde_json::json!([
+            {"type": "mkcp-aes128gcm", "settings": {"password": "inner-kcp-password"}},
+            {"type": "header-dtls"},
+            {"type": "salamander", "settings": {"password": "outer-salamander-pw"}}
+        ]);
+        let client_mask = compile(cfg.clone(), true).unwrap();
+        let server_mask = compile(cfg, false).unwrap();
+        let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let plain_b = b.try_clone().unwrap();
+        let client = client_mask
+            .wrap(a, Some(b_addr), || bail!("no hop"))
+            .unwrap();
+        let server = server_mask
+            .wrap(plain_b.try_clone().unwrap(), None, || bail!("no hop"))
+            .unwrap();
+        for round in 0..3u8 {
+            let payload = vec![round; 900];
+            let transmit = Transmit {
+                destination: b_addr,
+                ecn: None,
+                contents: &payload,
+                segment_size: None,
+                src_ip: None,
+            };
+            let mut poller = client.clone().create_io_poller();
+            loop {
+                std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                    .await
+                    .unwrap();
+                match client.try_send(&transmit) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => break result.unwrap(),
+                }
+            }
+            let mut storage = vec![0u8; 4096];
+            let mut meta = [RecvMeta::default()];
+            let count = std::future::poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut storage)];
+                server.poll_recv(cx, &mut buffers, &mut meta)
+            })
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(meta[0].addr, a_addr);
+            assert_eq!(&storage[..meta[0].len], &payload[..]);
+        }
+        drop(plain_b);
     }
 
     // The layers themselves are tested in xcommon; this checks the order

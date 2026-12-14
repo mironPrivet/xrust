@@ -100,10 +100,7 @@ impl Webhook {
         tag: &str,
     ) {
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            crate::log::emit(
-                crate::log::Level::Warning,
-                "Remnanode route webhook dropped: too many in flight",
-            );
+            crate::log::warn("app/webhook", "route webhook dropped: too many in flight");
             return;
         };
         // Xray does not deduplicate flows without an e-mail.
@@ -149,7 +146,7 @@ impl Webhook {
                 tokio::time::timeout(Duration::from_secs(5), send).await,
                 Ok(Ok(()))
             ) {
-                crate::log::emit(crate::log::Level::Warning, "Remnanode route webhook failed");
+                crate::log::warn("app/webhook", "route webhook failed");
             }
         });
     }

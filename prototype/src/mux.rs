@@ -121,24 +121,132 @@ impl Frame {
 
 fn response(id: u16, target: Option<&Target>, payload: Option<&[u8]>, failed: bool) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(&id.to_be_bytes());
+    put_response(&mut frame, id, target, payload, failed);
+    frame
+}
+
+/// Appends a server frame (a KEEP with data, or an END) to `out`.
+fn put_response(
+    out: &mut Vec<u8>,
+    id: u16,
+    target: Option<&Target>,
+    payload: Option<&[u8]>,
+    failed: bool,
+) {
+    let start = out.len();
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&id.to_be_bytes());
     if payload.is_some() {
-        frame.extend_from_slice(&[KEEP, DATA]);
+        out.extend_from_slice(&[KEEP, DATA]);
     } else {
-        frame.extend_from_slice(&[END, if failed { ERROR } else { 0 }]);
+        out.extend_from_slice(&[END, if failed { ERROR } else { 0 }]);
     }
     if let Some(target) = target {
-        frame.push(UDP);
-        put_target(&mut frame, target);
+        out.push(UDP);
+        put_target(out, target);
     }
-    let metadata_len = (frame.len() - 2) as u16;
-    frame[..2].copy_from_slice(&metadata_len.to_be_bytes());
+    let metadata_len = (out.len() - start - 2) as u16;
+    out[start..start + 2].copy_from_slice(&metadata_len.to_be_bytes());
     if let Some(data) = payload {
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        frame.extend_from_slice(data);
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
     }
-    frame
+}
+
+/// What the server's sub-streams queue for the client.
+pub(crate) enum Reply {
+    /// An encoded frame.
+    Frame(Vec<u8>),
+    /// A UDP reply of sub-stream `id`, encoded by the writer straight into its batch.
+    Udp(u16, Packet),
+}
+
+impl Reply {
+    fn encoded(&self) -> Option<&[u8]> {
+        match self {
+            Self::Frame(frame) => Some(frame),
+            Self::Udp(..) => None,
+        }
+    }
+
+    fn append(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Frame(frame) => out.extend_from_slice(&frame),
+            Self::Udp(id, packet) => {
+                put_response(out, id, Some(&packet.target), Some(&packet.data), false)
+            }
+        }
+    }
+}
+
+/// A batch stops growing at this size (the frames already in it go out whole).
+const BATCH_LIMIT: usize = 32 * 1024;
+/// A batch buffer that grew beyond this is not kept for the next write.
+const BATCH_KEEP: usize = 64 * 1024;
+/// Read buffer of a server Mux connection.
+const READ_BUFFER: usize = 8 * 1024;
+/// The reader sends a datagram of a direct UDP route itself while no more
+/// than this many frames of its size wait in the read buffer.
+const INLINE_FRAMES: usize = 4;
+
+/// Writes `first` and whatever is already queued behind it (up to
+/// [`BATCH_LIMIT`]) with one write and one flush. Frame order and boundaries
+/// are unchanged. A lone pre-encoded frame is written without copying.
+pub(crate) async fn write_queued<T, W>(
+    writer: &mut W,
+    first: T,
+    queue: &mut mpsc::Receiver<T>,
+    batch: &mut Vec<u8>,
+    encoded: impl Fn(&T) -> Option<&[u8]>,
+    mut append: impl FnMut(T, &mut Vec<u8>),
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let next = queue.try_recv().ok();
+    if next.is_none()
+        && let Some(frame) = encoded(&first)
+    {
+        writer.write_all(frame).await?;
+        return writer.flush().await;
+    }
+    batch.clear();
+    append(first, batch);
+    if let Some(next) = next {
+        append(next, batch);
+        while batch.len() < BATCH_LIMIT {
+            let Ok(next) = queue.try_recv() else { break };
+            append(next, batch);
+        }
+    }
+    let result = writer.write_all(batch).await;
+    batch.clear();
+    if batch.capacity() > BATCH_KEEP {
+        *batch = Vec::new();
+    }
+    result?;
+    writer.flush().await
+}
+
+/// [`write_queued`] for a queue of encoded frames.
+pub(crate) async fn write_frames<W>(
+    writer: &mut W,
+    first: Vec<u8>,
+    queue: &mut mpsc::Receiver<Vec<u8>>,
+    batch: &mut Vec<u8>,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    write_queued(
+        writer,
+        first,
+        queue,
+        batch,
+        |frame| Some(frame.as_slice()),
+        |frame, out| out.extend_from_slice(&frame),
+    )
+    .await
 }
 
 enum Input {
@@ -146,11 +254,14 @@ enum Input {
     Udp {
         packets: mpsc::Sender<Packet>,
         target: Target,
+        direct: Arc<udp::Direct>,
     },
 }
 
 impl Input {
-    async fn send(&mut self, target: Option<Target>, data: Vec<u8>) -> Result<()> {
+    /// `inline`: the datagram may go out from the reader itself (nothing
+    /// else is waiting to be read).
+    async fn send(&mut self, target: Option<Target>, data: Vec<u8>, inline: bool) -> Result<()> {
         match self {
             Self::Tcp(stream) => {
                 ensure!(target.is_none(), "UDP target on a TCP Mux stream");
@@ -159,13 +270,26 @@ impl Input {
             Self::Udp {
                 packets,
                 target: default,
+                direct,
             } => {
                 ensure!(data.len() <= 65_507, "oversized UDP packet");
+                // A datagram to the sub-stream's direct route goes out from
+                // here, without waking its task.
+                if inline && direct.try_send(target.as_ref().unwrap_or(default), &data) {
+                    return Ok(());
+                }
                 let packet = Packet {
                     target: target.unwrap_or_else(|| default.clone()),
                     data,
                 };
-                timeout(WRITE_TIMEOUT, packets.send(packet)).await??;
+                // Counted before it is queued, so that the shortcut waits
+                // until the relay has dealt with it.
+                direct.queue();
+                let sent = timeout(WRITE_TIMEOUT, packets.send(packet)).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    direct.unqueue();
+                }
+                sent??;
             }
         }
         Ok(())
@@ -182,7 +306,7 @@ async fn tcp(
     mut input: impl AsyncRead + Unpin,
     context: &Context,
     target: &Target,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<Reply>,
 ) -> Result<()> {
     let backend = &context.backend;
     let sniffing = &context.inbound.sniffing;
@@ -219,7 +343,7 @@ async fn tcp(
             }
             progress.add(size);
             replies
-                .send(response(id, None, Some(&data[..size]), false))
+                .send(Reply::Frame(response(id, None, Some(&data[..size]), false)))
                 .await?;
         }
     };
@@ -231,7 +355,8 @@ async fn udp(
     id: u16,
     packets: mpsc::Receiver<Packet>,
     context: &Context,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<Reply>,
+    direct: &udp::Direct,
 ) -> Result<()> {
     let info = ContextInfo {
         backend: &context.backend,
@@ -239,28 +364,15 @@ async fn udp(
         flow: context.flow(),
         sniffing: &context.inbound.sniffing,
     };
-    let (sender, mut receiver) = mpsc::channel::<Packet>(16);
-    let read = async {
-        while let Some(packet) = receiver.recv().await {
-            replies
-                .send(response(
-                    id,
-                    Some(&packet.target),
-                    Some(&packet.data),
-                    false,
-                ))
-                .await?;
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::try_join!(read, udp::relay_packets(packets, sender, &info))?;
-    Ok(())
+    // Replies go straight into the connection's writer queue.
+    let replies = udp::Replies::Mux(replies.clone(), id);
+    udp::relay_packets_with(packets, replies, &info, Some(direct)).await
 }
 
 fn start(
     workers: &mut JoinSet<u16>,
     context: &Arc<Context>,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<Reply>,
     id: u16,
     network: u8,
     target: Target,
@@ -272,17 +384,19 @@ fn start(
         let worker = workers.spawn(async move {
             let result = tcp(id, read, &context, &target, &replies).await;
             let _ = replies
-                .send(response(id, None, None, result.is_err()))
+                .send(Reply::Frame(response(id, None, None, result.is_err())))
                 .await;
             id
         });
         (Input::Tcp(write), worker)
     } else {
         let (sender, receiver) = mpsc::channel(16);
+        let direct = Arc::new(udp::Direct::default());
+        let shortcut = direct.clone();
         let worker = workers.spawn(async move {
-            let result = udp(id, receiver, &context, &replies).await;
+            let result = udp(id, receiver, &context, &replies, &shortcut).await;
             let _ = replies
-                .send(response(id, None, None, result.is_err()))
+                .send(Reply::Frame(response(id, None, None, result.is_err())))
                 .await;
             id
         });
@@ -290,6 +404,7 @@ fn start(
             Input::Udp {
                 packets: sender,
                 target,
+                direct,
             },
             worker,
         )
@@ -300,9 +415,9 @@ fn start(
     }
 }
 
-async fn dispatch(
-    mut reader: impl AsyncRead + Unpin,
-    replies: mpsc::Sender<Vec<u8>>,
+async fn dispatch<R: AsyncRead + Unpin>(
+    mut reader: tokio::io::BufReader<R>,
+    replies: mpsc::Sender<Reply>,
     context: Arc<Context>,
 ) -> Result<()> {
     let mut sessions = HashMap::<u16, Session>::new();
@@ -313,10 +428,11 @@ async fn dispatch(
     let mux_idle = context.traffic.policy.conn_idle_timeout();
     let idle = tokio::time::sleep(mux_idle);
     tokio::pin!(idle);
+    // The idle deadline moves as a plain value; the timer is re-armed only
+    // when it fires early.
+    let mut last;
     loop {
-        let read = Frame::read(&mut reader);
-        tokio::pin!(read);
-        idle.as_mut().reset(tokio::time::Instant::now() + mux_idle);
+        last = tokio::time::Instant::now();
         let Frame {
             id,
             status,
@@ -324,30 +440,37 @@ async fn dispatch(
             network,
             mut target,
             payload,
-        } = loop {
-            tokio::select! {
-                frame = &mut read => match frame? {
-                    Some(frame) => break frame,
-                    None => return Ok(()),
-                },
-                finished = workers.join_next_with_id(), if !workers.is_empty() => {
-                    match finished {
-                        Some(Ok((task, id))) => {
-                            if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
-                                sessions.remove(&id);
+        } = {
+            let read = Frame::read(&mut reader);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    frame = &mut read => match frame? {
+                        Some(frame) => break frame,
+                        None => return Ok(()),
+                    },
+                    finished = workers.join_next_with_id(), if !workers.is_empty() => {
+                        match finished {
+                            Some(Ok((task, id))) => {
+                                if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
+                                    sessions.remove(&id);
+                                }
                             }
+                            // A panicked worker must not hold its slot forever.
+                            Some(Err(error)) if !error.is_cancelled() => {
+                                let task = error.id();
+                                sessions.retain(|_, entry| entry.worker.id() != task);
+                            }
+                            _ => {}
                         }
-                        // A panicked worker must not hold its slot forever.
-                        Some(Err(error)) if !error.is_cancelled() => {
-                            let task = error.id();
-                            sessions.retain(|_, entry| entry.worker.id() != task);
-                        }
-                        _ => {}
+                        last = tokio::time::Instant::now();
                     }
-                    idle.as_mut().reset(tokio::time::Instant::now() + mux_idle);
-                }
-                _ = &mut idle, if workers.is_empty() => {
-                    return Ok(());
+                    _ = &mut idle, if workers.is_empty() => {
+                        if last.elapsed() >= mux_idle {
+                            return Ok(());
+                        }
+                        idle.as_mut().reset(last + mux_idle);
+                    }
                 }
             }
         };
@@ -371,11 +494,15 @@ async fn dispatch(
         if status == NEW {
             if let Some(old) = sessions.remove(&id) {
                 old.worker.abort();
-                replies.send(response(id, None, None, true)).await?;
+                replies
+                    .send(Reply::Frame(response(id, None, None, true)))
+                    .await?;
                 continue;
             }
             if sessions.len() >= MAX_SESSIONS {
-                replies.send(response(id, None, None, true)).await?;
+                replies
+                    .send(Reply::Frame(response(id, None, None, true)))
+                    .await?;
                 continue;
             }
             if online.is_none() {
@@ -397,7 +524,9 @@ async fn dispatch(
             match sessions.get_mut(&id) {
                 // Unknown session: Go answers with a clean END.
                 None => {
-                    replies.send(response(id, None, None, false)).await?;
+                    replies
+                        .send(Reply::Frame(response(id, None, None, false)))
+                        .await?;
                     continue;
                 }
                 // Input already closed by the client's END: data is dropped.
@@ -405,7 +534,11 @@ async fn dispatch(
                 Some(Session {
                     input: Some(input), ..
                 }) => {
-                    if input.send(target, data).await.is_ok() {
+                    // With a backlog already read, the sub-stream's task
+                    // sends, so that reading goes on in parallel; without
+                    // one, the reader sends itself and saves a task wakeup.
+                    let inline = reader.buffer().len() <= INLINE_FRAMES * (data.len() + 16);
+                    if input.send(target, data, inline).await.is_ok() {
                         continue;
                     }
                 }
@@ -413,7 +546,9 @@ async fn dispatch(
             if let Some(session) = sessions.remove(&id) {
                 session.worker.abort();
             }
-            replies.send(response(id, None, None, true)).await?;
+            replies
+                .send(Reply::Frame(response(id, None, None, true)))
+                .await?;
         }
     }
 }
@@ -424,18 +559,31 @@ pub async fn relay(
     context: Context,
     mut vision: Option<Uuid>,
 ) -> Result<()> {
-    let (replies, mut output) = mpsc::channel::<Vec<u8>>(32);
+    let (replies, mut output) = mpsc::channel::<Reply>(32);
     let write = async {
-        while let Some(frame) = output.recv().await {
+        let mut batch = Vec::new();
+        while let Some(reply) = output.recv().await {
             if let Some(id) = vision.take() {
+                let mut frame = Vec::new();
+                reply.append(&mut frame);
                 vision_first(&mut writer, id, &frame).await?;
             } else {
-                writer.write_all(&frame).await?;
-                writer.flush().await?;
+                write_queued(
+                    &mut writer,
+                    reply,
+                    &mut output,
+                    &mut batch,
+                    Reply::encoded,
+                    Reply::append,
+                )
+                .await?;
             }
         }
         Ok::<_, anyhow::Error>(())
     };
+    // Frames are read a few bytes at a time; a small buffer saves a pass
+    // through the transport (WebSocket, TLS, split lock) for each of them.
+    let reader = tokio::io::BufReader::with_capacity(READ_BUFFER, reader);
     tokio::select! {
         result = dispatch(reader, replies, Arc::new(context)) => result,
         result = write => result,
@@ -701,6 +849,7 @@ impl MuxWorker {
             let active = active;
             let closed = closed;
             tokio::spawn(async move {
+                let mut batch = Vec::new();
                 let idle = tokio::time::sleep(CLIENT_IDLE_TIMEOUT);
                 tokio::pin!(idle);
                 loop {
@@ -709,8 +858,9 @@ impl MuxWorker {
                             let Some(frame) = frame else {
                                 break;
                             };
-                            if writer.write_all(&frame).await.is_err()
-                                || writer.flush().await.is_err()
+                            if write_frames(&mut writer, frame, &mut rx, &mut batch)
+                                .await
+                                .is_err()
                             {
                                 break;
                             }
@@ -1089,6 +1239,127 @@ impl MuxClient {
 mod tests {
     use super::*;
 
+    /// Records each write and flush.
+    #[derive(Default)]
+    struct Recorder {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes.push(data.to_vec());
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn udp_target() -> Target {
+        Target {
+            host: crate::routing::Host::Ip(std::net::Ipv4Addr::new(9, 9, 9, 9).into()),
+            port: 53,
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_replies_go_out_in_one_write_in_order() {
+        let (tx, mut rx) = mpsc::channel::<Reply>(64);
+        let packet = |n: u8| Packet {
+            target: udp_target(),
+            data: vec![n; 100],
+        };
+        tx.send(Reply::Udp(2, packet(2))).await.unwrap();
+        tx.send(Reply::Frame(response(3, None, None, true)))
+            .await
+            .unwrap();
+        tx.send(Reply::Udp(4, packet(4))).await.unwrap();
+        let mut expected = response(1, Some(&udp_target()), Some(&[1; 100]), false);
+        expected.extend(response(2, Some(&udp_target()), Some(&[2; 100]), false));
+        expected.extend(response(3, None, None, true));
+        expected.extend(response(4, Some(&udp_target()), Some(&[4; 100]), false));
+        let mut out = Recorder::default();
+        let mut batch = Vec::new();
+        let encoded = Reply::encoded;
+        write_queued(
+            &mut out,
+            Reply::Udp(1, packet(1)),
+            &mut rx,
+            &mut batch,
+            encoded,
+            Reply::append,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.writes, vec![expected]);
+        assert_eq!(out.flushes, 1);
+        // A lone encoded frame is written as it is.
+        let frame = response(5, None, None, false);
+        write_queued(
+            &mut out,
+            Reply::Frame(frame.clone()),
+            &mut rx,
+            &mut batch,
+            encoded,
+            Reply::append,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.writes[1], frame);
+        assert_eq!(out.flushes, 2);
+    }
+
+    #[tokio::test]
+    async fn batches_stop_at_the_limit_and_large_buffers_are_dropped() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let frames: Vec<Vec<u8>> = (0..40u8).map(|n| vec![n; 20_000]).collect();
+        for frame in &frames[1..] {
+            tx.send(frame.clone()).await.unwrap();
+        }
+        let mut out = Recorder::default();
+        let mut batch = Vec::new();
+        let mut first = Some(frames[0].clone());
+        while let Some(frame) = first.take().or_else(|| rx.try_recv().ok()) {
+            write_frames(&mut out, frame, &mut rx, &mut batch)
+                .await
+                .unwrap();
+            assert!(batch.capacity() <= BATCH_KEEP);
+        }
+        // Each write holds whole frames and stops once it passed the limit.
+        assert!(out.writes.len() < frames.len());
+        for write in &out.writes {
+            assert_eq!(write.len() % 20_000, 0);
+            assert!(write.len() < BATCH_LIMIT + 20_000);
+        }
+        assert_eq!(out.writes.concat(), frames.concat());
+    }
+
+    #[test]
+    fn put_response_appends_like_response() {
+        let mut out = vec![7, 7];
+        put_response(&mut out, 9, Some(&udp_target()), Some(b"x"), false);
+        assert_eq!(&out[..2], &[7, 7]);
+        assert_eq!(
+            &out[2..],
+            &response(9, Some(&udp_target()), Some(b"x"), false)[..]
+        );
+    }
+
     fn frame_wire(
         id: u16,
         status: u8,
@@ -1455,5 +1726,69 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(p2.data, b"ping-2");
+    }
+
+    /// Datagrams of a sub-stream reach the destination in order, whether the
+    /// connection's reader sends them itself or the sub-stream's task does
+    /// (first packets while the route opens, bursts, packets after a pause).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn server_mux_udp_keeps_datagram_order_across_the_shortcut() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+        let (sr, sw) = tokio::io::split(server_end);
+        let ctx = test_mux_context(sink_addr);
+        tokio::spawn(async move {
+            let _ = relay(sr, sw, ctx, None).await;
+        });
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        tokio::spawn(async move {
+            let mut sink = [0; 4096];
+            while client_read.read(&mut sink).await.unwrap_or(0) != 0 {}
+        });
+        let target = Target::socket(sink_addr);
+        let gid = xudp_global_id("udp:127.0.0.1:50001");
+        const COUNT: u32 = 3000;
+        let mut wire = Vec::new();
+        let mut sent = 0u32;
+        let frame = |wire: &mut Vec<u8>, n: u32| {
+            let data = n.to_be_bytes();
+            wire.extend(if n == 0 {
+                encode_new_udp(5, &target, &gid, Some(&data))
+            } else {
+                encode_keep_udp(5, &target, &data)
+            });
+        };
+        // A burst, then single frames with pauses, then a burst again.
+        for round in 0..3 {
+            let burst = if round == 1 { 1 } else { COUNT / 3 };
+            let singles = if round == 1 { COUNT / 3 } else { 0 };
+            for _ in 0..burst {
+                frame(&mut wire, sent);
+                sent += 1;
+            }
+            client_write.write_all(&wire).await.unwrap();
+            wire.clear();
+            for _ in 0..singles.saturating_sub(1) {
+                frame(&mut wire, sent);
+                sent += 1;
+                client_write.write_all(&wire).await.unwrap();
+                wire.clear();
+                if sent % 7 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        let mut next = 0u32;
+        let mut buf = [0u8; 64];
+        // Loopback may drop under a burst, but never reorders: what arrives
+        // must ascend.
+        while let Ok(Ok(size)) = timeout(Duration::from_millis(500), sink.recv(&mut buf)).await {
+            assert_eq!(size, 4);
+            let n = u32::from_be_bytes(buf[..4].try_into().unwrap());
+            assert!(n >= next, "datagram {n} after {}", next - 1);
+            next = n + 1;
+        }
+        assert_eq!(next, sent, "the last datagram arrives");
     }
 }

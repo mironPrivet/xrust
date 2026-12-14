@@ -1425,8 +1425,8 @@ async fn cmd_add_rules(args: &[String]) -> Result<String> {
         if let Some(routing) = doc.get("routing").and_then(Value::as_object) {
             for key in ["balancers", "domainStrategy", "domainMatcher"] {
                 if routing.contains_key(key) {
-                    crate::log::emit(
-                        crate::log::Level::Warning,
+                    crate::log::warn(
+                        "infra/conf",
                         &format!(
                             "routing.{key} in {file} is ignored by adrules (only rules are sent)"
                         ),
@@ -1773,7 +1773,7 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "vless-in".to_owned(),
-                Arc::new(RwLock::new(HashMap::from([(
+                Arc::new(RwLock::new(crate::state::UserMap::from_iter([(
                     user_key(seed_uid),
                     seed_user,
                 )]))),
@@ -2061,7 +2061,7 @@ mod tests {
         let state = Arc::new(State {
             inbounds: RwLock::new(HashMap::from([(
                 "abs-in".to_owned(),
-                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(RwLock::new(Default::default())),
             )])),
             ss2022: RwLock::default(),
             shadowsocks: RwLock::default(),

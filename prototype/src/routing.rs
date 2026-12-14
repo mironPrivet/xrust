@@ -854,6 +854,18 @@ enum OnDemandStep {
     NeedsDns { resume_rule_idx: usize },
 }
 
+/// A route that waits for the destination's addresses.
+enum Pending {
+    /// IPOnDemand: an `ip` rule at `resume_rule_idx` needs them.
+    OnDemand {
+        gen_before: u64,
+        resume_rule_idx: usize,
+        trie_hit: Option<usize>,
+    },
+    /// IPIfNonMatch: nothing matched the name.
+    OnMiss { gen_before: u64 },
+}
+
 pub struct Router {
     policy: RwLock<Policy>,
     /// Monotonically incremented whenever `policy.rules` or the `Policy` snapshot changes.
@@ -864,6 +876,8 @@ pub struct Router {
     /// Outside `Policy`: received hints outlive a hot-reload.
     hints: Arc<crate::hints::HintCache>,
     hints_enabled: AtomicBool,
+    /// Short-lived answers of the system resolver (names without a `dns` server).
+    system_dns: dns::SystemCache,
 }
 
 pub struct PreparedRouterPolicy(Policy);
@@ -993,6 +1007,8 @@ impl Router {
     /// Fast Rebind handler triggered on OS network / route / IP changes or
     /// explicit `on_network_changed()` calls.
     pub fn on_network_changed(&self) {
+        // Another network may well have another resolver and other answers.
+        self.system_dns.clear();
         let policy = self.policy.read().unwrap();
         for egress in policy.outbounds.values() {
             egress.on_network_changed();
@@ -1228,6 +1244,7 @@ impl Router {
             observer_changed: Arc::new(tokio::sync::Notify::new()),
             hints: Arc::new(crate::hints::HintCache::new()),
             hints_enabled: AtomicBool::new(true),
+            system_dns: dns::SystemCache::default(),
         })
     }
 
@@ -1318,11 +1335,35 @@ impl Router {
                     .collect());
             }
         }
-        let mut addresses = target.addresses().await?;
+        let mut addresses = match &target.host {
+            Host::Name(name) => self.system_lookup(name, target.port).await?,
+            Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
+        };
         if ipv4_only {
             addresses.retain(SocketAddr::is_ipv4);
         }
         Ok(addresses)
+    }
+
+    /// `getaddrinfo` through [`dns::SystemCache`]: a burst of connections to one
+    /// name costs one lookup, failures included.
+    async fn system_lookup(&self, name: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        if let Some(ips) = self.system_dns.get(name) {
+            ensure!(!ips.is_empty(), "failed to resolve {name} (cached)");
+            return Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+        }
+        match lookup_host((name, port)).await {
+            Ok(addresses) => {
+                let addresses: Vec<SocketAddr> = addresses.collect();
+                let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
+                self.system_dns.insert(name, Some(&ips));
+                Ok(addresses)
+            }
+            Err(error) => {
+                self.system_dns.insert(name, None);
+                Err(error.into())
+            }
+        }
     }
 
     /// The addresses to dial a server at, as an outbound's `domainStrategy` says.
@@ -1477,7 +1518,7 @@ impl Router {
     pub(crate) fn add_rules(&self, configs: Vec<RuleConfig>, should_append: bool) -> Result<()> {
         // Compile before locking: reading geodata takes long enough that holding
         // the write lock would stall routing on every worker thread.
-        let mut geodata = Geodata::default();
+        let mut geodata = Geodata::shared();
         let mut domain_index = DomainTrie::new();
         let mut compiled = Vec::new();
         for cfg in configs
@@ -1870,6 +1911,9 @@ impl Router {
         let net_bit = network_bit(network);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
+        // Set from the policy that picked the route.
+        let mut open: bool;
+        let mut system_dns: bool;
         let mut loopback_hops = 0u8;
         let (tag, egress, action, balancer) = loop {
             let query = Query {
@@ -1921,52 +1965,24 @@ impl Router {
                 };
                 Ok((tag.into_owned(), egress, action, balancer_tag))
             };
-            let resolve_before = self.policy.read().unwrap().resolve_before;
-            let (tag, egress, action, balancer) = if resolve_before && initial_ip.is_none() {
-                let first_pass = {
-                    let policy = self.policy.read().unwrap();
-                    let gen_before = self.rules_gen.load(Acquire);
+            // One read guard decides the route unless it needs a DNS answer first.
+            let step = {
+                let policy = self.policy.read().unwrap();
+                let gen_before = self.rules_gen.load(Acquire);
+                open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                system_dns = policy.dns.is_none();
+                if policy.resolve_before && initial_ip.is_none() {
                     let trie_hit = policy.trie_hit(&query);
                     match policy.match_on_demand_pass(&query, 0, trie_hit, resolved_ips.as_deref())
                     {
                         OnDemandStep::Matched(matched) => Ok(resolve_matched(&policy, matched)?),
-                        OnDemandStep::NeedsDns { resume_rule_idx } => {
-                            Err((gen_before, resume_rule_idx, trie_hit))
-                        }
+                        OnDemandStep::NeedsDns { resume_rule_idx } => Err(Pending::OnDemand {
+                            gen_before,
+                            resume_rule_idx,
+                            trie_hit,
+                        }),
                     }
-                };
-                match first_pass {
-                    Ok(res) => res,
-                    Err((gen_before, resume_rule_idx, trie_hit)) => {
-                        let addrs = self
-                            .resolve(route_target, true, false)
-                            .await
-                            .unwrap_or_default();
-                        let ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
-                        resolved_ips = Some(ips);
-                        let policy = self.policy.read().unwrap();
-                        let (start_idx, effective_trie_hit) =
-                            if self.rules_gen.load(Acquire) == gen_before {
-                                (resume_rule_idx, trie_hit)
-                            } else {
-                                (0, policy.trie_hit(&query))
-                            };
-                        let matched = match policy.match_on_demand_pass(
-                            &query,
-                            start_idx,
-                            effective_trie_hit,
-                            resolved_ips.as_deref(),
-                        ) {
-                            OnDemandStep::Matched(matched) => matched,
-                            OnDemandStep::NeedsDns { .. } => unreachable!(),
-                        };
-                        resolve_matched(&policy, matched)?
-                    }
-                }
-            } else {
-                let fast = {
-                    let policy = self.policy.read().unwrap();
-                    let gen_before = self.rules_gen.load(Acquire);
+                } else {
                     let direct_hit = policy.match_direct(&query, initial_ip);
                     if direct_hit.is_some()
                         || !(policy.resolve_on_miss
@@ -1975,26 +1991,58 @@ impl Router {
                     {
                         Ok(resolve_matched(&policy, direct_hit)?)
                     } else {
-                        Err(gen_before)
+                        Err(Pending::OnMiss { gen_before })
                     }
-                };
-                match fast {
-                    Ok(res) => res,
-                    Err(gen_before) => {
-                        let addrs = self
-                            .resolve(route_target, true, false)
-                            .await
-                            .unwrap_or_default();
-                        let policy = self.policy.read().unwrap();
-                        let matched_rule_idx = if self.rules_gen.load(Acquire) == gen_before {
-                            policy.match_ip_pass(&query, &addrs)
+                }
+            };
+            let (tag, egress, action, balancer) = match step {
+                Ok(res) => res,
+                Err(Pending::OnDemand {
+                    gen_before,
+                    resume_rule_idx,
+                    trie_hit,
+                }) => {
+                    let addrs = self
+                        .resolve(route_target, true, false)
+                        .await
+                        .unwrap_or_default();
+                    let ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
+                    resolved_ips = Some(ips);
+                    let policy = self.policy.read().unwrap();
+                    system_dns &= policy.dns.is_none();
+                    let (start_idx, effective_trie_hit) =
+                        if self.rules_gen.load(Acquire) == gen_before {
+                            (resume_rule_idx, trie_hit)
                         } else {
-                            policy
-                                .match_direct(&query, initial_ip)
-                                .or_else(|| policy.match_ip_pass(&query, &addrs))
+                            (0, policy.trie_hit(&query))
                         };
-                        resolve_matched(&policy, matched_rule_idx)?
-                    }
+                    let matched = match policy.match_on_demand_pass(
+                        &query,
+                        start_idx,
+                        effective_trie_hit,
+                        resolved_ips.as_deref(),
+                    ) {
+                        OnDemandStep::Matched(matched) => matched,
+                        OnDemandStep::NeedsDns { .. } => unreachable!(),
+                    };
+                    resolve_matched(&policy, matched)?
+                }
+                Err(Pending::OnMiss { gen_before }) => {
+                    let addrs = self
+                        .resolve(route_target, true, false)
+                        .await
+                        .unwrap_or_default();
+                    resolved_ips = Some(addrs.iter().map(SocketAddr::ip).collect());
+                    let policy = self.policy.read().unwrap();
+                    system_dns &= policy.dns.is_none();
+                    let matched_rule_idx = if self.rules_gen.load(Acquire) == gen_before {
+                        policy.match_ip_pass(&query, &addrs)
+                    } else {
+                        policy
+                            .match_direct(&query, initial_ip)
+                            .or_else(|| policy.match_ip_pass(&query, &addrs))
+                    };
+                    resolve_matched(&policy, matched_rule_idx)?
                 }
             };
             if let Egress::Loopback(next_inbound) = egress.as_ref() {
@@ -2059,10 +2107,16 @@ impl Router {
             && direct.dialer_proxy().is_none()
         {
             // The private-network guard protects a server from its users, not a
-            // client from the applications on its own host.
-            let open =
-                self.allow.is_some() || self.policy.read().unwrap().local.contains(flow.inbound);
-            addresses = direct.addresses(self, connect_target, open).await?;
+            // client from the applications on its own host (`open`).
+            //
+            // Routing has just asked the system resolver for this very name (no
+            // `dns` section); a freedom that would ask it again dials that answer.
+            let prefetched = resolved_ips.as_deref().filter(|ips| {
+                system_dns && !ips.is_empty() && std::ptr::eq(connect_target, route_target)
+            });
+            addresses = direct
+                .addresses_prefetched(self, connect_target, open, prefetched)
+                .await?;
             addresses.retain(|address| {
                 self.allow
                     .as_ref()
@@ -2135,6 +2189,33 @@ mod tests {
         ];
         let routing: RoutingConfig = serde_json::from_value(routing).unwrap();
         Router::new(routing, outbounds, None, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn system_answers_are_cached_briefly_and_dropped_on_network_change() {
+        let router = test_router(json!({}));
+        let target = Target {
+            host: Host::Name("localhost".into()),
+            port: 80,
+        };
+        let first = router.resolve(&target, true, false).await.unwrap();
+        assert!(!first.is_empty());
+        // Seen by the cache: a planted answer is returned without asking the system.
+        router
+            .system_dns
+            .insert("localhost", Some(&["192.0.2.9".parse().unwrap()]));
+        let cached = router.resolve(&target, true, false).await.unwrap();
+        assert_eq!(cached, ["192.0.2.9:80".parse::<SocketAddr>().unwrap()]);
+        router.on_network_changed();
+        assert_eq!(router.resolve(&target, true, false).await.unwrap(), first);
+        // A failure is remembered too, and reported as one.
+        let dead = Target {
+            host: Host::Name("system-cache.invalid".into()),
+            port: 80,
+        };
+        assert!(router.resolve(&dead, true, false).await.is_err());
+        assert!(router.system_dns.get("system-cache.invalid").is_some());
+        assert!(router.resolve(&dead, true, false).await.is_err());
     }
 
     fn flow<'a>(peer: &str, listener: &str, email: &'a str) -> Flow<'a> {

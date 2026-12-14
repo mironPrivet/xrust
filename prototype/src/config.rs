@@ -113,8 +113,8 @@ pub(crate) fn warn_unknown_fields(value: Option<&serde_json::Value>, known: &[&s
         return;
     };
     for name in object.keys().filter(|name| !known.contains(&name.as_str())) {
-        crate::log::emit(
-            crate::log::Level::Warning,
+        crate::log::warn(
+            "infra/conf",
             &format!("{what}: ignoring unknown field {name:?}"),
         );
     }
@@ -423,8 +423,8 @@ fn check_api_tcp(address: SocketAddr, allow_remote: bool) -> Result<()> {
         "api.listen {address} is not loopback; the gRPC API has no authentication. \
          Set api.allowRemote=true or XRUST_API_ALLOW_REMOTE=1 to expose it deliberately"
     );
-    crate::log::emit(
-        crate::log::Level::Warning,
+    crate::log::warn(
+        "app/commander",
         &format!("gRPC API is exposed on {address} without authentication"),
     );
     Ok(())
@@ -1452,8 +1452,8 @@ impl SocketOptions {
     /// implemented for this inbound type.
     pub(crate) fn warn_unimplemented_inbound(&self, what: &str) {
         if self.accept_proxy_protocol {
-            crate::log::emit(
-                crate::log::Level::Warning,
+            crate::log::warn(
+                "infra/conf",
                 &format!(
                     "{what}: acceptProxyProtocol is not implemented; the PROXY header will be parsed as payload"
                 ),
@@ -1947,6 +1947,18 @@ async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config
     load_value(value).await
 }
 
+/// Like [`load_many`], and hands the merged JSON to `inspect` before it is
+/// consumed: the files are read and parsed once, and the tree (about 0.8 KB per
+/// client) is not kept for what little a caller needs from it later.
+pub async fn load_many_with<T>(
+    arguments: &[String],
+    inspect: impl FnOnce(&serde_json::Value) -> T,
+) -> Result<(Config, T)> {
+    let value = read_and_merge(arguments).await?;
+    let seen = inspect(&value);
+    Ok((load_value(value).await?, seen))
+}
+
 /// Xray applies `env` by mutating the process environment, but config loading
 /// happens after Tokio has started its worker threads. `setenv` would race with
 /// any concurrent `getenv` in this process or its libraries, so a non-empty
@@ -2206,7 +2218,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
     )?;
     // The original isolated test fixture runs both flows with the same UUID.
     let id = Uuid::parse_str(&config.uuid)?;
-    let users = Arc::new(RwLock::new(HashMap::from([(
+    let users = Arc::new(RwLock::new(crate::state::UserMap::from_iter([(
         id,
         User::new("".into(), "")?,
     )])));
@@ -2719,8 +2731,8 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         } else {
             // Xray loads this and the flow simply never works there; one default flow
             // for every client of a panel inbound must not stop the whole profile.
-            crate::log::emit(
-                crate::log::Level::Warning,
+            crate::log::warn(
+                "infra/conf",
                 &format!(
                     "VLESS client {:?}: ignoring flow {flow:?}, Vision needs a TLS or REALITY TCP inbound",
                     client.email
@@ -2813,7 +2825,7 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         fallbacks,
         fragment,
         transport,
-        users: Arc::new(RwLock::new(users)),
+        users: Arc::new(RwLock::new(users.into())),
         socket_options: stream.sockopt,
         sniffing: config.sniffing.unwrap_or_default(),
         decryption,
@@ -3087,8 +3099,8 @@ impl StreamSettings {
     fn drop_foreign_settings(&mut self, network: &str) {
         fn drop_block<T>(block: &mut Option<T>, name: &str, network: &str) {
             if block.take().is_some() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "infra/conf",
                     &format!("streamSettings: ignoring {name} on a {network} inbound"),
                 );
             }
@@ -3171,16 +3183,16 @@ impl StreamSettings {
         self.drop_foreign_settings(&network);
         if security != "tls" {
             if self.tls_settings.take().is_some() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "infra/conf",
                     "streamSettings: ignoring tlsSettings without security \"tls\"",
                 );
             }
         }
         if security != "reality" {
             if self.reality_settings.take().is_some() {
-                crate::log::emit(
-                    crate::log::Level::Warning,
+                crate::log::warn(
+                    "infra/conf",
                     "streamSettings: ignoring realitySettings without security \"reality\"",
                 );
             }
@@ -3410,12 +3422,15 @@ pub(crate) fn tls_provider(
         "1.2" | "1.3" | "1.0" | "1.1" => max_version,
         _ => "",
     };
-    match (min_version, max_version) {
-        ("" | "1.2", "" | "1.3") => Ok(DEFAULT_PROVIDER),
-        ("" | "1.2", "1.2") => Ok(DEFAULT_TLS12_PROVIDER),
-        ("1.3", "" | "1.3") => Ok(DEFAULT_TLS13_PROVIDER),
+    let mut provider = match (min_version, max_version) {
+        ("" | "1.2", "" | "1.3") => DEFAULT_PROVIDER,
+        ("" | "1.2", "1.2") => return Ok(DEFAULT_TLS12_PROVIDER),
+        ("1.3", "" | "1.3") => DEFAULT_TLS13_PROVIDER,
         _ => bail!("unsupported TLS version range"),
-    }
+    };
+    provider.tls13_cipher_suites =
+        std::borrow::Cow::Borrowed(crate::tls_stream::tls13_cipher_suites());
+    Ok(provider)
 }
 
 fn version(value: &str, default: [u8; 3]) -> Result<[u8; 3]> {
@@ -3493,6 +3508,8 @@ pub(crate) fn reality_tls(
         .map(|id| parse_id(id))
         .collect::<Result<Vec<_>>>()?;
     let mut provider = default_x25519_tls13_reality_provider();
+    provider.tls13_cipher_suites =
+        std::borrow::Cow::Borrowed(crate::tls_stream::tls13_cipher_suites());
     if require_mlkem {
         provider.kx_groups = std::borrow::Cow::Owned(vec![
             rustls_aws_lc_rs::kx_group::X25519MLKEM768,

@@ -246,9 +246,9 @@ mod platform {
         let owned = match open_netlink_socket() {
             Ok(fd) => fd,
             Err(err) => {
-                crate::log::emit(
-                    crate::log::Level::Warning,
-                    &format!("net_monitor: failed to open NETLINK_ROUTE socket: {err}"),
+                crate::log::warn(
+                    "app/netmonitor",
+                    &format!("failed to open NETLINK_ROUTE socket: {err}"),
                 );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
@@ -258,9 +258,9 @@ mod platform {
         let async_fd = match unsafe { AsyncFd::register(owned) } {
             Ok(fd) => fd,
             Err(err) => {
-                crate::log::emit(
-                    crate::log::Level::Warning,
-                    &format!("net_monitor: failed to register netlink fd with Tokio: {err}"),
+                crate::log::warn(
+                    "app/netmonitor",
+                    &format!("failed to register netlink fd with Tokio: {err}"),
                 );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
@@ -320,18 +320,15 @@ mod platform {
                         let _ = tx.try_send(ChangeKind::Overflow);
                     }
                     _ => {
-                        crate::log::emit(
-                            crate::log::Level::Warning,
-                            &format!("net_monitor: recv failed, Fast Rebind stopped: {err}"),
+                        crate::log::warn(
+                            "app/netmonitor",
+                            &format!("recv failed, Fast Rebind stopped: {err}"),
                         );
                         break;
                     }
                 }
             } else {
-                crate::log::emit(
-                    crate::log::Level::Debug,
-                    "net_monitor: socket closed, Fast Rebind stopped",
-                );
+                crate::log::debug("app/netmonitor", "socket closed, Fast Rebind stopped");
                 break;
             }
         }
@@ -518,9 +515,9 @@ mod platform {
             )
         };
         if rc_iface != NO_ERROR {
-            crate::log::emit(
-                crate::log::Level::Warning,
-                &format!("net_monitor: NotifyIpInterfaceChange failed with error {rc_iface}"),
+            crate::log::warn(
+                "app/netmonitor",
+                &format!("NotifyIpInterfaceChange failed with error {rc_iface}"),
             );
         }
 
@@ -534,9 +531,9 @@ mod platform {
             )
         };
         if rc_route != NO_ERROR {
-            crate::log::emit(
-                crate::log::Level::Warning,
-                &format!("net_monitor: NotifyRouteChange2 failed with error {rc_route}"),
+            crate::log::warn(
+                "app/netmonitor",
+                &format!("NotifyRouteChange2 failed with error {rc_route}"),
             );
         }
 
@@ -600,9 +597,9 @@ mod platform {
         let owned = match open_route_socket() {
             Ok(fd) => fd,
             Err(err) => {
-                crate::log::emit(
-                    crate::log::Level::Warning,
-                    &format!("net_monitor: failed to open PF_ROUTE socket: {err}"),
+                crate::log::warn(
+                    "app/netmonitor",
+                    &format!("failed to open PF_ROUTE socket: {err}"),
                 );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
@@ -612,9 +609,9 @@ mod platform {
         let async_fd = match unsafe { AsyncFd::register(owned) } {
             Ok(fd) => fd,
             Err(err) => {
-                crate::log::emit(
-                    crate::log::Level::Warning,
-                    &format!("net_monitor: failed to register PF_ROUTE fd with Tokio: {err}"),
+                crate::log::warn(
+                    "app/netmonitor",
+                    &format!("failed to register PF_ROUTE fd with Tokio: {err}"),
                 );
                 let _ = shutdown.wait_for(|&v| v).await;
                 return;
@@ -673,18 +670,15 @@ mod platform {
                         let _ = tx.try_send(ChangeKind::Overflow);
                     }
                     _ => {
-                        crate::log::emit(
-                            crate::log::Level::Warning,
-                            &format!("net_monitor: recv failed, Fast Rebind stopped: {err}"),
+                        crate::log::warn(
+                            "app/netmonitor",
+                            &format!("recv failed, Fast Rebind stopped: {err}"),
                         );
                         break;
                     }
                 }
             } else {
-                crate::log::emit(
-                    crate::log::Level::Debug,
-                    "net_monitor: socket closed, Fast Rebind stopped",
-                );
+                crate::log::debug("app/netmonitor", "socket closed, Fast Rebind stopped");
                 break;
             }
         }

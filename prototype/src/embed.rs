@@ -74,14 +74,11 @@ pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> 
     match std::panic::catch_unwind(|| Instance::start_json(json)) {
         Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
         Ok(Err(err)) => {
-            crate::log::emit(
-                crate::log::Level::Error,
-                &format!("xrust_start_json failed: {err:#}"),
-            );
+            crate::log::error("core/embed", &format!("xrust_start_json failed: {err:#}"));
             std::ptr::null_mut()
         }
         Err(_) => {
-            crate::log::emit(crate::log::Level::Error, "xrust_start_json panicked");
+            crate::log::error("core/embed", "xrust_start_json panicked");
             std::ptr::null_mut()
         }
     }
@@ -108,14 +105,14 @@ pub unsafe extern "C" fn xrust_start_with_tun_fd(
     match std::panic::catch_unwind(|| Instance::start_json_with_tun_fd(json, tun_fd)) {
         Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
         Ok(Err(err)) => {
-            crate::log::emit(
-                crate::log::Level::Error,
+            crate::log::error(
+                "core/embed",
                 &format!("xrust_start_with_tun_fd failed: {err:#}"),
             );
             std::ptr::null_mut()
         }
         Err(_) => {
-            crate::log::emit(crate::log::Level::Error, "xrust_start_with_tun_fd panicked");
+            crate::log::error("core/embed", "xrust_start_with_tun_fd panicked");
             std::ptr::null_mut()
         }
     }
@@ -142,14 +139,11 @@ pub unsafe extern "C" fn xrust_reload_json(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inst.reload_json(json))) {
         Ok(Ok(())) => 0,
         Ok(Err(err)) => {
-            crate::log::emit(
-                crate::log::Level::Error,
-                &format!("xrust_reload_json failed: {err:#}"),
-            );
+            crate::log::error("core/embed", &format!("xrust_reload_json failed: {err:#}"));
             -1
         }
         Err(_) => {
-            crate::log::emit(crate::log::Level::Error, "xrust_reload_json panicked");
+            crate::log::error("core/embed", "xrust_reload_json panicked");
             -1
         }
     }
@@ -184,7 +178,8 @@ pub unsafe extern "C" fn xrust_stop(handle: *mut Instance) {
 
 /// Returns the core version string.
 pub fn version() -> &'static str {
-    concat!("XRUST Core ", env!("CARGO_PKG_VERSION"))
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(crate::version::short).as_str()
 }
 
 /// Registers (or clears) the global outbound socket protector callback
@@ -341,7 +336,9 @@ impl Instance {
                         Box::pin(reloader.start_initial(&mut cfg)).await?;
                         // The embedded path has no raw profile here; the parsed
                         // views already hold every configured handler.
-                        reloader.remember_initial(&serde_json::Value::Null).await;
+                        reloader
+                            .remember_initial(std::collections::HashMap::new())
+                            .await;
                         if matches!(cfg.backend.as_ref(), Backend::Native(_)) {
                             services.spawn(balancer::observe_supervise(
                                 cfg.backend.clone(),
@@ -498,11 +495,11 @@ impl Instance {
 
     /// Returns `(name, value)` traffic counters (e.g. `inbound>>>tag>>>traffic>>>uplink`).
     pub fn query_stats(&self, reset: bool) -> Vec<(String, i64)> {
-        let guard = self.stats.counters.lock().unwrap();
-        guard
-            .iter()
-            .map(|(name, counter)| (name.clone(), state::read_counter(counter, reset)))
-            .collect()
+        let mut stats = Vec::new();
+        self.stats.counters.for_each(|name, counter| {
+            stats.push((name.to_owned(), state::read_counter(counter, reset)));
+        });
+        stats
     }
 
     /// Stops the embedded runtime and waits for its thread to exit.

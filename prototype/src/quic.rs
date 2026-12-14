@@ -420,8 +420,8 @@ impl Certificates {
                 loaded
             }
             Err(error) => {
-                crate::log::emit(
-                    crate::log::Level::Error,
+                crate::log::error(
+                    "transport/internet/tls",
                     &format!("certificate reload failed: {error:#}"),
                 );
                 *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =

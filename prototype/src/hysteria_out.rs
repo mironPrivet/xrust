@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::hysteria::{
-    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, STATUS_AUTH_OK, padding,
-    put_varint,
+    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, STATUS_AUTH_OK,
+    encode_whole, padding, put_varint,
 };
 use crate::quic::{self, Congestion, Params};
 use crate::routing::{Router, Target};
@@ -268,9 +268,9 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
     tokio::spawn(async move {
         let error = driver.wait_idle().await;
         if !error.is_h3_no_error() {
-            crate::log::emit(
-                crate::log::Level::Debug,
-                &format!("Hysteria connection to the server closed: {error}"),
+            crate::log::debug(
+                "proxy/hysteria/outbound",
+                &format!("connection to the server closed: {error}"),
             );
         }
     });
@@ -317,10 +317,26 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
 
 /// Hands the datagrams of one connection to their sessions.
 async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Connection>) {
+    // The session of the last whole datagram: the next ones mostly go there
+    // too, without the sessions lock. A weak sender, so that a session that
+    // ends still sees its queue close.
+    let mut last: Option<(u32, mpsc::WeakSender<Reply>)> = None;
     while let Ok(data) = quic.read_datagram().await {
         let Some(datagram) = Datagram::parse(data) else {
             continue;
         };
+        if datagram.count <= 1
+            && let Some((id, packets)) = &last
+            && *id == datagram.session
+        {
+            if let Some(packets) = packets.upgrade() {
+                let data = datagram.data.into();
+                // A full queue drops, as a socket buffer would.
+                let _ = packets.try_send((datagram.address, data));
+                continue;
+            }
+            last = None;
+        }
         let Some(connection) = owner.upgrade() else {
             break;
         };
@@ -328,9 +344,14 @@ async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Conne
         let Some(inbox) = sessions.get_mut(&datagram.session) else {
             continue;
         };
+        if datagram.count <= 1 {
+            last = Some((datagram.session, inbox.packets.downgrade()));
+        }
         if let Some(data) = inbox.fragments.push(&datagram) {
-            // A full queue drops, as a socket buffer would.
-            let _ = inbox.packets.try_send((datagram.address, data.to_vec()));
+            drop(datagram.data);
+            // A full queue drops, as a socket buffer would. The datagram's own
+            // buffer becomes the packet when nothing else holds it.
+            let _ = inbox.packets.try_send((datagram.address, data.into()));
         }
     }
     // The senders go with the connection, which ends the sessions.
@@ -353,6 +374,10 @@ impl Session {
         let address = target.authority();
         ensure!(address.len() <= MAX_ADDRESS, "destination name too long");
         self.next_packet = self.next_packet.wrapping_add(1).max(1);
+        if let Some(whole) = encode_whole(self.id, &address, data, limit) {
+            self.connection.quic.send_datagram_wait(whole).await?;
+            return Ok(());
+        }
         let datagram = Datagram {
             session: self.id,
             packet: 0,

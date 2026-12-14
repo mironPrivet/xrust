@@ -584,7 +584,7 @@ where
     builder
         .initial_window_size(base)
         .initial_connection_window_size(H2_CONNECTION_WINDOW.max(base))
-        .max_send_buffer_size(64 * 1024)
+        .max_send_buffer_size(grpc::SEND_BUFFER)
         .enable_push(false);
     connect_adaptive(
         io,
@@ -614,10 +614,13 @@ where
 {
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::with_budget(budget));
-    let (grown, mut window) = watch::channel(base);
+    // Streams take up a new window as they read (`bdp::StreamWindow`); the receiver
+    // only keeps the estimator running.
+    let (grown, window) = watch::channel(base);
     let ping_pong = connection.ping_pong();
     let measured = received.clone();
     tokio::spawn(async move {
+        let _window = window;
         let estimate = async {
             match ping_pong {
                 Some(ping_pong) => {
@@ -627,21 +630,12 @@ where
             }
         };
         tokio::pin!(estimate);
-        let (mut growing, mut estimating) = (adaptive, true);
-        // As in `grpc::serve`: a window waiting for the previous SETTINGS ACK.
-        let mut unsent = None;
+        let mut estimating = true;
         loop {
-            if unsent.is_some_and(|size| connection.set_initial_window_size(size).is_ok()) {
-                unsent = None;
-            }
             tokio::select! {
-                () = tokio::time::sleep(bdp::SETTINGS_RETRY), if unsent.is_some() => {}
                 result = &mut connection => {
                     if let Err(error) = result {
-                        crate::log::emit(
-                            crate::log::Level::Debug,
-                            &format!("outbound gRPC connection closed: {error}"),
-                        );
+                        crate::log::debug("transport/internet/grpc", &format!("outbound connection closed: {error}"));
                     }
                     break;
                 }
@@ -652,13 +646,6 @@ where
                         break;
                     }
                     estimating = false;
-                }
-                changed = window.changed(), if growing => {
-                    if changed.is_err() {
-                        growing = false;
-                        continue;
-                    }
-                    unsent = Some(*window.borrow_and_update());
                 }
             }
         }

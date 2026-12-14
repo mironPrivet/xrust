@@ -81,10 +81,10 @@ impl ReloadableTlsAcceptor {
                 // Remember the files that failed, so the periodic check does not
                 // repeat the warning until they change again.
                 *reloader.last_mtimes.lock().unwrap() = mtimes;
-                crate::log::emit(
-                    crate::log::Level::Error,
+                crate::log::error(
+                    "transport/internet/tls",
                     &format!(
-                        "TLS certificate reload failed for {} (keeping last known good cert): {error:#}",
+                        "certificate reload failed for {} (keeping last known good cert): {error:#}",
                         reloader.cert_path.display()
                     ),
                 );

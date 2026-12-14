@@ -282,14 +282,15 @@ impl ConfigReloader {
         Ok(())
     }
 
-    /// Records the raw config of the dokodemo/wireguard inbounds started by
-    /// `start_initial`, so the first reload does not tear down an unchanged one.
-    /// `raw` must be the merged JSON the initial `Config` was built from.
-    pub async fn remember_initial(&self, raw: &serde_json::Value) {
+    /// Records the fingerprints ([`udp_fingerprints`]) of the config the process
+    /// started with, so the first reload can tell unchanged UDP inbounds apart.
+    pub async fn remember_initial(&self, prints: HashMap<String, String>) {
         let mut mgr = self.inbounds.lock().await;
+        // The parsed profile names every inbound by its internal key (untagged
+        // ones included); `prints` from the raw tree is the fallback.
         let views = self.state.configured_inbounds.read().unwrap().clone();
         let prints = if views.is_empty() {
-            udp_fingerprints(raw)
+            prints
         } else {
             inbound_fingerprints(&views)
         };
@@ -723,8 +724,8 @@ impl ConfigReloader {
                                     .collect();
                                 carried_ss.insert(tag.clone(), dynamic);
                             } else if !users.read().unwrap().is_empty() {
-                                crate::log::emit(
-                                    crate::log::Level::Warning,
+                                crate::log::warn(
+                                    "app/reload",
                                     &format!(
                                         "Shadowsocks inbound '{}': API users were not carried across a method change",
                                         crate::state::display_tag(&tag)
@@ -825,7 +826,9 @@ impl ConfigReloader {
                         {
                             let mut users = users.write().unwrap();
                             for (key, user) in dynamic {
-                                users.entry(key).or_insert(user);
+                                if !users.contains_key(&key) {
+                                    users.insert(key, user);
+                                }
                             }
                         }
                         summary.inbounds_added += 1;
@@ -909,7 +912,9 @@ impl ConfigReloader {
                         {
                             let mut users = users.write().unwrap();
                             for (id, client) in dynamic {
-                                users.entry(id).or_insert(client);
+                                if !users.contains_key(&id) {
+                                    users.insert(id, client);
+                                }
                             }
                         }
                         summary.inbounds_added += 1;
@@ -952,7 +957,9 @@ impl ConfigReloader {
                         {
                             let mut users = users.write().unwrap();
                             for (auth, client) in dynamic {
-                                users.entry(auth).or_insert(client);
+                                if !users.contains_key(&auth) {
+                                    users.insert(auth, client);
+                                }
                             }
                         }
                         summary.inbounds_added += 1;
@@ -1447,14 +1454,7 @@ impl ConfigReloader {
                             let n = tokio::task::spawn_blocking(move || cert_reloader.check_mtime_all())
                                 .await
                                 .unwrap_or(0);
-                            if n > 0 {
-                                crate::log::emit(
-                                    crate::log::Level::Info,
-                                    &format!(
-                                        "TLS certificate hot-reload: refreshed {n} inbound(s) after file change"
-                                    ),
-                                );
-                            }
+                            report_cert_reload(n);
                         }
                         _ = async {
                             match config_ticker.as_mut() {
@@ -1463,21 +1463,7 @@ impl ConfigReloader {
                             }
                         } => {
                             if let Some(res) = reloader.check_config_mtime_and_reload().await {
-                                match res {
-                                    Ok(s) => crate::log::emit(
-                                        crate::log::Level::Info,
-                                        &format!(
-                                            "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
-                                            s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
-                                        ),
-                                    ),
-                                    Err(err) => crate::log::emit(
-                                        crate::log::Level::Error,
-                                        &format!(
-                                            "config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
-                                        ),
-                                    ),
-                                }
+                                report_reload("file change", &res);
                             }
                         }
                         _ = async {
@@ -1486,31 +1472,18 @@ impl ConfigReloader {
                                 None => std::future::pending::<()>().await,
                             }
                         } => {
-                            match reloader.reload_from_disk().await {
-                                Ok(s) => crate::log::emit(
-                                    crate::log::Level::Info,
-                                    &format!(
-                                        "Config hot-reload (SIGHUP): added={} updated={} removed={} certs={}",
-                                        s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
-                                    ),
-                                ),
-                                Err(err) => {
-                                    crate::log::emit(
-                                        crate::log::Level::Error,
-                                        &format!(
-                                            "config hot-reload (SIGHUP) failed (new routing/policy may already be active; see error): {err:#}"
-                                        ),
-                                    );
-                                    // Still refresh file-backed certs and reopen logs on SIGHUP.
-                                    let cert_reloader = reloader.cert_reloader.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = cert_reloader.reload_all();
-                                        #[cfg(test)]
-                                        let _log = crate::log::test_log_guard();
-                                        let _ = crate::log::restart();
-                                    })
-                                    .await;
-                                }
+                            let res = reloader.reload_from_disk().await;
+                            report_reload("SIGHUP", &res);
+                            if res.is_err() {
+                                // Still refresh file-backed certs and reopen logs on SIGHUP.
+                                let cert_reloader = reloader.cert_reloader.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = cert_reloader.reload_all();
+                                    #[cfg(test)]
+                                    let _log = crate::log::test_log_guard();
+                                    let _ = crate::log::restart();
+                                })
+                                .await;
                             }
                         }
                     }
@@ -1528,14 +1501,7 @@ impl ConfigReloader {
                             let n = tokio::task::spawn_blocking(move || cert_reloader.check_mtime_all())
                                 .await
                                 .unwrap_or(0);
-                            if n > 0 {
-                                crate::log::emit(
-                                    crate::log::Level::Info,
-                                    &format!(
-                                        "TLS certificate hot-reload: refreshed {n} inbound(s) after file change"
-                                    ),
-                                );
-                            }
+                            report_cert_reload(n);
                         }
                         _ = async {
                             match config_ticker.as_mut() {
@@ -1544,27 +1510,41 @@ impl ConfigReloader {
                             }
                         } => {
                             if let Some(res) = reloader.check_config_mtime_and_reload().await {
-                                match res {
-                                    Ok(s) => crate::log::emit(
-                                        crate::log::Level::Info,
-                                        &format!(
-                                            "Config hot-reload (mtime): added={} updated={} removed={} certs={}",
-                                            s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
-                                        ),
-                                    ),
-                                    Err(err) => crate::log::emit(
-                                        crate::log::Level::Error,
-                                        &format!(
-                                            "config hot-reload (mtime) failed (new routing/policy may already be active; see error): {err:#}"
-                                        ),
-                                    ),
-                                }
+                                report_reload("file change", &res);
                             }
                         }
                     }
                 }
             }
         })
+    }
+}
+
+/// Logs the outcome of a configuration reload the way Xray reports one.
+fn report_reload(trigger: &str, result: &Result<ReloadSummary>) {
+    match result {
+        Ok(s) => crate::log::info(
+            "app/reload",
+            &format!(
+                "configuration reloaded ({trigger}): {} inbound(s) added, {} updated, {} removed, {} certificate(s) reloaded",
+                s.inbounds_added, s.inbounds_updated, s.inbounds_removed, s.certs_reloaded
+            ),
+        ),
+        Err(err) => crate::log::error(
+            "app/reload",
+            &format!(
+                "configuration reload failed ({trigger}); new routing/policy may already be active: {err:#}"
+            ),
+        ),
+    }
+}
+
+fn report_cert_reload(refreshed: usize) {
+    if refreshed > 0 {
+        crate::log::info(
+            "transport/internet/tls",
+            &format!("certificate changed on disk, refreshed {refreshed} inbound(s)"),
+        );
     }
 }
 
@@ -1704,14 +1684,16 @@ fn sync_vless_users(
         }
     });
     for (key, new_user) in next_guard.iter() {
-        if let Some(old_user) = old_guard.get_mut(key)
+        if let Some(old_user) = old_guard.get(key)
             && old_user.id == new_user.id
             && old_user.email == new_user.email
             && old_user.vision == new_user.vision
         {
             if old_user.level != new_user.level || old_user.speed_limit != new_user.speed_limit {
-                old_user.level = new_user.level;
-                old_user.speed_limit = new_user.speed_limit;
+                old_guard.update(key, |old_user| {
+                    old_user.level = new_user.level;
+                    old_user.speed_limit = new_user.speed_limit;
+                });
                 let shaper_key = if new_user.email.is_empty() {
                     new_user.id.to_string()
                 } else {
@@ -1901,7 +1883,7 @@ fn inbound_fingerprints(
 /// Fingerprints (raw JSON) of tagged dokodemo/tunnel and wireguard inbounds,
 /// used when only the raw profile is available (dynamic AddInbound and the
 /// legacy startup fallback).
-fn udp_fingerprints(value: &serde_json::Value) -> HashMap<String, String> {
+pub(crate) fn udp_fingerprints(value: &serde_json::Value) -> HashMap<String, String> {
     let mut prints = HashMap::new();
     let mut tagged = |entries: &[serde_json::Value]| {
         for entry in entries {
@@ -2061,7 +2043,7 @@ mod tests {
             cfg.cert_reloader.clone(),
         ));
         reloader.start_initial(&mut cfg).await.unwrap();
-        reloader.remember_initial(json).await;
+        reloader.remember_initial(udp_fingerprints(json)).await;
         (reloader, state, backend)
     }
 
@@ -3361,7 +3343,7 @@ mod tests {
                     .with_id(id),
             );
         }
-        RwLock::new(map)
+        RwLock::new(map.into())
     }
 
     #[tokio::test]
@@ -3407,8 +3389,8 @@ mod tests {
 
     #[test]
     fn sync_hysteria_and_shadowsocks_keep_api_users_marker_logic() {
-        let existing: crate::hysteria::Users = RwLock::new(HashMap::new());
-        let next: crate::hysteria::Users = RwLock::new(HashMap::new());
+        let existing: crate::hysteria::Users = RwLock::new(Default::default());
+        let next: crate::hysteria::Users = RwLock::new(Default::default());
         existing.write().unwrap().insert(
             "api-auth".into(),
             crate::hysteria::Client::new("api-auth".into(), "api@test".into()).unwrap(),

@@ -307,7 +307,8 @@ fn report(result: Result<()>) {
     if let Err(error) = result {
         crate::log::emit(
             crate::log::session_level(&error),
-            &format!("outbound XHTTP stream closed: {error:#}"),
+            "transport/internet/splithttp",
+            &format!("outbound stream closed: {error:#}"),
         );
     }
 }
@@ -408,9 +409,9 @@ impl Packets {
                             moved = Some(next);
                         }
                         // The old connection may still take it.
-                        Some(Err(error)) => crate::log::emit(
-                            crate::log::Level::Debug,
-                            &format!("XHTTP upload stays put: {error:#}"),
+                        Some(Err(error)) => crate::log::debug(
+                            "transport/internet/splithttp",
+                            &format!("upload stays on the old connection: {error:#}"),
                         ),
                         None => {}
                     }
