@@ -73,3 +73,44 @@ jobs:
         run: python3 -m py_compile install.py prototype/test_interop.py prototype/test_node_client.py prototype/test_remnawave.py
       - name: Проверить установщик без работающей ноды
         run: python3 -m unittest discover -s tests -v
+
+  # Совместимость с эталонным Xray-core (docs/СОВМЕСТИМОСТЬ.md): Go-тесты
+  # prototype/abi_tests вызывают ядро через C ABI (cdylib) и разбирают те же
+  # фикстуры prototype/compat/fixtures эталонным парсером Xray, версия которого
+  # закреплена в prototype/abi_tests/go.mod. Только быстрые детерминированные
+  # проверки в памяти: без сети, Docker и бенчмарков.
+  xray-compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Загрузить исходники
+        uses: actions/checkout@v4
+        with:
+          # Теги vN нужны build.rs: по ним считается номер билда ядра (git describe).
+          fetch-depth: 0
+      - name: Установить Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Установить Go из abi_tests/go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: prototype/abi_tests/go.mod
+          cache-dependency-path: prototype/abi_tests/go.sum
+      - name: Получить закреплённую зависимость REALITY
+        run: |
+          git clone https://github.com/ssrlive/reality-rs.git reality-rs
+          git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
+          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
+          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
+      - name: Собрать cdylib для C ABI
+        working-directory: prototype
+        run: cargo build --locked --lib
+      - name: Проверить go.mod/go.sum и форматирование Go
+        working-directory: prototype/abi_tests
+        run: |
+          go mod verify
+          go mod tidy -diff
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+      - name: Go ABI-тесты и фикстуры против эталонного Xray-core
+        working-directory: prototype/abi_tests
+        run: go test -count=1 ./...
