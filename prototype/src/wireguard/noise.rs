@@ -4,6 +4,7 @@
 //! keyed BLAKE2s-128 MAC, and `subtle` for constant-time comparisons.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
@@ -556,6 +557,33 @@ impl Session {
     }
 }
 
+/// Replay and flood state for handshake initiations from one peer. An inbound
+/// shares one instance between every listener port of the inbound, so a
+/// captured initiation cannot be accepted on a sibling port.
+#[derive(Default)]
+pub(crate) struct HandshakeReplay {
+    last_peer_timestamp: [u8; 12],
+    last_initiation_consumed: Option<Instant>,
+}
+
+impl HandshakeReplay {
+    pub(crate) fn accept(&mut self, timestamp: [u8; 12], now: Instant) -> Result<()> {
+        ensure!(
+            timestamp > self.last_peer_timestamp,
+            "replayed or stale handshake initiation timestamp"
+        );
+        ensure!(
+            self.last_initiation_consumed.is_none_or(|previous| now
+                .saturating_duration_since(previous)
+                > HANDSHAKE_INITIATION_RATE),
+            "handshake initiation flood from peer"
+        );
+        self.last_peer_timestamp = timestamp;
+        self.last_initiation_consumed = Some(now);
+        Ok(())
+    }
+}
+
 struct PendingInitiation {
     sender_index: u32,
     ephemeral_priv: [u8; 32],
@@ -575,12 +603,13 @@ pub struct PeerCrypto {
     static_static: [u8; 32],
     reserved: [u8; 3],
     tai64n: Tai64nGenerator,
-    last_peer_timestamp: [u8; 12],
+    /// Shared between all listener ports of an inbound peer; a standalone
+    /// outbound peer owns its own instance.
+    handshake_replay: Arc<Mutex<HandshakeReplay>>,
     cookie: Option<([u8; 16], Instant)>,
     pending: Option<PendingInitiation>,
     mtu: usize,
     attempt_started: Option<Instant>,
-    last_initiation_consumed: Option<Instant>,
     pub current: Option<Session>,
     pub previous: Option<Session>,
     pub next: Option<Session>,
@@ -609,12 +638,11 @@ impl PeerCrypto {
             static_static,
             reserved,
             tai64n: Tai64nGenerator::default(),
-            last_peer_timestamp: [0u8; 12],
+            handshake_replay: Arc::new(Mutex::new(HandshakeReplay::default())),
             cookie: None,
             pending: None,
             mtu: 0,
             attempt_started: None,
-            last_initiation_consumed: None,
             current: None,
             previous: None,
             next: None,
@@ -623,6 +651,11 @@ impl PeerCrypto {
             last_data: None,
             keepalive,
         })
+    }
+
+    /// Makes this peer use the inbound-wide handshake replay and flood state.
+    pub(crate) fn set_shared_handshake_replay(&mut self, replay: Arc<Mutex<HandshakeReplay>>) {
+        self.handshake_replay = replay;
     }
 
     /// Sets the tunnel MTU used to cap transport padding (0 disables the cap).
@@ -858,18 +891,12 @@ impl PeerCrypto {
         ensure!(ts_vec.len() == 12, "invalid TAI64N timestamp length");
         let mut ts = [0u8; 12];
         ts.copy_from_slice(&ts_vec);
-        ensure!(
-            ts > self.last_peer_timestamp,
-            "replayed or stale handshake initiation timestamp"
-        );
-        let now = Instant::now();
-        ensure!(
-            self.last_initiation_consumed
-                .is_none_or(|t| now.saturating_duration_since(t) > HANDSHAKE_INITIATION_RATE),
-            "handshake initiation flood from peer"
-        );
-        self.last_peer_timestamp = ts;
-        self.last_initiation_consumed = Some(now);
+        // One lock covers both the monotonic timestamp and the per-peer rate
+        // check, so concurrent ports cannot both accept the same initiation.
+        self.handshake_replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accept(ts, Instant::now())?;
 
         let mut h = hash2(&parsed.hash, &parsed.encrypted_timestamp);
         let (e_r_priv, e_r_pub) = generate_keypair()?;
