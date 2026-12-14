@@ -96,7 +96,7 @@ enum RunningKind {
         key: (Vec<SocketAddr>, bool, bool),
     },
     Shadowsocks {
-        key: (Vec<SocketAddr>, bool, bool, Option<crate::ss2022::Method>),
+        key: crate::shadowsocks::BindKey,
         users: Arc<crate::shadowsocks::Users>,
         config_users: HashSet<uuid::Uuid>,
         /// The configured method/cipher, to reject carried API users whose
@@ -702,19 +702,21 @@ impl ConfigReloader {
                             carried.insert(tag.clone(), dynamic);
                         }
                         RunningKind::Shadowsocks {
+                            key: old_key,
                             users,
                             config_users,
                             method: old_method,
                             ..
                         } => {
-                            let method_matches = parsed
-                                .shadowsocks
-                                .iter()
-                                .find(|inbound| inbound.tag == tag)
-                                .is_some_and(|inbound| {
-                                    inbound.method.as_str() == old_method.as_str()
-                                });
-                            if method_matches {
+                            let next = parsed.shadowsocks.iter().find(|inbound| inbound.tag == tag);
+                            let credentials_compatible = next.is_some_and(|inbound| {
+                                let new_key = inbound.bind_key();
+                                inbound.method.as_str() == old_method.as_str()
+                                    && old_key.method == new_key.method
+                                    && old_key.many == new_key.many
+                                    && old_key.relay == new_key.relay
+                            });
+                            if credentials_compatible {
                                 let dynamic = users
                                     .read()
                                     .unwrap()
@@ -727,7 +729,7 @@ impl ConfigReloader {
                                 crate::log::warn(
                                     "app/reload",
                                     &format!(
-                                        "Shadowsocks inbound '{}': API users were not carried across a method change",
+                                        "Shadowsocks inbound '{}': API users were not carried across a method or user-mode change",
                                         crate::state::display_tag(&tag)
                                     ),
                                 );
@@ -769,7 +771,10 @@ impl ConfigReloader {
         for inbound in parsed.inbounds {
             let tag = inbound.tag.clone();
             let new_key = VlessBindKey::from_inbound(&inbound);
-            let was_removed = self.state.removed_inbounds.write().unwrap().remove(&tag);
+            // Read-only until this start attempt succeeds. A failed rebind must
+            // leave an API removal marker intact; `start_vless` clears it only
+            // after the new listeners are live.
+            let was_removed = self.state.removed_inbounds.read().unwrap().contains(&tag);
             if let Some(RunningInbound {
                 kind:
                     RunningKind::Vless {
@@ -813,6 +818,9 @@ impl ConfigReloader {
                     crate::start_probes(&updated_arc);
                 }
                 *live.write().unwrap() = updated_arc;
+                if was_removed {
+                    self.state.removed_inbounds.write().unwrap().remove(&tag);
+                }
                 summary.inbounds_updated += 1;
             } else {
                 let pre = prebound_vless.remove(&tag);
@@ -1613,7 +1621,7 @@ fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
             addresses.clone()
         }
         RunningKind::Dokodemo { key } => key.0.clone(),
-        RunningKind::Shadowsocks { key, .. } => key.0.clone(),
+        RunningKind::Shadowsocks { key, .. } => key.addresses.clone(),
         RunningKind::Tun { .. } | RunningKind::ReverseBridge => Vec::new(),
     }
 }
@@ -1834,19 +1842,35 @@ fn settings_fingerprint(entry: &serde_json::Value) -> String {
     if let Some(settings) = copy.get_mut("settings").and_then(|v| v.as_object_mut()) {
         match protocol.as_str() {
             "shadowsocks" => {
-                let relay = settings
+                let method = settings
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::ss2022::Method::parse);
+                // Mirrors `shadowsocks::Inbound::parse`: `clients` replaces
+                // `users`, and an empty client list means single-key mode only
+                // for 2022 ChaCha. A single-key AES inbound has no list at all.
+                let clients = settings
                     .get("clients")
-                    .or_else(|| settings.get("users"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|v| v.first())
-                    .is_some_and(|client| client.get("address").is_some());
+                    .and_then(serde_json::Value::as_array)
+                    .or_else(|| settings.get("users").and_then(serde_json::Value::as_array));
+                let many = clients.is_some_and(|clients| {
+                    !(clients.is_empty() && method.is_some_and(|method| method.is_chacha()))
+                });
+                let relay = method.is_some()
+                    && many
+                    && clients
+                        .and_then(|clients| clients.first())
+                        .and_then(|client| client.get("address"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some();
                 for key in ["clients", "users"] {
                     if let Some(value) = settings.get_mut(key) {
                         *value = serde_json::Value::Array(Vec::new());
                     }
                 }
-                // The first destination selects relay mode; the user list
-                // itself is live-updated and must not force a recreate.
+                // The list itself is live-updated within a mode. The mode is
+                // compiled into the listener and must force a recreate.
+                copy["_xrust_many"] = serde_json::Value::Bool(many);
                 copy["_xrust_relay"] = serde_json::Value::Bool(relay);
             }
             "hysteria" | "hysteria2" => {
@@ -2007,6 +2031,75 @@ mod tests {
         let mut buf = vec![0u8; msg.len()];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(buf, msg);
+    }
+
+    async fn shadowsocks_tcp_accepts(
+        port: u16,
+        keys: &crate::ss2022::Keys,
+        payload: &[u8],
+    ) -> bool {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (accepted, accepted_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = target.accept().await {
+                let _ = accepted.send(());
+                let mut byte = [0u8; 1];
+                let _ = socket.read(&mut byte).await;
+            }
+        });
+        let Ok((_salt, wire, _key)) =
+            keys.request(&crate::routing::Target::socket(target_addr), payload)
+        else {
+            task.abort();
+            return false;
+        };
+        let Ok(mut client) = TcpStream::connect(("127.0.0.1", port)).await else {
+            task.abort();
+            return false;
+        };
+        if client.write_all(&wire).await.is_err() {
+            task.abort();
+            return false;
+        }
+        let ok = tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .is_ok_and(|result| result.is_ok());
+        drop(client);
+        task.abort();
+        ok
+    }
+
+    async fn shadowsocks_udp_echoes(
+        port: u16,
+        keys: &crate::ss2022::Keys,
+        target: SocketAddr,
+        session: u64,
+        packet: u64,
+        payload: &[u8],
+    ) -> bool {
+        let Ok(client) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+            return false;
+        };
+        let Ok(wire) = keys.seal_datagram(
+            session,
+            packet,
+            &crate::routing::Target::socket(target),
+            payload,
+        ) else {
+            return false;
+        };
+        if client.send_to(&wire, ("127.0.0.1", port)).await.is_err() {
+            return false;
+        }
+        let mut buf = vec![0u8; 4096];
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf)).await
+        else {
+            return false;
+        };
+        keys.open_datagram(session, &mut buf[..n])
+            .await
+            .is_ok_and(|reply| reply == payload)
     }
 
     async fn vless_raw_connect(
@@ -3454,6 +3547,28 @@ mod tests {
             settings_fingerprint(&other_user),
             "a user edit must not tear the listener down"
         );
+        let mut single = base.clone();
+        single["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("clients");
+        assert_ne!(
+            settings_fingerprint(&base),
+            settings_fingerprint(&single),
+            "single-key and multi-user 2022 modes need different listeners"
+        );
+        let mut empty_list = base.clone();
+        empty_list["settings"]["clients"] = serde_json::json!([]);
+        assert_ne!(
+            settings_fingerprint(&single),
+            settings_fingerprint(&empty_list),
+            "an empty AES-2022 client list still selects multi-user mode"
+        );
+        assert_eq!(
+            settings_fingerprint(&base),
+            settings_fingerprint(&empty_list),
+            "adding or removing every user in a mode is a live update"
+        );
         assert_ne!(
             settings_fingerprint(&base),
             settings_fingerprint(&ss(
@@ -3467,6 +3582,43 @@ mod tests {
                 "address": "192.0.2.1", "port": 1080}]),
         );
         assert_ne!(settings_fingerprint(&base), settings_fingerprint(&relay));
+
+        let encode_key = |byte: u8| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode([byte; 16])
+        };
+        let server_key = encode_key(1);
+        let user_key = encode_key(2);
+        let inbound_key = |clients: Option<serde_json::Value>| {
+            let mut settings = serde_json::json!({
+                "method": "2022-blake3-aes-128-gcm", "password": server_key.clone(),
+            });
+            if let Some(clients) = clients {
+                settings["clients"] = clients;
+            }
+            let value = serde_json::json!({
+                "tag": "ss", "protocol": "shadowsocks", "port": 18452, "settings": settings,
+            });
+            let crate::config::ParsedInbound::Shadowsocks(inbound) =
+                crate::config::parse_inbound(value, &[]).unwrap()
+            else {
+                panic!("not Shadowsocks");
+            };
+            inbound.bind_key()
+        };
+        let single_key = inbound_key(None);
+        let multi_key = inbound_key(Some(serde_json::json!([
+            {"password": user_key.clone(), "email": "a@test"}
+        ])));
+        let other_key = inbound_key(Some(serde_json::json!([
+            {"password": encode_key(3), "email": "b@test"}
+        ])));
+        let relay_key = inbound_key(Some(serde_json::json!([
+            {"password": user_key, "email": "a@test", "address": "192.0.2.1", "port": 1080}
+        ])));
+        assert_eq!(multi_key, other_key, "user edits keep the same bind mode");
+        assert_ne!(single_key, multi_key);
+        assert_ne!(multi_key, relay_key);
 
         let hysteria = |auth: &str, clients: serde_json::Value| {
             serde_json::json!({
@@ -3644,6 +3796,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_vless_restore_keeps_the_api_removal_marker() {
+        let _log = crate::log::test_log_guard();
+        // Let the OS choose a usable ephemeral port for this bind-conflict
+        // test instead of picking from the fixed test-port band.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "v", "listen": "127.0.0.1", "port": port, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg).await;
+        assert!(reloader.stop_inbound("v").await);
+        state
+            .removed_inbounds
+            .write()
+            .unwrap()
+            .insert("v".to_owned());
+
+        // Make the configured listener impossible to rebind during this reload.
+        let blocker = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let error = reloader
+            .reload_from_json(&cfg.to_string())
+            .await
+            .expect_err("the port is occupied");
+        let _ = error;
+        assert!(
+            state.removed_inbounds.read().unwrap().contains("v"),
+            "a failed restore must not make a removed inbound API-addable again"
+        );
+        assert!(!state.inbounds.read().unwrap().contains_key("v"));
+
+        drop(blocker);
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        assert!(!state.removed_inbounds.read().unwrap().contains("v"));
+        TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("a successful reload restores the listener");
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn a_shadowsocks_server_key_change_recreates_the_listener() {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
@@ -3698,6 +3895,121 @@ mod tests {
             .unwrap();
         drop(client);
         target_task.abort();
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_2022_user_mode_reload_recreates_listener_for_tcp_and_udp() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let _log = crate::log::test_log_guard();
+        let port = loop {
+            let port = free_tcp_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let server = STANDARD.encode([1u8; 16]);
+        let user = STANDARD.encode([2u8; 16]);
+        let method = crate::ss2022::Method::Aes128;
+        let single_keys = crate::ss2022::Keys::parse(method, &server).unwrap();
+        let multi_keys = crate::ss2022::Keys::parse(method, &format!("{server}:{user}")).unwrap();
+        let cfg = |clients: Option<serde_json::Value>| {
+            let mut settings = serde_json::json!({
+                "method": "2022-blake3-aes-128-gcm",
+                "password": server.clone(),
+                "network": "tcp,udp",
+            });
+            if let Some(clients) = clients {
+                settings["clients"] = clients;
+            }
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss", "listen": "127.0.0.1", "port": port,
+                    "protocol": "shadowsocks", "settings": settings,
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg(None)).await;
+        assert!(
+            shadowsocks_tcp_accepts(port, &single_keys, b"single-before").await,
+            "single-key TCP must work before reload"
+        );
+        assert!(
+            shadowsocks_udp_echoes(port, &single_keys, udp_echo_addr, 11, 1, b"single-udp").await,
+            "single-key UDP must work before reload"
+        );
+
+        reloader
+            .reload_from_json(
+                &cfg(Some(serde_json::json!([
+                    {"password": user.clone(), "email": "u@test"}
+                ])))
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            shadowsocks_tcp_accepts(port, &multi_keys, b"multi-tcp").await,
+            "multi-user TCP must work after single -> multi reload"
+        );
+        assert!(
+            shadowsocks_udp_echoes(port, &multi_keys, udp_echo_addr, 12, 2, b"multi-udp").await,
+            "multi-user UDP must work after single -> multi reload"
+        );
+        assert!(
+            !shadowsocks_tcp_accepts(port, &single_keys, b"stale-tcp").await,
+            "single-key TCP credentials must stop working in multi-user mode"
+        );
+        assert!(
+            !shadowsocks_udp_echoes(port, &single_keys, udp_echo_addr, 13, 3, b"stale-udp").await,
+            "single-key UDP packets must stop working in multi-user mode"
+        );
+
+        reloader
+            .reload_from_json(&cfg(None).to_string())
+            .await
+            .unwrap();
+        assert!(
+            shadowsocks_tcp_accepts(port, &single_keys, b"single-again").await,
+            "single-key TCP must work after multi -> single reload"
+        );
+        assert!(
+            shadowsocks_udp_echoes(
+                port,
+                &single_keys,
+                udp_echo_addr,
+                14,
+                4,
+                b"single-again-udp"
+            )
+            .await,
+            "single-key UDP must work after multi -> single reload"
+        );
+        assert!(
+            !shadowsocks_tcp_accepts(port, &multi_keys, b"stale-multi-tcp").await,
+            "multi-user TCP credentials must stop working in single-key mode"
+        );
+        assert!(
+            !shadowsocks_udp_echoes(port, &multi_keys, udp_echo_addr, 15, 5, b"stale-multi-udp")
+                .await,
+            "multi-user UDP packets must stop working in single-key mode"
+        );
+
+        udp_echo_task.abort();
         reloader.stop_all().await;
     }
 
