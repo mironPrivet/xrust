@@ -1,0 +1,79 @@
+{
+  "area": "fakedns",
+  "cases": [
+    {
+      "id": "fakedns-single-pool-object",
+      "kind": "fakedns",
+      "input": {
+        "ipPool": "198.18.0.0/15",
+        "poolSize": 65535
+      },
+      "expect": "accept",
+      "effective": {
+        "pools": 1
+      }
+    },
+    {
+      "id": "fakedns-pool-list",
+      "kind": "fakedns",
+      "input": [
+        {
+          "ipPool": "198.18.0.0/15",
+          "poolSize": 65535
+        },
+        {
+          "ipPool": "fc00::/18",
+          "poolSize": 65535
+        }
+      ],
+      "expect": "accept",
+      "effective": {
+        "pools": 2
+      }
+    },
+    {
+      "id": "fakedns-pool-size-omitted",
+      "kind": "fakedns",
+      "note": "Xray refuses a pool without poolSize when it starts; xrust uses 65535.",
+      "input": {
+        "ipPool": "198.18.0.0/15"
+      },
+      "expect": "reject",
+      "category": "value",
+      "divergence": "fakedns-default-pool-size",
+      "rust": {
+        "expect": "accept",
+        "effective": {
+          "pools": 1
+        }
+      }
+    },
+    {
+      "id": "fakedns-bad-cidr",
+      "kind": "fakedns",
+      "input": {
+        "ipPool": "198.18.0.0/40",
+        "poolSize": 10
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "fakedns-pool-larger-than-subnet",
+      "kind": "fakedns",
+      "input": {
+        "ipPool": "198.18.0.0/30",
+        "poolSize": 100
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "fakedns-wrong-shape",
+      "kind": "fakedns",
+      "input": "198.18.0.0/15",
+      "expect": "reject",
+      "category": "type"
+    }
+  ]
+}

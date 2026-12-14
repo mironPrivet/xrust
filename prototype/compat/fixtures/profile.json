@@ -1,0 +1,195 @@
+{
+  "area": "profile",
+  "cases": [
+    {
+      "id": "profile-empty-object",
+      "kind": "profile",
+      "note": "Remnanode serves {} until the panel sends a profile; both cores idle on it.",
+      "input": {},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-version-range-ok",
+      "kind": "profile",
+      "input": {"version": {"min": "1.8", "max": "99"}},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-version-too-new",
+      "kind": "profile",
+      "input": {"version": {"min": "999"}},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-version-garbage",
+      "kind": "profile",
+      "input": {"version": {"min": "x.y"}},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-global-transport-removed",
+      "kind": "profile",
+      "note": "Xray refuses the removed global transport block; xrust ignores the key (unknown top-level fields are ignored).",
+      "input": {"transport": {"tcpSettings": {}}},
+      "expect": "reject",
+      "category": "value",
+      "divergence": "profile-global-transport",
+      "rust": {"expect": "accept"}
+    },
+    {
+      "id": "profile-vless-minimal",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18900, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "clients": [{"id": "27848739-7e62-4138-9fd3-098a63964b6b", "email": "a@x"}]}}]},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-vless-protocol-case",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18901, "listen": "127.0.0.1", "protocol": "VLESS",
+        "settings": {"decryption": "none", "clients": []}}]},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-vless-null-clients",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18902, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "clients": null}}]},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-vless-missing-decryption",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18903, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"clients": []}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-vless-bad-flow",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18904, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "flow": "xtls-rprx-direct", "clients": []}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-vless-client-encryption",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18905, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "clients": [{"id": "27848739-7e62-4138-9fd3-098a63964b6b", "encryption": "none"}]}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-vless-duplicate-email-case-insensitive",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18906, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "clients": [
+          {"id": "27848739-7e62-4138-9fd3-098a63964b6b", "email": "User@x"},
+          {"id": "0c1e6c1a-6f0e-4c39-a2c4-2a6f5c4c3b1d", "email": "user@X"}]}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-vless-short-id-string",
+      "kind": "profile",
+      "note": "Xray maps a 1-30 byte id to a UUIDv5; xrust only accepts a real UUID.",
+      "input": {"inbounds": [{"tag": "in", "port": 18907, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "clients": [{"id": "alice", "email": "a@x"}]}}]},
+      "expect": "accept",
+      "divergence": "vless-uuidv5-ids",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "profile-inbound-without-port",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "protocol": "vless", "settings": {"decryption": "none", "clients": []}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-reality-over-ws",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "in", "port": 18908, "listen": "127.0.0.1", "protocol": "vless",
+        "settings": {"decryption": "none", "clients": []},
+        "streamSettings": {"network": "ws", "security": "reality", "realitySettings": {
+          "target": "example.com:443", "serverNames": ["example.com"],
+          "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU", "shortIds": [""]}}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-shadowsocks-aead",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "ss", "port": 18909, "listen": "127.0.0.1", "protocol": "shadowsocks",
+        "settings": {"method": "chacha20-ietf-poly1305", "password": "pw", "network": "tcp,udp"}}]},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-shadowsocks-2022-single",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "ss", "port": 18910, "listen": "127.0.0.1", "protocol": "shadowsocks",
+        "settings": {"method": "2022-blake3-aes-128-gcm", "password": "AAECAwQFBgcICQoLDA0ODw==", "network": "tcp"}}]},
+      "expect": "accept"
+    },
+    {
+      "id": "profile-shadowsocks-unknown-method",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "ss", "port": 18911, "listen": "127.0.0.1", "protocol": "shadowsocks",
+        "settings": {"method": "rc4-md5", "password": "pw"}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-shadowsocks-2022-chacha-multi-user",
+      "kind": "profile",
+      "input": {"inbounds": [{"tag": "ss", "port": 18912, "listen": "127.0.0.1", "protocol": "shadowsocks",
+        "settings": {"method": "2022-blake3-chacha20-poly1305", "password": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+          "clients": [{"password": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=", "email": "a@x"}]}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-trojan-retired",
+      "kind": "profile",
+      "note": "Trojan and VMess are deliberately not served by xrust.",
+      "input": {"inbounds": [{"tag": "t", "port": 18913, "listen": "127.0.0.1", "protocol": "trojan",
+        "settings": {"clients": [{"password": "pw"}]}}]},
+      "expect": "accept",
+      "divergence": "retired-trojan-vmess",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "profile-env-non-empty",
+      "kind": "profile",
+      "note": "Xray sets the variables process-wide; xrust refuses them (a reload could not apply them).",
+      "input": {"env": {"XRUST_COMPAT_FIXTURE": "1"}},
+      "expect": "accept",
+      "divergence": "profile-env",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "profile-duplicate-inbound-tag",
+      "kind": "profile",
+      "input": {"inbounds": [
+        {"tag": "dup", "port": 18914, "listen": "127.0.0.1", "protocol": "vless", "settings": {"decryption": "none", "clients": []}},
+        {"tag": "dup", "port": 18915, "listen": "127.0.0.1", "protocol": "vless", "settings": {"decryption": "none", "clients": []}}]},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "profile-observatory-and-burst",
+      "kind": "profile",
+      "note": "Xray loads both; xrust refuses to run two observers.",
+      "input": {"outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "observatory": {"subjectSelector": ["direct"]},
+        "burstObservatory": {"subjectSelector": ["direct"], "pingConfig": {"destination": "https://example.com/generate_204", "interval": "1m"}}},
+      "expect": "accept",
+      "divergence": "observatory-and-burst",
+      "rust": {"expect": "reject", "category": "value"}
+    }
+  ]
+}

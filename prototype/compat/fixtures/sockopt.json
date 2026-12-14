@@ -1,0 +1,120 @@
+{
+  "area": "sockopt",
+  "cases": [
+    {
+      "id": "sockopt-defaults",
+      "kind": "sockopt",
+      "input": {},
+      "expect": "accept",
+      "effective": {"mark": 0, "tcpFastOpen": 0, "tproxy": "off", "domainStrategy": "AsIs",
+        "addressPortStrategy": "None", "acceptProxyProtocol": false,
+        "happyEyeballs": {"prioritizeIPv6": false, "tryDelayMs": 0, "interleave": 1, "maxConcurrentTry": 4}}
+    },
+    {
+      "id": "sockopt-tfo-true",
+      "kind": "sockopt",
+      "input": {"tcpFastOpen": true},
+      "expect": "accept",
+      "effective": {"tcpFastOpen": 256}
+    },
+    {
+      "id": "sockopt-tfo-false-disables",
+      "kind": "sockopt",
+      "note": "false is not 'unset': it turns TFO off explicitly (-1).",
+      "input": {"tcpFastOpen": false},
+      "expect": "accept",
+      "effective": {"tcpFastOpen": -1}
+    },
+    {
+      "id": "sockopt-tfo-zero-and-null",
+      "kind": "sockopt",
+      "input": {"tcpFastOpen": null, "tcpKeepAliveIdle": 0},
+      "expect": "accept",
+      "effective": {"tcpFastOpen": 0, "tcpKeepAliveIdle": 0}
+    },
+    {
+      "id": "sockopt-tfo-queue-length",
+      "kind": "sockopt",
+      "input": {"tcpFastOpen": 1024},
+      "expect": "accept",
+      "effective": {"tcpFastOpen": 1024}
+    },
+    {
+      "id": "sockopt-tfo-string",
+      "kind": "sockopt",
+      "note": "Both refuse it; Xray does so in Build, after decoding.",
+      "input": {"tcpFastOpen": "yes"},
+      "expect": "reject",
+      "category": "value",
+      "divergence": "sockopt-tfo-error-category",
+      "rust": {"expect": "reject", "category": "type"}
+    },
+    {
+      "id": "sockopt-strategies-case-insensitive",
+      "kind": "sockopt",
+      "input": {"domainStrategy": "useipv4", "tproxy": "TProxy", "addressPortStrategy": "srvportonly"},
+      "expect": "accept",
+      "effective": {"domainStrategy": "UseIPv4", "tproxy": "tproxy", "addressPortStrategy": "SrvPortOnly"}
+    },
+    {
+      "id": "sockopt-unknown-tproxy-is-off",
+      "kind": "sockopt",
+      "input": {"tproxy": "bogus"},
+      "expect": "accept",
+      "effective": {"tproxy": "off"}
+    },
+    {
+      "id": "sockopt-unknown-domain-strategy",
+      "kind": "sockopt",
+      "input": {"domainStrategy": "bogus"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "sockopt-unknown-address-port-strategy",
+      "kind": "sockopt",
+      "input": {"addressPortStrategy": "x"},
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "sockopt-happy-eyeballs-partial",
+      "kind": "sockopt",
+      "note": "Fields left out of happyEyeballs keep their defaults; an explicit 0 does not.",
+      "input": {"happyEyeballs": {"tryDelayMs": 250, "maxConcurrentTry": 0}},
+      "expect": "accept",
+      "effective": {"happyEyeballs": {"prioritizeIPv6": false, "tryDelayMs": 250, "interleave": 1, "maxConcurrentTry": 0}}
+    },
+    {
+      "id": "sockopt-happy-eyeballs-null",
+      "kind": "sockopt",
+      "input": {"happyEyeballs": null},
+      "expect": "accept",
+      "effective": {"happyEyeballs": {"prioritizeIPv6": false, "tryDelayMs": 0, "interleave": 1, "maxConcurrentTry": 4}}
+    },
+    {
+      "id": "sockopt-tcpcongestion-lowercase-key",
+      "kind": "sockopt",
+      "note": "Go matches JSON keys case-insensitively.",
+      "input": {"tcpcongestion": "bbr"},
+      "expect": "accept",
+      "effective": {"tcpCongestion": "bbr"}
+    },
+    {
+      "id": "sockopt-negative-mark",
+      "kind": "sockopt",
+      "input": {"mark": -1},
+      "expect": "accept",
+      "effective": {"mark": -1},
+      "divergence": "sockopt-negative-mark",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "sockopt-mark-string",
+      "kind": "sockopt",
+      "input": {"mark": "1"},
+      "expect": "reject",
+      "category": "type"
+    }
+  ]
+}

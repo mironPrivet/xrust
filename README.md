@@ -206,10 +206,17 @@ cd prototype && cargo build --locked --release
 
 ```text
 $ xrust version
-XRUST Core 26.11.10 (build v41) (Xray-core compatible, Rust native core) 37cc219 (rustc 1.99.1 linux/amd64)
+XRUST Core 26.11.10-xrust.v42 (build v42) (Xray-core compatible, Rust native core) 37cc219 (rustc 1.99.1 linux/amd64)
 ```
 
-Первая строка нужна Remnawave Node: он выделяет из неё `26.11.10` и показывает как версию ядра.
+Первая строка нужна Remnawave Node: он берёт из неё первую версию через
+`semver.coerce(..., {includePrerelease: true})` и отдаёт панели как версию ядра. Поэтому имя ядра и билд
+идут pre-release-частью версии Xray: панель получает `26.11.10-xrust.v42` (после тега:
+`26.11.10-xrust.v42-20-g37cc219`, с правками: `26.11.10-xrust.v42-dirty`), а стоковый Xray остаётся `26.11.10`.
+В pre-release попадают только `[0-9A-Za-z.-]`, ведущие нули числовых частей срезаются, иначе semver обрезал бы тег.
+С патчем панели [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) таблица нод, карточка и
+окно деталей показывают это как `xrust 26.11.10 (v42)`, а подписи «Xray V.»/«Версия Xray Core» становятся
+общими «Core v.»/«Версия ядра». Стартовая строка лога: `[Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started`.
 
 ## Запуск
 

@@ -261,6 +261,43 @@ fn parse_mask(text: &str) -> Result<MaskAddress> {
     })
 }
 
+/// What a log block resolves to without opening any file: the access and the
+/// error sink (`"none"`, `"console"` or `"file"`) and the error level. Fails as
+/// `prepare` does on a bad level or mask.
+#[cfg(test)]
+pub(crate) fn describe(config: &LogConfig) -> Result<(&'static str, &'static str, &'static str)> {
+    let level = parse_level(&config.loglevel)?;
+    parse_mask(&config.mask_address)?;
+    for rule in &config.inbounds {
+        if let Some(text) = &rule.loglevel {
+            parse_level(text)?;
+        }
+        if let Some(text) = &rule.mask_address {
+            parse_mask(text)?;
+        }
+    }
+    let sink = |path: &str| {
+        if level == Level::None || path.eq_ignore_ascii_case("none") {
+            "none"
+        } else if path.is_empty()
+            || path.eq_ignore_ascii_case("stdout")
+            || path.eq_ignore_ascii_case("stderr")
+        {
+            "console"
+        } else {
+            "file"
+        }
+    };
+    let name = match level {
+        Level::None => "none",
+        Level::Error => "error",
+        Level::Warning => "warning",
+        Level::Info => "info",
+        Level::Debug => "debug",
+    };
+    Ok((sink(&config.access), sink(&config.error), name))
+}
+
 pub struct PreparedLog {
     logger: Logger,
     config: LogConfig,
@@ -585,7 +622,7 @@ fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
     }
 }
 
-/// The start message, `[Warning] core: XRUST Core 26.11.10 (build v41) started`
+/// The start message, `[Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started`
 /// next to Xray's `[Warning] core: Xray 26.11.9 started`. It names the Xray version
 /// the core follows and the build of the core itself, so one line says which binary runs.
 ///
@@ -713,9 +750,9 @@ mod tests {
                 "2026/12/12 19:03:35.123456",
                 "Warning",
                 "core",
-                "XRUST Core 26.11.10 (build v41) started"
+                "XRUST Core 26.11.10-xrust.v42 (build v42) started"
             ),
-            "2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10 (build v41) started"
+            "2026/12/12 19:03:35.123456 [Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started"
         );
     }
 
@@ -760,9 +797,8 @@ mod tests {
         assert!(lines[1].ends_with("[Warning] app/observatory: outbound a failed its probe"));
         assert!(
             lines[2].ends_with(&format!(
-                "[Warning] core: XRUST Core {} (build {}) started",
-                crate::version::XRAY,
-                crate::version::BUILD
+                "[Warning] core: {} started",
+                crate::version::short()
             )),
             "{}",
             lines[2]

@@ -1,0 +1,171 @@
+{
+  "area": "routing",
+  "cases": [
+    {
+      "id": "routing-omitted-uses-first-outbound",
+      "kind": "routing",
+      "input": {"outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]},
+      "expect": "accept",
+      "requests": [
+        {"domain": "example.com", "port": 443, "network": "tcp", "outbound": "direct"},
+        {"ip": "10.0.0.1", "port": 53, "network": "udp", "outbound": "direct"}
+      ]
+    },
+    {
+      "id": "routing-domain-forms",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+        "routing": {"rules": [
+          {"type": "field", "domain": ["full:api.example.com", "domain:ads.example", "keyword:tracker", "regexp:^cdn[0-9]+\\.test$"], "outboundTag": "block"}
+        ]}
+      },
+      "expect": "accept",
+      "requests": [
+        {"domain": "api.example.com", "port": 443, "network": "tcp", "outbound": "block"},
+        {"domain": "www.api.example.com", "port": 443, "network": "tcp", "outbound": "direct"},
+        {"domain": "x.ads.example", "port": 443, "network": "tcp", "outbound": "block"},
+        {"domain": "notads.example", "port": 443, "network": "tcp", "outbound": "direct"},
+        {"domain": "eu.tracker.net", "port": 443, "network": "tcp", "outbound": "block"},
+        {"domain": "cdn42.test", "port": 443, "network": "tcp", "outbound": "block"},
+        {"domain": "cdn.test", "port": 443, "network": "tcp", "outbound": "direct"}
+      ]
+    },
+    {
+      "id": "routing-plain-domain-is-substring",
+      "kind": "routing",
+      "note": "A pattern without a prefix matches as a substring.",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+        "routing": {"rules": [{"domains": ["example"], "outboundTag": "block"}]}
+      },
+      "expect": "accept",
+      "requests": [
+        {"domain": "myexample.org", "port": 80, "network": "tcp", "outbound": "block"},
+        {"domain": "exampl.org", "port": 80, "network": "tcp", "outbound": "direct"}
+      ]
+    },
+    {
+      "id": "routing-ip-port-network",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+        "routing": {"rules": [
+          {"ip": ["10.0.0.0/8", "2001:db8::/32"], "outboundTag": "block"},
+          {"network": "udp", "port": "443,500-600", "outboundTag": "block"}
+        ]}
+      },
+      "expect": "accept",
+      "requests": [
+        {"ip": "10.1.2.3", "port": 80, "network": "tcp", "outbound": "block"},
+        {"ip": "2001:db8::1", "port": 80, "network": "tcp", "outbound": "block"},
+        {"ip": "192.0.2.1", "port": 443, "network": "udp", "outbound": "block"},
+        {"ip": "192.0.2.1", "port": 550, "network": "udp", "outbound": "block"},
+        {"ip": "192.0.2.1", "port": 443, "network": "tcp", "outbound": "direct"},
+        {"ip": "192.0.2.1", "port": 601, "network": "udp", "outbound": "direct"}
+      ]
+    },
+    {
+      "id": "routing-first-match-wins",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}, {"tag": "alt", "protocol": "freedom"}],
+        "routing": {"rules": [
+          {"inboundTag": ["api-in"], "outboundTag": "alt"},
+          {"protocol": ["bittorrent"], "outboundTag": "block"},
+          {"domain": ["domain:example.com"], "outboundTag": "alt"}
+        ]}
+      },
+      "expect": "accept",
+      "requests": [
+        {"domain": "example.com", "port": 443, "network": "tcp", "inboundTag": "api-in", "protocol": "bittorrent", "outbound": "alt"},
+        {"domain": "example.com", "port": 443, "network": "tcp", "inboundTag": "vless-in", "protocol": "bittorrent", "outbound": "block"},
+        {"domain": "example.com", "port": 443, "network": "tcp", "inboundTag": "vless-in", "protocol": "tls", "outbound": "alt"},
+        {"domain": "example.org", "port": 443, "network": "tcp", "inboundTag": "vless-in", "protocol": "tls", "outbound": "direct"}
+      ]
+    },
+    {
+      "id": "routing-strategy-case-insensitive-unknown-asis",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"domainStrategy": "NoSuchStrategy", "rules": []}
+      },
+      "expect": "accept",
+      "requests": [{"domain": "example.com", "port": 443, "network": "tcp", "outbound": "direct"}]
+    },
+    {
+      "id": "routing-rule-without-target",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"rules": [{"domain": ["example.com"]}]}
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "routing-unknown-balancer",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"rules": [{"domain": ["example.com"], "balancerTag": "nope"}]}
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "routing-bad-cidr",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"rules": [{"ip": ["10.0.0.0/33"], "outboundTag": "direct"}]}
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "routing-bad-regexp",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"rules": [{"domain": ["regexp:("], "outboundTag": "direct"}]}
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "routing-unknown-outbound-tag",
+      "kind": "routing",
+      "note": "Xray loads it and falls back to the default handler at dispatch; xrust refuses the profile.",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"rules": [{"domain": ["example.com"], "outboundTag": "missing"}]}
+      },
+      "expect": "accept",
+      "requests": [{"domain": "example.com", "port": 443, "network": "tcp", "outbound": "missing"}],
+      "divergence": "routing-unknown-outbound-tag",
+      "rust": {"expect": "reject", "category": "value"}
+    },
+    {
+      "id": "routing-balancer-empty-selector",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"balancers": [{"tag": "b", "selector": []}], "rules": []}
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "routing-balancer-unknown-strategy",
+      "kind": "routing",
+      "input": {
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"balancers": [{"tag": "b", "selector": ["direct"], "strategy": {"type": "fastest"}}], "rules": []}
+      },
+      "expect": "reject",
+      "category": "value"
+    }
+  ]
+}

@@ -474,14 +474,15 @@ pub(crate) struct PolicySystemConfig {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PolicyLevelConfig {
+    // Seconds as uint32, as Xray's `policy.Second`: a larger number is refused.
     #[serde(default)]
-    pub handshake: Option<u64>,
+    pub handshake: Option<u32>,
     #[serde(default)]
-    pub conn_idle: Option<u64>,
+    pub conn_idle: Option<u32>,
     #[serde(default)]
-    pub uplink_only: Option<u64>,
+    pub uplink_only: Option<u32>,
     #[serde(default)]
-    pub downlink_only: Option<u64>,
+    pub downlink_only: Option<u32>,
     #[serde(default)]
     pub max_connections_per_user: usize,
     #[serde(default)]
@@ -1284,6 +1285,13 @@ const fn default_happy_eyeballs_max_concurrent_try() -> u32 {
     4
 }
 
+/// Xray keeps a pointer here: `null` is the same as leaving the block out.
+fn de_happy_eyeballs<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<HappyEyeballsConfig, D::Error> {
+    Ok(Option::<HappyEyeballsConfig>::deserialize(input)?.unwrap_or_default())
+}
+
 impl Default for HappyEyeballsConfig {
     fn default() -> Self {
         Self {
@@ -1437,7 +1445,7 @@ pub struct SocketOptions {
     pub custom_sockopt: Vec<CustomSockoptConfig>,
     #[serde(default, deserialize_with = "de_address_port_strategy")]
     pub address_port_strategy: AddressPortStrategy,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_happy_eyeballs")]
     pub happy_eyeballs: HappyEyeballsConfig,
     #[serde(default)]
     pub accept_proxy_protocol: bool,
@@ -1548,6 +1556,17 @@ struct RealitySettings {
     _short_id: serde::de::IgnoredAny,
     #[serde(default, rename = "mldsa65Verify")]
     _mldsa65_verify: serde::de::IgnoredAny,
+}
+
+/// Decodes `realitySettings`. Xray reads both `target` and its older name
+/// `dest` and uses `target` when a profile carries both.
+fn reality_settings(mut value: serde_json::Value) -> Result<RealitySettings> {
+    if let Some(object) = value.as_object_mut()
+        && object.contains_key("target")
+    {
+        object.remove("dest");
+    }
+    Ok(serde_json::from_value(value)?)
 }
 
 pub enum RealityTarget {
@@ -1661,6 +1680,22 @@ mod reality_target_tests {
         assert!(
             matches!(target, RealityTarget::Unix(path) if path == PathBuf::from("/dev/shm/nginx.sock"))
         );
+    }
+
+    #[test]
+    fn target_wins_over_dest_as_in_xray() {
+        let base = serde_json::json!({
+            "target": "127.0.0.1:8443", "dest": "127.0.0.1:9443",
+            "privateKey": "k", "serverNames": ["example.test"], "shortIds": [""],
+        });
+        let settings = reality_settings(base.clone()).unwrap();
+        let expected: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        assert!(matches!(settings.target, RealityTarget::Address(a) if a == expected));
+        let mut only_dest = base;
+        only_dest.as_object_mut().unwrap().remove("target");
+        let settings = reality_settings(only_dest).unwrap();
+        let expected: SocketAddr = "127.0.0.1:9443".parse().unwrap();
+        assert!(matches!(settings.target, RealityTarget::Address(a) if a == expected));
     }
 
     #[test]
@@ -3333,7 +3368,7 @@ impl StreamSettings {
                     "public REALITY PROXY protocol requires trustedProxyProtocolSources"
                 );
                 let (xhttp, grpc) = self.carrier(network)?;
-                let reality: RealitySettings = serde_json::from_value(
+                let reality = reality_settings(
                     self.reality_settings
                         .take()
                         .context("missing realitySettings")?,
@@ -3543,7 +3578,7 @@ pub(crate) fn reality_tls(
 /// Validates a REALITY server settings JSON object against the exact same rules
 /// used by inbound compilation (`reality_tls` + `xver` + `target`/`dest`).
 pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
-    let reality: RealitySettings = serde_json::from_str(json)?;
+    let reality = reality_settings(serde_json::from_str(json)?)?;
     ensure!(
         reality.xver <= 2,
         "unsupported REALITY proxy protocol version"
@@ -3639,16 +3674,16 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
                 .with_context(|| format!("invalid policy level key {key:?}"))?;
             let mut lp = crate::state::LevelPolicy::default();
             if let Some(v) = cfg.handshake {
-                lp.handshake_secs = v;
+                lp.handshake_secs = v.into();
             }
             if let Some(v) = cfg.conn_idle {
-                lp.conn_idle_secs = v;
+                lp.conn_idle_secs = v.into();
             }
             if let Some(v) = cfg.uplink_only {
-                lp.uplink_only_secs = v;
+                lp.uplink_only_secs = v.into();
             }
             if let Some(v) = cfg.downlink_only {
-                lp.downlink_only_secs = v;
+                lp.downlink_only_secs = v.into();
             }
             if let Some(bs) = cfg.buffer_size {
                 lp.buffer_size = if bs < 0 { -1 } else { bs.saturating_mul(1024) };
@@ -4573,5 +4608,46 @@ mod inbound_view_tests {
             let value: serde_json::Value = serde_json::from_slice(&view.proxy_value).unwrap();
             assert_eq!(value["tag"], tag);
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_timeout_tests {
+    use super::*;
+
+    fn level0(policy: serde_json::Value) -> Result<crate::state::LevelPolicy> {
+        let parsed: PolicyConfig = serde_json::from_value(policy)?;
+        Ok(compile_policy(Some(&parsed))?.default_level)
+    }
+
+    #[test]
+    fn timeouts_are_uint32_seconds_as_in_xray() {
+        let max = level0(serde_json::json!({"levels": {"0": {"handshake": u32::MAX}}})).unwrap();
+        assert_eq!(max.handshake_secs, u64::from(u32::MAX));
+        for field in ["handshake", "connIdle", "uplinkOnly", "downlinkOnly"] {
+            let over = serde_json::json!({"levels": {"0": {field: 5_000_000_000u64}}});
+            assert!(
+                level0(over).is_err(),
+                "{field} above uint32 must be refused"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sockopt_null_tests {
+    use super::*;
+
+    #[test]
+    fn null_happy_eyeballs_means_the_defaults() {
+        let parsed: SocketOptions =
+            serde_json::from_value(serde_json::json!({"happyEyeballs": null})).unwrap();
+        assert_eq!(parsed.happy_eyeballs, HappyEyeballsConfig::default());
+        let partial: SocketOptions =
+            serde_json::from_value(serde_json::json!({"happyEyeballs": {"tryDelayMs": 250}}))
+                .unwrap();
+        assert_eq!(partial.happy_eyeballs.interleave, 1);
+        assert_eq!(partial.happy_eyeballs.max_concurrent_try, 4);
+        assert_eq!(partial.happy_eyeballs.try_delay_ms, 250);
     }
 }
