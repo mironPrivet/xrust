@@ -304,26 +304,10 @@ pub fn apply_quic_profile(
     Ok(())
 }
 
-/// Xray's bandwidth strings ("100 mbps"), in bytes per second.
+/// Xray's bandwidth strings ("100 mbps"), in bytes per second: decimal
+/// multiples of bits, as Go's `Bandwidth.Bps` (shared with crust).
 pub fn bandwidth(text: &str) -> Result<u64> {
-    let text = text.trim().to_ascii_lowercase();
-    if text.is_empty() {
-        return Ok(0);
-    }
-    let split = text
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(text.len());
-    let value: f64 = text[..split].parse().context("invalid bandwidth")?;
-    let unit: u64 = match text[split..].trim() {
-        "" | "b" | "bps" => 1,
-        // Xray's infra/conf Bandwidth.Bps: binary multiples.
-        "k" | "kb" | "kbps" => 1 << 10,
-        "m" | "mb" | "mbps" => 1 << 20,
-        "g" | "gb" | "gbps" => 1 << 30,
-        "t" | "tb" | "tbps" => 1 << 40,
-        _ => bail!("unsupported bandwidth unit"),
-    };
-    Ok((value * unit as f64) as u64 / 8)
+    xcommon::finalmask::params::parse_bandwidth(text).map_err(anyhow::Error::msg)
 }
 
 #[derive(Debug, Deserialize)]
@@ -970,10 +954,11 @@ mod tests {
 
     #[test]
     fn reads_xray_bandwidths() {
-        assert_eq!(bandwidth("100 mbps").unwrap(), 13_107_200);
-        assert_eq!(bandwidth("1g").unwrap(), 134_217_728);
-        assert_eq!(bandwidth("8 kbps").unwrap(), 1024);
-        assert_eq!(bandwidth("8t").unwrap(), 1 << 40);
+        // Decimal bits per second, as Go's `Bandwidth.Bps`.
+        assert_eq!(bandwidth("100 mbps").unwrap(), 12_500_000);
+        assert_eq!(bandwidth("1g").unwrap(), 125_000_000);
+        assert_eq!(bandwidth("8 kbps").unwrap(), 1000);
+        assert_eq!(bandwidth("8t").unwrap(), 1_000_000_000_000);
         assert_eq!(bandwidth("").unwrap(), 0);
         assert!(bandwidth("fast").is_err());
     }

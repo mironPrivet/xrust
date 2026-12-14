@@ -33,7 +33,7 @@ use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
 use serde::Deserialize;
 
 use crate::xhttp_config::Range;
-use xcommon::finalmask::udp::{UdpLayer, UdpLayers};
+use xcommon::finalmask::udp::{UdpLayer, UdpLayers, UdpOpened};
 
 use xcommon::gecko;
 
@@ -139,7 +139,9 @@ impl UdpMask {
         let mut after_salamander = false;
         let mut after_hop = false;
         for mask in masks {
-            let kind = mask.kind.as_str();
+            // Xray lowercases `type` when loading a mask.
+            let kind = mask.kind.to_ascii_lowercase();
+            let kind = kind.as_str();
             ensure!(
                 !after_hop,
                 "udphop must be the last UDP finalmask (as in Xray)"
@@ -256,9 +258,17 @@ impl UdpMask {
         peer: Option<SocketAddr>,
         reopen: impl Fn() -> Result<std::net::UdpSocket> + Send + 'static,
     ) -> Result<Arc<dyn AsyncUdpSocket>> {
+        let local = socket.local_addr().ok();
         let inner = quinn::TokioRuntime.wrap_udp_socket(socket)?;
         if self.is_empty() {
             return Ok(inner);
+        }
+        let mut layers = self.layers.clone();
+        for layer in &mut layers.layers {
+            if let UdpLayer::HeaderCustom(custom) = layer {
+                // The `local_*` / `dst_*` names of header-custom transforms.
+                custom.set_local_addr(local);
+            }
         }
         let hop = self.hop.as_ref().zip(peer).map(|(hop, peer)| Hopping {
             peer,
@@ -273,7 +283,7 @@ impl UdpMask {
             receiver: Mutex::new(None),
             obfs: self.obfs.clone(),
             hop,
-            layers: self.layers.clone(),
+            layers,
             message: AtomicU8::new(0),
             reassembly: Mutex::default(),
             pending: Mutex::default(),
@@ -459,7 +469,8 @@ fn seal_packet(
 ) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
     let (mut noise_out, mut buf) = layers.seal(peer, payload)?;
     if let Some(obfs) = obfs {
-        // Noise sits above salamander in the list, so it is obfuscated too.
+        // Noise and header-custom handshake requests (the datagrams that go
+        // first) sit above salamander in the list, so they are obfuscated too.
         for noise in &mut noise_out {
             let mut sealed = Vec::with_capacity(SALT + noise.len());
             obfs.seal(noise, &mut sealed);
@@ -473,16 +484,30 @@ fn seal_packet(
 }
 
 /// [`UdpMask::open_packet`] on borrowed parts.
+#[cfg(test)]
 fn open_packet(
     obfs: Option<&Obfs>,
     layers: &UdpLayers,
     peer: SocketAddr,
     wire: &[u8],
 ) -> Option<Vec<u8>> {
+    open_packet_replies(obfs, layers, peer, wire)?.payload
+}
+
+/// Like [`open_packet`], also returning what to send back to `peer` (a
+/// standalone `header-custom` server's handshake replies, already through
+/// salamander). `None` drops the datagram; `payload: None` means it was
+/// consumed by a layer (a handshake datagram).
+fn open_packet_replies(
+    obfs: Option<&Obfs>,
+    layers: &UdpLayers,
+    peer: SocketAddr,
+    wire: &[u8],
+) -> Option<UdpOpened> {
     if !layers.permits(peer.ip()) {
         return None;
     }
-    if let Some(obfs) = obfs {
+    let mut opened = if let Some(obfs) = obfs {
         let mut buf = wire.to_vec();
         let len = buf.len();
         let opened = obfs.open(&mut buf, 0, len, 0);
@@ -490,9 +515,18 @@ fn open_packet(
             return None;
         }
         buf.truncate(opened);
-        return layers.open(peer, &buf);
+        layers.open_with_replies(peer, &buf)?
+    } else {
+        layers.open_with_replies(peer, wire)?
+    };
+    if let Some(obfs) = obfs {
+        for reply in &mut opened.replies {
+            let mut sealed = Vec::with_capacity(SALT + reply.len());
+            obfs.seal(reply, &mut sealed);
+            *reply = sealed;
+        }
     }
-    layers.open(peer, wire)
+    Some(opened)
 }
 
 struct Sockets {
@@ -644,13 +678,41 @@ impl Masked {
         meta.len = 0;
     }
 
+    /// Sends what the layers answered (a `header-custom` handshake reply) to
+    /// the peer the datagram came from. Best effort, as any UDP send.
+    fn send_replies(&self, from: SocketAddr, replies: &[Vec<u8>]) {
+        if replies.is_empty() {
+            return;
+        }
+        let destination = match &self.hop {
+            Some(hop) => *hop.now.read().unwrap(),
+            None => from,
+        };
+        let socket = self.sockets.read().unwrap().current.clone();
+        for reply in replies {
+            let _ = socket.try_send(&Transmit {
+                destination,
+                ecn: None,
+                contents: reply,
+                segment_size: None,
+                src_ip: None,
+            });
+        }
+    }
+
     fn unmask_layers(&self, buffer: &mut [u8], meta: &mut RecvMeta) {
         let stride = meta.stride.max(1);
         let mut ready = Vec::new();
         for at in (0..meta.len).step_by(stride) {
             let length = stride.min(meta.len - at);
             let wire = &buffer[at..at + length];
-            if let Some(plain) = open_packet(self.obfs.as_ref(), &self.layers, meta.addr, wire) {
+            let Some(opened) =
+                open_packet_replies(self.obfs.as_ref(), &self.layers, meta.addr, wire)
+            else {
+                continue;
+            };
+            self.send_replies(meta.addr, &opened.replies);
+            if let Some(plain) = opened.payload {
                 ready.push(plain);
             }
         }

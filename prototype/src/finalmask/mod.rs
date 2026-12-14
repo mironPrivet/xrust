@@ -404,6 +404,9 @@ impl<S> MaskedTcpStream<S> {
 
     /// `proxy-protocol` server: the source address from the peer's header
     /// (`None` until it is read, without the mask, or for `LOCAL`/`UNKNOWN`).
+    /// Not consumed by the inbound path yet: it learns the peer before the
+    /// header is read, so the real source is only available from here.
+    #[allow(dead_code)]
     pub fn peer_source(&self) -> Option<SocketAddr> {
         self.session.peer_source()
     }
