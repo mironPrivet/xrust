@@ -1171,6 +1171,10 @@ pub(crate) struct Replies {
     /// Packet ids of fragmented replies, and the last source address as
     /// sent: replies of a session mostly come from one address.
     state: std::sync::Mutex<(u16, Option<(Target, Arc<str>)>)>,
+    /// Serializes whole fragmented replies. The receiver's defragmenter holds
+    /// one packet at a time, so fragments of another reply must not be queued
+    /// between ours while a send is waiting for room.
+    fragment_gate: tokio::sync::Mutex<()>,
     /// Set when a reply could not be queued: the session ends, as it did
     /// when replies had a task of their own.
     failed: tokio::sync::Notify,
@@ -1183,9 +1187,8 @@ impl Replies {
         let Some(limit) = self.connection.max_datagram_size() else {
             return Ok(());
         };
-        let (next, address) = {
+        let address = {
             let mut state = self.state.lock().unwrap();
-            state.0 = state.0.wrapping_add(1).max(1);
             if state
                 .1
                 .as_ref()
@@ -1193,23 +1196,38 @@ impl Replies {
             {
                 state.1 = Some((reply.target.clone(), reply.target.authority().into()));
             }
-            (state.0, state.1.as_ref().expect("reply address").1.clone())
+            state.1.as_ref().expect("reply address").1.clone()
         };
         if let Some(whole) = encode_whole(self.id, &address, &reply.data, limit) {
             return self.queue(whole).await;
         }
-        let datagram = Datagram {
-            session: self.id,
-            packet: 0,
-            fragment: 0,
-            count: 1,
-            address: address.to_string(),
-            data: reply.data.into(),
-        };
-        for part in datagram.fragments(limit, next) {
-            self.queue(part.encode()).await?;
-        }
-        Ok(())
+        // Packet ids belong only to fragmented replies. Allocate one and send
+        // every fragment under the same gate, including queue backpressure.
+        send_fragmented(
+            &self.fragment_gate,
+            || {
+                let next = {
+                    let mut state = self.state.lock().unwrap();
+                    state.0 = state.0.wrapping_add(1).max(1);
+                    state.0
+                };
+                let datagram = Datagram {
+                    session: self.id,
+                    packet: 0,
+                    fragment: 0,
+                    count: 1,
+                    address: address.to_string(),
+                    data: reply.data.into(),
+                };
+                datagram
+                    .fragments(limit, next)
+                    .into_iter()
+                    .map(|fragment| fragment.encode())
+                    .collect()
+            },
+            |part| self.queue(part),
+        )
+        .await
     }
 
     /// Queues a datagram, waiting for room; a failure ends the session (a
@@ -1222,6 +1240,26 @@ impl Replies {
         }
         result.map_err(drop)
     }
+}
+
+/// Sends one fragmented reply while holding the session's fragment gate.
+/// `prepare` runs under the gate too, so packet-id allocation order matches
+/// the order in which complete replies reach the connection.
+async fn send_fragmented<P, F, Fut>(
+    gate: &tokio::sync::Mutex<()>,
+    prepare: P,
+    mut queue: F,
+) -> Result<(), ()>
+where
+    P: FnOnce() -> Vec<Bytes>,
+    F: FnMut(Bytes) -> Fut,
+    Fut: Future<Output = Result<(), ()>>,
+{
+    let _gate = gate.lock().await;
+    for part in prepare() {
+        queue(part).await?;
+    }
+    Ok(())
 }
 
 async fn udp_session(
@@ -1244,6 +1282,7 @@ async fn udp_session(
         id,
         activity: activity.clone(),
         state: Default::default(),
+        fragment_gate: tokio::sync::Mutex::new(()),
         failed: tokio::sync::Notify::new(),
     });
     tokio::select! {
@@ -1617,6 +1656,80 @@ mod tests {
         assert!(uplink.target(Bytes::from_static(b"a.test")).is_none());
         // A bad address does not replace the cached one.
         assert_eq!(uplink.target(Bytes::from_static(b"a.test:443")).unwrap(), b);
+    }
+
+    #[tokio::test]
+    async fn concurrent_fragmented_replies_are_not_interleaved() {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let (queued, mut wire) = mpsc::channel::<Bytes>(64);
+        let payload = |byte: u8| vec![byte; 700];
+        let parts = |session: u32, packet: u16, data: Vec<u8>| {
+            Datagram {
+                session,
+                packet: 0,
+                fragment: 0,
+                count: 1,
+                address: "example.test:53".into(),
+                data: data.into(),
+            }
+            .fragments(160, packet)
+            .into_iter()
+            .map(|fragment| {
+                assert!(fragment.count > 1, "the reply must be fragmented");
+                fragment.encode()
+            })
+            .collect::<Vec<_>>()
+        };
+        let send = |parts: Vec<Bytes>| {
+            let gate = gate.clone();
+            let queued = queued.clone();
+            async move {
+                send_fragmented(
+                    &gate,
+                    || parts,
+                    |part| {
+                        let queued = queued.clone();
+                        async move {
+                            tokio::task::yield_now().await;
+                            queued.send(part).await.map_err(drop)
+                        }
+                    },
+                )
+                .await
+            }
+        };
+        let first = parts(7, 41, payload(0x11));
+        let second = parts(7, 42, payload(0x22));
+        let (one, two) = tokio::join!(send(first), send(second));
+        assert_eq!(one, Ok(()));
+        assert_eq!(two, Ok(()));
+        drop(queued);
+
+        let mut received = Vec::new();
+        while let Some(datagram) = wire.recv().await {
+            received.push(RawDatagram::parse(datagram).expect("encoded datagram"));
+        }
+        assert!(
+            received.windows(2).all(|pair| {
+                pair[0].packet == pair[1].packet || pair[0].fragment + 1 == pair[0].count
+            }),
+            "fragments of two replies were interleaved"
+        );
+        let mut reassembler = Defragmenter::default();
+        let mut whole = Vec::new();
+        for datagram in received {
+            if let Some(data) = reassembler.push_part(
+                datagram.packet,
+                datagram.fragment,
+                datagram.count,
+                datagram.data,
+            ) {
+                whole.push(data);
+            }
+        }
+        assert_eq!(whole.len(), 2);
+        assert!(whole.iter().any(|data| *data == payload(0x11)));
+        assert!(whole.iter().any(|data| *data == payload(0x22)));
     }
 
     #[tokio::test(start_paused = true)]
