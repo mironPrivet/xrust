@@ -474,14 +474,15 @@ pub(crate) struct PolicySystemConfig {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PolicyLevelConfig {
+    // Seconds as uint32, as Xray's `policy.Second`: a larger number is refused.
     #[serde(default)]
-    pub handshake: Option<u64>,
+    pub handshake: Option<u32>,
     #[serde(default)]
-    pub conn_idle: Option<u64>,
+    pub conn_idle: Option<u32>,
     #[serde(default)]
-    pub uplink_only: Option<u64>,
+    pub uplink_only: Option<u32>,
     #[serde(default)]
-    pub downlink_only: Option<u64>,
+    pub downlink_only: Option<u32>,
     #[serde(default)]
     pub max_connections_per_user: usize,
     #[serde(default)]
@@ -3639,16 +3640,16 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
                 .with_context(|| format!("invalid policy level key {key:?}"))?;
             let mut lp = crate::state::LevelPolicy::default();
             if let Some(v) = cfg.handshake {
-                lp.handshake_secs = v;
+                lp.handshake_secs = v.into();
             }
             if let Some(v) = cfg.conn_idle {
-                lp.conn_idle_secs = v;
+                lp.conn_idle_secs = v.into();
             }
             if let Some(v) = cfg.uplink_only {
-                lp.uplink_only_secs = v;
+                lp.uplink_only_secs = v.into();
             }
             if let Some(v) = cfg.downlink_only {
-                lp.downlink_only_secs = v;
+                lp.downlink_only_secs = v.into();
             }
             if let Some(bs) = cfg.buffer_size {
                 lp.buffer_size = if bs < 0 { -1 } else { bs.saturating_mul(1024) };
@@ -4572,6 +4573,29 @@ mod inbound_view_tests {
             assert_eq!(view.proxy_type, "json", "{tag}");
             let value: serde_json::Value = serde_json::from_slice(&view.proxy_value).unwrap();
             assert_eq!(value["tag"], tag);
+        }
+    }
+}
+
+#[cfg(test)]
+mod policy_timeout_tests {
+    use super::*;
+
+    fn level0(policy: serde_json::Value) -> Result<crate::state::LevelPolicy> {
+        let parsed: PolicyConfig = serde_json::from_value(policy)?;
+        Ok(compile_policy(Some(&parsed))?.default_level)
+    }
+
+    #[test]
+    fn timeouts_are_uint32_seconds_as_in_xray() {
+        let max = level0(serde_json::json!({"levels": {"0": {"handshake": u32::MAX}}})).unwrap();
+        assert_eq!(max.handshake_secs, u64::from(u32::MAX));
+        for field in ["handshake", "connIdle", "uplinkOnly", "downlinkOnly"] {
+            let over = serde_json::json!({"levels": {"0": {field: 5_000_000_000u64}}});
+            assert!(
+                level0(over).is_err(),
+                "{field} above uint32 must be refused"
+            );
         }
     }
 }
