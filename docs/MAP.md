@@ -8,7 +8,8 @@
 | `prototype/` | Ядро (бинарник `xrust` и lib/cdylib). Свой `[workspace]`, в корне репо Cargo-воркспейса нет. |
 | `prototype/src/` | Исходники ядра (см. группы ниже). |
 | `prototype/proto/`, `build.rs` | gRPC-схемы API (handler/stats/router/log/reload/reflection), генерация через tonic. |
-| `prototype/abi_tests/` | Go-тесты паритета с Xray-core через C ABI (`src/abi.rs`). |
+| `prototype/abi_tests/` | Go-тесты паритета с Xray-core через C ABI (`src/abi.rs`); `go.mod` закрепляет эталонную версию Xray-core. |
+| `prototype/compat/` | Инвентарь совместимости (`inventory.json`) и дифференциальные фикстуры конфигов (`fixtures/`), см. [СОВМЕСТИМОСТЬ.md](СОВМЕСТИМОСТЬ.md). |
 | `prototype/test_*.py` | Интеграционные тесты (interop с Xray, Remnawave, ноды); нужны Docker/Xray, в `cargo test` не входят. |
 | `prototype/reality-xray.patch` | Патч для ручной сборки `reality-rs` (используют `install.py`, `build-release.bat`, CI). |
 | `crates/xcommon/` | Код, общий с ядром crust: IP-наборы, finalmask, VLESS Encryption, Gecko, QUIC-отпечатки. Свой `[workspace]`; копия в crust сверяется `sync.py --check`. |
@@ -26,8 +27,8 @@
 export PATH=$HOME/.local/go/bin:$HOME/.cargo/bin:$PATH
 cd prototype
 cargo build --release --offline          # бинарник: target/release/xrust
-cargo test --offline --lib               # юнит-тесты (601 passed, 2 ignored)
-cargo build --offline && cd abi_tests && go test -count=1 ./...   # Go ABI-тесты
+cargo test --offline --lib               # юнит-тесты, включая compat_tests (фикстуры и инвентарь)
+cargo build --offline && cd abi_tests && go test -count=1 ./...   # Go ABI-тесты и фикстуры против эталона Xray (в CI: job xray-compat)
 cargo test --manifest-path ../crates/xcommon/Cargo.toml          # общий crate
 python3 -m unittest discover -s tests    # из корня: установщик
 ```
@@ -46,7 +47,7 @@ python3 -m unittest discover -s tests    # из корня: установщик
 - Shadowsocks: `shadowsocks.rs`, `ss2022.rs`. WireGuard: `wireguard/` (noise, стек smoltcp).
 - UDP и маскировка: `udp.rs`, `udpmask.rs`, `finalmask/`, `shaper.rs` (лимит скорости).
 - Метрики и события: `metrics.rs`, `webhook.rs`.
-- Тесты внутри `src/`: `*_tests.rs`, `wireguard/tests.rs`.
+- Тесты внутри `src/`: `*_tests.rs`, `wireguard/tests.rs`; `compat_tests.rs` — фикстуры совместимости с Xray-core.
 
 ## Что убрано из репозитория и почему
 Всё доступно в git-истории (до чистки: коммит `5e61abb`).
