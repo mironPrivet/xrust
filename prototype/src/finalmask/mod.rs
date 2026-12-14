@@ -11,10 +11,10 @@
 mod crypto;
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll, ready};
+use std::task::{Context as TaskContext, Poll, Waker, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -129,7 +129,9 @@ impl FinalMask {
         let mut fragments = Vec::new();
         let mut masks = Vec::new();
         for mask in self.tcp {
-            if mask.kind == "fragment" {
+            // Xray lowercases `type` when loading a mask.
+            let kind = mask.kind.to_ascii_lowercase();
+            if kind == "fragment" {
                 let settings: FragmentSettings = serde_json::from_value(mask.settings)
                     .context("unsupported fragment settings")?;
                 let target = parse_packets_spec(&settings.packets)?;
@@ -148,14 +150,14 @@ impl FinalMask {
                 });
                 continue;
             }
-            match TcpMask::compile(CRYPTO, &mask.kind, &mask.settings)? {
+            match TcpMask::compile(CRYPTO, &kind, &mask.settings)? {
                 Some(compiled) => masks.push(compiled),
-                None => bail!("unsupported finalmask type {}", mask.kind),
+                None => bail!("unsupported finalmask type {kind}"),
             }
         }
         Ok(Some(Fragment {
             fragments,
-            masks: TcpMasks::new(CRYPTO, masks),
+            masks: TcpMasks::try_new(CRYPTO, masks)?,
         }))
     }
 }
@@ -328,6 +330,29 @@ impl Fragment {
             read_decoded: Vec::new(),
             read_pos: 0,
             read_scratch: vec![0u8; 16 * 1024],
+            addrs: None,
+            started: false,
+            addrs_applied: false,
+            failure: None,
+            read_waker: None,
+            write_waker: None,
+        }
+    }
+}
+
+impl Fragment {
+    /// [`Self::wrap`] for a TCP socket, handing the session the socket's
+    /// addresses (`proxy-protocol` client header, `header-custom` variables).
+    pub fn wrap_tcp(
+        self: &Arc<Self>,
+        socket: tokio::net::TcpStream,
+        is_server: bool,
+    ) -> MaskedTcpStream<tokio::net::TcpStream> {
+        let addrs = socket.local_addr().ok().zip(socket.peer_addr().ok());
+        let masked = self.wrap(socket, is_server);
+        match addrs {
+            Some((local, remote)) => masked.with_addrs(local, remote, None),
+            None => masked,
         }
     }
 }
@@ -347,20 +372,95 @@ pub struct MaskedTcpStream<S> {
     read_decoded: Vec<u8>,
     read_pos: usize,
     read_scratch: Vec<u8>,
+    /// `(local, remote, source)` for `TcpSession::set_addrs`, when known.
+    addrs: Option<(SocketAddr, SocketAddr, Option<SocketAddr>)>,
+    /// The preamble (and the handshake's first writes) are queued.
+    started: bool,
+    addrs_applied: bool,
+    /// A terminal error (decode failure, failed handshake, EOF in the middle
+    /// of one), reported once the last handshake writes went out.
+    failure: Option<(io::ErrorKind, String)>,
+    /// Wakers of a read / write parked in the handshake: both halves drive it
+    /// (a write may need the peer's reply first), so progress made by one
+    /// wakes the other.
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for MaskedTcpStream<S> {
+impl<S> MaskedTcpStream<S> {
+    /// The connection's socket addresses for `proxy-protocol` (client header)
+    /// and `header-custom` variables; `source` is the original inbound source
+    /// when known. Without them the PROXY header says `UNKNOWN`/`LOCAL`. Call
+    /// before the first read or write.
+    pub fn with_addrs(
+        mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        source: Option<SocketAddr>,
+    ) -> Self {
+        self.addrs = Some((local, remote, source));
+        self
+    }
+
+    /// `proxy-protocol` server: the source address from the peer's header
+    /// (`None` until it is read, without the mask, or for `LOCAL`/`UNKNOWN`).
+    pub fn peer_source(&self) -> Option<SocketAddr> {
+        self.session.peer_source()
+    }
+
+    /// Hands the session its addresses, once, before it creates anything.
+    fn apply_addrs(&mut self) {
+        if !std::mem::replace(&mut self.addrs_applied, true)
+            && let Some((local, remote, source)) = self.addrs
+        {
+            self.session.set_addrs(local, remote, source);
+        }
+    }
+
+    /// Queues the preamble once, after handing the session its addresses.
+    fn start(&mut self) {
+        self.apply_addrs();
+        if std::mem::replace(&mut self.started, true) {
+            return;
+        }
+        let preamble = self.session.take_preamble();
+        self.queue
+            .extend(preamble.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
+    }
+
+    /// Queues what the handshake wrote since the last call.
+    fn collect_handshake_writes(&mut self) {
+        let writes = self.session.take_handshake_writes();
+        self.queue
+            .extend(writes.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
+    }
+
+    fn fail(&mut self, kind: io::ErrorKind, msg: impl Into<String>) {
+        if self.failure.is_none() {
+            self.failure = Some((kind, msg.into()));
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MaskedTcpStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.read_pos >= this.read_decoded.len() && !this.session.transforms_reads() {
+        this.apply_addrs();
+        if this.read_pos >= this.read_decoded.len()
+            && !this.needs_handshake(false)
+            && !this.session.transforms_reads()
+        {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
         loop {
+            if this.needs_handshake(false) {
+                ready!(this.poll_handshake(cx, false))?;
+            }
             if this.read_pos < this.read_decoded.len() {
                 let avail = &this.read_decoded[this.read_pos..];
                 let n = avail.len().min(buf.remaining());
@@ -379,19 +479,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for MaskedTcpStream<S> {
             if n == 0 {
                 return Poll::Ready(Ok(()));
             }
-            this.session
-                .decode(&this.read_scratch[..n], &mut this.read_decoded)?;
+            let r = this
+                .session
+                .decode(&this.read_scratch[..n], &mut this.read_decoded);
+            // Also after an Err: a server's `errors[i]` goes out first.
+            this.collect_handshake_writes();
+            if let Err(e) = r {
+                this.fail(io::ErrorKind::InvalidData, e.to_string());
+            }
         }
     }
 }
 
 impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
-    fn enqueue_preambles(&mut self) {
-        let preamble = self.session.take_preamble();
-        self.queue
-            .extend(preamble.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
-    }
-
     fn poll_drain(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         loop {
             if let Some(sleep) = &mut self.sleep {
@@ -412,6 +512,10 @@ impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
                 *pos += n;
             }
             let d = *delay;
+            if !d.is_zero() {
+                // The bytes before a delay go out before it starts.
+                ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            }
             self.queue.remove(0);
             if !d.is_zero() {
                 self.sleep = Some(Box::pin(tokio::time::sleep(d)));
@@ -420,12 +524,113 @@ impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
+    /// Whether reads / writes must first go through [`Self::poll_handshake`].
+    /// A client's plain masks never do (the preamble stays lazy, at the first
+    /// write); a `header-custom` handshake, a server's PROXY header (reads
+    /// only) and a failure do.
+    fn needs_handshake(&self, write_half: bool) -> bool {
+        self.failure.is_some()
+            || self.session.handshake_pending()
+            || (!write_half && self.session.proxy_header_pending())
+            // Handshake writes a read produced (its last item was a write).
+            || (!write_half && self.pending_write_len.is_none() && !self.queue.is_empty())
+    }
+
+    /// Brings the connection to a state where payload can flow: starts the
+    /// session, writes the preamble and the handshake's writes, and while a
+    /// `header-custom` handshake (or, for reads, a server's PROXY header) is
+    /// pending reads the peer's bytes into the session; payload that follows
+    /// lands in `read_decoded`. After a failure it still writes what the
+    /// session queued (a server's `errors[i]`), then returns the error, for
+    /// ever. `write_half` says which half polls.
+    fn poll_handshake(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        write_half: bool,
+    ) -> Poll<io::Result<()>> {
+        let mut progress = false;
+        let polled = loop {
+            self.start();
+            if self.session.handshake_failed() {
+                self.fail(
+                    io::ErrorKind::InvalidData,
+                    "finalmask: header-custom handshake failed",
+                );
+            }
+            let had_queue = !self.queue.is_empty();
+            if self.poll_drain(cx)?.is_pending() {
+                break Poll::Pending;
+            }
+            progress |= had_queue;
+            if let Some((kind, msg)) = &self.failure {
+                let err = io::Error::new(*kind, msg.clone());
+                // Best effort: let the error sequence reach the peer.
+                let _ = Pin::new(&mut self.inner).poll_flush(cx);
+                break Poll::Ready(Err(err));
+            }
+            if !self.needs_handshake(write_half) {
+                break Poll::Ready(Ok(()));
+            }
+            let mut read_buf = ReadBuf::new(&mut self.read_scratch);
+            let polled = Pin::new(&mut self.inner).poll_read(cx, &mut read_buf);
+            let n = read_buf.filled().len();
+            match polled {
+                Poll::Pending => break Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    self.session.on_read_closed();
+                    self.collect_handshake_writes();
+                    self.fail(e.kind(), e.to_string());
+                }
+                Poll::Ready(Ok(())) if n == 0 => {
+                    self.session.on_read_closed();
+                    self.collect_handshake_writes();
+                    self.fail(
+                        io::ErrorKind::UnexpectedEof,
+                        "finalmask: connection closed during the handshake",
+                    );
+                }
+                Poll::Ready(Ok(())) => {
+                    let r = self
+                        .session
+                        .decode(&self.read_scratch[..n], &mut self.read_decoded);
+                    self.collect_handshake_writes();
+                    if let Err(e) = r {
+                        self.fail(io::ErrorKind::InvalidData, e.to_string());
+                    }
+                }
+            }
+            progress = true;
+        };
+        if polled.is_pending() {
+            let slot = if write_half {
+                &mut self.write_waker
+            } else {
+                &mut self.read_waker
+            };
+            *slot = Some(cx.waker().clone());
+        }
+        if progress || polled.is_ready() {
+            let other = if write_half {
+                &mut self.read_waker
+            } else {
+                &mut self.write_waker
+            };
+            if let Some(w) = other.take() {
+                w.wake();
+            }
+        }
+        polled
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.apply_addrs();
         if let Some(len) = self.pending_write_len {
             ready!(self.poll_drain(cx))?;
             self.pending_write_len = None;
@@ -434,8 +639,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        // Payload waits for a `header-custom` handshake (or a failure).
+        if self.needs_handshake(true) {
+            ready!(self.poll_handshake(cx, true))?;
+        }
         ready!(self.poll_drain(cx))?;
-        self.enqueue_preambles();
+        self.start();
         self.write_count += 1;
         let count = self.write_count;
 
