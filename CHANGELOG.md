@@ -2,6 +2,19 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Совместимость с Xray-core
+- Эталон поведения закреплён: Xray-core 26.11.9 (`676eaf6`), см. `docs/СОВМЕСТИМОСТЬ.md`. Инвентарь совместимости `prototype/compat/inventory.json` и дифференциальные фикстуры конфигов проверяются и против Xray (Go, job CI `xray-compat`), и против XRUST (`cargo test`).
+
+#### Исправлено (поведение как в Xray)
+- `policy.levels.*`: `handshake`/`connIdle`/`uplinkOnly`/`downlinkOnly` больше `uint32` отвергаются.
+- XHTTP: у `uplinkDataPlacement: "body"` нет ключа данных; отрицательный `serverMaxHeaderBytes` отвергается проверкой значения.
+- `sockopt.happyEyeballs: null` означает значения по умолчанию (раньше профиль отвергался).
+- REALITY: при одновременных `target` и `dest` берётся `target` (раньше ошибка `duplicate field`).
+- Балансировщик с пустым `selector` отвергается.
+- FakeDNS: `poolSize`, не помещающийся в подсеть `ipPool`, отвергается (раньше пул молча урезался).
+
 ## [v42] - 2026-12-13
 
 Оптимизация CPU и памяти ядра на всех транспортах.

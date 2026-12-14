@@ -1,0 +1,885 @@
+{
+  "reference": {
+    "module": "github.com/xtls/xray-core",
+    "release": "26.11.9",
+    "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "pinned_in": "prototype/abi_tests/go.mod"
+  },
+  "statuses": [
+    "supported",
+    "partial",
+    "unsupported",
+    "intentional-difference"
+  ],
+  "areas": [
+    {
+      "id": "routing",
+      "status": "partial",
+      "reason": "Field rules, balancers and domain strategies follow Xray; Lua routing scripts and some rule conditions are not implemented, and a rule naming an unknown outbound is refused at load time.",
+      "upstream": [
+        "infra/conf/router.go",
+        "app/router/config.go",
+        "app/router/condition.go",
+        "app/router/router.go",
+        "common/geodata"
+      ],
+      "rust": [
+        "src/routing.rs",
+        "src/domain_trie.rs",
+        "src/geodata.rs",
+        "src/go_router.rs"
+      ],
+      "rust_tests": [
+        "xray_routing_rule_conditions",
+        "xray_router_simple_and_balancer",
+        "xray_router_ip_on_demand_and_ip_if_non_match",
+        "domain_strategy_is_case_insensitive_and_unknown_is_as_is",
+        "rule_attrs_fail_closed_and_empty_entries_are_ignored",
+        "exact_and_suffix_match_parity"
+      ],
+      "go_tests": [
+        "TestBlock2DomainTrieMatching",
+        "TestBlock2RoutingRules",
+        "TestBlock2MissingBalancerTagIsRejected",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "routing-omitted-uses-first-outbound",
+        "routing-domain-forms",
+        "routing-plain-domain-is-substring",
+        "routing-ip-port-network",
+        "routing-first-match-wins",
+        "routing-strategy-case-insensitive-unknown-asis",
+        "routing-rule-without-target",
+        "routing-unknown-balancer",
+        "routing-bad-cidr",
+        "routing-bad-regexp",
+        "routing-unknown-outbound-tag"
+      ],
+      "gaps": [
+        "routing.script (Lua) is refused",
+        "attrs, process and localOS conditions are refused instead of matched",
+        "unknown outboundTag: Xray falls back at dispatch, xrust refuses the profile (divergence routing-unknown-outbound-tag)"
+      ]
+    },
+    {
+      "id": "dns",
+      "status": "partial",
+      "reason": "UDP/TCP/DoT/DoH/DoQ servers, hosts, expectIPs and fallback switches follow Xray; DNS scripts and parallel queries are not implemented.",
+      "upstream": [
+        "infra/conf/dns.go",
+        "app/dns",
+        "proxy/dns",
+        "infra/conf/dns_proxy.go"
+      ],
+      "rust": [
+        "src/dns.rs"
+      ],
+      "rust_tests": [
+        "fallback_switches_follow_xray",
+        "query_strategy_is_case_insensitive_with_aliases",
+        "query_timeout_matches_xray",
+        "local_names_follow_xray_list",
+        "hosts_merge_all_matching_rules_in_written_order",
+        "localhost_server_is_case_insensitive"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "gaps": [
+        "dns.script is not implemented",
+        "enableParallelQuery is accepted and ignored",
+        "no differential fixtures yet: upstream resolution needs a live resolver"
+      ]
+    },
+    {
+      "id": "fakedns",
+      "status": "partial",
+      "upstream": [
+        "infra/conf/fakedns.go",
+        "app/dns/fakedns"
+      ],
+      "rust": [
+        "src/fakedns.rs"
+      ],
+      "rust_tests": [
+        "fakedns_allocates_reverses_and_bounds_pool",
+        "fakedns_hit_refreshes_lru_so_hot_domain_survives",
+        "fakedns_compile_preserving_keeps_valid_mappings_and_drops_out_of_range"
+      ],
+      "go_tests": [
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "fakedns-single-pool-object",
+        "fakedns-pool-list",
+        "fakedns-bad-cidr",
+        "fakedns-pool-larger-than-subnet",
+        "fakedns-wrong-shape",
+        "fakedns-pool-size-omitted"
+      ],
+      "reason": "Pools, LRU and subnet checks follow Xray; an absent poolSize defaults to 65535 instead of failing.",
+      "gaps": [
+        "absent poolSize is accepted (divergence fakedns-default-pool-size)"
+      ]
+    },
+    {
+      "id": "vless-vision",
+      "status": "partial",
+      "reason": "VLESS inbound/outbound, Vision (xtls-rprx-vision) and VLESS Encryption follow Xray; VLESS reverse accounts are not served and client ids must be real UUIDs.",
+      "upstream": [
+        "infra/conf/vless.go",
+        "proxy/vless",
+        "proxy/proxy.go",
+        "proxy/vless/encryption"
+      ],
+      "rust": [
+        "src/vless.rs",
+        "src/vision.rs",
+        "src/vless_enc.rs",
+        "src/config.rs"
+      ],
+      "rust_tests": [
+        "xray_vless_target_serialization",
+        "xray_vless_invalid_target_rejected",
+        "xray_vless_vision_first_frame",
+        "tls13_handshake_is_padded_then_switches_to_direct",
+        "split_16k_tls_record_and_trailing_partial_switch_to_direct"
+      ],
+      "go_tests": [
+        "TestBlock3VlessParseRequests",
+        "TestBlock3VisionUnpadContinueEndDirectAndFragmented",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "profile-vless-minimal",
+        "profile-vless-protocol-case",
+        "profile-vless-null-clients",
+        "profile-vless-missing-decryption",
+        "profile-vless-bad-flow",
+        "profile-vless-client-encryption",
+        "profile-vless-duplicate-email-case-insensitive",
+        "profile-vless-short-id-string"
+      ],
+      "local": [
+        "test_interop.py",
+        "test_late_header.py",
+        "test_online.py"
+      ],
+      "gaps": [
+        "VLESS reverse accounts (clients[].reverse) are accepted and not served",
+        "1-30 byte client ids (UUIDv5 mapping) are refused (divergence vless-uuidv5-ids)"
+      ]
+    },
+    {
+      "id": "reality",
+      "status": "partial",
+      "upstream": [
+        "infra/conf/transport_security.go",
+        "transport/internet/reality",
+        "github.com/xtls/reality"
+      ],
+      "rust": [
+        "src/config.rs",
+        "src/mimic.rs",
+        "src/tls_stream.rs",
+        "src/reality_handshake_tests.rs"
+      ],
+      "rust_tests": [
+        "reality_min_and_max_client_ver_enforce_bounds_and_fallback",
+        "reality_mldsa65_server_auth_verifies_and_rejects_mismatch",
+        "reality_server_require_mlkem_controls_classical_vs_pq_acceptance_and_fallback",
+        "accepts_unix_socket_target",
+        "reality_inbound_may_carry_client_side_fields"
+      ],
+      "go_tests": [
+        "TestBlock4RealityConfigValidation",
+        "TestBlock4TlsExtractSNI",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "reality-minimal",
+        "reality-dest-alias",
+        "reality-target-and-dest",
+        "reality-target-bare-port",
+        "reality-target-unix-path",
+        "reality-target-abstract-unix",
+        "reality-short-ids-and-versions",
+        "reality-xver-3",
+        "reality-empty-short-ids",
+        "reality-odd-short-id",
+        "reality-missing-private-key",
+        "reality-missing-target",
+        "reality-seed-equals-private-key",
+        "reality-four-part-version",
+        "profile-reality-over-ws"
+      ],
+      "local": [
+        "test_interop.py"
+      ],
+      "reason": "Server settings, short ids, client version bounds, ML-DSA-65 and ML-KEM follow Xray; abstract unix socket targets are not accepted.",
+      "gaps": [
+        "an abstract unix target (@name) is refused (divergence reality-abstract-unix-target)"
+      ]
+    },
+    {
+      "id": "xhttp",
+      "status": "partial",
+      "reason": "All modes, placements, padding, xmux and extra parse as in Xray; per-request allocations are capped, and downloadSettings is only used by the client side.",
+      "upstream": [
+        "infra/conf/transport_method.go",
+        "transport/internet/splithttp"
+      ],
+      "rust": [
+        "src/xhttp_config.rs",
+        "src/xhttp.rs",
+        "src/xhttp_client.rs",
+        "src/xhttp_link.rs"
+      ],
+      "rust_tests": [
+        "extra_replaces_all_but_host_path_and_mode",
+        "a_weak_session_id_table_is_rejected",
+        "metadata_follows_the_placements",
+        "padding_and_header_sizes_are_capped",
+        "padding_is_checked_where_xray_puts_it",
+        "unknown_settings_are_ignored_like_xray",
+        "stream_limits_match_the_go_servers"
+      ],
+      "go_tests": [
+        "TestBlock5XhttpDefaults",
+        "TestBlock5XhttpExtraOverrides",
+        "TestBlock5XhttpRangesModesAndValidation",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "xhttp-defaults",
+        "xhttp-path-query-and-slash",
+        "xhttp-no-trailing-slash-without-path-placement",
+        "xhttp-extra-keeps-host-path-mode",
+        "xhttp-packet-up-header-placement",
+        "xhttp-cookie-placement-key",
+        "xhttp-body-placement-has-no-key",
+        "xhttp-header-placement-needs-packet-up",
+        "xhttp-get-needs-packet-up",
+        "xhttp-host-header-refused",
+        "xhttp-unknown-mode",
+        "xhttp-padding-zero-is-default",
+        "xhttp-padding-range-string",
+        "xhttp-padding-negative",
+        "xhttp-padding-over-cap",
+        "xhttp-negative-max-header",
+        "xhttp-xmux-connections-and-concurrency",
+        "xhttp-xmux-set-disables-defaults",
+        "xhttp-download-settings-in-stream-one"
+      ],
+      "local": [
+        "test_interop.py",
+        "test_late_header.py"
+      ],
+      "gaps": [
+        "xPaddingBytes and serverMaxHeaderBytes above 64 KiB are refused (divergence xhttp-allocation-caps)",
+        "XHTTP over plain TLS on the server side is not interop-tested against Xray"
+      ]
+    },
+    {
+      "id": "grpc",
+      "status": "supported",
+      "upstream": [
+        "infra/conf/transport_method.go",
+        "transport/internet/grpc"
+      ],
+      "rust": [
+        "src/grpc.rs",
+        "src/transport.rs"
+      ],
+      "rust_tests": [
+        "service_names_map_to_xray_paths",
+        "xray_grpc_service_name_and_stream_paths",
+        "settings_parse_and_validate_all_options",
+        "multi_hunk_matches_protobuf_repeated_bytes",
+        "path_escape_matches_go_for_comma_and_semicolon"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "local": [
+        "test_interop.py"
+      ]
+    },
+    {
+      "id": "ws",
+      "status": "supported",
+      "upstream": [
+        "infra/conf/transport_method.go",
+        "transport/internet/websocket"
+      ],
+      "rust": [
+        "src/ws.rs",
+        "src/transport.rs"
+      ],
+      "rust_tests": [
+        "xray_headers_host_sets_ws_host",
+        "conflicting_ws_hosts_are_rejected",
+        "forwarded_ip_requires_a_configured_header",
+        "accept_runs_handshake_and_takes_early_data"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "local": [
+        "test_online.py"
+      ]
+    },
+    {
+      "id": "httpupgrade",
+      "status": "supported",
+      "upstream": [
+        "infra/conf/transport_method.go",
+        "transport/internet/httpupgrade"
+      ],
+      "rust": [
+        "src/httpupgrade.rs"
+      ],
+      "rust_tests": [
+        "early_data_is_not_part_of_the_path",
+        "payload_sent_with_the_request_is_kept",
+        "both_sides_meet_and_keep_what_follows"
+      ],
+      "go_tests": [],
+      "fixtures": []
+    },
+    {
+      "id": "shadowsocks",
+      "status": "partial",
+      "reason": "AEAD ciphers (aes-128/256-gcm, chacha20-poly1305) follow Xray; xchacha20-poly1305 and the 'none' cipher are not implemented.",
+      "upstream": [
+        "infra/conf/shadowsocks.go",
+        "proxy/shadowsocks"
+      ],
+      "rust": [
+        "src/shadowsocks.rs"
+      ],
+      "rust_tests": [
+        "both_xray_forms_parse_and_other_ciphers_do_not",
+        "xray_ss_legacy_udp_roundtrip_and_short_payload",
+        "xray_ss_large_stream_transfer_100k",
+        "shadowsocks_inbound_accepts_users_and_clients_wins",
+        "network_may_be_a_list_or_a_string"
+      ],
+      "go_tests": [
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "profile-shadowsocks-aead",
+        "profile-shadowsocks-unknown-method"
+      ],
+      "gaps": [
+        "xchacha20-poly1305 and none ciphers are refused"
+      ]
+    },
+    {
+      "id": "ss2022",
+      "status": "supported",
+      "upstream": [
+        "infra/conf/shadowsocks.go",
+        "proxy/shadowsocks_2022"
+      ],
+      "rust": [
+        "src/ss2022.rs",
+        "src/shadowsocks.rs"
+      ],
+      "rust_tests": [
+        "xray_ss2022_kdf_and_key_parsing",
+        "xray_ss2022_sliding_window",
+        "xray_ss2022_udp_replay_and_multi_destination",
+        "an_empty_client_list_with_2022_chacha_means_the_server_key"
+      ],
+      "go_tests": [
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "profile-shadowsocks-2022-single",
+        "profile-shadowsocks-2022-chacha-multi-user"
+      ]
+    },
+    {
+      "id": "hysteria2",
+      "status": "supported",
+      "upstream": [
+        "infra/conf/hysteria.go",
+        "infra/conf/transport_method.go",
+        "proxy/hysteria",
+        "transport/internet/hysteria"
+      ],
+      "rust": [
+        "src/hysteria.rs",
+        "src/hysteria_out.rs",
+        "src/quic.rs",
+        "src/masquerade.rs",
+        "src/bbr.rs"
+      ],
+      "rust_tests": [
+        "go_only_fields_do_not_reject_the_inbound",
+        "validation_xray_has_still_applies",
+        "xray_hysteria_udp_message_valid_and_invalid",
+        "validates_quic_params_like_xray",
+        "hysteria2_e2e_loopback_tcp_and_udp"
+      ],
+      "go_tests": [
+        "TestBlock6Hysteria2TCPFrameParity",
+        "TestBlock6Hysteria2UDPFrameParity",
+        "TestHysteriaInboundIgnoresUnknownFieldsLikeGo",
+        "TestHysteriaInboundKeepsGoValidation"
+      ],
+      "fixtures": []
+    },
+    {
+      "id": "wireguard",
+      "status": "supported",
+      "upstream": [
+        "infra/conf/wireguard.go",
+        "proxy/wireguard"
+      ],
+      "rust": [
+        "src/wireguard/mod.rs",
+        "src/wireguard/noise.rs",
+        "src/wireguard/stack.rs"
+      ],
+      "rust_tests": [
+        "config_parsing_xray_schema",
+        "interop_xrust_outbound_to_go_xray_inbound",
+        "interop_go_xray_outbound_to_xrust_inbound",
+        "reject_after_messages_matches_wireguard_go"
+      ],
+      "go_tests": [],
+      "fixtures": []
+    },
+    {
+      "id": "tun",
+      "status": "partial",
+      "reason": "The TUN inbound and its addresses follow Xray; autoRoute is ignored and autoSystemDnsToGateway is refused: routes are left to the host.",
+      "upstream": [
+        "infra/conf/tun.go",
+        "proxy/tun"
+      ],
+      "rust": [
+        "src/tun.rs"
+      ],
+      "rust_tests": [
+        "tun_config_parsing_defaults_and_validation",
+        "tun_parse_accepts_and_ignores_auto_route",
+        "tun_parse_gateway_alias_and_rejected_settings"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "gaps": [
+        "autoRoute is ignored",
+        "autoSystemDnsToGateway is refused"
+      ]
+    },
+    {
+      "id": "mux-xudp",
+      "status": "supported",
+      "upstream": [
+        "common/mux",
+        "common/xudp",
+        "infra/conf/xray.go"
+      ],
+      "rust": [
+        "src/mux.rs"
+      ],
+      "rust_tests": [
+        "xray_mux_frame_decode_new_keep_end_heartbeat",
+        "xray_mux_frame_rejects_invalid_headers",
+        "xray_mux_frame_tolerates_extra_metadata_like_go",
+        "xudp_global_id_is_stable_per_source",
+        "client_xudp_mux_relays_udp_with_server_mux"
+      ],
+      "go_tests": [],
+      "fixtures": []
+    },
+    {
+      "id": "finalmask",
+      "status": "partial",
+      "reason": "TCP finalmasks (fragment, noise, header-custom, sudoku, realm, xmc) and UDP masks for QUIC transports follow Xray; a UDP finalmask on a TCP transport is refused.",
+      "upstream": [
+        "infra/conf/transport_finalmask.go",
+        "transport/internet/finalmask"
+      ],
+      "rust": [
+        "src/finalmask/mod.rs",
+        "src/finalmask/crypto.rs",
+        "src/udpmask.rs"
+      ],
+      "rust_tests": [
+        "unknown_masks_are_refused",
+        "packets_range_and_validation",
+        "stacked_tcp_finalmasks_noise_http_and_packet_range_fragment",
+        "reads_xray_hop_settings",
+        "unrepresentable_layer_orders_are_rejected"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "gaps": [
+        "no differential fixtures yet; the mask code is shared with crust in crates/xcommon"
+      ]
+    },
+    {
+      "id": "sockopt",
+      "status": "partial",
+      "reason": "Every Xray sockopt field parses as in Xray; customSockopt is accepted and not applied, and a negative mark is refused.",
+      "upstream": [
+        "infra/conf/transport_sockopt.go",
+        "transport/internet/sockopt_linux.go",
+        "transport/internet/happy_eyeballs.go"
+      ],
+      "rust": [
+        "src/config.rs",
+        "src/address.rs"
+      ],
+      "rust_tests": [
+        "inbound_sockopt_accepts_lowercase_tcp_congestion",
+        "both_tcp_congestion_spellings_load",
+        "socks_and_http_outbounds_accept_sockopt"
+      ],
+      "go_tests": [
+        "TestBlock1SockoptDomainStrategyAllVariants",
+        "TestBlock1SockoptFieldsTFOAndHappyEyeballs",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "sockopt-defaults",
+        "sockopt-tfo-true",
+        "sockopt-tfo-false-disables",
+        "sockopt-tfo-zero-and-null",
+        "sockopt-tfo-queue-length",
+        "sockopt-tfo-string",
+        "sockopt-strategies-case-insensitive",
+        "sockopt-unknown-tproxy-is-off",
+        "sockopt-unknown-domain-strategy",
+        "sockopt-unknown-address-port-strategy",
+        "sockopt-happy-eyeballs-partial",
+        "sockopt-happy-eyeballs-null",
+        "sockopt-tcpcongestion-lowercase-key",
+        "sockopt-negative-mark",
+        "sockopt-mark-string"
+      ],
+      "gaps": [
+        "customSockopt is not applied",
+        "a negative mark is refused (divergence sockopt-negative-mark)"
+      ]
+    },
+    {
+      "id": "policy-stats-api",
+      "status": "partial",
+      "reason": "Levels, timeouts, buffer sizes, stats flags and the Handler/Stats/Router/Logger gRPC services follow Xray; xrust adds its own speed and connection limits to policy.",
+      "upstream": [
+        "infra/conf/policy.go",
+        "app/policy",
+        "features/policy",
+        "app/stats",
+        "app/commander",
+        "infra/conf/api.go",
+        "app/proxyman/command",
+        "app/stats/command"
+      ],
+      "rust": [
+        "src/config.rs",
+        "src/state.rs",
+        "src/api.rs",
+        "src/cli_api.rs",
+        "src/metrics.rs"
+      ],
+      "rust_tests": [
+        "stats_policy_flags_gate_counters_once_a_policy_is_applied",
+        "xray_stats_counter_add_reset_value",
+        "add_rule_decodes_current_xray_schema",
+        "loopback_grpc_all_services_and_reflection",
+        "stats_service_online_grpc_formats_and_lifecycle"
+      ],
+      "go_tests": [
+        "TestBlock1PolicyDefaultsMatchGoXray",
+        "TestBlock1PolicyOverridesZeroAndBufferSize",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "policy-omitted",
+        "policy-empty-object",
+        "policy-explicit-zero-timeouts",
+        "policy-null-means-omitted",
+        "policy-buffer-size-zero",
+        "policy-buffer-size-kib",
+        "policy-buffer-size-negative-is-unlimited",
+        "policy-unconfigured-level-uses-defaults",
+        "policy-stats-flags",
+        "policy-handshake-string-is-type-error",
+        "policy-handshake-negative-is-type-error",
+        "policy-handshake-over-uint32"
+      ],
+      "local": [
+        "test_online.py",
+        "test_remnawave.py",
+        "test_node_client.py"
+      ],
+      "gaps": [
+        "policy.speedLimit, maxConnectionsPerUser and friends are xrust extensions, ignored by Xray"
+      ]
+    },
+    {
+      "id": "log",
+      "status": "partial",
+      "reason": "Sinks, levels and maskAddress follow Xray; an unknown level is refused instead of meaning 'warning', and per-inbound overrides are an xrust extension.",
+      "upstream": [
+        "infra/conf/log.go",
+        "app/log",
+        "common/log"
+      ],
+      "rust": [
+        "src/log.rs"
+      ],
+      "rust_tests": [
+        "line_layout_follows_xray",
+        "level_tags_match_xray",
+        "masks_like_xray",
+        "custom_mask_forms_follow_xray",
+        "parses_xray_log_config_and_per_inbound_overrides"
+      ],
+      "go_tests": [
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "log-empty-block",
+        "log-level-alias-and-case",
+        "log-none-disables-both",
+        "log-access-none",
+        "log-unknown-level",
+        "log-mask-half",
+        "log-mask-custom",
+        "log-mask-ipv4-not-octet",
+        "log-mask-garbage",
+        "log-dnslog-string"
+      ],
+      "gaps": [
+        "unknown loglevel is refused (divergence log-unknown-level)"
+      ]
+    },
+    {
+      "id": "reverse",
+      "status": "intentional-difference",
+      "reason": "xrust serves the legacy top-level reverse bridges/portals, which current Xray refuses, and does not serve VLESS reverse accounts, which current Xray uses instead.",
+      "upstream": [
+        "app/reverse",
+        "infra/conf/reverse.go",
+        "infra/conf/xray.go",
+        "proxy/vless/inbound"
+      ],
+      "rust": [
+        "src/reverse.rs"
+      ],
+      "rust_tests": [
+        "control_protobuf_wire_compat",
+        "xrust_bridge_portal_tcp_and_udp_relay",
+        "interop_xrust_bridge_to_go_xray_portal",
+        "interop_go_xray_bridge_to_xrust_portal"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "gaps": [
+        "VLESS reverse accounts are not served"
+      ]
+    },
+    {
+      "id": "observatory-balancer",
+      "status": "partial",
+      "reason": "random, roundRobin, leastPing and leastLoad balancers with observatory or burstObservatory follow Xray; both observers at once are refused, and in-band client hints are an xrust extension.",
+      "upstream": [
+        "app/observatory",
+        "app/observatory/burst",
+        "app/router/balancing.go",
+        "app/router/strategy_leastload.go",
+        "app/router/strategy_leastping.go",
+        "infra/conf/observatory.go",
+        "infra/conf/router_strategy.go"
+      ],
+      "rust": [
+        "src/balancer.rs",
+        "src/routing.rs",
+        "src/hints.rs"
+      ],
+      "rust_tests": [
+        "xray_weight_manager",
+        "xray_least_load_selection_cases",
+        "xray_health_ping_results_and_expiration",
+        "burst_observatory_defaults_and_interval_floor",
+        "unknown_balancer_tag_is_a_config_error"
+      ],
+      "go_tests": [
+        "TestBlock2MissingBalancerTagIsRejected",
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "routing-balancer-empty-selector",
+        "routing-balancer-unknown-strategy",
+        "profile-observatory-and-burst"
+      ],
+      "gaps": [
+        "observatory and burstObservatory together are refused (divergence observatory-and-burst)"
+      ]
+    },
+    {
+      "id": "profile",
+      "status": "partial",
+      "reason": "Top-level sections, version checks and inbound loading follow Xray; Trojan and VMess are deliberately not served and env is refused.",
+      "upstream": [
+        "infra/conf/xray.go",
+        "infra/conf/serial/loader.go",
+        "infra/conf/version.go",
+        "app/version",
+        "core/xray.go"
+      ],
+      "rust": [
+        "src/config.rs",
+        "src/retired.rs",
+        "src/reload.rs"
+      ],
+      "rust_tests": [
+        "an_empty_profile_loads_and_idles_as_in_xray",
+        "the_reload_path_takes_the_same_profiles",
+        "a_reload_with_non_empty_env_is_refused",
+        "retired_protocols_are_known_by_name_and_account_type"
+      ],
+      "go_tests": [
+        "TestCompatFixturesAgainstUpstream"
+      ],
+      "fixtures": [
+        "profile-empty-object",
+        "profile-version-range-ok",
+        "profile-version-too-new",
+        "profile-version-garbage",
+        "profile-global-transport-removed",
+        "profile-inbound-without-port",
+        "profile-trojan-retired",
+        "profile-env-non-empty",
+        "profile-duplicate-inbound-tag"
+      ],
+      "local": [
+        "test_remnawave.py"
+      ],
+      "gaps": [
+        "Trojan and VMess inbounds/outbounds are refused (divergence retired-trojan-vmess)",
+        "env is refused (divergence profile-env)",
+        "the removed global transport block is ignored instead of refused (divergence profile-global-transport)"
+      ]
+    },
+    {
+      "id": "kcp-masque-xdrive",
+      "status": "unsupported",
+      "reason": "mKCP, MASQUE and XDRIVE transports are not implemented; their settings blocks are accepted and ignored so a panel profile still loads.",
+      "upstream": [
+        "transport/internet/kcp",
+        "transport/internet/masque",
+        "infra/conf/transport_method.go",
+        "infra/conf/masque.go"
+      ],
+      "rust": [],
+      "rust_tests": [],
+      "go_tests": [],
+      "fixtures": []
+    }
+  ],
+  "divergences": [
+    {
+      "id": "routing-unknown-outbound-tag",
+      "area": "routing",
+      "kind": "intentional",
+      "upstream": "A rule may name an outbound that does not exist; at dispatch Xray logs a warning and uses the default handler.",
+      "xrust": "The profile is refused: 'rule references an unknown outbound or balancer'.",
+      "reason": "A typo in a tag would silently send traffic through the default outbound; failing the load is safer on a production node."
+    },
+    {
+      "id": "vless-uuidv5-ids",
+      "area": "vless-vision",
+      "kind": "known",
+      "upstream": "A client id of 1-30 bytes that is not a UUID is mapped to a UUIDv5.",
+      "xrust": "Only real UUIDs are accepted as inbound client ids ('invalid client UUID').",
+      "reason": "Remnawave always sends UUIDs; the mapping exists in `xrust uuid -i` and could be wired into the loader if needed."
+    },
+    {
+      "id": "sockopt-negative-mark",
+      "area": "sockopt",
+      "kind": "intentional",
+      "upstream": "sockopt.mark is an int32 and a negative value is passed to SO_MARK as is.",
+      "xrust": "A negative mark is refused ('sockopt.mark must be >= 0').",
+      "reason": "SO_MARK is unsigned; a negative value is almost certainly a mistake (added in 6844641 with the P3 input caps)."
+    },
+    {
+      "id": "sockopt-tfo-error-category",
+      "area": "sockopt",
+      "kind": "known",
+      "upstream": "tcpFastOpen of a JSON type other than bool/number decodes and is refused by Build (value error).",
+      "xrust": "Refused while decoding (type error).",
+      "reason": "Both refuse the profile; only the phase differs. Kept visible so a change to either side is noticed."
+    },
+    {
+      "id": "xhttp-allocation-caps",
+      "area": "xhttp",
+      "kind": "intentional",
+      "upstream": "xPaddingBytes and serverMaxHeaderBytes have no upper bound.",
+      "xrust": "Both are capped at 64 KiB and larger values are refused.",
+      "reason": "Both values size per-request buffers; an unbounded value lets one profile line exhaust memory."
+    },
+    {
+      "id": "log-unknown-level",
+      "area": "log",
+      "kind": "intentional",
+      "upstream": "An unknown loglevel silently means 'warning'.",
+      "xrust": "An unknown loglevel is refused ('unsupported loglevel').",
+      "reason": "A misspelt level ('verbose', 'warn') would otherwise hide the logs the operator asked for."
+    },
+    {
+      "id": "profile-global-transport",
+      "area": "profile",
+      "kind": "known",
+      "upstream": "The removed top-level 'transport' block is refused with a migration message.",
+      "xrust": "Unknown top-level keys, 'transport' included, are ignored.",
+      "reason": "Harmless: the block has had no effect in Xray for years. Could be refused for parity."
+    },
+    {
+      "id": "retired-trojan-vmess",
+      "area": "profile",
+      "kind": "intentional",
+      "upstream": "Trojan and VMess inbounds and outbounds are supported.",
+      "xrust": "They are refused with a message naming a safer alternative.",
+      "reason": "Owner's decision: both protocols are outdated and less secure (src/retired.rs)."
+    },
+    {
+      "id": "profile-env",
+      "area": "profile",
+      "kind": "intentional",
+      "upstream": "env sets process environment variables before the config is built.",
+      "xrust": "A non-empty env is refused.",
+      "reason": "A hot reload cannot apply environment changes to a running process; the variables belong in the service environment."
+    },
+    {
+      "id": "observatory-and-burst",
+      "area": "observatory-balancer",
+      "kind": "intentional",
+      "upstream": "observatory and burstObservatory may both be configured.",
+      "xrust": "Configuring both is refused.",
+      "reason": "Balancers read one observer; with two the result would depend on which one answered last."
+    },
+    {
+      "id": "fakedns-default-pool-size",
+      "area": "fakedns",
+      "kind": "intentional",
+      "upstream": "A pool without poolSize (or with 0) fails when the FakeDNS feature starts ('invalid fakeDNS setting').",
+      "xrust": "poolSize 0 or absent means 65535 (capped by the subnet).",
+      "reason": "More lenient on a value Xray cannot run with; refusing it would gain nothing. Kept visible here."
+    },
+    {
+      "id": "reality-abstract-unix-target",
+      "area": "reality",
+      "kind": "known",
+      "upstream": "A REALITY target starting with '@' is an abstract unix socket ('@@' pads the name).",
+      "xrust": "Only absolute unix socket paths are accepted; '@name' is refused ('invalid target address').",
+      "reason": "Not needed by the nginx-based node layout (path sockets); supporting it needs the abstract-name connect path in the fallback dialer."
+    }
+  ]
+}

@@ -716,6 +716,12 @@ impl Balancer {
             },
         };
         ensure!(!config.tag.is_empty(), "balancer without a tag");
+        // As Xray (infra/conf/router.go): a balancer must select something.
+        ensure!(
+            !config.selector.is_empty(),
+            "balancer {:?}: empty selector list",
+            config.tag
+        );
         // Xray allows fallbackTag pointing to an absent outbound in shared template
         // balancers; keep it only when the outbound actually exists in this config.
         let fallback = Some(config.fallback_tag)
@@ -1802,6 +1808,20 @@ mod tests {
         assert_eq!(parse_signed_duration("-10ms"), Some(-10_000_000));
         assert_eq!(duration("-10ms"), None);
         assert_eq!(duration("soon"), None);
+    }
+
+    #[test]
+    fn an_empty_selector_is_refused_as_in_xray() {
+        let outbounds = ["a".to_string()];
+        for selector in [serde_json::json!([]), serde_json::json!("")] {
+            let config: BalancerConfig =
+                serde_json::from_value(serde_json::json!({"tag": "b", "selector": selector}))
+                    .unwrap();
+            assert!(Balancer::compile(config, outbounds.iter()).is_err());
+        }
+        let config: BalancerConfig =
+            serde_json::from_value(serde_json::json!({"tag": "b"})).unwrap();
+        assert!(Balancer::compile(config, outbounds.iter()).is_err());
     }
 
     #[test]

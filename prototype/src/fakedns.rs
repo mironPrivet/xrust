@@ -123,6 +123,13 @@ impl Pool {
         } else {
             (1u128 << host_bits).saturating_sub(2)
         };
+        // Xray's check (app/dns/fakedns): the LRU must be smaller than the subnet.
+        ensure!(
+            config.pool_size == 0 || (config.pool_size as f64).log2() < f64::from(host_bits),
+            "fakedns poolSize {} is bigger than subnet {}",
+            config.pool_size,
+            net
+        );
         let requested = if config.pool_size == 0 {
             DEFAULT_POOL_SIZE
         } else {
@@ -337,6 +344,21 @@ mod tests {
         let ip3 = fdns.resolve("c.example", true, false)[0];
         assert_eq!(ip3, ip1);
         assert_eq!(fdns.lookup(ip1).as_deref(), Some("c.example"));
+    }
+
+    #[test]
+    fn a_pool_bigger_than_its_subnet_is_refused_as_in_xray() {
+        let pool = |ip_pool: &str, pool_size| {
+            FakeDns::compile(vec![PoolConfig {
+                ip_pool: ip_pool.into(),
+                pool_size,
+            }])
+        };
+        assert!(pool("198.18.0.0/30", 100).is_err());
+        assert!(pool("198.18.0.0/16", 65_536).is_err());
+        assert!(pool("198.18.0.0/16", 65_535).is_ok());
+        assert!(pool("198.18.0.0/24", 255).is_ok());
+        assert!(pool("198.18.0.0/24", 256).is_err());
     }
 
     #[test]

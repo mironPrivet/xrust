@@ -1,0 +1,296 @@
+{
+  "area": "reality",
+  "cases": [
+    {
+      "id": "reality-minimal",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "accept",
+      "effective": {
+        "targetType": "tcp",
+        "xver": 0,
+        "serverNames": [
+          "example.com"
+        ],
+        "shortIds": [
+          "0000000000000000"
+        ],
+        "maxTimeDiff": 0,
+        "minClientVer": [
+          0,
+          0,
+          0
+        ],
+        "maxClientVer": [
+          255,
+          255,
+          255
+        ]
+      }
+    },
+    {
+      "id": "reality-dest-alias",
+      "kind": "reality",
+      "input": {
+        "dest": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          "ab"
+        ]
+      },
+      "expect": "accept",
+      "effective": {
+        "targetType": "tcp",
+        "shortIds": [
+          "ab00000000000000"
+        ]
+      }
+    },
+    {
+      "id": "reality-target-and-dest",
+      "kind": "reality",
+      "note": "Xray takes target over dest when both are written.",
+      "input": {
+        "target": "example.com:443",
+        "dest": "example.org:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "accept",
+      "effective": {
+        "targetType": "tcp"
+      }
+    },
+    {
+      "id": "reality-target-bare-port",
+      "kind": "reality",
+      "input": {
+        "target": 443,
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "accept",
+      "effective": {
+        "targetType": "tcp"
+      }
+    },
+    {
+      "id": "reality-target-unix-path",
+      "kind": "reality",
+      "input": {
+        "target": "/run/nginx-reality.sock",
+        "xver": 2,
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "accept",
+      "effective": {
+        "targetType": "unix",
+        "xver": 2
+      }
+    },
+    {
+      "id": "reality-target-abstract-unix",
+      "kind": "reality",
+      "input": {
+        "target": "@nginx-reality",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "accept",
+      "effective": {
+        "targetType": "unix"
+      },
+      "divergence": "reality-abstract-unix-target",
+      "rust": {
+        "expect": "reject",
+        "category": "value"
+      }
+    },
+    {
+      "id": "reality-short-ids-and-versions",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "a.example",
+          "b.example"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          "",
+          "0123456789abcdef"
+        ],
+        "minClientVer": "26.3.27",
+        "maxClientVer": "27",
+        "maxTimeDiff": 60000
+      },
+      "expect": "accept",
+      "effective": {
+        "serverNames": [
+          "a.example",
+          "b.example"
+        ],
+        "shortIds": [
+          "0000000000000000",
+          "0123456789abcdef"
+        ],
+        "minClientVer": [
+          26,
+          3,
+          27
+        ],
+        "maxClientVer": [
+          27,
+          0,
+          0
+        ],
+        "maxTimeDiff": 60000
+      }
+    },
+    {
+      "id": "reality-xver-3",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "xver": 3,
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "reality-empty-short-ids",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": []
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "reality-odd-short-id",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          "abc"
+        ]
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "reality-missing-private-key",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "reality-missing-target",
+      "kind": "reality",
+      "note": "Without target Xray reads the block as client settings and refuses serverNames.",
+      "input": {
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ]
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "reality-seed-equals-private-key",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ],
+        "mldsa65Seed": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU"
+      },
+      "expect": "reject",
+      "category": "value"
+    },
+    {
+      "id": "reality-four-part-version",
+      "kind": "reality",
+      "input": {
+        "target": "example.com:443",
+        "serverNames": [
+          "example.com"
+        ],
+        "privateKey": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8taGU",
+        "shortIds": [
+          ""
+        ],
+        "minClientVer": "1.2.3.4"
+      },
+      "expect": "reject",
+      "category": "value"
+    }
+  ]
+}

@@ -12,6 +12,8 @@ mod cli_tls;
 mod client;
 #[cfg(test)]
 mod client_profile_tests;
+#[cfg(test)]
+mod compat_tests;
 mod config;
 mod dns;
 mod dokodemo;

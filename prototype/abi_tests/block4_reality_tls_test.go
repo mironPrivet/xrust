@@ -186,11 +186,11 @@ func buildMinimalClientHello(sni string) []byte {
 	// legacy_version (2) + random (32) + session_id_len (1) + cipher_suites_len (2) + cipher_suite (2)
 	// + compression_methods_len (1) + compression (1) + extensions_len (2) + exts
 	var body []byte
-	body = append(body, 0x03, 0x03)         // TLS 1.2
-	body = append(body, make([]byte, 32)...) // random
-	body = append(body, 0x00)               // session_id len = 0
+	body = append(body, 0x03, 0x03)             // TLS 1.2
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0x00)                   // session_id len = 0
 	body = append(body, 0x00, 0x02, 0x13, 0x01) // 1 cipher suite: TLS_AES_128_GCM_SHA256
-	body = append(body, 0x01, 0x00)         // 1 compression method: null
+	body = append(body, 0x01, 0x00)             // 1 compression method: null
 	extLenBuf := make([]byte, 2)
 	binary.BigEndian.PutUint16(extLenBuf, uint16(len(exts)))
 	body = append(body, extLenBuf...)
