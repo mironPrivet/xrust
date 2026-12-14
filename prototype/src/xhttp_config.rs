@@ -118,8 +118,9 @@ struct Raw {
     sc_max_buffered_posts: u32,
     #[serde(rename = "scStreamUpServerSecs")]
     sc_stream_up_server_secs: Range,
+    // Signed as Xray's int32: a negative value is a value error, not a type error.
     #[serde(rename = "serverMaxHeaderBytes")]
-    server_max_header_bytes: u32,
+    server_max_header_bytes: i32,
     xmux: Xmux,
     // xmux's keys written beside it, as older profiles do; Xray ignores them.
     #[serde(rename = "maxConcurrency")]
@@ -337,12 +338,14 @@ impl Config {
             &default_key(session_place, "X-Session", "x_session"),
         );
         let seq_key = or(raw.seq_key, &default_key(seq_place, "X-Seq", "x_seq"));
+        // As Xray: data in the body has no key, a cookie is `x_data`, a header
+        // (and `auto`, which may use one) `X-Data`.
         let data_key = or(
             raw.uplink_data_key,
-            if data_place == Cookie {
-                "x_data"
-            } else {
-                "X-Data"
+            match data_place {
+                Body => "",
+                Cookie => "x_data",
+                _ => "X-Data",
             },
         );
         let (path, query) = raw.path.split_once('?').unwrap_or((&raw.path, ""));
@@ -390,7 +393,11 @@ impl Config {
                 "sessionIDTable or sessionIDLength is too small"
             );
         }
-        let max_header = match raw.server_max_header_bytes {
+        ensure!(
+            raw.server_max_header_bytes >= 0,
+            "invalid negative value of serverMaxHeaderBytes"
+        );
+        let max_header = match raw.server_max_header_bytes.unsigned_abs() {
             0 => 8192,
             bytes => {
                 ensure!(
@@ -745,6 +752,32 @@ mod tests {
         assert_eq!((config.path.as_str(), config.host.as_str()), ("/p/", "h"));
         assert!(config.no_sse_header && config.stream_up && !config.packet_up);
         assert_eq!(config.max_buffered, 30);
+    }
+
+    #[test]
+    fn uplink_data_key_defaults_follow_the_placement_as_in_xray() {
+        let key = |settings| Config::parse(settings).unwrap().data_key;
+        assert_eq!(key(json!({})), "X-Data");
+        assert_eq!(key(json!({"uplinkDataPlacement": "body"})), "");
+        let packet = |place| json!({"mode": "packet-up", "uplinkDataPlacement": place});
+        assert_eq!(key(packet("header")), "X-Data");
+        assert_eq!(key(packet("cookie")), "x_data");
+        assert_eq!(
+            key(json!({"uplinkDataPlacement": "body", "uplinkDataKey": "k"})),
+            "k"
+        );
+    }
+
+    #[test]
+    fn negative_server_max_header_bytes_is_a_value_error() {
+        let error = Config::parse(json!({"serverMaxHeaderBytes": -1})).unwrap_err();
+        assert!(format!("{error:#}").contains("negative"), "{error:#}");
+        assert_eq!(
+            Config::parse(json!({"serverMaxHeaderBytes": 0}))
+                .unwrap()
+                .max_header,
+            8192
+        );
     }
 
     #[test]
