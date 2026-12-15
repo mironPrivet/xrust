@@ -28,6 +28,10 @@ All notable user-facing changes to this project are documented in this file.
 #### Исправлено (конфигурация finalmask)
 - `udpHop.remotePorts`/`PortList`: список, который после раскрытия даёт больше 65 535 портов (с учётом перекрытий), отклоняется при разборе с ошибкой; `ports()` больше не строится из неограниченного числа дублированных диапазонов. `pick`/`contains` по-прежнему работают без раскрытия, допустимые списки и граница 64 КиБ TCP-preamble не изменились.
 
+#### Исправлено (API динамических inbound)
+- Typed `AddInbound` (`shadowsocks`, `shadowsocks_2022` server/multi-user/relay, `dokodemo-door`): неизвестное значение enum `network` теперь возвращает `InvalidArgument`, а не отбрасывается молча с подстановкой TCP/UDP по умолчанию; пустой список по-прежнему означает Xray-дефолт (`tcp`, для 2022 — `tcp,udp`), `2=tcp`, `3=udp`.
+- `AddInbound` с пустым `tag` отклоняется с `InvalidArgument`, чтобы API больше не создавал невидимый listener, который нельзя удалить через `RemoveInbound("")`. Dynamic inbound с непустым тегом переживает reload до явного удаления и не воскресает после него; untagged inbound из файла конфигурации по-прежнему запускается и отображается с пустым тегом.
+
 #### Исправлено (HTTP proxy)
 - Входящий HTTP proxy проверяет имя каждого заголовка как RFC 9110 token (`tchar`): строки без двоеточия, пустые имена, разделители, пробелы/control-characters и вертикальная табуляция отклоняются с `400 Bad Request` и не пересылаются origin. Валидные token-имена и не-UTF-8 значения (obs-text) по-прежнему проходят; защита `Content-Length`/`Transfer-Encoding`/`Connection` сохранена.
 

@@ -312,15 +312,6 @@ pub(crate) fn display_tag(tag: &str) -> &str {
     }
 }
 
-/// A unique internal key for an inbound added through the API without a tag.
-pub(crate) fn new_untagged_tag() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{INTERNAL_TAG_PREFIX}dynamic-{}",
-        NEXT.fetch_add(1, Relaxed)
-    )
-}
-
 #[derive(Clone)]
 pub struct User {
     /// The account UUID as configured; nil for protocols without one.

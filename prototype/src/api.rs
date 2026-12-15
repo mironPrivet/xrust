@@ -1767,7 +1767,7 @@ fn pb_shadowsocks_inbound(config: &PbSsInbound) -> Result<serde_json::Value, Sta
         })
         .collect::<Result<Vec<_>, Status>>()?;
     let mut settings = serde_json::json!({
-        "network": pb_networks(&config.network),
+        "network": pb_networks(&config.network)?,
         "clients": clients,
     });
     if config.users.is_empty() {
@@ -1780,26 +1780,35 @@ fn pb_shadowsocks_inbound(config: &PbSsInbound) -> Result<serde_json::Value, Sta
     }))
 }
 
-fn pb_networks(networks: &[i32]) -> String {
+/// Decodes Xray's typed `Network` enum list. Only TCP (2) and UDP (3) are
+/// defined for these inbounds; an unknown value is an error instead of being
+/// dropped and silently changing the listener's transports. An empty list
+/// keeps the protocol's Xray default (TCP here).
+fn pb_networks(networks: &[i32]) -> Result<String, Status> {
     let mut parts = Vec::new();
-    for network in networks {
+    for &network in networks {
         match network {
             2 if !parts.contains(&"tcp") => parts.push("tcp"),
             3 if !parts.contains(&"udp") => parts.push("udp"),
-            _ => {}
+            2 | 3 => {}
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "unsupported network enum {other}; expected TCP (2) or UDP (3)"
+                )));
+            }
         }
     }
-    if parts.is_empty() {
+    Ok(if parts.is_empty() {
         "tcp".to_owned()
     } else {
         parts.join(",")
-    }
+    })
 }
 
 /// Xray's 2022 server configs default an empty network list to both TCP and UDP.
-fn pb_networks_both(networks: &[i32]) -> String {
+fn pb_networks_both(networks: &[i32]) -> Result<String, Status> {
     if networks.is_empty() {
-        "tcp,udp".to_owned()
+        Ok("tcp,udp".to_owned())
     } else {
         pb_networks(networks)
     }
@@ -1822,7 +1831,7 @@ fn pb_shadowsocks_2022_inbound(config: &PbSs2022Server) -> Result<serde_json::Va
             "method": config.method,
             "password": config.key,
             "email": config.email,
-            "network": pb_networks_both(&config.network),
+            "network": pb_networks_both(&config.network)?,
         },
     }))
 }
@@ -1853,7 +1862,7 @@ fn pb_shadowsocks_2022_multi_inbound(
         "settings": {
             "method": config.method,
             "password": config.key,
-            "network": pb_networks_both(&config.network),
+            "network": pb_networks_both(&config.network)?,
             "clients": clients,
         },
     }))
@@ -1897,11 +1906,7 @@ fn pb_shadowsocks_2022_relay_inbound(config: &PbSs2022Relay) -> Result<serde_jso
             }))
         })
         .collect::<Result<Vec<_>, Status>>()?;
-    let network = if config.network.is_empty() {
-        "tcp,udp".to_owned()
-    } else {
-        pb_networks(&config.network)
-    };
+    let network = pb_networks_both(&config.network)?;
     Ok(serde_json::json!({
         "protocol": "shadowsocks",
         "settings": {
@@ -1923,7 +1928,7 @@ fn pb_dokodemo_inbound(config: &PbDokodemo) -> Result<serde_json::Value, Status>
     let mut settings = serde_json::json!({
         "address": address,
         "port": config.rewrite_port,
-        "network": pb_networks(&config.allowed_networks),
+        "network": pb_networks(&config.allowed_networks)?,
         "followRedirect": config.follow_redirect,
     });
     if !config.port_map.is_empty() {
@@ -2158,7 +2163,7 @@ impl HandlerService for Api {
         &self,
         request: Request<AddInboundRequest>,
     ) -> Result<Response<AddInboundResponse>, Status> {
-        let mut inbound = request
+        let inbound = request
             .into_inner()
             .inbound
             .ok_or_else(|| Status::invalid_argument("inbound config missing"))?;
@@ -2168,9 +2173,13 @@ impl HandlerService for Api {
             ));
         }
         if inbound.tag.is_empty() {
-            // Xray keeps untagged handlers in a separate list; here the map
-            // key is private and `display_tag` reports the empty tag.
-            inbound.tag = crate::state::new_untagged_tag();
+            // Dynamic inbounds are addressed by tag for List/Remove and user
+            // management. An invisible private key would leave a listener that
+            // the API created but can never remove. Config-file untagged
+            // inbounds remain supported.
+            return Err(Status::invalid_argument(
+                "dynamic inbound tag must not be empty; pass a non-empty tag to add or remove it",
+            ));
         }
         let _guard = self.state.mutations.lock().await;
         if self.is_removed(&inbound.tag) {
@@ -3503,7 +3512,7 @@ mod tests {
                 "clients": serde_json::Value::Null,
             },
         });
-        api.add_inbound(Request::new(inbound_request("", config)))
+        api.add_inbound(Request::new(inbound_request("dynamic-ss", config)))
             .await
             .unwrap();
         tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -3526,40 +3535,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn untagged_inbounds_do_not_collide_and_list_as_empty_tags() {
+    async fn add_inbound_requires_a_tag_and_tagged_dynamic_roundtrip_works() {
         let (api, reloader) = listener_api();
         let user = uuid::Uuid::new_v4();
-        let mut ports = Vec::new();
-        for _ in 0..2 {
-            let port = free_tcp_port();
-            ports.push(port);
-            let config = serde_json::json!({
-                "protocol": "vless",
-                "listen": "127.0.0.1",
-                "port": port,
-                "settings": {
-                    "decryption": "none",
-                    "clients": [{"id": user.to_string(), "email": "u@test"}],
-                },
-            });
-            api.add_inbound(Request::new(inbound_request("", config)))
-                .await
-                .unwrap();
-        }
-        for port in &ports {
-            tokio::net::TcpStream::connect(("127.0.0.1", *port))
-                .await
-                .expect("untagged AddInbound must start a listener");
-        }
-        reloader
-            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+        let port = free_tcp_port();
+        let config = serde_json::json!({
+            "protocol": "vless",
+            "listen": "127.0.0.1",
+            "port": port,
+            "settings": {
+                "decryption": "none",
+                "clients": [{"id": user.to_string(), "email": "u@test"}],
+            },
+        });
+        let error = api
+            .add_inbound(Request::new(inbound_request("", config.clone())))
             .await
-            .expect("the private tags of untagged dynamic inbounds must survive replay");
-        for port in &ports {
-            tokio::net::TcpStream::connect(("127.0.0.1", *port))
-                .await
-                .expect("an untagged API inbound must survive a reload");
-        }
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("tag"), "{}", error.message());
+        assert!(
+            api.state.dynamic_inbounds.read().unwrap().is_empty(),
+            "a rejected empty tag must not leave a hidden dynamic inbound"
+        );
+        assert_refused(port).await;
+
+        api.add_inbound(Request::new(inbound_request("dyn-tagged", config)))
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tagged AddInbound must start a listener");
         let list = api
             .list_inbounds(Request::new(ListInboundsRequest {
                 is_only_tags: false,
@@ -3567,8 +3573,78 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(list.inbounds.len(), 2);
-        assert!(list.inbounds.iter().all(|inbound| inbound.tag.is_empty()));
+        assert_eq!(list.inbounds.len(), 1);
+        assert_eq!(list.inbounds[0].tag, "dyn-tagged");
+        assert!(list.inbounds.iter().all(|inbound| !inbound.tag.is_empty()));
+        // An unchanged dynamic inbound survives a config reload...
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the tagged dynamic inbound must survive reload");
+        // ...and RemoveInbound really stops it, including after another reload.
+        api.remove_inbound(Request::new(RemoveInboundRequest {
+            tag: "dyn-tagged".into(),
+        }))
+        .await
+        .unwrap();
+        assert_refused(port).await;
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        assert_refused(port).await;
+        assert!(api.state.dynamic_inbounds.read().unwrap().is_empty());
+        assert!(
+            api.list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .inbounds
+            .is_empty()
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn configured_untagged_inbounds_still_start_and_list_with_empty_tag() {
+        let (api, reloader) = listener_api();
+        let user = uuid::Uuid::new_v4();
+        let port = free_tcp_port();
+        let config = serde_json::json!({
+            "inbounds": [{
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "u@test"}],
+                },
+            }],
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        reloader
+            .reload_from_json(&config.to_string())
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("an untagged inbound from the config file must still start");
+        let list = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.inbounds.len(), 1);
+        assert_eq!(list.inbounds[0].tag, "");
+        // Config untagged handlers keep their Xray listing; the API's
+        // tag-addressed Remove cannot address an empty tag.
         assert_eq!(
             api.remove_inbound(Request::new(RemoveInboundRequest { tag: String::new() }))
                 .await
@@ -3576,17 +3652,7 @@ mod tests {
                 .code(),
             tonic::Code::NotFound
         );
-        let keys: Vec<String> = api
-            .state
-            .dynamic_inbounds
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        for key in keys {
-            assert!(reloader.stop_inbound(&key).await);
-        }
+        reloader.stop_all().await;
     }
 
     #[tokio::test]
@@ -4050,6 +4116,106 @@ mod tests {
             },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn typed_network_enums_reject_unknown_values_instead_of_defaulting() {
+        // Empty lists keep each protocol's Xray default.
+        assert_eq!(pb_networks(&[]).unwrap(), "tcp");
+        assert_eq!(pb_networks_both(&[]).unwrap(), "tcp,udp");
+        assert_eq!(pb_networks(&[2]).unwrap(), "tcp");
+        assert_eq!(pb_networks(&[3]).unwrap(), "udp");
+        assert_eq!(pb_networks(&[2, 3]).unwrap(), "tcp,udp");
+        assert_eq!(pb_networks(&[3, 2, 3]).unwrap(), "udp,tcp");
+        assert_eq!(pb_networks_both(&[2]).unwrap(), "tcp");
+        assert_eq!(pb_networks_both(&[3]).unwrap(), "udp");
+        assert_eq!(pb_networks_both(&[2, 3]).unwrap(), "tcp,udp");
+        for bad in [-1, 0, 1, 4, 99] {
+            assert_eq!(
+                pb_networks(&[bad]).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "pb_networks([{bad}])"
+            );
+            assert_eq!(
+                pb_networks_both(&[bad]).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "pb_networks_both([{bad}])"
+            );
+        }
+        // A valid value beside an unknown one must not hide the unknown enum.
+        let mixed_cases: &[&[i32]] = &[&[2, 4], &[4, 2], &[2, 3, 0]];
+        for mixed in mixed_cases {
+            let error = pb_networks(mixed).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(
+                error.message().contains("network enum"),
+                "{}",
+                error.message()
+            );
+        }
+
+        let ss = PbSsInbound {
+            users: Vec::new(),
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_inbound(&ss).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let single = PbSs2022Server {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            email: String::new(),
+            _level: 0,
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_2022_inbound(&single).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let multi = PbSs2022MultiUser {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            users: Vec::new(),
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_2022_multi_inbound(&multi)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let relay = PbSs2022Relay {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            destinations: vec![PbSs2022RelayDestination {
+                key: RELAY_USER_KEY.into(),
+                address: Some(PbIpOrDomain {
+                    address: Some(PbAddress::Domain("relay.test".into())),
+                }),
+                port: 1080,
+                email: "relay@test".into(),
+                level: 0,
+            }],
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_2022_relay_inbound(&relay)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let doko = PbDokodemo {
+            rewrite_address: None,
+            rewrite_port: 0,
+            port_map: HashMap::new(),
+            follow_redirect: false,
+            allowed_networks: vec![4],
+        };
+        assert_eq!(
+            pb_dokodemo_inbound(&doko).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 
     #[test]
