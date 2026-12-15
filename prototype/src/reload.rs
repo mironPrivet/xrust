@@ -221,6 +221,20 @@ enum PreboundVless {
     Http3(HashMap<SocketAddr, quinn::Endpoint>),
 }
 
+/// A running VLESS Unix listener that phase 2 stopped for replacement. The
+/// listener path cannot be rebound until its accept loop is gone, so the old
+/// live inbound is kept here until the replacement has bound the path; if that
+/// fails, the old listener is restored instead of leaving the path dead.
+#[cfg(unix)]
+struct StoppedUnixVless {
+    tag: String,
+    key: VlessBindKey,
+    live: LiveInbound,
+    users: Arc<Users>,
+    config_users: HashSet<uuid::Uuid>,
+    view: Option<crate::state::InboundView>,
+}
+
 /// What step 2e should do for one Shadowsocks inbound. A prepared entry already
 /// owns every socket that was free in phase 1; only addresses still used by
 /// the listener being stopped are bound after the stop.
@@ -626,9 +640,16 @@ impl ConfigReloader {
             .collect();
         let stopping_tags: HashSet<&str> = tags_to_stop.iter().map(String::as_str).collect();
         let mut ports_to_be_freed: HashSet<SocketAddr> = HashSet::new();
+        let mut unix_paths_to_be_freed: HashSet<PathBuf> = HashSet::new();
         for tag in &tags_to_stop {
             if let Some(running) = mgr.running.get(tag) {
                 ports_to_be_freed.extend(running_addrs(&running.kind));
+                #[cfg(unix)]
+                if let RunningKind::Vless { key, .. } = &running.kind
+                    && let Some((path, _)) = &key.unix
+                {
+                    unix_paths_to_be_freed.insert(path.clone());
+                }
             }
         }
 
@@ -643,8 +664,11 @@ impl ConfigReloader {
                 Some(RunningKind::Vless { key, .. }) if *key == VlessBindKey::from_inbound(inbound)
             );
             if !can_live {
-                let pre = prebind_vless(inbound, &ports_to_be_freed)?;
-                prebound_vless.insert(inbound.tag.clone(), pre);
+                if let Some(pre) =
+                    prebind_vless(inbound, &ports_to_be_freed, &unix_paths_to_be_freed)?
+                {
+                    prebound_vless.insert(inbound.tag.clone(), pre);
+                }
             }
         }
         let mut prebound_local: HashMap<String, HashMap<SocketAddr, TcpListener>> = HashMap::new();
@@ -745,10 +769,43 @@ impl ConfigReloader {
             HashMap::new();
         let mut carried_hysteria: HashMap<String, Vec<(String, crate::hysteria::Client)>> =
             HashMap::new();
+        // Configured VLESS views of Unix listeners restored after a failed bind.
+        let mut restored_views: HashMap<String, crate::state::InboundView> = HashMap::new();
+        #[cfg(unix)]
+        let mut stopped_unix_vless: HashMap<PathBuf, StoppedUnixVless> = HashMap::new();
         let mut stopping = Vec::new();
         for tag in tags_to_stop {
             let is_removed = !desired_tags.contains(&tag);
             if let Some(running) = mgr.running.remove(&tag) {
+                #[cfg(unix)]
+                if let RunningKind::Vless {
+                    key,
+                    live,
+                    users,
+                    config_users,
+                    ..
+                } = &running.kind
+                    && let Some((path, _)) = &key.unix
+                {
+                    let view = self
+                        .state
+                        .configured_inbounds
+                        .read()
+                        .unwrap()
+                        .get(&tag)
+                        .cloned();
+                    stopped_unix_vless.insert(
+                        path.clone(),
+                        StoppedUnixVless {
+                            tag: tag.clone(),
+                            key: key.clone(),
+                            live: live.clone(),
+                            users: users.clone(),
+                            config_users: config_users.clone(),
+                            view,
+                        },
+                    );
+                }
                 if !is_removed && !self.state.removed_inbounds.read().unwrap().contains(&tag) {
                     match &running.kind {
                         RunningKind::Vless {
@@ -923,9 +980,16 @@ impl ConfigReloader {
                 }
                 summary.inbounds_updated += 1;
             } else {
+                #[cfg(unix)]
+                let unix_path = inbound.unix.as_ref().map(|unix| unix.path.clone());
                 let pre = prebound_vless.remove(&tag);
                 match self.start_vless(&mut mgr, inbound, pre) {
                     Ok(()) => {
+                        #[cfg(unix)]
+                        if let Some(path) = &unix_path {
+                            // The replacement owns the path now; no rollback.
+                            stopped_unix_vless.remove(path);
+                        }
                         if let Some(dynamic) = carried.remove(&tag)
                             && let Some(RunningInbound {
                                 kind: RunningKind::Vless { users, .. },
@@ -941,10 +1005,28 @@ impl ConfigReloader {
                         }
                         summary.inbounds_added += 1;
                     }
-                    Err(error) => errors.push(error.context(format!(
-                        "start inbound '{}'",
-                        crate::state::display_tag(&tag)
-                    ))),
+                    Err(error) => {
+                        let context =
+                            format!("start inbound '{}'", crate::state::display_tag(&tag));
+                        #[cfg(unix)]
+                        if let Some(path) = &unix_path
+                            && let Some(old) = stopped_unix_vless.remove(path)
+                        {
+                            match self.revive_unix_vless(&mut mgr, old) {
+                                Ok(Some((tag, view))) => {
+                                    restored_views.insert(tag, view);
+                                }
+                                Ok(None) => {}
+                                Err(restore) => {
+                                    errors.push(error.context(format!(
+                                        "{context}: restoring the previous Unix listener failed: {restore:#}"
+                                    )));
+                                    continue;
+                                }
+                            }
+                        }
+                        errors.push(error.context(context));
+                    }
                 }
             }
         }
@@ -1200,6 +1282,11 @@ impl ConfigReloader {
                     views.insert(tag, view);
                 }
             }
+            // A rolled-back Unix listener keeps its previous raw handler view,
+            // not the failed replacement's configuration.
+            for (tag, view) in restored_views {
+                views.insert(tag, view);
+            }
         }
 
         let cert_reloader = self.cert_reloader.clone();
@@ -1235,6 +1322,52 @@ impl ConfigReloader {
         self.state.shadowsocks.write().unwrap().remove(tag);
         self.state.ss2022.write().unwrap().remove(tag);
         self.state.hysteria.write().unwrap().remove(tag);
+    }
+
+    /// Best-effort rollback when a deferred Unix replacement cannot bind the
+    /// path after the old accept loop stopped. Rebinds the old path/mode and
+    /// puts the original inbound, users and live handle back under its tag.
+    #[cfg(unix)]
+    fn revive_unix_vless(
+        &self,
+        mgr: &mut InboundManager,
+        old: StoppedUnixVless,
+    ) -> Result<Option<(String, crate::state::InboundView)>> {
+        let inbound = old.live.read().unwrap().clone();
+        let unix = inbound
+            .unix
+            .as_ref()
+            .context("previous VLESS listener is not a Unix socket")?;
+        let listener = crate::bind_unix(unix).context("rebinding the previous Unix socket")?;
+        let tag = old.tag;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(crate::serve_unix(
+            listener,
+            old.live.clone(),
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        ));
+        self.state
+            .inbounds
+            .write()
+            .unwrap()
+            .insert(tag.clone(), old.users.clone());
+        mgr.running.insert(
+            tag.clone(),
+            RunningInbound {
+                kind: RunningKind::Vless {
+                    key: old.key,
+                    live: old.live,
+                    users: old.users,
+                    config_users: old.config_users,
+                    endpoints: Vec::new(),
+                },
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+        Ok(old.view.map(|view| (tag, view)))
     }
 
     fn start_vless(
@@ -1761,10 +1894,24 @@ fn report_cert_reload(refreshed: usize) {
     }
 }
 
-fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<PreboundVless> {
+fn prebind_vless(
+    inbound: &Inbound,
+    retained: &HashSet<SocketAddr>,
+    retained_unix: &HashSet<PathBuf>,
+) -> Result<Option<PreboundVless>> {
+    #[cfg(not(unix))]
+    let _ = retained_unix;
     if let Some(unix) = &inbound.unix {
         #[cfg(unix)]
-        return Ok(PreboundVless::Unix(crate::bind_unix(unix)?));
+        {
+            // The running listener still owns this pathname. Binding now
+            // either collides with it or requires probing a live socket;
+            // phase 2 binds once the old accept loop has stopped.
+            if retained_unix.contains(&unix.path) {
+                return Ok(None);
+            }
+            return Ok(Some(PreboundVless::Unix(crate::bind_unix(unix)?)));
+        }
         #[cfg(not(unix))]
         bail!(
             "Unix socket inbound '{}' is not supported on this OS",
@@ -1789,7 +1936,7 @@ fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<Pr
                 )?,
             );
         }
-        return Ok(PreboundVless::Http3(endpoints));
+        return Ok(Some(PreboundVless::Http3(endpoints)));
     }
     let mut listeners = HashMap::new();
     for address in &inbound.addresses {
@@ -1798,7 +1945,7 @@ fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<Pr
         }
         listeners.insert(*address, crate::bind(inbound, *address)?);
     }
-    Ok(PreboundVless::Tcp(listeners))
+    Ok(Some(PreboundVless::Tcp(listeners)))
 }
 
 fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
@@ -4600,6 +4747,187 @@ mod tests {
         old.reset_connections();
         reloader.stop_all().await;
         echo_task.abort();
+    }
+
+    /// A unique filesystem Unix socket path removed on drop.
+    #[cfg(unix)]
+    struct TestUnixSocket(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl TestUnixSocket {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "xrust-v4309-{label}-{}.sock",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+
+        fn listen(&self, mode: &str) -> String {
+            format!("{},{}", self.0.display(), mode)
+        }
+
+        fn mode(&self) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::symlink_metadata(&self.0)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        }
+
+        async fn reachable(&self) -> bool {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::UnixStream::connect(&self.0),
+                )
+                .await,
+                Ok(Ok(_stream))
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestUnixSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_vless_config(tag: &str, listen: &str, user: uuid::Uuid) -> serde_json::Value {
+        serde_json::json!({
+            "inbounds": [{
+                "tag": tag,
+                "listen": listen,
+                "port": 0,
+                "protocol": "vless",
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "unix@test"}],
+                },
+                "streamSettings": {
+                    "network": "ws",
+                    "security": "none",
+                    "wsSettings": {"path": "/"},
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vless_reload_rebinds_after_mode_change() {
+        let _log = crate::log::test_log_guard();
+        let socket = TestUnixSocket::new("mode");
+        let user = uuid::Uuid::new_v4();
+        let (reloader, state, _backend) =
+            start_reloader_from_json(&unix_vless_config("unix-in", &socket.listen("0660"), user))
+                .await;
+        assert_eq!(socket.mode(), 0o660);
+        assert!(
+            socket.reachable().await,
+            "initial Unix listener is not reachable"
+        );
+
+        reloader
+            .reload_from_json(
+                &unix_vless_config("unix-in", &socket.listen("0600"), user).to_string(),
+            )
+            .await
+            .expect("reload changing a live Unix socket mode must rebind it after stopping the old listener");
+        assert_eq!(
+            socket.mode(),
+            0o600,
+            "new socket permissions were not applied"
+        );
+        assert!(
+            socket.reachable().await,
+            "the recreated Unix listener must accept connections on the same path"
+        );
+        assert!(state.inbounds.read().unwrap().contains_key("unix-in"));
+        reloader.stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vless_tag_rename_reuses_the_path_after_old_listener_stops() {
+        let _log = crate::log::test_log_guard();
+        let socket = TestUnixSocket::new("rename");
+        let user = uuid::Uuid::new_v4();
+        let (reloader, state, _backend) =
+            start_reloader_from_json(&unix_vless_config("unix-old", &socket.listen("0660"), user))
+                .await;
+        assert!(
+            socket.reachable().await,
+            "initial Unix listener is not reachable"
+        );
+
+        let summary = reloader
+            .reload_from_json(
+                &unix_vless_config("unix-new", &socket.listen("0660"), user).to_string(),
+            )
+            .await
+            .expect("renaming a tag while keeping its Unix path must reuse the path");
+        assert_eq!(summary.inbounds_removed, 1);
+        assert_eq!(summary.inbounds_added, 1);
+        let inbounds = state.inbounds.read().unwrap();
+        assert!(!inbounds.contains_key("unix-old"));
+        assert!(inbounds.contains_key("unix-new"));
+        drop(inbounds);
+        assert!(
+            socket.reachable().await,
+            "renamed Unix listener is not reachable"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vless_reload_fails_early_on_foreign_path_and_keeps_old_listener() {
+        let _log = crate::log::test_log_guard();
+        let old_socket = TestUnixSocket::new("old");
+        let foreign_socket = TestUnixSocket::new("foreign");
+        let user = uuid::Uuid::new_v4();
+        let (reloader, state, _backend) = start_reloader_from_json(&unix_vless_config(
+            "unix-in",
+            &old_socket.listen("0660"),
+            user,
+        ))
+        .await;
+        // Another process owns the destination path. Its live socket must not
+        // be unlinked as stale, and phase 1 must reject the reload before the
+        // working old listener is stopped.
+        let _foreign = std::os::unix::net::UnixListener::bind(&foreign_socket.0).unwrap();
+        let error = reloader
+            .reload_from_json(
+                &unix_vless_config("unix-in", &foreign_socket.listen("0600"), user).to_string(),
+            )
+            .await
+            .expect_err("binding a path owned by another process must fail the reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("in use") || message.contains("Address already in use"),
+            "{message}"
+        );
+        assert_eq!(
+            old_socket.mode(),
+            0o660,
+            "old socket mode must be unchanged"
+        );
+        assert!(
+            old_socket.reachable().await,
+            "a failed reload must keep the old Unix listener serving"
+        );
+        assert!(state.inbounds.read().unwrap().contains_key("unix-in"));
+        assert!(
+            foreign_socket.0.exists(),
+            "the foreign listener's socket path must not be removed"
+        );
+        reloader.stop_all().await;
     }
 
     #[tokio::test]
