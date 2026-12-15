@@ -6,6 +6,7 @@ All notable user-facing changes to this project are documented in this file.
 
 #### Исправлено (finalmask)
 - UDP `header-custom` `mode: standalone`: ответ сервера ограничен размером запроса плюс небольшим запасом (и абсолютным лимитом 4 КиБ), поэтому маленький запрос больше не может вызвать большой ответ на спуфленный адрес. Конфиг с усиливающим ответом отклоняется при старте; ответы дополнительно ограничены общим и per-source rate limit.
+- TCP `header-custom`: при split-чтении/записи handshake больше не теряет waker второй половины при задержке или backpressure; ошибка handshake будит обе половины.
 
 #### Исправлено (reload)
 - Shadowsocks и Hysteria: новые порты проверяются и занимаются до остановки старых listener'ов. Если reload не может занять новый порт, старые TCP/UDP/QUIC-listener'ы продолжают работать, а API-пользователи не теряются.

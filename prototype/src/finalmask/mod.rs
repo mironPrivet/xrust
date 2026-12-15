@@ -562,10 +562,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
                 );
             }
             let had_queue = !self.queue.is_empty();
-            if self.poll_drain(cx)?.is_pending() {
-                break Poll::Pending;
-            }
             progress |= had_queue;
+            match self.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => break Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    // The queue may still hold handshake writes. They cannot
+                    // be delivered after this I/O error, so remember the
+                    // failure and wake the other half before returning it.
+                    self.fail(error.kind(), error.to_string());
+                    let _ = Pin::new(&mut self.inner).poll_flush(cx);
+                    break Poll::Ready(Err(error));
+                }
+            }
             if let Some((kind, msg)) = &self.failure {
                 let err = io::Error::new(*kind, msg.clone());
                 // Best effort: let the error sequence reach the peer.
@@ -612,6 +621,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
                 &mut self.read_waker
             };
             *slot = Some(cx.waker().clone());
+        } else {
+            // Do not leave a stale waker behind once this half is ready.
+            let slot = if write_half {
+                &mut self.write_waker
+            } else {
+                &mut self.read_waker
+            };
+            *slot = None;
         }
         if progress || polled.is_ready() {
             let other = if write_half {
@@ -1138,6 +1155,36 @@ mod handshake_tests {
         timed(server.write_all(b"pong")).await.unwrap();
         server.flush().await.unwrap();
         timed(c).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_halves_do_not_lose_waker_during_delayed_handshake() {
+        let p = pipeline(serde_json::json!([{"type": "header-custom", "settings": {
+            "clients": [[{"type": "str", "packet": "A", "delay": "500"}]],
+            "servers": []}}]));
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let (mut read_half, mut write_half) = tokio::io::split(p.wrap(io, false));
+
+        let writer = tokio::spawn(async move {
+            write_half.write_all(b"payload").await.unwrap();
+            write_half.flush().await.unwrap();
+        });
+        // Wait until the writer has queued the delayed handshake chunk and is
+        // parked on the delay timer, then make the read half poll the same
+        // handshake (and replace the timer's waker).
+        let mut first = [0u8; 1];
+        timed(peer.read_exact(&mut first)).await.unwrap();
+        assert_eq!(first, *b"A");
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1];
+            let _ = read_half.read(&mut buf).await;
+        });
+
+        timed(writer).await.unwrap();
+        let mut payload = [0u8; 7];
+        timed(peer.read_exact(&mut payload)).await.unwrap();
+        assert_eq!(&payload, b"payload");
+        reader.abort();
     }
 
     #[tokio::test]
