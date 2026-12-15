@@ -2,7 +2,7 @@
 //! `transport/internet/hysteria`: one HTTP/3 request authenticates a QUIC
 //! connection, whose streams then carry TCP and whose datagrams carry UDP.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
@@ -218,6 +218,123 @@ pub struct StartedInbound {
     pub tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
 }
 
+/// Hysteria QUIC endpoints whose sockets are already bound. Used by reload to
+/// validate a replacement listener before stopping the current one; sockets
+/// for addresses still owned by the old listener are bound in `start`.
+pub struct PreparedInbound {
+    inbound: Arc<Inbound>,
+    endpoints: HashMap<SocketAddr, quinn::Endpoint>,
+}
+
+impl PreparedInbound {
+    pub fn inbound(&self) -> &Arc<Inbound> {
+        &self.inbound
+    }
+
+    fn bind_address(&mut self, address: SocketAddr) -> Result<()> {
+        if self.endpoints.contains_key(&address) {
+            return Ok(());
+        }
+        let inbound = self.inbound.clone();
+        let endpoint = quic::listen_with(
+            address,
+            inbound.server_config(Arc::default())?,
+            &inbound.udp_mask,
+            inbound.socket_options.mark as u32,
+            &inbound.socket_options.interface,
+            inbound.socket_options.v6only,
+        )?;
+        self.endpoints.insert(address, endpoint);
+        Ok(())
+    }
+
+    pub fn start(
+        mut self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<StartedInbound> {
+        let inbound = self.inbound.clone();
+        // Bind addresses that were retained by the old listener after it has
+        // stopped. Do this for every address before spawning even one loop.
+        for address in &inbound.addresses {
+            self.bind_address(*address)?;
+        }
+        let mut endpoints = Vec::with_capacity(inbound.addresses.len());
+        for address in &inbound.addresses {
+            if let Some(endpoint) = self.endpoints.remove(address) {
+                endpoints.push(endpoint);
+            }
+        }
+        let mut handles = Vec::new();
+        for endpoint in endpoints.clone() {
+            let inbound = inbound.clone();
+            let backend = backend.clone();
+            let traffic = traffic.clone();
+            let shutdown = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                crate::log::info(
+                    "proxy/hysteria/inbound",
+                    &format!(
+                        "listening UDP on {} [{}]",
+                        endpoint.local_addr()?,
+                        crate::state::display_tag(&inbound.tag)
+                    ),
+                );
+                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+                let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
+                let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+                loop {
+                    let incoming = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        next = endpoint.accept() => {
+                            let Some(incoming) = next else {
+                                break;
+                            };
+                            incoming
+                        }
+                    };
+                    let peer = canonical_address(incoming.remote_address());
+                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                        incoming.refuse();
+                        continue;
+                    }
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let active = traffic.metrics.track_connection(&counters);
+                    let (inbound, backend, traffic) =
+                        (inbound.clone(), backend.clone(), traffic.clone());
+                    let listener = canonical_address(endpoint.local_addr()?);
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let _active = active;
+                        let tag = inbound.tag.clone();
+                        if let Err(error) =
+                            connection(incoming, listener, inbound, backend, traffic).await
+                        {
+                            crate::inbound_pipeline::log_inbound_error(
+                                &tag,
+                                "hysteria2",
+                                Some(peer),
+                                "session",
+                                &error,
+                            );
+                        }
+                    });
+                }
+                bail!("Hysteria endpoint closed")
+            }));
+        }
+        Ok(StartedInbound {
+            endpoints,
+            tasks: handles,
+        })
+    }
+}
+
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let what = format!(
@@ -382,92 +499,32 @@ impl Inbound {
         Ok(())
     }
 
+    /// Binds the QUIC endpoints that are free now. Addresses in `deferred`
+    /// belong to the old listener and are bound by [`PreparedInbound::start`]
+    /// after it has stopped.
+    pub(crate) fn prepare(self, deferred: &HashSet<SocketAddr>) -> Result<PreparedInbound> {
+        let inbound = Arc::new(self);
+        let mut prepared = PreparedInbound {
+            inbound,
+            endpoints: HashMap::new(),
+        };
+        let addresses = prepared.inbound.addresses.clone();
+        for address in addresses {
+            if !deferred.contains(&address) {
+                prepared.bind_address(address)?;
+            }
+        }
+        Ok(prepared)
+    }
+
     pub fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<StartedInbound> {
-        // Bind every QUIC endpoint before spawning any accept loop: a range
-        // that is only partially free must not leave half its ports listening.
-        let mut endpoints = Vec::new();
-        for address in &self.addresses {
-            endpoints.push(quic::listen_with(
-                *address,
-                self.server_config(Arc::default())?,
-                &self.udp_mask,
-                self.socket_options.mark as u32,
-                &self.socket_options.interface,
-                self.socket_options.v6only,
-            )?);
-        }
-        let inbound = Arc::new(self);
-        let mut handles = Vec::new();
-        for endpoint in endpoints.clone() {
-            let inbound = inbound.clone();
-            let backend = backend.clone();
-            let traffic = traffic.clone();
-            let shutdown = shutdown.clone();
-            handles.push(tokio::spawn(async move {
-                crate::log::info(
-                    "proxy/hysteria/inbound",
-                    &format!(
-                        "listening UDP on {} [{}]",
-                        endpoint.local_addr()?,
-                        crate::state::display_tag(&inbound.tag)
-                    ),
-                );
-                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-                let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
-                let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
-                loop {
-                    let incoming = tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return Ok(()),
-                        next = endpoint.accept() => {
-                            let Some(incoming) = next else {
-                                break;
-                            };
-                            incoming
-                        }
-                    };
-                    let peer = canonical_address(incoming.remote_address());
-                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-                        incoming.refuse();
-                        continue;
-                    }
-                    let Ok(slot) = slots.clone().try_acquire_owned() else {
-                        incoming.refuse();
-                        continue;
-                    };
-                    let active = traffic.metrics.track_connection(&counters);
-                    let (inbound, backend, traffic) =
-                        (inbound.clone(), backend.clone(), traffic.clone());
-                    let listener = canonical_address(endpoint.local_addr()?);
-                    tokio::spawn(async move {
-                        let _slot = slot;
-                        let _active = active;
-                        let tag = inbound.tag.clone();
-                        if let Err(error) =
-                            connection(incoming, listener, inbound, backend, traffic).await
-                        {
-                            crate::inbound_pipeline::log_inbound_error(
-                                &tag,
-                                "hysteria2",
-                                Some(peer),
-                                "session",
-                                &error,
-                            );
-                        }
-                    });
-                }
-                bail!("Hysteria endpoint closed")
-            }));
-        }
-        Ok(StartedInbound {
-            endpoints,
-            tasks: handles,
-        })
+        self.prepare(&HashSet::new())?
+            .start(backend, traffic, shutdown)
     }
 }
 

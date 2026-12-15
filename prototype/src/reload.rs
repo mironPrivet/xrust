@@ -221,6 +221,29 @@ enum PreboundVless {
     Http3(HashMap<SocketAddr, quinn::Endpoint>),
 }
 
+/// What step 2e should do for one Shadowsocks inbound. A prepared entry already
+/// owns every socket that was free in phase 1; only addresses still used by
+/// the listener being stopped are bound after the stop.
+enum ShadowsocksApply {
+    Live(crate::shadowsocks::Inbound),
+    Prepared(crate::shadowsocks::PreparedInbound),
+}
+
+impl ShadowsocksApply {
+    fn inbound(&self) -> &crate::shadowsocks::Inbound {
+        match self {
+            Self::Live(inbound) => inbound,
+            Self::Prepared(prepared) => prepared.inbound(),
+        }
+    }
+}
+
+/// What step 2f should do for one Hysteria inbound.
+enum HysteriaApply {
+    Live(crate::hysteria::Inbound),
+    Prepared(crate::hysteria::PreparedInbound),
+}
+
 /// Coordinates atomic hot-reload of all runtime sections:
 /// `log`, `policy`, `routing`, `dns`/`fakedns`, `outbounds`/`balancers`/`observatory`,
 /// `inbounds` (diff, live-update, graceful drain), and TLS certificates.
@@ -524,7 +547,7 @@ impl ConfigReloader {
         // ── Phase 1: Validate & prepare everything without mutating live state ──
         let backend = self.backend.clone();
         let allowed_internal = dynamic_tags.clone();
-        let (parsed, prepared_log, prepared_router, new_prints) =
+        let (mut parsed, prepared_log, prepared_router, new_prints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut parsed: ReloadConfig =
                     config::parse_reload_parts_allowing(value, &allowed_internal)?;
@@ -592,11 +615,19 @@ impl ConfigReloader {
             .filter(|(tag, print)| mgr.fingerprints.get(*tag) == Some(*print))
             .map(|(tag, _)| tag.clone())
             .collect();
+        let tags_to_stop: Vec<String> = mgr
+            .running
+            .iter()
+            .filter(|(tag, running)| {
+                !desired_tags.contains(*tag)
+                    || will_recreate_running(tag, running, &parsed, &unchanged_udp)
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        let stopping_tags: HashSet<&str> = tags_to_stop.iter().map(String::as_str).collect();
         let mut ports_to_be_freed: HashSet<SocketAddr> = HashSet::new();
-        for (tag, running) in &mgr.running {
-            let will_stop = !desired_tags.contains(tag)
-                || will_recreate_running(tag, running, &parsed, &unchanged_udp);
-            if will_stop {
+        for tag in &tags_to_stop {
+            if let Some(running) = mgr.running.get(tag) {
                 ports_to_be_freed.extend(running_addrs(&running.kind));
             }
         }
@@ -639,6 +670,46 @@ impl ConfigReloader {
             }
         }
 
+        // Prepare Shadowsocks/Hysteria replacements in phase 1 too. Sockets
+        // on new addresses are bound now, so an occupied second port rejects
+        // the reload before the old listener is stopped. Addresses retained
+        // from the old listener are bound only when the prepared inbound is
+        // started after that stop.
+        let mut shadowsocks_apply = Vec::with_capacity(parsed.shadowsocks.len());
+        for inbound in std::mem::take(&mut parsed.shadowsocks) {
+            let tag = inbound.tag.clone();
+            let needs_start =
+                stopping_tags.contains(tag.as_str()) || !mgr.running.contains_key(&tag);
+            if needs_start {
+                let prepared = inbound.prepare(&ports_to_be_freed).with_context(|| {
+                    format!(
+                        "prepare Shadowsocks inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    )
+                })?;
+                shadowsocks_apply.push(ShadowsocksApply::Prepared(prepared));
+            } else {
+                shadowsocks_apply.push(ShadowsocksApply::Live(inbound));
+            }
+        }
+        let mut hysteria_apply = Vec::with_capacity(parsed.hysteria.len());
+        for inbound in std::mem::take(&mut parsed.hysteria) {
+            let tag = inbound.tag.clone();
+            let needs_start =
+                stopping_tags.contains(tag.as_str()) || !mgr.running.contains_key(&tag);
+            if needs_start {
+                let prepared = inbound.prepare(&ports_to_be_freed).with_context(|| {
+                    format!(
+                        "prepare Hysteria inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    )
+                })?;
+                hysteria_apply.push(HysteriaApply::Prepared(prepared));
+            } else {
+                hysteria_apply.push(HysteriaApply::Live(inbound));
+            }
+        }
+
         // ── Phase 2: Atomic Commit ──
         {
             // A reload applies/clears the process-global logger; in tests a
@@ -665,15 +736,8 @@ impl ConfigReloader {
 
         // Step 2a: Gracefully drain removed or recreated inbounds (accept loops stop & drop
         // listeners; already-accepted active connections keep running undisturbed).
-        let tags_to_stop: Vec<String> = mgr
-            .running
-            .iter()
-            .filter(|(tag, running)| {
-                !desired_tags.contains(*tag)
-                    || will_recreate_running(tag, running, &parsed, &unchanged_udp)
-            })
-            .map(|(tag, _)| tag.clone())
-            .collect();
+        // `tags_to_stop` was computed in phase 1 and is also the set of
+        // addresses whose replacements were deferred until now.
 
         // Users added through the API outlive a recreate of their inbound.
         let mut carried: HashMap<String, Vec<(uuid::Uuid, crate::state::User)>> = HashMap::new();
@@ -708,7 +772,10 @@ impl ConfigReloader {
                             method: old_method,
                             ..
                         } => {
-                            let next = parsed.shadowsocks.iter().find(|inbound| inbound.tag == tag);
+                            let next = shadowsocks_apply
+                                .iter()
+                                .map(ShadowsocksApply::inbound)
+                                .find(|inbound| inbound.tag == tag);
                             let credentials_compatible = next.is_some_and(|inbound| {
                                 let new_key = inbound.bind_key();
                                 inbound.method.as_str() == old_method.as_str()
@@ -890,92 +957,150 @@ impl ConfigReloader {
         }
 
         // Step 2e: Apply Shadowsocks inbounds (live-update users in place when bind key matches).
-        for inbound in parsed.shadowsocks {
-            let tag = inbound.tag.clone();
-            let new_key = inbound.bind_key();
-            if let Some(RunningInbound {
-                kind:
-                    RunningKind::Shadowsocks {
-                        key,
-                        users: existing_users,
-                        config_users,
-                        ..
-                    },
-                ..
-            }) = mgr.running.get_mut(&tag)
-                && *key == new_key
-            {
-                if !dynamic_tags.contains(&tag) {
-                    sync_shadowsocks_users(existing_users, &inbound.users, config_users);
-                }
-                summary.inbounds_updated += 1;
-            } else {
-                match self.start_shadowsocks(&mut mgr, inbound) {
-                    Ok(()) => {
-                        if let Some(dynamic) = carried_ss.remove(&tag)
-                            && let Some(RunningInbound {
-                                kind: RunningKind::Shadowsocks { users, .. },
+        for apply in shadowsocks_apply {
+            match apply {
+                ShadowsocksApply::Live(inbound) => {
+                    let tag = inbound.tag.clone();
+                    let new_key = inbound.bind_key();
+                    if let Some(RunningInbound {
+                        kind:
+                            RunningKind::Shadowsocks {
+                                key,
+                                users: existing_users,
+                                config_users,
                                 ..
-                            }) = mgr.running.get(&tag)
-                        {
-                            let mut users = users.write().unwrap();
-                            for (id, client) in dynamic {
-                                if !users.contains_key(&id) {
-                                    users.insert(id, client);
+                            },
+                        ..
+                    }) = mgr.running.get_mut(&tag)
+                        && *key == new_key
+                    {
+                        if !dynamic_tags.contains(&tag) {
+                            sync_shadowsocks_users(existing_users, &inbound.users, config_users);
+                        }
+                        summary.inbounds_updated += 1;
+                    } else {
+                        match self.start_shadowsocks(&mut mgr, inbound) {
+                            Ok(()) => {
+                                if let Some(dynamic) = carried_ss.remove(&tag)
+                                    && let Some(RunningInbound {
+                                        kind: RunningKind::Shadowsocks { users, .. },
+                                        ..
+                                    }) = mgr.running.get(&tag)
+                                {
+                                    let mut users = users.write().unwrap();
+                                    for (id, client) in dynamic {
+                                        if !users.contains_key(&id) {
+                                            users.insert(id, client);
+                                        }
+                                    }
+                                }
+                                summary.inbounds_added += 1;
+                            }
+                            Err(error) => errors.push(error.context(format!(
+                                "start inbound '{}'",
+                                crate::state::display_tag(&tag)
+                            ))),
+                        }
+                    }
+                }
+                ShadowsocksApply::Prepared(prepared) => {
+                    let tag = prepared.inbound().tag.clone();
+                    match self.start_shadowsocks_prepared(&mut mgr, prepared) {
+                        Ok(()) => {
+                            if let Some(dynamic) = carried_ss.remove(&tag)
+                                && let Some(RunningInbound {
+                                    kind: RunningKind::Shadowsocks { users, .. },
+                                    ..
+                                }) = mgr.running.get(&tag)
+                            {
+                                let mut users = users.write().unwrap();
+                                for (id, client) in dynamic {
+                                    if !users.contains_key(&id) {
+                                        users.insert(id, client);
+                                    }
                                 }
                             }
+                            summary.inbounds_added += 1;
                         }
-                        summary.inbounds_added += 1;
+                        Err(error) => errors.push(error.context(format!(
+                            "start inbound '{}'",
+                            crate::state::display_tag(&tag)
+                        ))),
                     }
-                    Err(error) => errors.push(error.context(format!(
-                        "start inbound '{}'",
-                        crate::state::display_tag(&tag)
-                    ))),
                 }
             }
         }
 
         // Step 2f: Apply Hysteria inbounds (live-update users in place when address matches).
-        for inbound in parsed.hysteria {
-            let tag = inbound.tag.clone();
-            if let Some(RunningInbound {
-                kind:
-                    RunningKind::Hysteria {
-                        addresses,
-                        users: existing_users,
-                        config_users,
-                        ..
-                    },
-                ..
-            }) = mgr.running.get_mut(&tag)
-                && *addresses == inbound.addresses
-            {
-                if !dynamic_tags.contains(&tag) {
-                    sync_hysteria_users(existing_users, &inbound.users, config_users);
-                }
-                summary.inbounds_updated += 1;
-            } else {
-                match self.start_hysteria(&mut mgr, inbound) {
-                    Ok(()) => {
-                        if let Some(dynamic) = carried_hysteria.remove(&tag)
-                            && let Some(RunningInbound {
-                                kind: RunningKind::Hysteria { users, .. },
+        for apply in hysteria_apply {
+            match apply {
+                HysteriaApply::Live(inbound) => {
+                    let tag = inbound.tag.clone();
+                    if let Some(RunningInbound {
+                        kind:
+                            RunningKind::Hysteria {
+                                addresses,
+                                users: existing_users,
+                                config_users,
                                 ..
-                            }) = mgr.running.get(&tag)
-                        {
-                            let mut users = users.write().unwrap();
-                            for (auth, client) in dynamic {
-                                if !users.contains_key(&auth) {
-                                    users.insert(auth, client);
+                            },
+                        ..
+                    }) = mgr.running.get_mut(&tag)
+                        && *addresses == inbound.addresses
+                    {
+                        if !dynamic_tags.contains(&tag) {
+                            sync_hysteria_users(existing_users, &inbound.users, config_users);
+                        }
+                        summary.inbounds_updated += 1;
+                    } else {
+                        match self.start_hysteria(&mut mgr, inbound) {
+                            Ok(()) => {
+                                if let Some(dynamic) = carried_hysteria.remove(&tag)
+                                    && let Some(RunningInbound {
+                                        kind: RunningKind::Hysteria { users, .. },
+                                        ..
+                                    }) = mgr.running.get(&tag)
+                                {
+                                    let mut users = users.write().unwrap();
+                                    for (auth, client) in dynamic {
+                                        if !users.contains_key(&auth) {
+                                            users.insert(auth, client);
+                                        }
+                                    }
+                                }
+                                summary.inbounds_added += 1;
+                            }
+                            Err(error) => errors.push(error.context(format!(
+                                "start inbound '{}'",
+                                crate::state::display_tag(&tag)
+                            ))),
+                        }
+                    }
+                }
+                HysteriaApply::Prepared(prepared) => {
+                    let tag = prepared.inbound().tag.clone();
+                    match self.start_hysteria_prepared(&mut mgr, prepared) {
+                        Ok(()) => {
+                            if let Some(dynamic) = carried_hysteria.remove(&tag)
+                                && let Some(RunningInbound {
+                                    kind: RunningKind::Hysteria { users, .. },
+                                    ..
+                                }) = mgr.running.get(&tag)
+                            {
+                                let mut users = users.write().unwrap();
+                                for (auth, client) in dynamic {
+                                    if !users.contains_key(&auth) {
+                                        users.insert(auth, client);
+                                    }
                                 }
                             }
+                            summary.inbounds_added += 1;
                         }
-                        summary.inbounds_added += 1;
+                        Err(error) => errors.push(error.context(format!(
+                            "start inbound '{}'",
+                            crate::state::display_tag(&tag)
+                        ))),
                     }
-                    Err(error) => errors.push(error.context(format!(
-                        "start inbound '{}'",
-                        crate::state::display_tag(&tag)
-                    ))),
                 }
             }
         }
@@ -1264,15 +1389,34 @@ impl ConfigReloader {
         mgr: &mut InboundManager,
         inbound: crate::shadowsocks::Inbound,
     ) -> Result<()> {
-        let tag = inbound.tag.clone();
-        let key = inbound.bind_key();
-        let method = inbound.method.clone();
-        let users = inbound.users.clone();
-        let config_users: HashSet<uuid::Uuid> = users.read().unwrap().keys().copied().collect();
-        let modern_method = inbound.modern.as_ref().map(|m| m.method);
+        let prepared = inbound.prepare(&HashSet::new())?;
+        self.start_shadowsocks_prepared(mgr, prepared)
+    }
+
+    fn start_shadowsocks_prepared(
+        &self,
+        mgr: &mut InboundManager,
+        prepared: crate::shadowsocks::PreparedInbound,
+    ) -> Result<()> {
+        let (tag, key, method, users, config_users, modern_method) = {
+            let inbound = prepared.inbound();
+            (
+                inbound.tag.clone(),
+                inbound.bind_key(),
+                inbound.method.clone(),
+                inbound.users.clone(),
+                inbound
+                    .users
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect::<HashSet<uuid::Uuid>>(),
+                inbound.modern.as_ref().map(|m| m.method),
+            )
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let tasks =
-            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        let tasks = prepared.start(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .shadowsocks
@@ -1309,13 +1453,33 @@ impl ConfigReloader {
         mgr: &mut InboundManager,
         inbound: crate::hysteria::Inbound,
     ) -> Result<()> {
-        let tag = inbound.tag.clone();
-        let addresses = inbound.addresses.clone();
-        let users = inbound.users.clone();
-        let config_users: HashSet<String> = users.read().unwrap().keys().cloned().collect();
+        let prepared = inbound.prepare(&HashSet::new())?;
+        self.start_hysteria_prepared(mgr, prepared)
+    }
+
+    fn start_hysteria_prepared(
+        &self,
+        mgr: &mut InboundManager,
+        prepared: crate::hysteria::PreparedInbound,
+    ) -> Result<()> {
+        let (tag, addresses, users, config_users) = {
+            let inbound = prepared.inbound();
+            (
+                inbound.tag.clone(),
+                inbound.addresses.clone(),
+                inbound.users.clone(),
+                inbound
+                    .users
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<HashSet<String>>(),
+            )
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let crate::hysteria::StartedInbound { endpoints, tasks } =
-            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+            prepared.start(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .hysteria
@@ -3796,6 +3960,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_hysteria_multi_port_reload_keeps_old_listener_and_api_user() {
+        let _log = crate::log::test_log_guard();
+        let (cert, key, _) = make_self_signed_pem("hy.test");
+        let pem = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let first = loop {
+            let port = free_tcp_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let cfg = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "hy", "listen": "127.0.0.1", "port": ports,
+                    "protocol": "hysteria",
+                    "settings": {"version": 2, "clients": []},
+                    "streamSettings": {
+                        "network": "hysteria", "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificate": pem(&cert), "key": pem(&key),
+                            "usage": "encipherment"}]},
+                        "hysteriaSettings": {"version": 2},
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg(&first.to_string())).await;
+
+        let auth = "dynamic-hysteria-auth";
+        let dynamic = crate::hysteria::Client::new(auth.to_owned(), "dyn@test".to_owned()).unwrap();
+        let users = state
+            .hysteria
+            .read()
+            .unwrap()
+            .get("hy")
+            .cloned()
+            .expect("initial Hysteria inbound");
+        users
+            .write()
+            .unwrap()
+            .insert(crate::hysteria::Client::key(auth), dynamic);
+
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let error = reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .expect_err("the occupied new UDP port must fail the reload");
+        let message = format!("{error:#}");
+        assert!(message.contains("Address already in use"), "{message}");
+        assert!(
+            message.contains("prepare Hysteria inbound 'hy'"),
+            "{message}"
+        );
+        assert!(
+            std::net::UdpSocket::bind(("127.0.0.1", first)).is_err(),
+            "a failed reload must keep the old Hysteria listener bound"
+        );
+        let live = state
+            .hysteria
+            .read()
+            .unwrap()
+            .get("hy")
+            .cloned()
+            .expect("the old Hysteria state must survive a failed prepare");
+        assert!(
+            live.read()
+                .unwrap()
+                .contains_key(&crate::hysteria::Client::key(auth))
+        );
+
+        drop(occupied);
+        reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .unwrap();
+        let live = state
+            .hysteria
+            .read()
+            .unwrap()
+            .get("hy")
+            .cloned()
+            .expect("reloaded Hysteria inbound");
+        assert!(
+            live.read()
+                .unwrap()
+                .contains_key(&crate::hysteria::Client::key(auth)),
+            "API user must survive the successful replacement too"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn failed_vless_restore_keeps_the_api_removal_marker() {
         let _log = crate::log::test_log_guard();
         // Let the OS choose a usable ephemeral port for this bind-conflict
@@ -4053,6 +4311,98 @@ mod tests {
                 "Shadowsocks UDP listener must survive a reload on port {port}"
             );
         }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn failed_shadowsocks_multi_port_reload_keeps_old_listener_and_api_user() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let _log = crate::log::test_log_guard();
+        let server = STANDARD.encode([1u8; 16]);
+        let config_user = STANDARD.encode([2u8; 16]);
+        let dynamic_key = STANDARD.encode([3u8; 16]);
+        let method = crate::ss2022::Method::Aes128;
+        let first = loop {
+            let port = free_tcp_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let cfg = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss", "listen": "127.0.0.1", "port": ports,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm", "password": server.clone(),
+                        "network": "tcp,udp",
+                        "clients": [{"password": config_user.clone(), "email": "u@test"}],
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg(&first.to_string())).await;
+
+        let dynamic =
+            crate::shadowsocks::Client::modern(method, "dyn@test".to_owned(), dynamic_key).unwrap();
+        let dynamic_id = dynamic.id();
+        let users = state
+            .shadowsocks
+            .read()
+            .unwrap()
+            .get("ss")
+            .cloned()
+            .expect("initial Shadowsocks inbound");
+        users.write().unwrap().insert(dynamic_id, dynamic);
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let error = reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .expect_err("the occupied new TCP port must fail the reload");
+        let message = format!("{error:#}");
+        assert!(message.contains("Address already in use"), "{message}");
+        assert!(
+            message.contains("prepare Shadowsocks inbound 'ss'"),
+            "{message}"
+        );
+        let probe = TcpStream::connect(("127.0.0.1", first))
+            .await
+            .expect("a failed reload must keep the old Shadowsocks TCP listener bound");
+        drop(probe);
+        assert!(
+            std::net::UdpSocket::bind(("127.0.0.1", first)).is_err(),
+            "a failed reload must keep the old Shadowsocks UDP listener bound"
+        );
+        let live = state
+            .shadowsocks
+            .read()
+            .unwrap()
+            .get("ss")
+            .cloned()
+            .expect("the old Shadowsocks state must survive a failed prepare");
+        assert!(live.read().unwrap().contains_key(&dynamic_id));
+
+        drop(occupied);
+        reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .unwrap();
+        let live = state
+            .shadowsocks
+            .read()
+            .unwrap()
+            .get("ss")
+            .cloned()
+            .expect("reloaded Shadowsocks inbound");
+        assert!(
+            live.read().unwrap().contains_key(&dynamic_id),
+            "API user must survive the successful replacement too"
+        );
         reloader.stop_all().await;
     }
 

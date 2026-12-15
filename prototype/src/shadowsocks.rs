@@ -369,6 +369,86 @@ struct ProfileClient {
     port: u16,
 }
 
+/// Shadowsocks listeners whose sockets are already bound. Used by reload to
+/// validate a replacement listener before stopping the current one; sockets
+/// for addresses still owned by the old listener are bound in `start`.
+pub(crate) struct PreparedInbound {
+    inbound: Arc<Inbound>,
+    tcp: HashMap<SocketAddr, TcpListener>,
+    udp: HashMap<SocketAddr, UdpSocket>,
+}
+
+impl PreparedInbound {
+    pub(crate) fn inbound(&self) -> &Arc<Inbound> {
+        &self.inbound
+    }
+
+    fn bind_address(&mut self, address: SocketAddr) -> Result<()> {
+        let inbound = self.inbound.clone();
+        if inbound.tcp && !self.tcp.contains_key(&address) {
+            let socket =
+                inbound.bind_socket(address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
+            socket.listen(crate::LISTEN_BACKLOG)?;
+            self.tcp
+                .insert(address, TcpListener::from_std(socket.into())?);
+        }
+        if inbound.udp && !self.udp.contains_key(&address) {
+            let socket =
+                inbound.bind_socket(address, socket2::Type::DGRAM, socket2::Protocol::UDP)?;
+            self.udp
+                .insert(address, UdpSocket::from_std(socket.into())?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(
+        mut self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        let inbound = self.inbound.clone();
+        // Bind addresses that were retained by the old listener after it has
+        // stopped. Do this for every address before spawning even one loop.
+        for address in &inbound.addresses {
+            self.bind_address(*address)?;
+        }
+        let mut handles = Vec::new();
+        for address in &inbound.addresses {
+            if let Some(listener) = self.tcp.remove(address) {
+                handles.push(tokio::spawn(serve_tcp(
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
+                )));
+            }
+            if let Some(listener) = self.udp.remove(address) {
+                let listener = Arc::new(listener);
+                if inbound.modern.is_some() {
+                    handles.push(tokio::spawn(serve_modern_udp(
+                        listener,
+                        inbound.clone(),
+                        backend.clone(),
+                        traffic.clone(),
+                        shutdown.clone(),
+                    )));
+                } else {
+                    handles.push(tokio::spawn(serve_udp(
+                        listener,
+                        inbound.clone(),
+                        backend.clone(),
+                        traffic.clone(),
+                        shutdown.clone(),
+                    )));
+                }
+            }
+        }
+        Ok(handles)
+    }
+}
+
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let profile: Profile =
@@ -574,95 +654,55 @@ impl Inbound {
         }
     }
 
-    pub fn start_handles(
-        self,
-        backend: Arc<Backend>,
-        traffic: Arc<Traffic>,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        // Bind every socket before spawning any accept loop: a range that is
-        // only partially free must not leave half its ports listening.
-        let (tcp, udp) = {
-            let bind = |address: SocketAddr, kind, protocol| -> Result<socket2::Socket> {
-                let ipv4_wildcard =
-                    matches!(address, SocketAddr::V4(ip) if ip.ip().is_unspecified());
-                let address = match address {
-                    SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
-                        (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
-                    }
-                    address => address,
-                };
-                let socket = socket2::Socket::new(
-                    socket2::Domain::for_address(address),
-                    kind,
-                    Some(protocol),
-                )?;
-                if address.is_ipv6() {
-                    socket.set_only_v6(!ipv4_wildcard && self.socket_options.v6only)?;
-                }
-                match kind {
-                    socket2::Type::STREAM => {
-                        crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
-                    }
-                    _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
-                }
-                socket.set_nonblocking(true)?;
-                if kind == socket2::Type::STREAM {
-                    socket.set_reuse_address(true)?;
-                }
-                socket.bind(&address.into())?;
-                Ok(socket)
-            };
-            let mut tcp = Vec::new();
-            if self.tcp {
-                for address in &self.addresses {
-                    let socket = bind(*address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
-                    socket.listen(crate::LISTEN_BACKLOG)?;
-                    tcp.push(TcpListener::from_std(socket.into())?);
-                }
+    fn bind_socket(
+        &self,
+        address: SocketAddr,
+        kind: socket2::Type,
+        protocol: socket2::Protocol,
+    ) -> Result<socket2::Socket> {
+        let ipv4_wildcard = matches!(address, SocketAddr::V4(ip) if ip.ip().is_unspecified());
+        let address = match address {
+            SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
+                (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
             }
-            let mut udp = Vec::new();
-            if self.udp {
-                for address in &self.addresses {
-                    udp.push(UdpSocket::from_std(
-                        bind(*address, socket2::Type::DGRAM, socket2::Protocol::UDP)?.into(),
-                    )?);
-                }
-            }
-            (tcp, udp)
+            address => address,
         };
-        let inbound = Arc::new(self);
-        let mut handles = Vec::new();
-        for listener in tcp {
-            handles.push(tokio::spawn(serve_tcp(
-                listener,
-                inbound.clone(),
-                backend.clone(),
-                traffic.clone(),
-                shutdown.clone(),
-            )));
+        let socket =
+            socket2::Socket::new(socket2::Domain::for_address(address), kind, Some(protocol))?;
+        if address.is_ipv6() {
+            socket.set_only_v6(!ipv4_wildcard && self.socket_options.v6only)?;
         }
-        for listener in udp {
-            let listener = Arc::new(listener);
-            if inbound.modern.is_some() {
-                handles.push(tokio::spawn(serve_modern_udp(
-                    listener,
-                    inbound.clone(),
-                    backend.clone(),
-                    traffic.clone(),
-                    shutdown.clone(),
-                )));
-            } else {
-                handles.push(tokio::spawn(serve_udp(
-                    listener,
-                    inbound.clone(),
-                    backend.clone(),
-                    traffic.clone(),
-                    shutdown.clone(),
-                )));
+        match kind {
+            socket2::Type::STREAM => {
+                crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
+            }
+            _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
+        }
+        socket.set_nonblocking(true)?;
+        if kind == socket2::Type::STREAM {
+            socket.set_reuse_address(true)?;
+        }
+        socket.bind(&address.into())?;
+        Ok(socket)
+    }
+
+    /// Binds the sockets that are free now. Addresses in `deferred` belong to
+    /// the old listener and are bound by [`PreparedInbound::start`] after it
+    /// has stopped.
+    pub(crate) fn prepare(self, deferred: &HashSet<SocketAddr>) -> Result<PreparedInbound> {
+        let inbound = Arc::new(self);
+        let mut prepared = PreparedInbound {
+            inbound,
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+        };
+        let addresses = prepared.inbound.addresses.clone();
+        for address in addresses {
+            if !deferred.contains(&address) {
+                prepared.bind_address(address)?;
             }
         }
-        Ok(handles)
+        Ok(prepared)
     }
 }
 
