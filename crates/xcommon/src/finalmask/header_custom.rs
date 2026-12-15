@@ -17,7 +17,7 @@
 //!   `encoding/json`'s words; here keys are the exact camelCase names and the
 //!   messages are our own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -154,13 +154,24 @@ impl EvalCtx {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StateEntry {
+    vars: Vars,
+    expires: Instant,
+    stamp: u64,
+}
+
 /// Per-connection variables kept between the packets and handshakes of one
 /// peer (Go's `stateStore`, keyed by an address string). The caller passes
-/// the clock. Go never purges; here the store is capped.
+/// the clock. Go never purges; here the store is capped. Expiry and eviction
+/// use a generation queue, so inserting a new peer is O(1) amortized rather
+/// than a scan of every saved entry.
 #[derive(Clone, Debug)]
 pub struct StateStore {
     ttl: Duration,
-    entries: HashMap<String, (Vars, Instant)>,
+    entries: HashMap<String, StateEntry>,
+    order: VecDeque<(String, u64)>,
+    next_stamp: u64,
 }
 
 impl Default for StateStore {
@@ -174,53 +185,135 @@ impl StateStore {
         Self {
             ttl,
             entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_stamp: 0,
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.stamp, key.clone()))
+            .collect();
+        live.sort_unstable_by_key(|(stamp, _)| *stamp);
+        self.order = live.into_iter().map(|(stamp, key)| (key, stamp)).collect();
+    }
+
+    /// Drops expired records from the oldest end of the generation queue.
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some((key, stamp)) = self.order.front() {
+            match self.entries.get(key) {
+                Some(entry) if entry.stamp == *stamp => {
+                    if now <= entry.expires {
+                        break;
+                    }
+                    let key = self.order.pop_front().map(|(key, _)| key);
+                    if let Some(key) = key {
+                        self.entries.remove(&key);
+                    }
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((key, stamp)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                self.entries.remove(&key);
+                return;
+            }
+        }
+        if let Some(key) = self.entries.keys().next().cloned() {
+            self.entries.remove(&key);
         }
     }
 
     /// A copy of the variables for `key`; an expired entry is dropped.
     pub fn get(&mut self, key: &str, now: Instant) -> Option<Vars> {
-        let (vars, expires) = self.entries.get(key)?;
-        if now > *expires {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now > entry.expires);
+        if expired {
             self.entries.remove(key);
+            self.maybe_compact();
             return None;
         }
-        Some(vars.clone())
+        self.entries.get(key).map(|entry| entry.vars.clone())
     }
 
     pub fn set(&mut self, key: &str, vars: &Vars, now: Instant) {
-        if self.entries.len() >= MAX_STATE_ENTRIES && !self.entries.contains_key(key) {
-            self.entries.retain(|_, (_, expires)| now <= *expires);
+        // Refresh a live entry in place; an expired one is replaced as new.
+        let live = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now <= entry.expires);
+        if live {
+            let stamp = self.next_stamp.wrapping_add(1);
+            self.next_stamp = stamp;
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.vars = vars.clone();
+                entry.expires = now + self.ttl;
+                entry.stamp = stamp;
+            }
+            self.order.push_back((key.to_owned(), stamp));
+            self.maybe_compact();
+            return;
+        }
+        self.entries.remove(key);
+        // Like Go's store, expired records may linger until accessed or the
+        // cap is reached; only a full store pays for a cleanup/eviction pass.
+        if self.entries.len() >= MAX_STATE_ENTRIES {
+            self.purge_expired(now);
             if self.entries.len() >= MAX_STATE_ENTRIES {
-                let oldest = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, expires))| *expires)
-                    .map(|(k, _)| k.clone());
-                if let Some(k) = oldest {
-                    self.entries.remove(&k);
-                }
+                self.evict_oldest();
             }
         }
-        self.entries
-            .insert(key.to_owned(), (vars.clone(), now + self.ttl));
+        let stamp = self.next_stamp.wrapping_add(1);
+        self.next_stamp = stamp;
+        self.entries.insert(
+            key.to_owned(),
+            StateEntry {
+                vars: vars.clone(),
+                expires: now + self.ttl,
+                stamp,
+            },
+        );
+        self.order.push_back((key.to_owned(), stamp));
+        self.maybe_compact();
     }
 
     /// Whether `key` has a live entry (no copy of the variables); an expired
     /// entry is dropped.
     pub fn contains(&mut self, key: &str, now: Instant) -> bool {
-        match self.entries.get(key) {
-            None => false,
-            Some((_, expires)) if now > *expires => {
-                self.entries.remove(key);
-                false
-            }
-            Some(_) => true,
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now > entry.expires);
+        if expired {
+            self.entries.remove(key);
+            self.maybe_compact();
+            return false;
         }
+        self.entries.contains_key(key)
     }
 
     /// Drops the entry for `key`.
     pub fn remove(&mut self, key: &str) {
         self.entries.remove(key);
+        self.maybe_compact();
     }
 
     pub fn len(&self) -> usize {

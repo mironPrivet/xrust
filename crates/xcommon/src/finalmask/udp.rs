@@ -15,7 +15,7 @@
 //! `xicmp` here frame one datagram each inside ordinary UDP; Go Xray's are full DNS / ICMP
 //! tunnels and do not interoperate with them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -35,11 +35,28 @@ use super::{byte_range, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, 
 const PER_PEER_MAX_ENTRIES: usize = 4096;
 const PER_PEER_IDLE_TTL: Duration = Duration::from_secs(120);
 
-/// Bounded per-peer state map with idle TTL eviction and hard capacity cap.
+struct PeerRecord<T> {
+    seen: Instant,
+    /// Monotonic insertion/update stamp used to skip stale order entries.
+    stamp: u64,
+    weight: usize,
+    value: T,
+}
+
+/// Bounded per-peer state map with idle TTL eviction, hard capacity and
+/// optional byte budget. Recency is tracked by a generation queue: each
+/// insert/update appends one `(peer, stamp)` and eviction removes the oldest
+/// live stamp from the front, so a new peer costs O(1) amortized instead of a
+/// full-map scan. Stale queue records are skipped on eviction and compacted
+/// once they outnumber live records.
 struct BoundedPeerMap<T> {
-    entries: HashMap<SocketAddr, (Instant, T)>,
+    entries: HashMap<SocketAddr, PeerRecord<T>>,
+    order: VecDeque<(SocketAddr, u64)>,
+    next_stamp: u64,
     max_entries: usize,
     idle_ttl: Duration,
+    max_bytes: usize,
+    bytes: usize,
 }
 
 impl<T> BoundedPeerMap<T> {
@@ -50,44 +67,159 @@ impl<T> BoundedPeerMap<T> {
     fn with_limits(max_entries: usize, idle_ttl: Duration) -> Self {
         Self {
             entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_stamp: 0,
             max_entries: max_entries.max(1),
             idle_ttl,
+            max_bytes: usize::MAX,
+            bytes: 0,
         }
     }
 
-    fn evict_if_needed(&mut self, peer: &SocketAddr, now: Instant) {
-        if self.entries.contains_key(peer) || self.entries.len() < self.max_entries {
-            return;
-        }
-        self.entries
-            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < self.idle_ttl);
-        while self.entries.len() >= self.max_entries {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| *k)
-            {
-                self.entries.remove(&oldest);
-            } else {
-                break;
+    fn with_byte_budget(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    fn remove_entry(&mut self, peer: &SocketAddr) -> Option<T> {
+        let record = self.entries.remove(peer)?;
+        self.bytes = self.bytes.saturating_sub(record.weight);
+        Some(record.value)
+    }
+
+    /// Drops expired entries from the oldest end. Their timestamps are
+    /// monotonic in queue order, so the first live unexpired record means no
+    /// other record has expired.
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some(&(peer, stamp)) = self.order.front() {
+            match self.entries.get(&peer) {
+                Some(record) if record.stamp == stamp => {
+                    if now.saturating_duration_since(record.seen) < self.idle_ttl {
+                        break;
+                    }
+                    self.order.pop_front();
+                    self.remove_entry(&peer);
+                }
+                // An older generation of `peer`, or an entry already removed
+                // by expiry/access.
+                _ => {
+                    self.order.pop_front();
+                }
             }
         }
     }
 
-    fn get(&self, peer: &SocketAddr) -> Option<&T> {
-        self.entries.get(peer).map(|(_, v)| v)
+    fn evict_oldest(&mut self) {
+        while let Some((peer, stamp)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&peer)
+                .is_some_and(|record| record.stamp == stamp)
+            {
+                self.remove_entry(&peer);
+                return;
+            }
+        }
+        // Defensive fallback; every live entry is appended to `order`.
+        if let Some(peer) = self.entries.keys().next().copied() {
+            self.remove_entry(&peer);
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(u64, SocketAddr)> = self
+            .entries
+            .iter()
+            .map(|(peer, record)| (record.stamp, *peer))
+            .collect();
+        live.sort_unstable_by_key(|(stamp, _)| *stamp);
+        self.order = live
+            .into_iter()
+            .map(|(stamp, peer)| (peer, stamp))
+            .collect();
+    }
+
+    fn get_at(&mut self, peer: &SocketAddr, now: Instant) -> Option<&T> {
+        let expired = self
+            .entries
+            .get(peer)
+            .is_some_and(|record| now.saturating_duration_since(record.seen) >= self.idle_ttl);
+        if expired {
+            self.remove_entry(peer);
+            return None;
+        }
+        self.entries.get(peer).map(|record| &record.value)
+    }
+
+    fn get(&mut self, peer: &SocketAddr) -> Option<&T> {
+        self.get_at(peer, Instant::now())
+    }
+
+    /// Inserts or refreshes `peer`. `weight` is its accounted byte cost; a
+    /// value heavier than the whole budget, or one that cannot fit after
+    /// evicting older peers, is refused and leaves no partial state behind.
+    fn insert_weighted_at(
+        &mut self,
+        peer: SocketAddr,
+        value: T,
+        weight: usize,
+        now: Instant,
+    ) -> bool {
+        // Replacing a peer gives it a fresh generation and recency position.
+        self.remove_entry(&peer);
+        if weight > self.max_bytes {
+            self.maybe_compact();
+            return false;
+        }
+        self.purge_expired(now);
+        while self.entries.len() >= self.max_entries
+            || self.bytes.saturating_add(weight) > self.max_bytes
+        {
+            let before = self.entries.len();
+            self.evict_oldest();
+            if self.entries.len() == before {
+                break;
+            }
+        }
+        if self.entries.len() >= self.max_entries
+            || self.bytes.saturating_add(weight) > self.max_bytes
+        {
+            self.maybe_compact();
+            return false;
+        }
+        let stamp = self.next_stamp.wrapping_add(1);
+        self.next_stamp = stamp;
+        self.bytes = self.bytes.saturating_add(weight);
+        self.entries.insert(
+            peer,
+            PeerRecord {
+                seen: now,
+                stamp,
+                weight,
+                value,
+            },
+        );
+        self.order.push_back((peer, stamp));
+        self.maybe_compact();
+        true
     }
 
     fn insert(&mut self, peer: SocketAddr, val: T) {
-        let now = Instant::now();
-        self.evict_if_needed(&peer, now);
-        self.entries.insert(peer, (now, val));
+        let _ = self.insert_weighted_at(peer, val, 0, Instant::now());
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -472,6 +604,10 @@ struct ReplyBudget {
     replies: f64,
     bytes: f64,
     sources: HashMap<SocketAddr, (Instant, u32)>,
+    /// Insertion order of `sources`, for O(1) eviction at the cap. The reply
+    /// buckets limit how often a new source can arrive, so no generation
+    /// stamps are needed here: an entry is removed only by this queue.
+    source_order: VecDeque<SocketAddr>,
 }
 
 impl Default for ReplyBudget {
@@ -481,6 +617,7 @@ impl Default for ReplyBudget {
             replies: STANDALONE_REPLY_BURST_COUNT,
             bytes: STANDALONE_REPLY_BURST_BYTES,
             sources: HashMap::new(),
+            source_order: VecDeque::new(),
         }
     }
 }
@@ -505,20 +642,14 @@ impl ReplyBudget {
         if self.replies < 1.0 {
             return false;
         }
-        if !self.sources.contains_key(&peer) && self.sources.len() >= MAX_STATE_ENTRIES {
-            self.sources.retain(|_, (since, _)| {
-                now.saturating_duration_since(*since) < STANDALONE_REPLY_SOURCE_WINDOW
-            });
-            if self.sources.len() >= MAX_STATE_ENTRIES {
-                let oldest = self
-                    .sources
-                    .iter()
-                    .min_by_key(|(_, (since, _))| *since)
-                    .map(|(peer, _)| *peer);
-                if let Some(oldest) = oldest {
-                    self.sources.remove(&oldest);
-                }
+        if !self.sources.contains_key(&peer) {
+            while self.sources.len() >= MAX_STATE_ENTRIES {
+                let Some(oldest) = self.source_order.pop_front() else {
+                    break;
+                };
+                self.sources.remove(&oldest);
             }
+            self.source_order.push_back(peer);
         }
         let (since, count) = self.sources.entry(peer).or_insert((now, 0));
         if now.saturating_duration_since(*since) >= STANDALONE_REPLY_SOURCE_WINDOW {
@@ -597,17 +728,133 @@ struct HeaderState {
     last_vars: Vars,
     /// Standalone client: handshake requests waiting for their reply
     /// (Go's `wait`).
-    pending: HashMap<SocketAddr, PendingHandshake>,
+    pending: PendingHandshakes,
 }
 
 /// A standalone client's handshake request that has no reply yet.
 struct PendingHandshake {
     sent: Instant,
+    /// Generation in `PendingHandshakes::order`.
+    stamp: u64,
     /// The variables the request captured; the reply is matched with them.
     vars: Vars,
     /// The request as sent, so a retry is the same bytes (and the reply to
     /// either one matches).
     request: Vec<u8>,
+}
+
+/// Pending standalone handshakes bounded like [`BoundedPeerMap`]: expiry and
+/// eviction pop from a generation queue instead of scanning all entries.
+#[derive(Default)]
+struct PendingHandshakes {
+    entries: HashMap<SocketAddr, PendingHandshake>,
+    order: VecDeque<(SocketAddr, u64)>,
+    next_stamp: u64,
+}
+
+impl PendingHandshakes {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, peer: &SocketAddr) -> Option<&PendingHandshake> {
+        self.entries.get(peer)
+    }
+
+    fn get_mut(&mut self, peer: &SocketAddr) -> Option<&mut PendingHandshake> {
+        self.entries.get_mut(peer)
+    }
+
+    fn maybe_compact(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(u64, SocketAddr)> = self
+            .entries
+            .iter()
+            .map(|(peer, pending)| (pending.stamp, *peer))
+            .collect();
+        live.sort_unstable_by_key(|(stamp, _)| *stamp);
+        self.order = live
+            .into_iter()
+            .map(|(stamp, peer)| (peer, stamp))
+            .collect();
+    }
+
+    fn remove(&mut self, peer: &SocketAddr) -> Option<PendingHandshake> {
+        let removed = self.entries.remove(peer);
+        if removed.is_some() {
+            self.maybe_compact();
+        }
+        removed
+    }
+
+    /// Moves a retried handshake to the newest position in the eviction queue.
+    fn touch(&mut self, peer: &SocketAddr) {
+        let stamp = self.next_stamp.wrapping_add(1);
+        let Some(pending) = self.entries.get_mut(peer) else {
+            return;
+        };
+        self.next_stamp = stamp;
+        pending.stamp = stamp;
+        self.order.push_back((*peer, stamp));
+        self.maybe_compact();
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some(&(peer, stamp)) = self.order.front() {
+            match self.entries.get(&peer) {
+                Some(pending) if pending.stamp == stamp => {
+                    if now.saturating_duration_since(pending.sent) < HANDSHAKE_WAIT {
+                        break;
+                    }
+                    self.order.pop_front();
+                    self.entries.remove(&peer);
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((peer, stamp)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&peer)
+                .is_some_and(|pending| pending.stamp == stamp)
+            {
+                self.entries.remove(&peer);
+                return;
+            }
+        }
+        if let Some(peer) = self.entries.keys().next().copied() {
+            self.entries.remove(&peer);
+        }
+    }
+
+    fn insert(&mut self, peer: SocketAddr, now: Instant, vars: Vars, request: Vec<u8>) {
+        self.purge_expired(now);
+        if !self.entries.contains_key(&peer) && self.entries.len() >= MAX_STATE_ENTRIES {
+            self.evict_oldest();
+        }
+        let stamp = self.next_stamp.wrapping_add(1);
+        self.next_stamp = stamp;
+        self.entries.insert(
+            peer,
+            PendingHandshake {
+                sent: now,
+                stamp,
+                vars,
+                request,
+            },
+        );
+        self.order.push_back((peer, stamp));
+        self.maybe_compact();
+    }
 }
 
 /// The `header-custom` codec. Configuration is immutable after compilation;
@@ -805,20 +1052,25 @@ impl HeaderCustomUdp {
         if self.standalone {
             let mut before = Vec::new();
             if self.is_client && !inner.state.contains(&key, now) {
+                let mut retried = false;
                 match inner.pending.get_mut(&peer) {
                     Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_RETRY => {}
                     Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT => {
                         p.sent = now;
                         before.push(p.request.clone());
+                        retried = true;
                     }
                     _ => {
                         let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
                         let request = evaluate_items(&self.client_items, &mut ctx, self.crypto)
                             .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
                         let vars = ctx.vars;
-                        insert_pending(&mut inner.pending, peer, now, vars, request.clone());
+                        inner.pending.insert(peer, now, vars, request.clone());
                         before.push(request);
                     }
+                }
+                if retried {
+                    inner.pending.touch(&peer);
                 }
             }
             return Ok(HeaderCustomSeal {
@@ -882,6 +1134,7 @@ impl HeaderCustomUdp {
                 return Ok(opened);
             }
             if self.is_client {
+                inner.pending.purge_expired(now);
                 let waiter = inner
                     .pending
                     .get(&peer)
@@ -943,33 +1196,6 @@ impl HeaderCustomUdp {
     fn state_len(&self) -> usize {
         self.lock().state.len()
     }
-}
-
-/// Remembers a sent handshake request, within [`MAX_STATE_ENTRIES`].
-fn insert_pending(
-    pending: &mut HashMap<SocketAddr, PendingHandshake>,
-    peer: SocketAddr,
-    now: Instant,
-    vars: Vars,
-    request: Vec<u8>,
-) {
-    if pending.len() >= MAX_STATE_ENTRIES && !pending.contains_key(&peer) {
-        pending.retain(|_, p| now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT);
-        if pending.len() >= MAX_STATE_ENTRIES {
-            let oldest = pending.iter().min_by_key(|(_, p)| p.sent).map(|(k, _)| *k);
-            if let Some(oldest) = oldest {
-                pending.remove(&oldest);
-            }
-        }
-    }
-    pending.insert(
-        peer,
-        PendingHandshake {
-            sent: now,
-            vars,
-            request,
-        },
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,13 +1656,38 @@ struct XdnsDomain {
     qtype: u16,
 }
 
+/// Largest DNS name accepted in wire form (RFC 1035 section 3.1: 255 octets,
+/// including label length octets and the root terminator).
+const XDNS_MAX_QNAME_BYTES: usize = 255;
+/// Total accounted memory of the server's last-query cache per codec.
+const XDNS_QUERY_STATE_MAX_BYTES: usize = 256 * 1024;
+
+/// One validated DNS question remembered for building the matching response.
+#[derive(Clone, Debug)]
+struct LastQuery {
+    txid: u16,
+    qtype: u16,
+    qname: Vec<u8>,
+}
+
+impl LastQuery {
+    fn weight(&self) -> usize {
+        // Struct, allocation header and the validated, bounded name bytes.
+        std::mem::size_of::<Self>()
+            .saturating_add(32)
+            .saturating_add(self.qname.len())
+    }
+}
+
 #[derive(Clone)]
 pub struct XdnsCodec {
     domain: XdnsDomain,
     is_client: bool,
     crypto: CryptoRef,
-    /// Server remembers the last `(txid, qname_wire, qtype)` per peer to build matching DNS responses.
-    last_query: PerPeer<(u16, Vec<u8>, u16)>,
+    /// Server remembers the last validated question per peer to build a
+    /// matching DNS response. The map is bounded by entries, idle TTL and
+    /// accounted bytes; nothing is stored before the query fully validates.
+    last_query: PerPeer<LastQuery>,
 }
 
 impl XdnsCodec {
@@ -1493,7 +1744,9 @@ impl XdnsCodec {
             },
             is_client,
             crypto: c,
-            last_query: Arc::new(Mutex::new(BoundedPeerMap::new())),
+            last_query: Arc::new(Mutex::new(
+                BoundedPeerMap::new().with_byte_budget(XDNS_QUERY_STATE_MAX_BYTES),
+            )),
         })
     }
 
@@ -1515,14 +1768,19 @@ impl XdnsCodec {
     fn parse_qname(wire: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, usize)> {
         let mut labels = Vec::new();
         let mut pos = start;
+        let mut name_wire_len = 0usize;
         loop {
             ensure!(pos < wire.len(), "truncated dns name");
             let len = wire[pos] as usize;
             pos += 1;
             if len == 0 {
+                name_wire_len += 1;
+                ensure!(name_wire_len <= XDNS_MAX_QNAME_BYTES, "xdns name too long");
                 break;
             }
             ensure!(len <= 63 && pos + len <= wire.len(), "invalid dns label");
+            name_wire_len += 1 + len;
+            ensure!(name_wire_len < XDNS_MAX_QNAME_BYTES, "xdns name too long");
             labels.push(wire[pos..pos + len].to_vec());
             pos += len;
         }
@@ -1534,6 +1792,10 @@ impl XdnsCodec {
             let mut txid = [0u8; 2];
             self.crypto.fill(&mut txid);
             let qname = self.encode_qname(plain);
+            ensure!(
+                qname.len() <= XDNS_MAX_QNAME_BYTES,
+                "xdns query name too long"
+            );
             let mut pkt = Vec::with_capacity(12 + qname.len() + 4);
             pkt.extend_from_slice(&txid);
             pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -1542,15 +1804,19 @@ impl XdnsCodec {
             pkt.extend_from_slice(&1u16.to_be_bytes()); // Class IN
             Ok(pkt)
         } else {
-            let (txid, qname, qtype) = self
+            let query = self
                 .last_query
                 .lock()
                 .unwrap()
                 .get(&peer)
                 .cloned()
-                .unwrap_or_else(|| (0x1234, self.encode_qname(b"poll"), self.domain.qtype));
-            let mut pkt = Vec::with_capacity(12 + qname.len() + 4 + plain.len() + 32);
-            pkt.extend_from_slice(&txid.to_be_bytes());
+                .unwrap_or_else(|| LastQuery {
+                    txid: 0x1234,
+                    qtype: self.domain.qtype,
+                    qname: self.encode_qname(b"poll"),
+                });
+            let mut pkt = Vec::with_capacity(12 + query.qname.len() + 4 + plain.len() + 32);
+            pkt.extend_from_slice(&query.txid.to_be_bytes());
             pkt.extend_from_slice(&[0x84, 0x00]); // Response, Authoritative, NoError
             pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
                                                         // Encode payload in TXT RDATA chunks (matching xdns/resp.go TypeTXT)
@@ -1562,8 +1828,8 @@ impl XdnsCodec {
             pkt.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
             pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT, ARCOUNT
                                                               // Question section
-            pkt.extend_from_slice(&qname);
-            pkt.extend_from_slice(&qtype.to_be_bytes());
+            pkt.extend_from_slice(&query.qname);
+            pkt.extend_from_slice(&query.qtype.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes());
             // Answer RR: name pointer 0xc00c, TXT(16), IN(1), TTL=60
             pkt.extend_from_slice(&[0xc0, 0x0c]);
@@ -1603,11 +1869,22 @@ impl XdnsCodec {
             for label in &labels[..labels.len() - suf_len] {
                 b32.extend_from_slice(label);
             }
-            self.last_query
-                .lock()
-                .unwrap()
-                .insert(peer, (txid, wire[12..after_qname].to_vec(), qtype));
-            base32_decode_ci(&b32)
+            // Decode before touching the cache: malformed base32 must not
+            // leave per-peer state.
+            let payload = base32_decode_ci(&b32)?;
+            let query = LastQuery {
+                txid,
+                qtype,
+                qname: wire[12..after_qname].to_vec(),
+            };
+            let weight = query.weight();
+            let _ = self.last_query.lock().unwrap().insert_weighted_at(
+                peer,
+                query,
+                weight,
+                Instant::now(),
+            );
+            Ok(payload)
         } else {
             ensure!(is_response, "xdns client expected DNS response");
             let ancount = u16::from_be_bytes([wire[6], wire[7]]);
@@ -2186,12 +2463,182 @@ mod tests {
         }
         assert_eq!(map.len(), 4);
 
-        let mut ttl_map = BoundedPeerMap::with_limits(2, Duration::ZERO);
-        ttl_map.insert("127.0.0.1:1".parse().unwrap(), 1u8);
-        ttl_map.insert("127.0.0.1:2".parse().unwrap(), 2u8);
-        ttl_map.insert("127.0.0.1:3".parse().unwrap(), 3u8);
+        let p1: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let p2: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let p3: SocketAddr = "127.0.0.1:3".parse().unwrap();
+        let t0 = Instant::now();
+        let mut ttl_map = BoundedPeerMap::with_limits(2, Duration::from_secs(10));
+        assert!(ttl_map.insert_weighted_at(p1, 1u8, 0, t0));
+        assert!(ttl_map.insert_weighted_at(p2, 2u8, 0, t0));
+        assert_eq!(ttl_map.len(), 2);
+        assert!(ttl_map.insert_weighted_at(p3, 3u8, 0, t0 + Duration::from_secs(11)));
         assert_eq!(ttl_map.len(), 1);
-        assert_eq!(ttl_map.get(&"127.0.0.1:3".parse().unwrap()), Some(&3u8));
+        assert!(ttl_map.get_at(&p1, t0 + Duration::from_secs(11)).is_none());
+        assert!(ttl_map.get_at(&p2, t0 + Duration::from_secs(11)).is_none());
+        assert_eq!(
+            ttl_map.get_at(&p3, t0 + Duration::from_secs(11)),
+            Some(&3u8)
+        );
+        // Access also drops an entry whose idle TTL elapsed.
+        assert!(ttl_map.get_at(&p3, t0 + Duration::from_secs(22)).is_none());
+        assert_eq!(ttl_map.len(), 0);
+    }
+
+    #[test]
+    fn bounded_peer_map_tracks_lru_recency_and_byte_budget() {
+        let p = |port: u16| SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut map = BoundedPeerMap::with_limits(3, ttl);
+        for port in 1..=3 {
+            assert!(map.insert_weighted_at(p(port), port, 0, t0));
+        }
+        // Refreshing the oldest peer makes it the newest, so the untouched
+        // second peer is evicted instead of an active one.
+        assert!(map.insert_weighted_at(p(1), 10u16, 0, t0 + Duration::from_secs(1)));
+        assert!(map.insert_weighted_at(p(4), 4u16, 0, t0 + Duration::from_secs(2)));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get_at(&p(1), t0 + Duration::from_secs(2)), Some(&10));
+        assert_eq!(map.get_at(&p(2), t0 + Duration::from_secs(2)), None);
+        assert_eq!(map.get_at(&p(3), t0 + Duration::from_secs(2)), Some(&3));
+        assert_eq!(map.get_at(&p(4), t0 + Duration::from_secs(2)), Some(&4));
+
+        // Weighted entries evict by total bytes even below the entry cap.
+        let mut budgeted = BoundedPeerMap::with_limits(100, ttl).with_byte_budget(100);
+        let t1 = Instant::now();
+        assert!(budgeted.insert_weighted_at(p(1), 1u8, 40, t1));
+        assert!(budgeted.insert_weighted_at(p(2), 2u8, 40, t1));
+        assert_eq!(budgeted.bytes(), 80);
+        assert!(budgeted.insert_weighted_at(p(3), 3u8, 40, t1));
+        assert_eq!(budgeted.len(), 2);
+        assert_eq!(budgeted.bytes(), 80);
+        assert!(budgeted.get_at(&p(1), t1).is_none());
+        assert_eq!(budgeted.get_at(&p(2), t1), Some(&2));
+        assert_eq!(budgeted.get_at(&p(3), t1), Some(&3));
+        // A heavier replacement accounts the difference and evicts as needed.
+        assert!(budgeted.insert_weighted_at(p(3), 30u8, 70, t1));
+        assert_eq!(budgeted.len(), 1);
+        assert_eq!(budgeted.bytes(), 70);
+        assert_eq!(budgeted.get_at(&p(3), t1), Some(&30));
+        // A single value over budget is refused without partial accounting.
+        assert!(!budgeted.insert_weighted_at(p(4), 4u8, 101, t1));
+        assert_eq!(budgeted.len(), 1);
+        assert_eq!(budgeted.bytes(), 70);
+        // Expiry frees budget and removes the old value from the accounting.
+        let later = t1 + ttl + Duration::from_secs(1);
+        assert!(budgeted.insert_weighted_at(p(5), 5u8, 60, later));
+        assert_eq!(budgeted.len(), 1);
+        assert_eq!(budgeted.bytes(), 60);
+        assert!(budgeted.get_at(&p(3), later).is_none());
+        assert_eq!(budgeted.get_at(&p(5), later), Some(&5));
+    }
+
+    #[test]
+    fn bounded_peer_map_handles_many_new_sources_without_quadratic_eviction() {
+        let now = Instant::now();
+        let mut map = BoundedPeerMap::new();
+        let started = Instant::now();
+        for index in 0..100_000u32 {
+            let peer = SocketAddr::from((std::net::Ipv4Addr::from(0x0a00_0000 | index), 443));
+            assert!(map.insert_weighted_at(peer, index, 0, now));
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(map.len(), PER_PEER_MAX_ENTRIES);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "100k new peers took {elapsed:?}; eviction likely scans the full map"
+        );
+        // The newest source survived; the oldest one was evicted.
+        let newest = SocketAddr::from((std::net::Ipv4Addr::from(0x0a00_0000 | 99_999), 443));
+        assert_eq!(map.get_at(&newest, now), Some(&99_999));
+    }
+
+    fn xdns_pair() -> (UdpLayers, UdpLayers) {
+        let cfg = serde_json::json!([{"type": "xdns", "settings": {
+            "domains": [{"names": ["tun.example.com"], "labelLimit": 63, "types": [16]}]}}]);
+        (
+            compile(cfg.clone(), true).unwrap(),
+            compile(cfg, false).unwrap(),
+        )
+    }
+
+    #[test]
+    fn xdns_malformed_base32_is_not_cached() {
+        let (client, server) = xdns_pair();
+        let UdpLayer::Xdns(codec) = &server.layers[0] else {
+            panic!("expected xdns layer");
+        };
+        let peer: SocketAddr = "127.0.0.1:4444".parse().unwrap();
+        let (_, wire) = client.seal(peer, b"hello").unwrap();
+        let mut malformed = wire.clone();
+        // Offset 12 starts the question name: length, then the base32 label.
+        assert!(malformed[12] > 0);
+        malformed[13] = b'!';
+        assert!(server.open(peer, &malformed).is_none());
+        {
+            let cache = codec.last_query.lock().unwrap();
+            assert_eq!(
+                cache.len(),
+                0,
+                "malformed base32 must not create peer state"
+            );
+            assert_eq!(cache.bytes(), 0);
+        }
+        // The same peer's valid query is decoded and cached normally.
+        assert_eq!(server.open(peer, &wire).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(codec.last_query.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn xdns_long_query_cache_stays_within_byte_budget_and_mirrors_question() {
+        let (client, server) = xdns_pair();
+        let UdpLayer::Xdns(codec) = &server.layers[0] else {
+            panic!("expected xdns layer");
+        };
+        // 140 bytes -> 224 base32 chars + label lengths + suffix = 245-byte
+        // DNS name, just below the RFC wire limit of 255.
+        let payload = vec![b'z'; 140];
+        let mut last = None;
+        for index in 0..PER_PEER_MAX_ENTRIES as u32 {
+            let peer = SocketAddr::from((std::net::Ipv4Addr::from(0x0a02_0000 | index), 5353));
+            let (before, query) = client.seal(peer, &payload).unwrap();
+            assert!(before.is_empty());
+            assert_eq!(
+                server.open(peer, &query).unwrap(),
+                payload,
+                "a valid long query must still decode"
+            );
+            last = Some((peer, query));
+        }
+        let (peer, query) = last.unwrap();
+        let after = XdnsCodec::parse_qname(&query, 12).unwrap().1;
+        assert!(after - 12 <= XDNS_MAX_QNAME_BYTES);
+        let entry_weight = std::mem::size_of::<LastQuery>() + 32 + (after - 12);
+        {
+            let cache = codec.last_query.lock().unwrap();
+            assert!(cache.len() > 0);
+            assert!(
+                cache.len() < PER_PEER_MAX_ENTRIES,
+                "the byte budget must bite before 4096 maximum-length names"
+            );
+            assert!(cache.bytes() <= XDNS_QUERY_STATE_MAX_BYTES);
+            assert_eq!(cache.bytes(), cache.len() * entry_weight);
+            assert_eq!(cache.len(), XDNS_QUERY_STATE_MAX_BYTES / entry_weight);
+        }
+        // The newest peer's response echoes its exact question name, type and
+        // transaction id, and the client decodes the TXT payload.
+        let (_, response) = server.seal(peer, b"reply-txt").unwrap();
+        assert_eq!(&response[..2], &query[..2]);
+        assert_eq!(&response[12..after], &query[12..after]);
+        assert_eq!(&response[after..after + 2], &query[after..after + 2]);
+        assert_eq!(client.open(peer, &response).unwrap(), b"reply-txt");
+
+        // Outbound names over the limit are refused instead of producing a
+        // query no peer can validate and cache.
+        let too_long = vec![b'q'; 200];
+        let other: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let error = client.seal(other, &too_long).unwrap_err().to_string();
+        assert!(error.contains("too long"), "{error}");
     }
 
     #[test]
