@@ -427,6 +427,123 @@ const HANDSHAKE_RETRY: Duration = Duration::from_secs(1);
 /// A sent handshake request can be answered for this long.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(30);
 
+/// A standalone server must never turn a small handshake request into a large
+/// UDP reply: that is a reflection/amplification primitive. A reply may use at
+/// most the request size plus a small fixed headroom (so a 1-byte request can
+/// still get a short `OK` style response), and never more than this absolute
+/// cap.
+const STANDALONE_REPLY_HEADROOM: usize = 64;
+const MAX_STANDALONE_REPLY_BYTES: usize = 4096;
+
+/// Global reply budget for one compiled standalone server. It bounds both the
+/// number of replies and their total bytes; Mbit-sized traffic to a spoofed
+/// source becomes a small, predictable trickle.
+const STANDALONE_REPLY_BURST_COUNT: f64 = 64.0;
+const STANDALONE_REPLY_COUNT_PER_SEC: f64 = 64.0;
+const STANDALONE_REPLY_BURST_BYTES: f64 = 64.0 * 1024.0;
+const STANDALONE_REPLY_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
+/// One source gets at most this many replies in a one-second window. This is
+/// deliberately above the client's one-second retry rate but stops a single
+/// peer from consuming the whole global budget.
+const STANDALONE_REPLY_SOURCE_BURST: u32 = 8;
+const STANDALONE_REPLY_SOURCE_WINDOW: Duration = Duration::from_secs(1);
+
+fn standalone_reply_limit(request_len: usize) -> usize {
+    request_len
+        .saturating_mul(2)
+        .clamp(STANDALONE_REPLY_HEADROOM, MAX_STANDALONE_REPLY_BYTES)
+}
+
+fn check_standalone_reply(request_len: usize, reply_len: usize) -> Result<()> {
+    let limit = standalone_reply_limit(request_len);
+    ensure!(
+        reply_len <= limit,
+        "header-custom udp standalone reply of {reply_len} bytes for a {request_len}-byte request \
+         exceeds the anti-amplification limit of {limit} bytes"
+    );
+    Ok(())
+}
+
+/// Token buckets for standalone server replies. The state is per compiled
+/// mask (and thus shared by all sockets using that mask), so the global limit
+/// cannot be multiplied by opening more links.
+struct ReplyBudget {
+    last: Instant,
+    replies: f64,
+    bytes: f64,
+    sources: HashMap<SocketAddr, (Instant, u32)>,
+}
+
+impl Default for ReplyBudget {
+    fn default() -> Self {
+        Self {
+            last: Instant::now(),
+            replies: STANDALONE_REPLY_BURST_COUNT,
+            bytes: STANDALONE_REPLY_BURST_BYTES,
+            sources: HashMap::new(),
+        }
+    }
+}
+
+impl ReplyBudget {
+    fn refill(&mut self, now: Instant) {
+        if now > self.last {
+            let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+            self.last = now;
+            self.replies = (self.replies + elapsed * STANDALONE_REPLY_COUNT_PER_SEC)
+                .min(STANDALONE_REPLY_BURST_COUNT);
+            self.bytes = (self.bytes + elapsed * STANDALONE_REPLY_BYTES_PER_SEC)
+                .min(STANDALONE_REPLY_BURST_BYTES);
+        }
+    }
+
+    /// Reserves a reply slot before the (possibly expensive) reply sequence is
+    /// evaluated. `false` means this datagram must be consumed without an
+    /// answer; the peer can retry after the bucket refills.
+    fn reserve(&mut self, peer: SocketAddr, now: Instant) -> bool {
+        self.refill(now);
+        if self.replies < 1.0 {
+            return false;
+        }
+        if !self.sources.contains_key(&peer) && self.sources.len() >= MAX_STATE_ENTRIES {
+            self.sources.retain(|_, (since, _)| {
+                now.saturating_duration_since(*since) < STANDALONE_REPLY_SOURCE_WINDOW
+            });
+            if self.sources.len() >= MAX_STATE_ENTRIES {
+                let oldest = self
+                    .sources
+                    .iter()
+                    .min_by_key(|(_, (since, _))| *since)
+                    .map(|(peer, _)| *peer);
+                if let Some(oldest) = oldest {
+                    self.sources.remove(&oldest);
+                }
+            }
+        }
+        let (since, count) = self.sources.entry(peer).or_insert((now, 0));
+        if now.saturating_duration_since(*since) >= STANDALONE_REPLY_SOURCE_WINDOW {
+            *since = now;
+            *count = 0;
+        }
+        if *count >= STANDALONE_REPLY_SOURCE_BURST {
+            return false;
+        }
+        self.replies -= 1.0;
+        *count += 1;
+        true
+    }
+
+    /// Charges the reply bytes after evaluation. A false result drops the
+    /// already-reserved slot; the client retries later.
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        if self.bytes < bytes as f64 {
+            return false;
+        }
+        self.bytes -= bytes as f64;
+        true
+    }
+}
+
 /// A string field where JSON `null` is the empty string (as Go's decoder).
 fn null_string<'de, D: serde::Deserializer<'de>>(
     input: D,
@@ -481,6 +598,8 @@ struct HeaderState {
     /// Standalone client: handshake requests waiting for their reply
     /// (Go's `wait`).
     pending: HashMap<SocketAddr, PendingHandshake>,
+    /// Standalone server: anti-reflection reply budget.
+    replies: ReplyBudget,
 }
 
 /// A standalone client's handshake request that has no reply yet.
@@ -601,6 +720,13 @@ impl HeaderCustomUdp {
             (true, true) => (0, measure(&server_items, &saved)?),
             (true, false) => (0, measure(&client_items, &none)?),
         };
+        // Standalone servers are the reflection boundary: validate both the
+        // request and the reply up front, so an amplifying config cannot even
+        // start. The runtime check below remains as a second barrier.
+        if standalone && !is_client {
+            let reply_len = measure(&server_items, &saved)?;
+            check_standalone_reply(read_len, reply_len)?;
+        }
         Ok(Self {
             client_items,
             server_items,
@@ -737,12 +863,23 @@ impl HeaderCustomUdp {
                     }
                 }
             } else if let Some(vars) = match_items(&self.client_items, wire, self.read_len, None) {
+                // A valid handshake is consumed even when its reply is
+                // refused: handing its bytes to the tunnel as payload would
+                // be wrong, and the client retries the handshake anyway.
+                opened.payload = None;
+                if !inner.replies.reserve(peer, now) {
+                    return Ok(opened);
+                }
                 let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
                 ctx.vars = vars;
                 let reply = evaluate_items(&self.server_items, &mut ctx, self.crypto)
                     .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
+                if check_standalone_reply(wire.len(), reply.len()).is_err()
+                    || !inner.replies.charge_bytes(reply.len())
+                {
+                    return Ok(opened);
+                }
                 inner.state.set(&key, &ctx.vars, now);
-                opened.payload = None;
                 opened.replies.push(reply);
             }
             return Ok(opened);
@@ -2240,6 +2377,132 @@ mod tests {
         // match is payload.
         let plain = client.open_at(peer(8), b"OK\x09\x09", t0).unwrap();
         assert_eq!(plain.payload.as_deref(), Some(&b"OK\x09\x09"[..]));
+    }
+
+    #[test]
+    fn header_custom_standalone_reply_cannot_amplify() {
+        let settings =
+            |cfg: serde_json::Value| super::super::settings("header-custom", &cfg).unwrap();
+        let build =
+            |cfg: serde_json::Value| HeaderCustomUdp::from_settings(&CRYPTO, settings(cfg), false);
+
+        // A one-byte request may get a short reply, but not an arbitrary one.
+        assert!(build(serde_json::json!({
+            "mode": "standalone",
+            "client": [{"rand": 1}],
+            "server": [{"rand": 64}]
+        }))
+        .is_ok());
+        let error = build(serde_json::json!({
+            "mode": "standalone",
+            "client": [{"rand": 1}],
+            "server": [{"rand": 65}]
+        }))
+        .err()
+        .expect("a 65-byte reply to a 1-byte request must be rejected")
+        .to_string();
+        assert!(error.contains("anti-amplification"), "{error}");
+
+        // The absolute cap applies even when the request is large enough.
+        let error = build(serde_json::json!({
+            "mode": "standalone",
+            "client": [{"rand": 4096}],
+            "server": [{"rand": 4097}]
+        }))
+        .err()
+        .expect("a reply over the absolute cap must be rejected")
+        .to_string();
+        assert!(error.contains("anti-amplification"), "{error}");
+
+        // A reply that cannot be measured (a missing captured variable) must
+        // not be accepted and then fail only at runtime.
+        let error = build(serde_json::json!({
+            "mode": "standalone",
+            "client": [{"rand": 2, "capture": "id"}],
+            "server": [{"reuse": "missing"}]
+        }))
+        .err()
+        .expect("an unknown reply variable must be rejected")
+        .to_string();
+        assert!(error.contains("unknown variable"), "{error}");
+    }
+
+    #[test]
+    fn header_custom_standalone_reply_budget_limits_reflection() {
+        let server = custom_udp(
+            serde_json::json!({"mode": "standalone",
+                "client": [{"rand": 2}], "server": [{"rand": 2}]}),
+            false,
+        );
+        let now = Instant::now();
+        let mut replies = 0usize;
+        for i in 0..(STANDALONE_REPLY_BURST_COUNT as usize + 20) {
+            let p: SocketAddr = format!("198.51.100.{}:{}", i % 200 + 1, 2000 + i)
+                .parse()
+                .unwrap();
+            let got = server.open_at(p, &[0, 0], now).unwrap();
+            assert_eq!(got.payload, None);
+            replies += usize::from(!got.replies.is_empty());
+        }
+        assert_eq!(replies, STANDALONE_REPLY_BURST_COUNT as usize);
+
+        // The bucket refills; a fresh peer can be answered again after a second.
+        let p: SocketAddr = "198.51.100.250:2999".parse().unwrap();
+        let got = server
+            .open_at(p, &[0, 0], now + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(got.replies.len(), 1);
+    }
+
+    #[test]
+    fn header_custom_standalone_reply_budget_limits_bytes() {
+        let server = custom_udp(
+            serde_json::json!({"mode": "standalone",
+                "client": [{"rand": 2048}], "server": [{"rand": 4096}]}),
+            false,
+        );
+        let now = Instant::now();
+        let request = vec![0u8; 2048];
+        let mut replies = 0usize;
+        for i in 0..20 {
+            let p: SocketAddr = format!("203.0.113.{}:{}", i + 1, 3000 + i).parse().unwrap();
+            let got = server.open_at(p, &request, now).unwrap();
+            assert_eq!(got.payload, None);
+            replies += usize::from(!got.replies.is_empty());
+        }
+        assert_eq!(
+            replies,
+            (STANDALONE_REPLY_BURST_BYTES as usize) / MAX_STANDALONE_REPLY_BYTES
+        );
+    }
+
+    #[test]
+    fn header_custom_standalone_reply_budget_is_per_source() {
+        let server = custom_udp(
+            serde_json::json!({"mode": "standalone",
+                "client": [{"rand": 2}], "server": [{"rand": 2}]}),
+            false,
+        );
+        let now = Instant::now();
+        let p = peer(77);
+        let mut replies = 0usize;
+        for _ in 0..(STANDALONE_REPLY_SOURCE_BURST + 2) {
+            let got = server.open_at(p, &[0, 0], now).unwrap();
+            assert_eq!(got.payload, None);
+            replies += usize::from(!got.replies.is_empty());
+        }
+        assert_eq!(replies, STANDALONE_REPLY_SOURCE_BURST as usize);
+    }
+
+    #[test]
+    fn header_custom_standalone_reply_limit_is_bounded() {
+        assert_eq!(standalone_reply_limit(1), 64);
+        assert_eq!(standalone_reply_limit(32), 64);
+        assert_eq!(standalone_reply_limit(100), 200);
+        assert_eq!(standalone_reply_limit(4096), MAX_STANDALONE_REPLY_BYTES);
+        assert!(check_standalone_reply(2, 64).is_ok());
+        assert!(check_standalone_reply(2, 65).is_err());
+        assert!(check_standalone_reply(4096, 4097).is_err());
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+#### Исправлено (finalmask)
+- UDP `header-custom` `mode: standalone`: ответ сервера ограничен размером запроса плюс небольшим запасом (и абсолютным лимитом 4 КиБ), поэтому маленький запрос больше не может вызвать большой ответ на спуфленный адрес. Конфиг с усиливающим ответом отклоняется при старте; ответы дополнительно ограничены общим и per-source rate limit.
+
 ## [v43] - 2026-12-15
 
 Finalmask по Xray-core (общий крейт `xcommon` синхронизирован с crust) и проверки совместимости с Xray-core.
