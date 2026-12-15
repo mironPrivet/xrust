@@ -2214,12 +2214,23 @@ impl VlessProxy {
 
     /// Opens a VLESS Mux (command 0x03) transport stream with VLESS response header
     /// stripping (and Vision framing if configured) applied, ready for Mux frames.
+    #[allow(dead_code)]
     pub async fn open_mux_transport(&self, router: &Router) -> Result<Box<dyn Tunnel>> {
+        self.open_mux_transport_with_source(router, None).await
+    }
+
+    pub async fn open_mux_transport_with_source(
+        &self,
+        router: &Router,
+        source: Option<SocketAddr>,
+    ) -> Result<Box<dyn Tunnel>> {
         let mux_target = Target {
             host: Host::Name("sp.mux.cool".into()),
             port: 666,
         };
-        let (stream, header) = self.open(router, &mux_target, 3).await?;
+        let (stream, header) = self
+            .open_with_source(router, &mux_target, 3, source)
+            .await?;
         let hint_sink = router.hint_sink(&self.tag);
         Ok(match stream {
             VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
@@ -2239,13 +2250,24 @@ impl VlessProxy {
 
     /// Connects and sends the request. With Vision the request is returned instead,
     /// to leave in one packet with the first padded frame.
+    #[allow(dead_code)]
     pub async fn open(
         &self,
         router: &Router,
         target: &Target,
         command: u8,
     ) -> Result<(VlessStream, Vec<u8>)> {
-        let mut stream = self.connect(router).await?;
+        self.open_with_source(router, target, command, None).await
+    }
+
+    pub async fn open_with_source(
+        &self,
+        router: &Router,
+        target: &Target,
+        command: u8,
+        source: Option<SocketAddr>,
+    ) -> Result<(VlessStream, Vec<u8>)> {
+        let mut stream = self.connect_with_source(router, source).await?;
         let mut request = vec![0];
         request.extend(self.id.as_bytes());
         let flow = if self.vision {
@@ -2485,8 +2507,12 @@ impl VlessProxy {
     }
 
     /// A fresh byte stream to the server, ready for the VLESS request.
-    async fn connect(&self, router: &Router) -> Result<VlessStream> {
-        let stream = self.connect_transport(router).await?;
+    async fn connect_with_source(
+        &self,
+        router: &Router,
+        source: Option<SocketAddr>,
+    ) -> Result<VlessStream> {
+        let stream = self.connect_transport(router, source).await?;
         let Some(enc) = &self.encryption else {
             return Ok(stream);
         };
@@ -2500,7 +2526,11 @@ impl VlessProxy {
         Ok(VlessStream::Wrapped(Box::new(encrypted)))
     }
 
-    async fn connect_transport(&self, router: &Router) -> Result<VlessStream> {
+    async fn connect_transport(
+        &self,
+        router: &Router,
+        source: Option<SocketAddr>,
+    ) -> Result<VlessStream> {
         let secure = !matches!(self.security, VlessSecurity::Plain);
         let scheme = if secure { "https" } else { "http" };
         Ok(match &self.transport {
@@ -2523,7 +2553,9 @@ impl VlessProxy {
                             let socket = self.tcp(router).await?;
                             if let Some(mask) = &self.fragment {
                                 if mask.needs_stream_wrapper() {
-                                    VlessStream::Wrapped(Box::new(mask.wrap_tcp(socket, false)))
+                                    VlessStream::Wrapped(Box::new(
+                                        mask.wrap_tcp_with_source(socket, false, source),
+                                    ))
                                 } else {
                                     VlessStream::Plain(socket)
                                 }
@@ -2545,7 +2577,7 @@ impl VlessProxy {
                                         None => config.clone(),
                                     };
                                     let wrapped: Box<dyn Tunnel> =
-                                        Box::new(mask.wrap_tcp(socket, false));
+                                        Box::new(mask.wrap_tcp_with_source(socket, false, source));
                                     let stream =
                                         TlsStream::connect(wrapped, tls_config, name.clone())
                                             .await

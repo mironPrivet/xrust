@@ -488,6 +488,16 @@ impl TcpSession {
         }
     }
 
+    /// Tells the server side that its PROXY header was already read by an
+    /// outer layer. The wrapper then skips the header instead of requiring a
+    /// second one; `source` is the effective peer, or `None` for
+    /// `LOCAL`/`UNKNOWN`.
+    pub fn set_proxy_source(&mut self, source: Option<SocketAddr>) {
+        if let Some(proxy) = &mut self.proxy {
+            proxy.mark_parsed(source);
+        }
+    }
+
     /// `proxy-protocol` server: the source address from the peer's header,
     /// which replaces the connection's remote address. `None` until the header
     /// is read, without the mask, or for `LOCAL`/`UNSPEC`/`UNKNOWN` headers

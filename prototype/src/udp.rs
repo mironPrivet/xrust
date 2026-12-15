@@ -896,7 +896,7 @@ async fn open(
                                 crate::mux::xudp_global_id(&format!("udp:{}", flow.peer));
                             let (mux_sender, mut mux_receiver) = mux
                                 .open_udp(&route.target, global_id, || {
-                                    proxy.open_mux_transport(router)
+                                    proxy.open_mux_transport_with_source(router, Some(flow.peer))
                                 })
                                 .await?;
                             let meter = meter.clone();
@@ -915,7 +915,12 @@ async fn open(
                         } else {
                             let hint_sink = router.hint_sink(&proxy.tag);
                             let (stream, header) = proxy
-                                .open(router, &route.target, if proxy.vision { 3 } else { 2 })
+                                .open_with_source(
+                                    router,
+                                    &route.target,
+                                    if proxy.vision { 3 } else { 2 },
+                                    Some(flow.peer),
+                                )
                                 .await?;
                             let stream: Box<dyn Tunnel> = match stream {
                                 VlessStream::Plain(stream) => Box::new(stream),
