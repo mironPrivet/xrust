@@ -4462,6 +4462,74 @@ mod tests {
         reached
     }
 
+    /// An authenticated Shadowsocks 2022 TCP session that has already
+    /// delivered its first payload to the target and is waiting there.
+    struct ActiveSs2022Session {
+        _client: tokio::net::TcpStream,
+        ready: tokio::sync::oneshot::Receiver<()>,
+        closed: tokio::task::JoinHandle<bool>,
+    }
+
+    async fn open_ss2022_session(
+        port: u16,
+        keys: &crate::ss2022::Keys,
+        payload: &[u8],
+    ) -> ActiveSs2022Session {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let expected = payload.to_vec();
+        let closed = tokio::spawn(async move {
+            let Ok(Ok((mut upstream, _))) =
+                tokio::time::timeout(Duration::from_secs(5), target.accept()).await
+            else {
+                panic!("authenticated Shadowsocks request did not reach the target");
+            };
+            let mut got = vec![0u8; expected.len()];
+            upstream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected);
+            let _ = ready_tx.send(());
+            let mut trailing = [0u8; 1];
+            match upstream.read(&mut trailing).await {
+                Ok(0) | Err(_) => true,
+                Ok(_) => false,
+            }
+        });
+        let (_salt, wire, _key) = keys
+            .request(&crate::routing::Target::socket(target_addr), payload)
+            .unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client.write_all(&wire).await.unwrap();
+        ActiveSs2022Session {
+            _client: client,
+            ready: ready_rx,
+            closed,
+        }
+    }
+
+    async fn wait_ss2022_session_ready(session: &mut ActiveSs2022Session) {
+        tokio::time::timeout(Duration::from_secs(5), &mut session.ready)
+            .await
+            .expect("Shadowsocks target did not receive the first payload")
+            .expect("target task ended before reporting readiness");
+    }
+
+    async fn assert_ss2022_session_revoked(session: &mut ActiveSs2022Session) {
+        match tokio::time::timeout(Duration::from_secs(2), &mut session.closed).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => panic!("target received unexpected data on the old session"),
+            Ok(Err(error)) => panic!("target task failed: {error}"),
+            Err(_) => {
+                session.closed.abort();
+                panic!("old Shadowsocks session kept relaying after its credentials were revoked");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn shadowsocks_single_key_aes_2022_api_is_read_only_and_keeps_relaying() {
         use base64::Engine as _;
@@ -4670,6 +4738,303 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(count.count, 0);
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_method_change_revokes_active_sessions_and_readded_user_connects() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let server128 = STANDARD.encode([1u8; 16]);
+        let cfg_key = STANDARD.encode([2u8; 16]);
+        let bob_old_key = STANDARD.encode([3u8; 16]);
+        let server256 = STANDARD.encode([4u8; 32]);
+        let bob_new_key = STANDARD.encode([5u8; 32]);
+        let config = |method: &str, server: &str, clients: serde_json::Value| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {"method": method, "password": server, "clients": clients},
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        reloader
+            .reload_from_json(
+                &config(
+                    "2022-blake3-aes-128-gcm",
+                    &server128,
+                    serde_json::json!([{"password": cfg_key, "email": "cfg@test"}]),
+                )
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        api.alter_inbound(Request::new(add_ss2022_req("ss", "bob@test", &bob_old_key)))
+            .await
+            .unwrap();
+
+        let (users, info) = api.shadowsocks_inbound("ss").unwrap();
+        let info = info.unwrap();
+        assert_eq!(info.method(), crate::ss2022::Method::Aes128);
+        assert!(info.supports_user_management());
+        let limit = || crate::shaper::SpeedLimit {
+            uplink_bps: 8_000,
+            downlink_bps: 8_000,
+            burst_bytes: 1_000,
+        };
+        for email in ["cfg@test", "bob@test"] {
+            api.state
+                .stats
+                .shaper
+                .configure_user(email, 0, Some(limit()));
+            assert!(api.state.stats.shaper.has_user(email));
+        }
+        let (cfg_user, bob_id, bob_user) = {
+            let guard = users.read().unwrap();
+            let cfg = guard
+                .values()
+                .find(|client| client.user.email == "cfg@test")
+                .unwrap()
+                .user
+                .clone();
+            let (bob_id, bob) = guard
+                .iter()
+                .find(|(_, client)| client.user.email == "bob@test")
+                .map(|(id, client)| (*id, client.user.clone()))
+                .unwrap();
+            (cfg, bob_id, bob)
+        };
+        assert!(bob_user.is_dynamic());
+
+        let cfg_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server128}:{cfg_key}"),
+        )
+        .unwrap();
+        let bob_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server128}:{bob_old_key}"),
+        )
+        .unwrap();
+        let mut cfg_session = open_ss2022_session(port, &cfg_keys, b"cfg-before").await;
+        let mut bob_session = open_ss2022_session(port, &bob_keys, b"bob-before").await;
+        wait_ss2022_session_ready(&mut cfg_session).await;
+        wait_ss2022_session_ready(&mut bob_session).await;
+
+        // AES-128 -> AES-256 changes the cipher and the server identity key.
+        reloader
+            .reload_from_json(
+                &config("2022-blake3-aes-256-gcm", &server256, serde_json::json!([])).to_string(),
+            )
+            .await
+            .unwrap();
+        let (new_users, new_info) = api.shadowsocks_inbound("ss").unwrap();
+        let new_info = new_info.unwrap();
+        assert_eq!(new_info.method(), crate::ss2022::Method::Aes256);
+        assert!(new_info.supports_user_management());
+        assert!(
+            !new_users.read().unwrap().contains_key(&bob_id),
+            "the API user belonged to the old credentials and must leave the API"
+        );
+        assert!(new_users.read().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(1), cfg_user.revoked())
+            .await
+            .expect("the old configured credential's signal must be revoked");
+        tokio::time::timeout(Duration::from_secs(1), bob_user.revoked())
+            .await
+            .expect("the old API credential's signal must be revoked");
+        assert_ss2022_session_revoked(&mut cfg_session).await;
+        assert_ss2022_session_revoked(&mut bob_session).await;
+        assert!(!api.state.stats.shaper.has_user("cfg@test"));
+        assert!(!api.state.stats.shaper.has_user("bob@test"));
+
+        // The new listener is still multi-user AES-256: AddUser must work and
+        // the new credential must authenticate a new session.
+        api.alter_inbound(Request::new(add_ss2022_req("ss", "bob@test", &bob_new_key)))
+            .await
+            .unwrap();
+        assert!(new_users.read().unwrap().contains_key(&bob_id));
+        let new_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes256,
+            &format!("{server256}:{bob_new_key}"),
+        )
+        .unwrap();
+        assert!(
+            ss2022_tcp_reaches_target(port, &new_keys).await,
+            "a newly added user must authenticate on the reloaded listener"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_single_key_password_rotation_revokes_the_built_in_user() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let old_server = STANDARD.encode([21u8; 16]);
+        let new_server = STANDARD.encode([22u8; 16]);
+        let config = |server: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm",
+                        "password": server,
+                        "email": "server@test",
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        reloader
+            .reload_from_json(&config(&old_server).to_string())
+            .await
+            .unwrap();
+        let (users, _) = api.shadowsocks_inbound("ss").unwrap();
+        let old_user = users.read().unwrap().values().next().unwrap().user.clone();
+        api.state.stats.shaper.configure_user(
+            "server@test",
+            0,
+            Some(crate::shaper::SpeedLimit {
+                uplink_bps: 8_000,
+                downlink_bps: 8_000,
+                burst_bytes: 1_000,
+            }),
+        );
+        let old_keys =
+            crate::ss2022::Keys::parse(crate::ss2022::Method::Aes128, &old_server).unwrap();
+        let mut active = open_ss2022_session(port, &old_keys, b"built-in-before").await;
+        wait_ss2022_session_ready(&mut active).await;
+
+        // Same method and address: only the built-in credential rotates.
+        reloader
+            .reload_from_json(&config(&new_server).to_string())
+            .await
+            .unwrap();
+        let (new_users, info) = api.shadowsocks_inbound("ss").unwrap();
+        assert!(!info.unwrap().supports_user_management());
+        assert_eq!(new_users.read().unwrap().len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), old_user.revoked())
+            .await
+            .expect("an old single-key credential must be revoked when its password rotates");
+        assert_ss2022_session_revoked(&mut active).await;
+        assert!(
+            !api.state.stats.shaper.has_user("server@test"),
+            "the revoked built-in user's shaper bucket must be removed"
+        );
+        let new_keys =
+            crate::ss2022::Keys::parse(crate::ss2022::Method::Aes128, &new_server).unwrap();
+        assert!(
+            ss2022_tcp_reaches_target(port, &new_keys).await,
+            "the new single-key password must authenticate on the replacement listener"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_compatible_recreate_keeps_api_user_and_active_session() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let server = STANDARD.encode([11u8; 16]);
+        let cfg_key = STANDARD.encode([12u8; 16]);
+        let bob_key = STANDARD.encode([13u8; 16]);
+        let config = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": ports,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm",
+                        "password": server.clone(),
+                        "clients": [{"password": cfg_key.clone(), "email": "cfg@test"}],
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        reloader
+            .reload_from_json(&config(&first.to_string()).to_string())
+            .await
+            .unwrap();
+        api.alter_inbound(Request::new(add_ss2022_req("ss", "bob@test", &bob_key)))
+            .await
+            .unwrap();
+        let (users, _) = api.shadowsocks_inbound("ss").unwrap();
+        let (bob_id, bob_user) = users
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(_, client)| client.user.email == "bob@test")
+            .map(|(id, client)| (*id, client.user.clone()))
+            .unwrap();
+        api.state.stats.shaper.configure_user(
+            "bob@test",
+            0,
+            Some(crate::shaper::SpeedLimit {
+                uplink_bps: 8_000,
+                downlink_bps: 8_000,
+                burst_bytes: 1_000,
+            }),
+        );
+        let bob_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server}:{bob_key}"),
+        )
+        .unwrap();
+        let mut active = open_ss2022_session(first, &bob_keys, b"before-reload").await;
+        wait_ss2022_session_ready(&mut active).await;
+
+        // Adding a port recreates the listener with the same method and user
+        // keys. The API user is moved to the new listener, not revoked.
+        reloader
+            .reload_from_json(&config(&format!("{first},{second}")).to_string())
+            .await
+            .unwrap();
+        let (users, info) = api.shadowsocks_inbound("ss").unwrap();
+        assert!(info.unwrap().supports_user_management());
+        assert!(users.read().unwrap().contains_key(&bob_id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), bob_user.revoked())
+                .await
+                .is_err(),
+            "a carried API user with unchanged credentials must not be cancelled"
+        );
+        match tokio::time::timeout(Duration::from_millis(150), &mut active.closed).await {
+            Err(_) => {}
+            Ok(Ok(true)) => panic!("the carried user's active session was closed by the reload"),
+            Ok(Ok(false)) => panic!("target saw unexpected bytes on the carried session"),
+            Ok(Err(error)) => panic!("target task failed: {error}"),
+        }
+        assert!(
+            api.state.stats.shaper.has_user("bob@test"),
+            "the carried shaper bucket must not be dropped by reload"
+        );
+        assert!(
+            ss2022_tcp_reaches_target(second, &bob_keys).await,
+            "the new listener must authenticate the carried API user on its added port"
+        );
+        active.closed.abort();
         reloader.stop_all().await;
     }
 

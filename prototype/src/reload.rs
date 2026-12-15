@@ -784,22 +784,55 @@ impl ConfigReloader {
                                     && old_key.relay == new_key.relay
                             });
                             if credentials_compatible {
-                                let dynamic = users
-                                    .read()
-                                    .unwrap()
-                                    .iter()
-                                    .filter(|(key, _)| !config_users.contains(*key))
-                                    .map(|(key, client)| (*key, client.clone()))
-                                    .collect();
-                                carried_ss.insert(tag.clone(), dynamic);
-                            } else if !users.read().unwrap().is_empty() {
-                                crate::log::warn(
-                                    "app/reload",
-                                    &format!(
-                                        "Shadowsocks inbound '{}': API users were not carried across a method or user-mode change",
-                                        crate::state::display_tag(&tag)
-                                    ),
-                                );
+                                let next = next.expect("compatible replacement was found above");
+                                let next_users = next.users.read().unwrap();
+                                let old_users = users.read().unwrap();
+                                // API users can be carried into a legacy or
+                                // multi-user listener only; single-key and
+                                // relays accept no extra credentials.
+                                let accepts_dynamic = next
+                                    .modern
+                                    .as_ref()
+                                    .is_none_or(|modern| modern.info().supports_user_management());
+                                let mut carried = Vec::new();
+                                for (id, client) in old_users.iter() {
+                                    let still_valid = match next_users.get(id) {
+                                        Some(replacement) => {
+                                            same_shadowsocks_credentials(client, replacement)
+                                        }
+                                        None => !config_users.contains(id) && accepts_dynamic,
+                                    };
+                                    if still_valid {
+                                        // Keep the old Client so its User signal,
+                                        // meter and active sessions stay attached.
+                                        carried.push((*id, client.clone()));
+                                    } else {
+                                        // Removed config users and rotated keys
+                                        // must not outlive the replacement.
+                                        client.user.cancel();
+                                        forget_shadowsocks_limits(&self.state.stats, client);
+                                    }
+                                }
+                                drop(old_users);
+                                drop(next_users);
+                                carried_ss.insert(tag.clone(), carried);
+                            } else {
+                                let old_users = users.read().unwrap();
+                                if !old_users.is_empty() {
+                                    crate::log::warn(
+                                        "app/reload",
+                                        &format!(
+                                            "Shadowsocks inbound '{}': API users were not carried across a method or user-mode change",
+                                            crate::state::display_tag(&tag)
+                                        ),
+                                    );
+                                }
+                                // Every session authenticated by the old method
+                                // or mode is revoked, including pure config users.
+                                for client in old_users.values() {
+                                    client.user.cancel();
+                                    forget_shadowsocks_limits(&self.state.stats, client);
+                                }
                             }
                         }
                         RunningKind::Hysteria {
@@ -975,7 +1008,12 @@ impl ConfigReloader {
                         && *key == new_key
                     {
                         if !dynamic_tags.contains(&tag) {
-                            sync_shadowsocks_users(existing_users, &inbound.users, config_users);
+                            sync_shadowsocks_users(
+                                existing_users,
+                                &inbound.users,
+                                &self.state.stats,
+                                config_users,
+                            );
                         }
                         summary.inbounds_updated += 1;
                     } else {
@@ -989,9 +1027,10 @@ impl ConfigReloader {
                                 {
                                     let mut users = users.write().unwrap();
                                     for (id, client) in dynamic {
-                                        if !users.contains_key(&id) {
-                                            users.insert(id, client);
-                                        }
+                                        // Replace the freshly parsed config clone
+                                        // with the established account when its
+                                        // credentials are unchanged.
+                                        users.insert(id, client);
                                     }
                                 }
                                 summary.inbounds_added += 1;
@@ -1015,9 +1054,7 @@ impl ConfigReloader {
                             {
                                 let mut users = users.write().unwrap();
                                 for (id, client) in dynamic {
-                                    if !users.contains_key(&id) {
-                                        users.insert(id, client);
-                                    }
+                                    users.insert(id, client);
                                 }
                             }
                             summary.inbounds_added += 1;
@@ -1049,7 +1086,12 @@ impl ConfigReloader {
                         && *addresses == inbound.addresses
                     {
                         if !dynamic_tags.contains(&tag) {
-                            sync_hysteria_users(existing_users, &inbound.users, config_users);
+                            sync_hysteria_users(
+                                existing_users,
+                                &inbound.users,
+                                &self.state.stats,
+                                config_users,
+                            );
                         }
                         summary.inbounds_updated += 1;
                     } else {
@@ -1890,9 +1932,47 @@ fn sync_vless_users(
     *config_users = next_guard.keys().copied().collect();
 }
 
+/// Drops the per-account shaper bucket and connection-limit counter of a
+/// revoked Shadowsocks user. Its meter is keyed by email, or by the
+/// Shadowsocks account id when the email is empty (not `User::id`, which is a
+/// separate field). Traffic counters stay readable for billing, as in Xray.
+fn forget_shadowsocks_limits(stats: &crate::state::Traffic, client: &crate::shadowsocks::Client) {
+    if !client.user.email.is_empty() {
+        stats.remove_user(&client.user.email);
+    } else if !client.id().is_nil() {
+        let key = client.id().to_string();
+        stats.shaper.remove_user(&key);
+        stats.user_limiter.remove_user(&key);
+    }
+}
+
+/// Hysteria meters use the UUID in `auth` when an anonymous account has no
+/// email; mirror that key when its bucket is removed.
+fn forget_hysteria_limits(stats: &crate::state::Traffic, client: &crate::hysteria::Client) {
+    if !client.user.email.is_empty() {
+        stats.remove_user(&client.user.email);
+    } else if let Ok(id) = uuid::Uuid::parse_str(&client.auth)
+        && !id.is_nil()
+    {
+        let key = id.to_string();
+        stats.shaper.remove_user(&key);
+        stats.user_limiter.remove_user(&key);
+    }
+}
+
+fn same_shadowsocks_credentials(
+    old: &crate::shadowsocks::Client,
+    new: &crate::shadowsocks::Client,
+) -> bool {
+    old.user.email == new.user.email
+        && old.same_key(new)
+        && old.relay_target() == new.relay_target()
+}
+
 fn sync_shadowsocks_users(
     existing: &crate::shadowsocks::Users,
     next: &crate::shadowsocks::Users,
+    stats: &crate::state::Traffic,
     config_users: &mut HashSet<uuid::Uuid>,
 ) {
     let next_guard = next.read().unwrap();
@@ -1902,18 +1982,18 @@ fn sync_shadowsocks_users(
             true
         } else {
             client.user.cancel();
+            forget_shadowsocks_limits(stats, client);
             false
         }
     });
     for (key, new_client) in next_guard.iter() {
-        let unchanged = old_guard.get(key).is_some_and(|old_client| {
-            old_client.user.email == new_client.user.email
-                && old_client.same_key(new_client)
-                && old_client.relay_target() == new_client.relay_target()
-        });
+        let unchanged = old_guard
+            .get(key)
+            .is_some_and(|old_client| same_shadowsocks_credentials(old_client, new_client));
         if !unchanged && let Some(old) = old_guard.insert(*key, new_client.clone()) {
             // The key changed: sessions on the old key must not outlive it.
             old.user.cancel();
+            forget_shadowsocks_limits(stats, &old);
         }
     }
     *config_users = next_guard.keys().copied().collect();
@@ -1922,6 +2002,7 @@ fn sync_shadowsocks_users(
 fn sync_hysteria_users(
     existing: &crate::hysteria::Users,
     next: &crate::hysteria::Users,
+    stats: &crate::state::Traffic,
     config_users: &mut HashSet<String>,
 ) {
     let next_guard = next.read().unwrap();
@@ -1931,6 +2012,7 @@ fn sync_hysteria_users(
             true
         } else {
             client.user.cancel();
+            forget_hysteria_limits(stats, client);
             false
         }
     });
@@ -1941,6 +2023,7 @@ fn sync_hysteria_users(
         if !unchanged && let Some(old) = old_guard.insert(key.clone(), new_client.clone()) {
             // The password changed: sessions on the old one must not outlive it.
             old.user.cancel();
+            forget_hysteria_limits(stats, &old);
         }
     }
     *config_users = next_guard.keys().cloned().collect();
@@ -3652,7 +3735,8 @@ mod tests {
             crate::hysteria::Client::new("api-auth".into(), "api@test".into()).unwrap(),
         );
         let mut config_users = HashSet::new();
-        sync_hysteria_users(&existing, &next, &mut config_users);
+        let stats = crate::state::Traffic::default();
+        sync_hysteria_users(&existing, &next, &stats, &mut config_users);
         assert!(existing.read().unwrap().contains_key("api-auth"));
     }
 
@@ -4403,6 +4487,119 @@ mod tests {
             "API user must survive the successful replacement too"
         );
         reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn hysteria_password_rotation_closes_old_sessions_and_accepts_only_new_auth() {
+        let _log = crate::log::test_log_guard();
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let (cert, key, der) = make_self_signed_pem("hy-rotate.test");
+        let pem = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let port = loop {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let cfg = |auth: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "hy",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "hysteria",
+                    "settings": {"version": 2, "clients": []},
+                    "streamSettings": {
+                        "network": "hysteria",
+                        "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificate": pem(&cert),
+                            "key": pem(&key),
+                            "usage": "encipherment",
+                        }]},
+                        "hysteriaSettings": {"version": 2, "auth": auth},
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg("old-hy-password")).await;
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
+        let crypto = crate::quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )
+        .unwrap();
+        let outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            None,
+            None,
+        )
+        .unwrap();
+        let target = crate::routing::Target::socket(echo_addr);
+        let outbound = |auth: &str| {
+            crate::hysteria_out::Outbound::new(crate::hysteria_out::Settings {
+                server: crate::routing::Target::socket(SocketAddr::from(([127, 0, 0, 1], port))),
+                name: "hy-rotate.test".into(),
+                auth: auth.into(),
+                crypto: crypto.clone(),
+                params: crate::quic::Params::default(),
+                fingerprint: None,
+                mask: crate::udpmask::UdpMask::default(),
+                mark: 0,
+                device: String::new(),
+                strategy: crate::address::Strategy::default(),
+            })
+            .unwrap()
+        };
+
+        let old = outbound("old-hy-password");
+        let mut stream = old.tcp(&router, &target).await.unwrap();
+        stream.write_all(b"before-hy-rotation").await.unwrap();
+        let mut echoed = [0u8; 18];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"before-hy-rotation");
+
+        reloader
+            .reload_from_json(&cfg("new-hy-password").to_string())
+            .await
+            .unwrap();
+        let mut trailing = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut trailing)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("old Hysteria stream still delivered {n} bytes after rotation"),
+            Err(_) => panic!("old Hysteria session survived the password change"),
+        }
+
+        let stale = tokio::time::timeout(
+            Duration::from_secs(5),
+            outbound("old-hy-password").tcp(&router, &target),
+        )
+        .await;
+        assert!(
+            !matches!(stale, Ok(Ok(_))),
+            "the old Hysteria password must no longer authenticate"
+        );
+
+        let fresh = outbound("new-hy-password");
+        let mut stream = fresh.tcp(&router, &target).await.unwrap();
+        stream.write_all(b"after-hy-rotation").await.unwrap();
+        let mut echoed = [0u8; 17];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"after-hy-rotation");
+        drop(stream);
+        fresh.reset_connections();
+        old.reset_connections();
+        reloader.stop_all().await;
+        echo_task.abort();
     }
 
     #[tokio::test]
