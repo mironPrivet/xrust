@@ -528,14 +528,12 @@ mod tests {
         }
         assert!(v(serde_json::json!({"version": -1})).is_err());
         assert!(v(serde_json::json!({"version": "2"})).is_err());
-        assert!(
-            TcpMask::compile(
-                &CRYPTO,
-                "proxy-protocol",
-                &serde_json::json!({"version": 9})
-            )
-            .is_err()
-        );
+        assert!(TcpMask::compile(
+            &CRYPTO,
+            "proxy-protocol",
+            &serde_json::json!({"version": 9})
+        )
+        .is_err());
     }
 
     #[test]
@@ -957,15 +955,13 @@ mod tests {
 
     #[test]
     fn legacy_freedom_shim_appends_once() {
-        let mut masks = vec![
-            TcpMask::compile(
-                &CRYPTO,
-                "noise",
-                &serde_json::json!({"noise": [{"type": "str", "packet": "x"}]}),
-            )
-            .unwrap()
-            .unwrap(),
-        ];
+        let mut masks = vec![TcpMask::compile(
+            &CRYPTO,
+            "noise",
+            &serde_json::json!({"noise": [{"type": "str", "packet": "x"}]}),
+        )
+        .unwrap()
+        .unwrap()];
         add_legacy_mask(&mut masks, 0);
         assert_eq!(masks.len(), 1);
         add_legacy_mask(&mut masks, 3);
