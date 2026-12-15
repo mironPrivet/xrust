@@ -880,6 +880,14 @@
       "upstream": "A REALITY target starting with '@' is an abstract unix socket ('@@' pads the name).",
       "xrust": "Only absolute unix socket paths are accepted; '@name' is refused ('invalid target address').",
       "reason": "Not needed by the nginx-based node layout (path sockets); supporting it needs the abstract-name connect path in the fallback dialer."
+    },
+    {
+      "id": "quicparams-bandwidth-units",
+      "area": "finalmask",
+      "kind": "intentional",
+      "upstream": "Reference 26.11.9 (`infra/conf/transport_method.go`): `Bandwidth.Bps` multiplies by 1024 (k/m/g/t), then divides by 8, so `100 mbps` = 13 107 200 B/s. Xray master after f082058 (#7356, Hysteria Brutal) uses 1000: `100 mbps` = 12 500 000 B/s.",
+      "xrust": "`quicParams.brutalUp`/`brutalDown` (and `\"100 mbps\"` strings anywhere `quic::bandwidth` is used) follow master: decimal multiples, bits to bytes/s, via `xcommon::finalmask::params::parse_bandwidth`. Since v43; v42 and earlier used 1024.",
+      "reason": "xcommon is shared with crust and was checked against Xray master (2026-12-12), where the units are decimal; clients and docs for current Xray read `100 mbps` as 100 000 000 bit/s. The pinned reference is older: a profile tuned for v42 gets about 4.6% less Brutal rate on v43. Revisit when the reference moves to a release that contains #7356."
     }
   ]
 }
