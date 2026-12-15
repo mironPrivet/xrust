@@ -598,8 +598,6 @@ struct HeaderState {
     /// Standalone client: handshake requests waiting for their reply
     /// (Go's `wait`).
     pending: HashMap<SocketAddr, PendingHandshake>,
-    /// Standalone server: anti-reflection reply budget.
-    replies: ReplyBudget,
 }
 
 /// A standalone client's handshake request that has no reply yet.
@@ -612,7 +610,8 @@ struct PendingHandshake {
     request: Vec<u8>,
 }
 
-#[derive(Clone)]
+/// The `header-custom` codec. Configuration is immutable after compilation;
+/// each socket gets its own handshake/capture state (see `Clone`).
 pub struct HeaderCustomUdp {
     pub client_items: Vec<CustomUdpItem>,
     pub server_items: Vec<CustomUdpItem>,
@@ -624,8 +623,36 @@ pub struct HeaderCustomUdp {
     /// Bytes the other side's header takes (prefix) or its handshake
     /// datagram takes (standalone).
     read_len: usize,
+    /// Per-socket capture/reuse variables, last matched variables and pending
+    /// standalone handshakes. Never shared between independent sockets.
     inner: Arc<Mutex<HeaderState>>,
+    /// Standalone server anti-reflection budget. Unlike `inner`, this is
+    /// deliberately shared by clones of the compiled mask: wrapping another
+    /// socket (another listener address or a client rebind) must not reset
+    /// the reply rate limit.
+    reply_budget: Arc<Mutex<ReplyBudget>>,
     crypto: CryptoRef,
+}
+
+impl Clone for HeaderCustomUdp {
+    /// A codec for one more wrapped socket: the same configuration with fresh,
+    /// empty per-socket handshake state. Reusing one wrapped socket keeps its
+    /// per-peer `capture`/`reuse` and retries; cloning the mask for a new
+    /// socket does not expose the first socket's state to the second.
+    fn clone(&self) -> Self {
+        Self {
+            client_items: self.client_items.clone(),
+            server_items: self.server_items.clone(),
+            is_client: self.is_client,
+            standalone: self.standalone,
+            local: self.local,
+            send_len: self.send_len,
+            read_len: self.read_len,
+            inner: Arc::new(Mutex::new(HeaderState::default())),
+            reply_budget: Arc::clone(&self.reply_budget),
+            crypto: self.crypto,
+        }
+    }
 }
 
 /// Go's `collectSavedUDPSizes`: the sizes of the variables `items` capture.
@@ -736,6 +763,7 @@ impl HeaderCustomUdp {
             send_len,
             read_len,
             inner: Arc::new(Mutex::new(HeaderState::default())),
+            reply_budget: Arc::new(Mutex::new(ReplyBudget::default())),
             crypto: c,
         })
     }
@@ -749,6 +777,12 @@ impl HeaderCustomUdp {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HeaderState> {
         self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_budget(&self) -> std::sync::MutexGuard<'_, ReplyBudget> {
+        self.reply_budget
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -867,7 +901,8 @@ impl HeaderCustomUdp {
                 // refused: handing its bytes to the tunnel as payload would
                 // be wrong, and the client retries the handshake anyway.
                 opened.payload = None;
-                if !inner.replies.reserve(peer, now) {
+                let mut budget = self.lock_budget();
+                if !budget.reserve(peer, now) {
                     return Ok(opened);
                 }
                 let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
@@ -875,10 +910,11 @@ impl HeaderCustomUdp {
                 let reply = evaluate_items(&self.server_items, &mut ctx, self.crypto)
                     .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
                 if check_standalone_reply(wire.len(), reply.len()).is_err()
-                    || !inner.replies.charge_bytes(reply.len())
+                    || !budget.charge_bytes(reply.len())
                 {
                     return Ok(opened);
                 }
+                drop(budget);
                 inner.state.set(&key, &ctx.vars, now);
                 opened.replies.push(reply);
             }
@@ -2588,6 +2624,122 @@ mod tests {
             sc.seal_at(p, b"x", now).unwrap();
             assert!(sc.lock().pending.len() <= MAX_STATE_ENTRIES);
         }
+    }
+
+    #[test]
+    fn header_custom_clones_isolate_capture_reuse_per_socket() {
+        let cfg = serde_json::json!({
+            "client": [{"type": "hex", "packet": "cafe"}, {"rand": 16, "capture": "sid"}],
+            "server": [{"reuse": "sid"}]
+        });
+        let template = custom_udp(cfg.clone(), true);
+        let server = custom_udp(cfg, false);
+        let a = template.clone();
+        let b = template.clone();
+        let now = Instant::now();
+        // Both wrapped client sockets dial the same server address, as two QUIC
+        // endpoints of one outbound do. The server sees distinct source ports.
+        let target = peer(90);
+        let source_a = peer(1001);
+        let source_b = peer(1002);
+
+        let wire_a = a.seal_at(target, b"A", now).unwrap().wire;
+        let wire_b = b.seal_at(target, b"B", now).unwrap().wire;
+        assert_eq!(wire_a.len(), 2 + 16 + 1);
+        assert_eq!(&wire_a[..2], [0xca, 0xfe]);
+        assert_eq!(&wire_b[..2], [0xca, 0xfe]);
+        assert_eq!(&wire_a[18..], b"A");
+        assert_eq!(&wire_b[18..], b"B");
+        assert_ne!(wire_a[2..18], wire_b[2..18]);
+
+        // The listener keeps per-peer state within its one socket.
+        assert_eq!(
+            server.open_at(source_a, &wire_a, now).unwrap().payload,
+            Some(b"A".to_vec())
+        );
+        assert_eq!(
+            server.open_at(source_b, &wire_b, now).unwrap().payload,
+            Some(b"B".to_vec())
+        );
+        let reply_a = server.seal_at(source_a, b"ra", now).unwrap().wire;
+        let reply_b = server.seal_at(source_b, b"rb", now).unwrap().wire;
+
+        // Socket B's capture must not replace the variable socket A needs to
+        // accept the server's reply, even though both use the same peer key.
+        assert_eq!(
+            a.open_at(target, &reply_a, now).unwrap().payload,
+            Some(b"ra".to_vec()),
+            "socket A lost its captured variable to socket B"
+        );
+        assert_eq!(
+            b.open_at(target, &reply_b, now).unwrap().payload,
+            Some(b"rb".to_vec())
+        );
+        // A fresh clone starts empty instead of inheriting another socket's vars.
+        assert!(template.clone().open_at(target, &reply_a, now).is_err());
+    }
+
+    #[test]
+    fn header_custom_clones_isolate_standalone_pending_handshakes() {
+        let cfg = serde_json::json!({
+            "mode": "standalone",
+            "client": [{"type": "hex", "packet": "0102"}],
+            "server": [{"type": "str", "packet": "OK"}]
+        });
+        let template = custom_udp(cfg, true);
+        let a = template.clone();
+        let b = template.clone();
+        let target = peer(91);
+        let now = Instant::now();
+
+        let first_a = a.seal_at(target, b"A", now).unwrap();
+        assert_eq!(first_a.before, vec![vec![1, 2]]);
+        assert_eq!(first_a.wire, b"A");
+        // A second standalone socket with its own pending handshake must send
+        // its own request, not wait on socket A's request.
+        let first_b = b.seal_at(target, b"B", now).unwrap();
+        assert_eq!(first_b.before, vec![vec![1, 2]]);
+        assert_eq!(first_b.wire, b"B");
+        // Within one socket, the pending request still suppresses immediate
+        // duplicates until the retry interval (or its reply) arrives.
+        let duplicate = a
+            .seal_at(target, b"again", now + Duration::from_millis(10))
+            .unwrap();
+        assert!(duplicate.before.is_empty());
+        assert_eq!(duplicate.wire, b"again");
+
+        let reply = b"OK";
+        assert_eq!(a.open_at(target, reply, now).unwrap().payload, None);
+        // A's reply completes only A's pending handshake.
+        let for_b = b.open_at(target, reply, now).unwrap();
+        assert_eq!(for_b.payload, None);
+        let c = template.clone();
+        assert_eq!(
+            c.open_at(target, reply, now).unwrap().payload,
+            Some(reply.to_vec())
+        );
+    }
+
+    #[test]
+    fn header_custom_standalone_reply_budget_is_shared_across_socket_clones() {
+        let server = custom_udp(
+            serde_json::json!({"mode": "standalone", "client": [{"rand": 2}], "server": [{"rand": 2}]}),
+            false,
+        );
+        // The functional state is per socket; the anti-reflection limiter is
+        // per compiled mask so extra wrapped sockets cannot multiply replies.
+        let sockets = [server.clone(), server.clone()];
+        let now = Instant::now();
+        let mut replies = 0usize;
+        for i in 0..(STANDALONE_REPLY_BURST_COUNT as usize + 20) {
+            let p: SocketAddr = format!("198.51.100.{}:{}", i % 200 + 1, 2000 + i)
+                .parse()
+                .unwrap();
+            let got = sockets[i % sockets.len()].open_at(p, &[0, 0], now).unwrap();
+            assert_eq!(got.payload, None);
+            replies += usize::from(!got.replies.is_empty());
+        }
+        assert_eq!(replies, STANDALONE_REPLY_BURST_COUNT as usize);
     }
 
     #[test]
