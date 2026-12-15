@@ -1398,7 +1398,7 @@ impl ConfigReloader {
         mgr: &mut InboundManager,
         prepared: crate::shadowsocks::PreparedInbound,
     ) -> Result<()> {
-        let (tag, key, method, users, config_users, modern_method) = {
+        let (tag, key, method, users, config_users, modern_info) = {
             let inbound = prepared.inbound();
             (
                 inbound.tag.clone(),
@@ -1412,7 +1412,10 @@ impl ConfigReloader {
                     .keys()
                     .copied()
                     .collect::<HashSet<uuid::Uuid>>(),
-                inbound.modern.as_ref().map(|m| m.method),
+                inbound
+                    .modern
+                    .as_ref()
+                    .map(crate::shadowsocks::Modern::info),
             )
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1423,12 +1426,8 @@ impl ConfigReloader {
             .write()
             .unwrap()
             .insert(tag.clone(), users.clone());
-        if let Some(method) = modern_method {
-            self.state
-                .ss2022
-                .write()
-                .unwrap()
-                .insert(tag.clone(), method);
+        if let Some(info) = modern_info {
+            self.state.ss2022.write().unwrap().insert(tag.clone(), info);
         } else {
             self.state.ss2022.write().unwrap().remove(&tag);
         }

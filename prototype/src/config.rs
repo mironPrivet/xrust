@@ -3780,7 +3780,7 @@ fn assemble(
         ss2022: RwLock::new(
             shadowsocks
                 .iter()
-                .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.method)))
+                .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.info())))
                 .collect(),
         ),
         inbounds: RwLock::new(

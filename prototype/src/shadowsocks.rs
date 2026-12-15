@@ -93,7 +93,45 @@ pub struct Modern {
     replay: Arc<Mutex<HashMap<(Uuid, u64), (ss2022::Window, Instant)>>>,
 }
 
+/// API-facing capabilities of a Shadowsocks 2022 listener. Unlike [`Modern`]
+/// this is a plain snapshot carrying neither key material nor replay state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModernInfo {
+    method: Method,
+    many: bool,
+    relay: bool,
+}
+
+impl ModernInfo {
+    /// The cipher of the 2022 listener.
+    pub fn method(self) -> Method {
+        self.method
+    }
+
+    /// A relay inbound forwards to fixed destinations rather than a user list.
+    pub fn is_relay(self) -> bool {
+        self.relay
+    }
+
+    /// Whether the gRPC user manager may add, remove or list users of the
+    /// listener this snapshot came from. Only a multi-user, non-relay 2022
+    /// inbound is user-managed. Single-key AES and ChaCha servers authenticate
+    /// one configured key and have no user list.
+    pub fn supports_user_management(self) -> bool {
+        self.many && !self.relay
+    }
+}
+
 impl Modern {
+    /// Snapshot this listener's API-facing capabilities.
+    pub fn info(&self) -> ModernInfo {
+        ModernInfo {
+            method: self.method,
+            many: self.many,
+            relay: self.relay,
+        }
+    }
+
     fn accept_udp_packet(&self, user: Uuid, session: u64, packet: u64) -> bool {
         let now = Instant::now();
         let key = (user, session);

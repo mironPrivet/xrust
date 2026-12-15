@@ -16,6 +16,9 @@ All notable user-facing changes to this project are documented in this file.
 #### Исправлено (Hysteria)
 - Незавершённые UDP-фрагменты Hysteria теперь ограничены общим бюджетом на inbound (8 МиБ и 256 частичных пакетов), а не только 1 МиБ на сессию; просроченные partial очищаются периодически и при приходе целых датаграмм.
 
+#### Исправлено (API Shadowsocks 2022)
+- `AddUser`/`RemoveUser`, а также `GetInboundUsers`/`GetInboundUsersCount` теперь отклоняются с `Unimplemented` для single-key AES-2022 и single-key ChaCha-2022: встроенный серверный ключ больше не показывается как пользователь и не может быть удалён через API. Relay по-прежнему отклоняет изменения и листинг; multi-user AES-2022 поддерживает добавление, листинг и удаление пользователей.
+
 ## [v43] - 2026-12-15
 
 Finalmask по Xray-core (общий крейт `xcommon` синхронизирован с crust) и проверки совместимости с Xray-core.
