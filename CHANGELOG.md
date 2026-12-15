@@ -10,6 +10,9 @@ All notable user-facing changes to this project are documented in this file.
 #### Исправлено (reload)
 - Shadowsocks и Hysteria: новые порты проверяются и занимаются до остановки старых listener'ов. Если reload не может занять новый порт, старые TCP/UDP/QUIC-listener'ы продолжают работать, а API-пользователи не теряются.
 
+#### Исправлено (Hysteria)
+- Незавершённые UDP-фрагменты Hysteria теперь ограничены общим бюджетом на inbound (8 МиБ и 256 частичных пакетов), а не только 1 МиБ на сессию; просроченные partial очищаются периодически и при приходе целых датаграмм.
+
 ## [v43] - 2026-12-15
 
 Finalmask по Xray-core (общий крейт `xcommon` синхронизирован с crust) и проверки совместимости с Xray-core.

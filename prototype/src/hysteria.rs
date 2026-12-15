@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -211,6 +211,8 @@ pub struct Inbound {
     down: u64,
     quic: Params,
     udp_mask: UdpMask,
+    /// Shared by all QUIC connections of this inbound.
+    defrag: Arc<DefragBudget>,
 }
 
 pub struct StartedInbound {
@@ -428,6 +430,7 @@ impl Inbound {
             down,
             quic,
             udp_mask,
+            defrag: Arc::new(DefragBudget::default()),
         })
     }
 
@@ -1035,23 +1038,131 @@ impl Datagram {
     }
 }
 
-const MAX_DEFRAG_BYTES: usize = 1 << 20;
+/// One UDP packet can be at most 65 535 bytes; a partial packet never needs
+/// more than that.
+const MAX_DEFRAG_BYTES: usize = 65_536;
+/// Budget for all unfinished Hysteria fragments of one inbound. Whole UDP
+/// datagrams never enter the budget: they are forwarded immediately.
+const MAX_DEFRAG_TOTAL_BYTES: usize = 8 << 20;
+const MAX_DEFRAG_PARTIALS: usize = 256;
 const DEFRAG_TTL: Duration = Duration::from_secs(5);
+const DEFRAG_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct DefragBudgetState {
+    bytes: usize,
+    partials: usize,
+}
+
+/// Shared by every UDP session of one Hysteria inbound. It bounds both the
+/// bytes held by unfinished fragments and the number of active partial
+/// packets, so one authenticated connection cannot multiply the old 1 MiB
+/// per-session cap by `MAX_UDP_SESSIONS` and exhaust memory.
+#[derive(Default)]
+struct DefragBudget {
+    state: Mutex<DefragBudgetState>,
+    dropped: AtomicU64,
+}
+
+impl DefragBudget {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DefragBudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note_drop(&self) {
+        self.dropped.fetch_add(1, Relaxed);
+    }
+
+    fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Relaxed)
+    }
+
+    fn try_start(&self) -> bool {
+        let mut state = self.lock();
+        if state.partials >= MAX_DEFRAG_PARTIALS {
+            drop(state);
+            self.note_drop();
+            return false;
+        }
+        state.partials += 1;
+        true
+    }
+
+    fn release_partial(&self) {
+        let mut state = self.lock();
+        state.partials = state.partials.saturating_sub(1);
+    }
+
+    fn try_grow(&self, bytes: usize) -> bool {
+        let mut state = self.lock();
+        if state.bytes.saturating_add(bytes) > MAX_DEFRAG_TOTAL_BYTES {
+            drop(state);
+            self.note_drop();
+            return false;
+        }
+        state.bytes += bytes;
+        true
+    }
+
+    fn shrink(&self, bytes: usize) {
+        let mut state = self.lock();
+        state.bytes = state.bytes.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    fn usage(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.bytes, state.partials)
+    }
+}
 
 /// Collects the fragments of one packet at a time, as Xray does.
-#[derive(Default)]
 pub(crate) struct Defragmenter {
     packet: u16,
     parts: Vec<Option<Bytes>>,
     bytes: usize,
     started: Option<tokio::time::Instant>,
+    budget: Arc<DefragBudget>,
+}
+
+impl Default for Defragmenter {
+    fn default() -> Self {
+        Self::new(Arc::new(DefragBudget::default()))
+    }
 }
 
 impl Defragmenter {
+    fn new(budget: Arc<DefragBudget>) -> Self {
+        Self {
+            packet: 0,
+            parts: Vec::new(),
+            bytes: 0,
+            started: None,
+            budget,
+        }
+    }
+
     fn reset(&mut self) {
+        if !self.parts.is_empty() {
+            self.budget.release_partial();
+        }
+        self.budget.shrink(self.bytes);
         self.parts.clear();
         self.bytes = 0;
         self.started = None;
+    }
+
+    /// Drops a partial packet after [`DEFRAG_TTL`] even if no further fragment
+    /// for it arrives. Called before every datagram and by the periodic sweep.
+    fn expire(&mut self, now: tokio::time::Instant) {
+        if self
+            .started
+            .is_some_and(|started| now.duration_since(started) >= DEFRAG_TTL)
+        {
+            self.reset();
+        }
     }
 
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
@@ -1071,6 +1182,8 @@ impl Defragmenter {
         count: u8,
         data: Bytes,
     ) -> Option<Bytes> {
+        let now = tokio::time::Instant::now();
+        self.expire(now);
         if count <= 1 {
             // A whole datagram is not part of the packet being assembled;
             // dropping the partial packet here would lose it for good.
@@ -1079,25 +1192,34 @@ impl Defragmenter {
         if fragment >= count {
             return None;
         }
-        let now = tokio::time::Instant::now();
         let stale = self
             .started
             .is_none_or(|started| now.duration_since(started) >= DEFRAG_TTL);
         if stale || packet != self.packet || self.parts.len() != usize::from(count) {
+            self.reset();
+            if !self.budget.try_start() {
+                return None;
+            }
             self.packet = packet;
             self.parts = vec![None; usize::from(count)];
-            self.bytes = 0;
             self.started = Some(now);
         }
         let index = usize::from(fragment);
-        if let Some(old) = &self.parts[index] {
-            self.bytes = self.bytes.saturating_sub(old.len());
-        }
-        self.bytes += data.len();
-        if self.bytes > MAX_DEFRAG_BYTES {
+        let old = self.parts[index].as_ref().map_or(0, Bytes::len);
+        let new_bytes = self.bytes.saturating_sub(old).saturating_add(data.len());
+        if new_bytes > MAX_DEFRAG_BYTES {
+            self.budget.note_drop();
             self.reset();
             return None;
         }
+        if new_bytes > self.bytes {
+            if !self.budget.try_grow(new_bytes - self.bytes) {
+                return None;
+            }
+        } else if new_bytes < self.bytes {
+            self.budget.shrink(self.bytes - new_bytes);
+        }
+        self.bytes = new_bytes;
         self.parts[index] = Some(data);
         if self.parts.iter().any(Option::is_none) {
             return None;
@@ -1107,9 +1229,17 @@ impl Defragmenter {
         for part in self.parts.drain(..) {
             data.put_slice(&part.unwrap());
         }
+        self.budget.shrink(total);
+        self.budget.release_partial();
         self.bytes = 0;
         self.started = None;
         Some(data.freeze())
+    }
+}
+
+impl Drop for Defragmenter {
+    fn drop(&mut self) {
+        self.reset();
     }
 }
 
@@ -1139,11 +1269,31 @@ impl Uplink {
 async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) -> Result<()> {
     let mut sessions = HashMap::<u32, Uplink>::new();
     let mut relays = JoinSet::new();
+    let mut sweep = tokio::time::interval(DEFRAG_SWEEP_INTERVAL);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    sweep.tick().await;
     loop {
         let data = tokio::select! {
             data = connection.read_datagram() => data?,
             Some(_) = relays.join_next() => {
                 sessions.retain(|_, uplink| !uplink.packets.is_closed());
+                continue;
+            }
+            _ = sweep.tick() => {
+                let now = tokio::time::Instant::now();
+                for uplink in sessions.values_mut() {
+                    uplink.fragments.expire(now);
+                }
+                let dropped = session.inbound.defrag.take_dropped();
+                if dropped > 0 {
+                    crate::log::warn(
+                        "proxy/hysteria/inbound",
+                        &format!(
+                            "dropped {dropped} oversized or incomplete UDP fragment(s) [{}]",
+                            crate::state::display_tag(&session.inbound.tag)
+                        ),
+                    );
+                }
                 continue;
             }
         };
@@ -1167,6 +1317,7 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
                 // carries replies and watches the idle time.
                 let (packets, input) = mpsc::channel(64);
                 let activity = Arc::new(Activity::new());
+                let defrag = session.inbound.defrag.clone();
                 let (connection, session, id) =
                     (connection.clone(), session.clone(), datagram.session);
                 let relay_activity = activity.clone();
@@ -1183,7 +1334,7 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
                 });
                 let uplink = Uplink {
                     packets,
-                    fragments: Defragmenter::default(),
+                    fragments: Defragmenter::new(defrag),
                     activity,
                     last: None,
                 };
@@ -1589,6 +1740,66 @@ mod tests {
         // The accumulated fragments exceeded the cap and were dropped.
         assert!(defragmenter.parts.is_empty());
         assert_eq!(defragmenter.bytes, 0);
+    }
+
+    #[test]
+    fn defrag_budget_is_shared_and_bounded() {
+        let budget = Arc::new(DefragBudget::default());
+        let piece = MAX_DEFRAG_TOTAL_BYTES / MAX_DEFRAG_PARTIALS;
+        let mut defrag = Vec::new();
+        for _ in 0..MAX_DEFRAG_PARTIALS {
+            let mut one = Defragmenter::new(budget.clone());
+            assert!(
+                one.push_part(1, 0, 2, Bytes::from(vec![0u8; piece]))
+                    .is_none()
+            );
+            defrag.push(one);
+        }
+        assert_eq!(
+            budget.usage(),
+            (MAX_DEFRAG_TOTAL_BYTES, MAX_DEFRAG_PARTIALS)
+        );
+
+        let mut extra = Defragmenter::new(budget.clone());
+        assert!(extra.push_part(2, 0, 2, Bytes::from_static(b"x")).is_none());
+        assert!(extra.parts.is_empty());
+        assert_eq!(
+            budget.usage(),
+            (MAX_DEFRAG_TOTAL_BYTES, MAX_DEFRAG_PARTIALS)
+        );
+
+        drop(defrag);
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
+    fn defrag_budget_is_released_when_a_packet_completes() {
+        let budget = Arc::new(DefragBudget::default());
+        let mut one = Defragmenter::new(budget.clone());
+        assert!(
+            one.push_part(1, 0, 2, Bytes::from_static(b"left"))
+                .is_none()
+        );
+        assert_eq!(budget.usage(), (4, 1));
+        assert_eq!(
+            one.push_part(1, 1, 2, Bytes::from_static(b"right")),
+            Some(Bytes::from_static(b"leftright"))
+        );
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_datagram_expires_a_stale_partial() {
+        let budget = Arc::new(DefragBudget::default());
+        let mut one = Defragmenter::new(budget.clone());
+        assert!(one.push_part(1, 0, 2, Bytes::from_static(b"a")).is_none());
+        assert_eq!(budget.usage(), (1, 1));
+        tokio::time::advance(DEFRAG_TTL + Duration::from_secs(1)).await;
+        assert_eq!(
+            one.push_part(2, 0, 1, Bytes::from_static(b"whole")),
+            Some(Bytes::from_static(b"whole"))
+        );
+        assert_eq!(budget.usage(), (0, 0));
     }
 
     #[test]
