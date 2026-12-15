@@ -2,7 +2,23 @@
 
 All notable user-facing changes to this project are documented in this file.
 
-## [Unreleased]
+## [v43] - 2026-12-15
+
+Finalmask по Xray-core (общий крейт `xcommon` синхронизирован с crust) и проверки совместимости с Xray-core.
+
+
+#### Добавлено (finalmask)
+- TCP `finalmask`: маска `proxy-protocol` (PROXY v1/v2, должна быть последней и единственной), клиентский заголовок берёт адреса сокета, сервер отдаёт `peer_source`.
+- `header-custom` (TCP) — многораундовое рукопожатие в порядке слоёв Go (`clients`/`servers`/`errors`, capture/reuse); до его конца payload не пишется.
+- `header-custom` (UDP, `mode: standalone`): запрос рукопожатия уходит отдельной датаграммой перед данными, ответ сервера отправляется пиру (через salamander, как noise); `local_*` берутся из локального адреса сокета.
+- Тип маски в `finalmask.tcp` / `finalmask.udp` читается без учёта регистра, как в Xray.
+- UDP `noise`: пакеты `type: "exp"` (выражения `<b>`, `<r>`, `<rc>`, `<rd>`, `<t>`, `<c>`, `<n>`); Lua `script` отклоняется явной ошибкой.
+- `header-custom`: `capture`/`reuse`/`transform` (все операции выражений как в Xray), для TCP и UDP.
+- Общая проверка `quicParams`/`udphop` и порядка масок (`xcommon::finalmask::params`).
+
+#### Изменено (finalmask)
+- `quicParams` `brutalUp`/`brutalDown` (`"100 mbps"`): десятичные биты в байты/с, как Go `Bandwidth.Bps` (раньше двоичные кратные: `100 mbps` = 12 500 000 Б/с вместо 13 107 200).
+
 
 #### Совместимость с Xray-core
 - Эталон поведения закреплён: Xray-core 26.11.9 (`676eaf6`), см. `docs/СОВМЕСТИМОСТЬ.md`. Инвентарь совместимости `prototype/compat/inventory.json` и дифференциальные фикстуры конфигов проверяются и против Xray (Go, job CI `xray-compat`), и против XRUST (`cargo test`).
@@ -14,6 +30,7 @@ All notable user-facing changes to this project are documented in this file.
 - REALITY: при одновременных `target` и `dest` берётся `target` (раньше ошибка `duplicate field`).
 - Балансировщик с пустым `selector` отвергается.
 - FakeDNS: `poolSize`, не помещающийся в подсеть `ipPool`, отвергается (раньше пул молча урезался).
+
 
 ## [v42] - 2026-12-13
 

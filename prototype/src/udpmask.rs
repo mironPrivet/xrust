@@ -33,7 +33,7 @@ use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
 use serde::Deserialize;
 
 use crate::xhttp_config::Range;
-use xcommon::finalmask::udp::{UdpLayer, UdpLayers};
+use xcommon::finalmask::udp::{UdpLayer, UdpLayers, UdpOpened};
 
 use xcommon::gecko;
 
@@ -139,7 +139,9 @@ impl UdpMask {
         let mut after_salamander = false;
         let mut after_hop = false;
         for mask in masks {
-            let kind = mask.kind.as_str();
+            // Xray lowercases `type` when loading a mask.
+            let kind = mask.kind.to_ascii_lowercase();
+            let kind = kind.as_str();
             ensure!(
                 !after_hop,
                 "udphop must be the last UDP finalmask (as in Xray)"
@@ -256,9 +258,17 @@ impl UdpMask {
         peer: Option<SocketAddr>,
         reopen: impl Fn() -> Result<std::net::UdpSocket> + Send + 'static,
     ) -> Result<Arc<dyn AsyncUdpSocket>> {
+        let local = socket.local_addr().ok();
         let inner = quinn::TokioRuntime.wrap_udp_socket(socket)?;
         if self.is_empty() {
             return Ok(inner);
+        }
+        let mut layers = self.layers.clone();
+        for layer in &mut layers.layers {
+            if let UdpLayer::HeaderCustom(custom) = layer {
+                // The `local_*` / `dst_*` names of header-custom transforms.
+                custom.set_local_addr(local);
+            }
         }
         let hop = self.hop.as_ref().zip(peer).map(|(hop, peer)| Hopping {
             peer,
@@ -273,7 +283,7 @@ impl UdpMask {
             receiver: Mutex::new(None),
             obfs: self.obfs.clone(),
             hop,
-            layers: self.layers.clone(),
+            layers,
             message: AtomicU8::new(0),
             reassembly: Mutex::default(),
             pending: Mutex::default(),
@@ -459,7 +469,8 @@ fn seal_packet(
 ) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
     let (mut noise_out, mut buf) = layers.seal(peer, payload)?;
     if let Some(obfs) = obfs {
-        // Noise sits above salamander in the list, so it is obfuscated too.
+        // Noise and header-custom handshake requests (the datagrams that go
+        // first) sit above salamander in the list, so they are obfuscated too.
         for noise in &mut noise_out {
             let mut sealed = Vec::with_capacity(SALT + noise.len());
             obfs.seal(noise, &mut sealed);
@@ -473,16 +484,30 @@ fn seal_packet(
 }
 
 /// [`UdpMask::open_packet`] on borrowed parts.
+#[cfg(test)]
 fn open_packet(
     obfs: Option<&Obfs>,
     layers: &UdpLayers,
     peer: SocketAddr,
     wire: &[u8],
 ) -> Option<Vec<u8>> {
+    open_packet_replies(obfs, layers, peer, wire)?.payload
+}
+
+/// Like [`open_packet`], also returning what to send back to `peer` (a
+/// standalone `header-custom` server's handshake replies, already through
+/// salamander). `None` drops the datagram; `payload: None` means it was
+/// consumed by a layer (a handshake datagram).
+fn open_packet_replies(
+    obfs: Option<&Obfs>,
+    layers: &UdpLayers,
+    peer: SocketAddr,
+    wire: &[u8],
+) -> Option<UdpOpened> {
     if !layers.permits(peer.ip()) {
         return None;
     }
-    if let Some(obfs) = obfs {
+    let mut opened = if let Some(obfs) = obfs {
         let mut buf = wire.to_vec();
         let len = buf.len();
         let opened = obfs.open(&mut buf, 0, len, 0);
@@ -490,9 +515,18 @@ fn open_packet(
             return None;
         }
         buf.truncate(opened);
-        return layers.open(peer, &buf);
+        layers.open_with_replies(peer, &buf)?
+    } else {
+        layers.open_with_replies(peer, wire)?
+    };
+    if let Some(obfs) = obfs {
+        for reply in &mut opened.replies {
+            let mut sealed = Vec::with_capacity(SALT + reply.len());
+            obfs.seal(reply, &mut sealed);
+            *reply = sealed;
+        }
     }
-    layers.open(peer, wire)
+    Some(opened)
 }
 
 struct Sockets {
@@ -644,13 +678,41 @@ impl Masked {
         meta.len = 0;
     }
 
+    /// Sends what the layers answered (a `header-custom` handshake reply) to
+    /// the peer the datagram came from. Best effort, as any UDP send.
+    fn send_replies(&self, from: SocketAddr, replies: &[Vec<u8>]) {
+        if replies.is_empty() {
+            return;
+        }
+        let destination = match &self.hop {
+            Some(hop) => *hop.now.read().unwrap(),
+            None => from,
+        };
+        let socket = self.sockets.read().unwrap().current.clone();
+        for reply in replies {
+            let _ = socket.try_send(&Transmit {
+                destination,
+                ecn: None,
+                contents: reply,
+                segment_size: None,
+                src_ip: None,
+            });
+        }
+    }
+
     fn unmask_layers(&self, buffer: &mut [u8], meta: &mut RecvMeta) {
         let stride = meta.stride.max(1);
         let mut ready = Vec::new();
         for at in (0..meta.len).step_by(stride) {
             let length = stride.min(meta.len - at);
             let wire = &buffer[at..at + length];
-            if let Some(plain) = open_packet(self.obfs.as_ref(), &self.layers, meta.addr, wire) {
+            let Some(opened) =
+                open_packet_replies(self.obfs.as_ref(), &self.layers, meta.addr, wire)
+            else {
+                continue;
+            };
+            self.send_replies(meta.addr, &opened.replies);
+            if let Some(plain) = opened.payload {
                 ready.push(plain);
             }
         }
@@ -1059,5 +1121,195 @@ mod tests {
                 .is_none()
         );
         assert!(compile(serde_json::json!([{"type": "bogus"}]), true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    fn compile(value: serde_json::Value, client: bool) -> Result<UdpMask> {
+        let masks: Vec<Mask> = serde_json::from_value(value).unwrap();
+        UdpMask::compile(&masks, client)
+    }
+
+    fn standalone() -> serde_json::Value {
+        serde_json::json!({"type": "header-custom", "settings": {"mode": "standalone",
+            "client": [{"type": "hex", "packet": "0102"}],
+            "server": [{"type": "str", "packet": "OK"}]}})
+    }
+
+    async fn send(socket: &Arc<dyn AsyncUdpSocket>, to: SocketAddr, payload: &[u8]) {
+        let transmit = Transmit {
+            destination: to,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        let mut poller = socket.clone().create_io_poller();
+        loop {
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            match socket.try_send(&transmit) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => break result.unwrap(),
+            }
+        }
+    }
+
+    /// Datagrams queued on a raw socket, in arrival order.
+    fn drain(raw: &std::net::UdpSocket, count: usize) -> Vec<Vec<u8>> {
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (0..count)
+            .map(|_| {
+                let mut buf = [0u8; 2048];
+                let n = raw.recv(&mut buf).unwrap();
+                buf[..n].to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn standalone_header_custom_replies_are_sent_back_by_the_server_socket() {
+        for salamander in [false, true] {
+            let mut list = vec![standalone()];
+            if salamander {
+                list.push(serde_json::json!(
+                    {"type": "salamander", "settings": {"password": "outer-salamander-pw"}}));
+            }
+            let server_mask = compile(serde_json::Value::Array(list), false).unwrap();
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = sock.local_addr().unwrap();
+            let server = server_mask.wrap(sock, None, || bail!("no hop")).unwrap();
+            let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let raw_addr = raw.local_addr().unwrap();
+            // The handshake request, as the client would put it on the wire.
+            let request = [1u8, 2];
+            let wire = if salamander {
+                let obfs = server_mask.obfs.as_ref().unwrap();
+                let mut sealed = Vec::new();
+                obfs.seal(&request, &mut sealed);
+                sealed
+            } else {
+                request.to_vec()
+            };
+            raw.send_to(&wire, server_addr).unwrap();
+            let mut storage = vec![0u8; 4096];
+            let mut meta = [RecvMeta::default()];
+            let count = std::future::poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut storage)];
+                server.poll_recv(cx, &mut buffers, &mut meta)
+            })
+            .await
+            .unwrap();
+            // Consumed: nothing for quinn, but the answer is on its way.
+            assert_eq!((count, meta[0].len), (1, 0));
+            let reply = drain(&raw, 1).remove(0);
+            let reply = if salamander {
+                let mut buf = reply.clone();
+                let n = server_mask
+                    .obfs
+                    .as_ref()
+                    .unwrap()
+                    .open(&mut buf, 0, reply.len(), 0);
+                buf[..n].to_vec()
+            } else {
+                reply
+            };
+            assert_eq!(reply, b"OK", "salamander={salamander}");
+            // Payload after it is delivered as it is.
+            let wire = if salamander {
+                let mut sealed = Vec::new();
+                server_mask
+                    .obfs
+                    .as_ref()
+                    .unwrap()
+                    .seal(b"data", &mut sealed);
+                sealed
+            } else {
+                b"data".to_vec()
+            };
+            raw.send_to(&wire, server_addr).unwrap();
+            let count = std::future::poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut storage)];
+                server.poll_recv(cx, &mut buffers, &mut meta)
+            })
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(meta[0].addr, raw_addr);
+            assert_eq!(&storage[..meta[0].len], b"data");
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_client_sends_noise_then_request_then_payload() {
+        let client_mask = compile(
+            serde_json::json!([
+                {"type": "noise", "settings": {"noise": [{"packet": [9, 9]}]}},
+                standalone(),
+                {"type": "salamander", "settings": {"password": "outer-salamander-pw"}}
+            ]),
+            true,
+        )
+        .unwrap();
+        let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let raw_addr = raw.local_addr().unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = client_mask
+            .wrap(sock, Some(raw_addr), || bail!("no hop"))
+            .unwrap();
+        send(&client, raw_addr, b"payload").await;
+        let got = drain(&raw, 3);
+        let open = |wire: &[u8]| {
+            let mut buf = wire.to_vec();
+            let n = client_mask
+                .obfs
+                .as_ref()
+                .unwrap()
+                .open(&mut buf, 0, wire.len(), 0);
+            buf[..n].to_vec()
+        };
+        // Noise first, then the handshake request, then the payload; all of
+        // them obfuscated by the salamander outside the list.
+        assert_eq!(open(&got[0]), [9, 9]);
+        assert_eq!(open(&got[1]), [1, 2]);
+        assert_eq!(open(&got[2]), b"payload");
+    }
+
+    #[test]
+    fn open_packet_drops_handshakes_and_mixed_case_types_compile() {
+        let server = compile(serde_json::json!([standalone()]), false).unwrap();
+        let peer: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        assert!(server.open_packet(peer, &[1, 2]).is_none());
+        assert_eq!(server.open_packet(peer, b"data").unwrap(), b"data");
+        let mixed = compile(
+            serde_json::json!([
+                {"type": "Header-Custom", "settings": {"mode": "standalone",
+                    "client": [{"type": "hex", "packet": "0102"}],
+                    "server": [{"type": "str", "packet": "OK"}]}},
+                {"type": "SALAMANDER", "settings": {"password": "outer-salamander-pw"}}
+            ]),
+            false,
+        )
+        .unwrap();
+        assert!(mixed.obfs.is_some() && !mixed.layers.is_empty());
+    }
+
+    #[test]
+    fn lists_without_standalone_header_custom_seal_as_before() {
+        let client = compile(
+            serde_json::json!([{"type": "header-custom", "settings": {
+                "client": [{"type": "hex", "packet": "0102"}],
+                "server": [{"type": "hex", "packet": "0304"}]}}]),
+            true,
+        )
+        .unwrap();
+        let peer: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        let (before, wire) = client.seal_packet(peer, b"x").unwrap();
+        assert!(before.is_empty());
+        assert_eq!(wire, [1, 2, b'x']);
     }
 }

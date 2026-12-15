@@ -1271,7 +1271,7 @@ async fn session(
         .as_ref()
         .filter(|m| m.needs_stream_wrapper())
     {
-        let masked = Arc::new(mask.clone()).wrap(socket, true);
+        let masked = Arc::new(mask.clone()).wrap_tcp(socket, true);
         Box::pin(serve_transport(
             masked, peer, listener, inbound, backend, traffic,
         ))

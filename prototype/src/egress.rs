@@ -2523,7 +2523,7 @@ impl VlessProxy {
                             let socket = self.tcp(router).await?;
                             if let Some(mask) = &self.fragment {
                                 if mask.needs_stream_wrapper() {
-                                    VlessStream::Wrapped(Box::new(mask.wrap(socket, false)))
+                                    VlessStream::Wrapped(Box::new(mask.wrap_tcp(socket, false)))
                                 } else {
                                     VlessStream::Plain(socket)
                                 }
@@ -2545,7 +2545,7 @@ impl VlessProxy {
                                         None => config.clone(),
                                     };
                                     let wrapped: Box<dyn Tunnel> =
-                                        Box::new(mask.wrap(socket, false));
+                                        Box::new(mask.wrap_tcp(socket, false));
                                     let stream =
                                         TlsStream::connect(wrapped, tls_config, name.clone())
                                             .await

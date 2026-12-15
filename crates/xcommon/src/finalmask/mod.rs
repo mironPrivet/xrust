@@ -49,6 +49,11 @@ macro_rules! ensure {
 }
 
 mod go_rand;
+pub mod header_custom;
+pub mod header_custom_tcp;
+pub mod noise_exp;
+pub mod params;
+pub mod proxy_protocol;
 pub mod realm;
 pub mod sudoku;
 pub mod tcp;
