@@ -116,6 +116,17 @@ class InstallerTests(unittest.TestCase):
             validate_binary.assert_not_called()
             self.assertEqual(observed, [False], 'candidate was executed before confirmation')
 
+    def test_embedded_release_key_matches_canonical_public_key(self):
+        root = Path(__file__).resolve().parents[1]
+        updater = (root / 'deploy' / 'xrust-auto' / 'xrust-updater.sh').read_text(encoding='utf-8')
+        marker = "RELEASE_PUBKEY_DEFAULT='"
+        start = updater.index(marker) + len(marker)
+        embedded = updater[start:updater.index("'\n", start)].strip()
+        canonical = (root / 'deploy' / 'xrust-release-pub.pem').read_text(encoding='utf-8').strip()
+        self.assertEqual(embedded, canonical)
+        self.assertIn('-----BEGIN PUBLIC KEY-----', embedded)
+        self.assertIn('openssl dgst -sha256 -verify', updater)
+
     def test_override_mount_is_read_only(self):
         output = install.render_override(Path('/opt/xrust-xray/hash/xray'))
         self.assertIn('/usr/local/bin/xray:ro', output)

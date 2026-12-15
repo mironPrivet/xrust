@@ -9,7 +9,7 @@
 #   sh install.sh --status             состояние ядер и последние строки журнала применения
 #   sh install.sh --uninstall          снять схему (override возвращается к исходному)
 # Параметры: --dir ПУТЬ  --compose ФАЙЛ[,ФАЙЛ...]  --restart no|now|ЧЧ:ММ  --yes  --repo ВЛАДЕЛЕЦ/РЕПО
-#            --pin-tag ТЕГ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
+#            --pin-tag ТЕГ  --pin-sha256 ХЕШ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
 # --compose нужен, если compose-файл называется нестандартно (stack.yml) или нода собрана из нескольких файлов.
 #            Для уже запущенной ноды набор файлов берётся из меток контейнера сам.
 
@@ -24,6 +24,7 @@ YES=0
 DRY=0
 ACTION=install
 PIN=
+PIN_SHA=
 EVERY=21600
 NOSCHED=0
 RECREATE=0
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --uninstall) ACTION=uninstall ;;
         --repo) REPO=${2:-}; shift ;;
         --pin-tag) PIN=${2:-}; shift ;;
+        --pin-sha256) PIN_SHA=${2:-}; shift ;;
         --check-every) EVERY=${2:-}; shift ;;
         --no-schedule) NOSCHED=1 ;;
         --recreate) RECREATE=1 ;;
@@ -55,6 +57,11 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+if [ -n "$PIN_SHA" ]; then
+    PIN_SHA=$(printf '%s' "$PIN_SHA" | tr 'A-F' 'a-f')
+    case "$PIN_SHA" in *[!0-9a-f]*|'') die "--pin-sha256: нужен sha256 из 64 hex-символов" ;; esac
+    [ "${#PIN_SHA}" = 64 ] || die "--pin-sha256: нужен sha256 из 64 hex-символов"
+fi
 command -v docker >/dev/null 2>&1 || die "docker не найден"
 docker compose version >/dev/null 2>&1 || die "нужен docker compose v2 (плагин): 'docker compose version' не работает"
 command -v python3 >/dev/null 2>&1 || die "нужен python3 (разбор конфигурации compose)"
@@ -180,6 +187,8 @@ for x in vol_other:
 env = {'XRUST_REPO': os.environ['XD_REPO'], 'XRUST_CHECK_EVERY': os.environ['XD_EVERY']}
 if os.environ.get('XD_PIN'):
     env['XRUST_PIN_TAG'] = os.environ['XD_PIN']
+if os.environ.get('XD_PIN_SHA'):
+    env['XRUST_PIN_SHA256'] = os.environ['XD_PIN_SHA']
 out += ['', '  %s:' % updater, '    image: %s' % j(img), '    restart: always', '    network_mode: host',
         '    entrypoint: ["/bin/sh", "/xrust-updater.sh"]', '    command: []',
         '    environment: %s' % j(env),
@@ -441,7 +450,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     [ "$DRY" = 1 ] || docker pull "$image" >/dev/null || die "docker pull $image не удался"
 fi
 if docker image inspect "$image" >/dev/null 2>&1; then
-    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp flock; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
+    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp flock openssl; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
     [ -z "$miss" ] || die "в образе $image нет утилит: $miss (проверено на remnawave/node 3.4.3 и 3.4.6)"
     lnk=$(docker run --rm --network none --entrypoint sh "$image" -c 'readlink /usr/local/bin/rw-core' 2>/dev/null)
     [ "$lnk" = /usr/local/bin/xray ] || die "в образе rw-core указывает на '$lnk', а не на /usr/local/bin/xray: схема подмены неприменима"
@@ -484,7 +493,7 @@ fi
 [ "$NOSCHED" = 1 ] && [ "$MODE" != manual ] && { warn "--no-schedule: таймер не ставлю, режим $MODE превращается в ручной запуск xrust-apply.sh"; }
 
 # ---------------------------------------------------------------- генерация override
-export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN"
+export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN" XD_PIN_SHA="$PIN_SHA"
 XD_MASK=0 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.yml" || die "не удалось сформировать override"
 { head -n 1 "$TMP/override.yml" | grep -q 'xrust-auto:managed'; } || die "внутренняя ошибка генерации"
 XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.masked.yml" 2>/dev/null
@@ -805,7 +814,14 @@ cat > "$X/xrust-updater.sh" <<'XRUST_PAYLOAD_UPDATER'
 # Переменные (необязательно):
 #   XRUST_REPO, XRUST_ASSET, XRUST_CHECK_EVERY, XRUST_KEEP, XRUST_PIN_TAG,
 #   XRUST_PIN_SHA256, XRUST_MAX_BYTES, XRUST_RESTART_URL, XRUST_RESTART_TOKEN,
-#   XRUST_GH_TOKEN, XRUST_API_BASE, XRUST_DL_BASE, XRUST_ONCE=1
+#   XRUST_GH_TOKEN, XRUST_API_BASE, XRUST_DL_BASE, XRUST_ONCE=1,
+#   XRUST_RELEASE_PUBKEY_FILE (optional trusted public-key override for tests/rotation)
+#
+# Trust: an update is accepted only with either an explicit out-of-band
+# XRUST_PIN_SHA256, or a release checksum file whose detached RSA-SHA256
+# signature verifies with the pinned XRUST release public key below. The API
+# digest and the .sha256 hash from the same GitHub release are cross-checks,
+# never trust anchors by themselves.
 
 D=${XRUST_DIR:-/opt/xrust-auto}
 REPO=${XRUST_REPO:-mironPrivet/xrust}
@@ -813,6 +829,21 @@ EVERY=${XRUST_CHECK_EVERY:-21600}
 KEEP=${XRUST_KEEP:-3}
 MAXSIZE=${XRUST_MAX_BYTES:-134217728}
 S=$D/state
+
+# Release signing public key (RSA-3072, SPKI SHA-256 fingerprint
+# d7c7e1cc132deca3c25dca1afb97e2456d55322f1b2df578182bbba38be95a0b).
+# Private key is kept offline; see deploy/sign-xrust-release.sh.
+RELEASE_PUBKEY_DEFAULT='-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA1GgJaKJinb42ZruXelcZ
+hoSjm7JTm3zJ3LPIV41Tf33sb7TZ6pnd0kDA/BjJp0K6y0EAokgf28iQwgeje5rk
+1IUDDmAvQkW1ZmxhDMPR3O3N26V6XCHUCAni86Y++0e0PiMSKf0nkYvjQIX9QcXU
+tKySrvKM0PH9EVudzODwRMDaDmPZRkSIY4Ef0X37ELjOZ9oNJdhHfrf69qPhk10I
+DNEWcT02hMmWhKrHD5ioO7tQSw8CIk1Tc9ZIz29y2FY8X6x9eZrcjKS/mJcwL0CH
+c+0z/DRk/pWpBuFlyvgXm7XoCsj/c5yK7ywZ0tzgol2/iZtYS36IbrmKq8D1XX9K
+PRJ4z7HQXK+PoSoVYtJYSvaDa09EbLhFRyNR980KsjRCDUYw53LUJm4qWnKdQ7Jb
+uTEbz3zxa3m8XQv+JF+jkhOLJMwI4ghIDnrJCYduA6hvkxsNKuMMXJab8qmo5yQt
+CfjvW8Oa98aq5ug/7JSRUzVE5cgCD9Lj1B/A3Ywn3+6hAgMBAAE=
+-----END PUBLIC KEY-----'
 
 log() { echo "[xrust-updater] $(date -u +%FT%TZ) $*"; }
 rd() { [ -r "$1" ] && IFS= read -r _v < "$1" && printf '%s' "$_v"; }
@@ -829,6 +860,29 @@ wr() {
     rm -f "$_tmp"
     ( set -C; printf '%s\n' "$2" > "$_tmp" ) || { rm -f "$_tmp"; return 1; }
     mv -f "$_tmp" "$1" || { rm -f "$_tmp"; return 1; }
+}
+
+# Returns the file containing the pinned public key. The default key is
+# embedded above and materialized only in updater-owned trusted/ (read-only
+# from the node container). The env override exists for rotation/tests and is
+# controlled by the host compose environment, not by the node container.
+release_pubkey_file() {
+    if [ -n "${XRUST_RELEASE_PUBKEY_FILE:-}" ]; then
+        printf '%s' "$XRUST_RELEASE_PUBKEY_FILE"
+        return 0
+    fi
+    _pub=$D/trusted/release.pub
+    wr "$_pub" "$RELEASE_PUBKEY_DEFAULT" || return 1
+    printf '%s' "$_pub"
+}
+
+verify_release_signature() {
+    _checksum=$1
+    _sig=$2
+    command -v openssl >/dev/null 2>&1 || { log "openssl не найден: проверить подпись релиза невозможно"; return 1; }
+    _pub=$(release_pubkey_file) || { log "не удалось подготовить доверенный публичный ключ релиза"; return 1; }
+    [ -f "$_pub" ] && [ ! -L "$_pub" ] && [ -r "$_pub" ] || { log "нет доверенного публичного ключа релиза $_pub"; return 1; }
+    openssl dgst -sha256 -verify "$_pub" -signature "$_sig" "$_checksum" >/dev/null 2>&1
 }
 
 have_flock() { command -v flock >/dev/null 2>&1; }
@@ -1008,20 +1062,53 @@ update_once() {
     api_size=$(printf '%s' "$flat" | sed -n "s/.*\"name\"[[:space:]]*:[[:space:]]*\"$name\"[^}]*\"size\"[[:space:]]*:[[:space:]]*\([0-9]\{1,\}\).*/\1/p")
     [ -n "$api_size" ] && [ "$api_size" -gt "$MAXSIZE" ] && { log "$tag: $api_size больше лимита $MAXSIZE"; return 1; }
 
-    want=${XRUST_PIN_SHA256:-}
-    if [ -z "$want" ]; then
+    want=$(printf '%s' "${XRUST_PIN_SHA256:-}" | tr 'A-F' 'a-f')
+    if [ -n "$want" ]; then
+        log "$tag: использую явно закреплённый XRUST_PIN_SHA256"
+    else
+        # No out-of-band pin: a detached signature over the release's checksum
+        # file is mandatory. GitHub's same-release digest/.sha256 without this
+        # signature is not a trust anchor.
         sf=$D/tmp/$name.sha256.$$
-        if fetch "$base/$name.sha256" "$sf"; then want=$(cut -d' ' -f1 "$sf" | head -n 1); fi
-        rm -f "$sf"
+        sig=$sf.sig
+        rm -f "$sf" "$sig"
+        if ! fetch "$base/$name.sha256" "$sf" || [ ! -s "$sf" ]; then
+            rm -f "$sf" "$sig"
+            log "$tag: нет $name.sha256 и не задан XRUST_PIN_SHA256 — обновление не принимаю"
+            return 1
+        fi
+        if ! fetch "$base/$name.sha256.sig" "$sig" || [ ! -s "$sig" ]; then
+            rm -f "$sf" "$sig"
+            log "$tag: нет подписи $name.sha256.sig и не задан XRUST_PIN_SHA256 — обновление не принимаю"
+            return 1
+        fi
+        cs_size=$(wc -c < "$sf")
+        sig_size=$(wc -c < "$sig")
+        if [ "$cs_size" -gt 4096 ] || [ "$sig_size" -gt 4096 ]; then
+            rm -f "$sf" "$sig"
+            log "$tag: недопустимый размер checksum/подписи ($cs_size/$sig_size), не принимаю"
+            return 1
+        fi
+        if ! verify_release_signature "$sf" "$sig"; then
+            rm -f "$sf" "$sig"
+            log "$tag: подпись $name.sha256.sig недействительна для закреплённого ключа — обновление не принимаю"
+            return 1
+        fi
+        want=$(awk 'NR == 1 { print $1 }' "$sf" | tr 'A-F' 'a-f')
+        signed_name=$(awk 'NR == 1 { print $2 }' "$sf")
+        rm -f "$sf" "$sig"
+        if [ "$signed_name" != "$name" ]; then
+            log "$tag: подписанный checksum относится к '$signed_name', а не к '$name' — не принимаю"
+            return 1
+        fi
+        log "$tag: подпись checksum проверена закреплённым ключом XRUST"
     fi
-    want=$(printf '%s' "$want" | tr 'A-F' 'a-f')
-    [ -z "$want" ] && want=$api_digest
     case "$want" in
-        *[!0-9a-f]*|'') log "$tag: нет корректного sha256 (.sha256/digest), не ставлю"; return 1 ;;
+        *[!0-9a-f]*|'') log "$tag: нет корректного sha256 (подписанный checksum/XRUST_PIN_SHA256), не ставлю"; return 1 ;;
     esac
     [ "${#want}" = 64 ] || { log "$tag: sha256 не 64 символа, не ставлю"; return 1; }
     if [ -n "$api_digest" ] && [ "$api_digest" != "$want" ]; then
-        log "$tag: .sha256 ($want) расходится с digest API ($api_digest), релиз/зеркало не приняты"
+        log "$tag: checksum ($want) расходится с digest API ($api_digest), релиз/зеркало не приняты"
         return 1
     fi
 

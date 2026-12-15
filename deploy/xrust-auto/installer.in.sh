@@ -9,7 +9,7 @@
 #   sh install.sh --status             состояние ядер и последние строки журнала применения
 #   sh install.sh --uninstall          снять схему (override возвращается к исходному)
 # Параметры: --dir ПУТЬ  --compose ФАЙЛ[,ФАЙЛ...]  --restart no|now|ЧЧ:ММ  --yes  --repo ВЛАДЕЛЕЦ/РЕПО
-#            --pin-tag ТЕГ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
+#            --pin-tag ТЕГ  --pin-sha256 ХЕШ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
 # --compose нужен, если compose-файл называется нестандартно (stack.yml) или нода собрана из нескольких файлов.
 #            Для уже запущенной ноды набор файлов берётся из меток контейнера сам.
 
@@ -24,6 +24,7 @@ YES=0
 DRY=0
 ACTION=install
 PIN=
+PIN_SHA=
 EVERY=21600
 NOSCHED=0
 RECREATE=0
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --uninstall) ACTION=uninstall ;;
         --repo) REPO=${2:-}; shift ;;
         --pin-tag) PIN=${2:-}; shift ;;
+        --pin-sha256) PIN_SHA=${2:-}; shift ;;
         --check-every) EVERY=${2:-}; shift ;;
         --no-schedule) NOSCHED=1 ;;
         --recreate) RECREATE=1 ;;
@@ -55,6 +57,11 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+if [ -n "$PIN_SHA" ]; then
+    PIN_SHA=$(printf '%s' "$PIN_SHA" | tr 'A-F' 'a-f')
+    case "$PIN_SHA" in *[!0-9a-f]*|'') die "--pin-sha256: нужен sha256 из 64 hex-символов" ;; esac
+    [ "${#PIN_SHA}" = 64 ] || die "--pin-sha256: нужен sha256 из 64 hex-символов"
+fi
 command -v docker >/dev/null 2>&1 || die "docker не найден"
 docker compose version >/dev/null 2>&1 || die "нужен docker compose v2 (плагин): 'docker compose version' не работает"
 command -v python3 >/dev/null 2>&1 || die "нужен python3 (разбор конфигурации compose)"
@@ -180,6 +187,8 @@ for x in vol_other:
 env = {'XRUST_REPO': os.environ['XD_REPO'], 'XRUST_CHECK_EVERY': os.environ['XD_EVERY']}
 if os.environ.get('XD_PIN'):
     env['XRUST_PIN_TAG'] = os.environ['XD_PIN']
+if os.environ.get('XD_PIN_SHA'):
+    env['XRUST_PIN_SHA256'] = os.environ['XD_PIN_SHA']
 out += ['', '  %s:' % updater, '    image: %s' % j(img), '    restart: always', '    network_mode: host',
         '    entrypoint: ["/bin/sh", "/xrust-updater.sh"]', '    command: []',
         '    environment: %s' % j(env),
@@ -441,7 +450,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     [ "$DRY" = 1 ] || docker pull "$image" >/dev/null || die "docker pull $image не удался"
 fi
 if docker image inspect "$image" >/dev/null 2>&1; then
-    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp flock; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
+    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp flock openssl; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
     [ -z "$miss" ] || die "в образе $image нет утилит: $miss (проверено на remnawave/node 3.4.3 и 3.4.6)"
     lnk=$(docker run --rm --network none --entrypoint sh "$image" -c 'readlink /usr/local/bin/rw-core' 2>/dev/null)
     [ "$lnk" = /usr/local/bin/xray ] || die "в образе rw-core указывает на '$lnk', а не на /usr/local/bin/xray: схема подмены неприменима"
@@ -484,7 +493,7 @@ fi
 [ "$NOSCHED" = 1 ] && [ "$MODE" != manual ] && { warn "--no-schedule: таймер не ставлю, режим $MODE превращается в ручной запуск xrust-apply.sh"; }
 
 # ---------------------------------------------------------------- генерация override
-export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN"
+export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN" XD_PIN_SHA="$PIN_SHA"
 XD_MASK=0 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.yml" || die "не удалось сформировать override"
 { head -n 1 "$TMP/override.yml" | grep -q 'xrust-auto:managed'; } || die "внутренняя ошибка генерации"
 XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.masked.yml" 2>/dev/null
