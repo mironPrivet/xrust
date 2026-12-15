@@ -1202,6 +1202,11 @@ impl HeaderCustomUdp {
 // 5. noise (UDP noise packet injection)
 // ---------------------------------------------------------------------------
 
+/// Largest random UDP noise datagram a config may request, matching the
+/// maximum IPv4 UDP payload (65_507 bytes). Leaves no room for an unbounded
+/// `rand` allocation from a small configuration.
+pub const MAX_UDP_NOISE_PACKET_BYTES: usize = 65_507;
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UdpNoiseSettings {
@@ -1273,6 +1278,13 @@ impl UdpNoise {
         );
         let mut items = Vec::with_capacity(settings.noise.len());
         for raw in settings.noise {
+            ensure!(
+                raw.rand.from as usize <= MAX_UDP_NOISE_PACKET_BYTES
+                    && raw.rand.to as usize <= MAX_UDP_NOISE_PACKET_BYTES,
+                "udp noise rand {}..{} exceeds maximum UDP noise packet of {MAX_UDP_NOISE_PACKET_BYTES} bytes",
+                raw.rand.from,
+                raw.rand.to
+            );
             let is_exp = raw.kind.eq_ignore_ascii_case("exp");
             let (static_bytes, exp) = if is_exp {
                 let Some(text) = raw.packet.as_str() else {
@@ -1291,6 +1303,11 @@ impl UdpNoise {
             ensure!(
                 !has_packet || raw.rand.to == 0,
                 "udp noise item cannot set both packet and rand"
+            );
+            ensure!(
+                static_bytes.len() <= MAX_UDP_NOISE_PACKET_BYTES,
+                "udp noise packet of {} bytes exceeds maximum UDP noise packet of {MAX_UDP_NOISE_PACKET_BYTES} bytes",
+                static_bytes.len()
             );
             let (min_b, max_b) = byte_range(raw.rand_range, "udp noise")?;
             items.push(UdpNoiseItem {
@@ -1427,6 +1444,43 @@ mod noise_tests {
 
     fn peer() -> SocketAddr {
         "127.0.0.1:7777".parse().unwrap()
+    }
+
+    #[test]
+    fn udp_noise_rand_and_packets_are_bounded_at_config_time() {
+        for rand in [
+            serde_json::json!(u32::MAX),
+            serde_json::json!(MAX_UDP_NOISE_PACKET_BYTES + 1),
+            serde_json::json!(format!("1-{}", MAX_UDP_NOISE_PACKET_BYTES + 1)),
+        ] {
+            let error = layers(serde_json::json!({"noise": [{"rand": rand}]}))
+                .expect_err("oversized UDP noise rand must be rejected")
+                .to_string();
+            assert!(
+                error.contains("exceeds maximum UDP noise packet"),
+                "{error}"
+            );
+        }
+        // A static packet over the UDP payload limit is also refused.
+        let huge = serde_json::json!({
+            "noise": [{"type": "hex", "packet": "00".repeat(MAX_UDP_NOISE_PACKET_BYTES + 1)}]
+        });
+        assert!(layers(huge).is_err());
+
+        // The exact maximum compiles and a generated packet stays that size.
+        let n = noise(serde_json::json!({"noise": [{
+            "rand": format!("{0}-{0}", MAX_UDP_NOISE_PACKET_BYTES),
+            "randRange": "7-7"
+        }]}));
+        let mut rng = zeros();
+        let out = n.take_at(peer(), Instant::now(), 0x0102_0304, &mut rng);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.len(), MAX_UDP_NOISE_PACKET_BYTES);
+        assert!(out[0].0.iter().all(|&byte| byte == 7));
+        // Small random packets keep working unchanged.
+        let os = noise(serde_json::json!({"noise": [{"rand": 32, "randRange": 42}]}));
+        let out = os.take_at(peer(), Instant::now(), 0, &mut rng);
+        assert_eq!(out[0].0, vec![42u8; 32]);
     }
 
     #[test]

@@ -224,6 +224,9 @@ pub fn parse_bandwidth(text: &str) -> Result<u64, String> {
     let value: f64 = number
         .parse()
         .map_err(|_| format!("invalid bandwidth number {number:?}"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("bandwidth number out of range: {number:?}"));
+    }
     let multiplier: u64 = match unit {
         "" | "b" | "bps" => 1,
         "k" | "kb" | "kbps" => 1_000,
@@ -232,8 +235,18 @@ pub fn parse_bandwidth(text: &str) -> Result<u64, String> {
         "t" | "tb" | "tbps" => 1_000_000_000_000,
         _ => return Err(format!("unsupported unit: {unit}")),
     };
-    // Go: uint64(val*float64(mul)) / 8; the float cast saturates here.
-    Ok((value * multiplier as f64) as u64 / 8)
+    // Go divides the bit rate by 8 into a u64. A float-to-int cast would
+    // saturate on overflow (2^64 and +inf both become u64::MAX); refuse any
+    // non-finite product or byte rate outside 0..2^64 instead.
+    let bits_per_second = value * multiplier as f64;
+    if !bits_per_second.is_finite() {
+        return Err(format!("bandwidth out of range: {text:?}"));
+    }
+    let bytes_per_second = bits_per_second / 8.0;
+    if !bytes_per_second.is_finite() || bytes_per_second >= u64::MAX as f64 {
+        return Err(format!("bandwidth out of range: {text:?}"));
+    }
+    Ok(bytes_per_second as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +260,11 @@ pub fn parse_bandwidth(text: &str) -> Result<u64, String> {
 /// refused, a numeric port above 65535 is refused (Go lets it through), and
 /// `env:` names are refused (no environment here). The JSON number 0 and an
 /// empty string give an empty list, as in Go.
+/// Maximum number of ports a `PortList` may expand to, counting overlapping
+/// ranges more than once exactly like [`PortList::len`]. A list beyond this
+/// is refused at parse time instead of producing a huge `Vec<u16>` later.
+pub const MAX_EXPANDED_PORTS: u64 = u16::MAX as u64;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortList {
     /// Inclusive `(from, to)` ranges in the order written.
@@ -272,6 +290,7 @@ impl PortList {
     /// `"1234"`, `"1145-1919"`, `"11,13,15-17"`; empty pieces are skipped.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut ranges = Vec::new();
+        let mut total: u64 = 0;
         for piece in text.split(',') {
             let piece = piece.trim();
             if piece.is_empty() {
@@ -304,6 +323,15 @@ impl PortList {
                     (p, p)
                 }
             };
+            let count = u64::from(range.1) - u64::from(range.0) + 1;
+            total = total.checked_add(count).ok_or_else(|| {
+                format!("port list exceeds maximum of {MAX_EXPANDED_PORTS} expanded ports")
+            })?;
+            if total > MAX_EXPANDED_PORTS {
+                return Err(format!(
+                    "port list expands to {total} ports; maximum is {MAX_EXPANDED_PORTS}"
+                ));
+            }
             ranges.push(range);
         }
         Ok(Self { ranges })
@@ -315,15 +343,27 @@ impl PortList {
 
     /// Number of ports, counting overlaps twice (what Go's expanded list has).
     pub fn len(&self) -> u64 {
-        self.ranges
-            .iter()
-            .map(|(a, b)| u64::from(*b) - u64::from(*a) + 1)
-            .sum()
+        self.ranges.iter().fold(0u64, |total, (a, b)| {
+            total.saturating_add(u64::from(*b) - u64::from(*a) + 1)
+        })
     }
 
     /// Every port in order, like Go's `PortList.Ports()`.
+    ///
+    /// Parsed lists are bounded by [`MAX_EXPANDED_PORTS`]. A manually built
+    /// `PortList` over that limit panics here rather than attempting the
+    /// allocation; [`PortList::pick`] and [`PortList::contains`] never expand.
     pub fn ports(&self) -> Vec<u16> {
-        self.ranges.iter().flat_map(|&(a, b)| a..=b).collect()
+        let total = self.len();
+        assert!(
+            total <= MAX_EXPANDED_PORTS,
+            "port list of {total} entries exceeds maximum of {MAX_EXPANDED_PORTS}"
+        );
+        let mut out = Vec::with_capacity(total as usize);
+        for &(from, to) in &self.ranges {
+            out.extend(from..=to);
+        }
+        out
     }
 
     /// The `rng % len()`-th port of [`PortList::ports`], without expanding it;
@@ -1312,6 +1352,50 @@ mod tests {
         assert!(Bandwidth::from_value(&json!(["1"])).is_err());
     }
 
+    #[test]
+    fn bandwidth_rejects_non_finite_and_out_of_range_values() {
+        // Huge decimal literals used to parse to +inf and cast/saturate.
+        let long_nines = "9".repeat(400);
+        let large_ones = "1".repeat(309);
+        let large_nines = "9".repeat(309);
+        for text in [
+            long_nines.as_str(),
+            large_ones.as_str(),
+            large_nines.as_str(),
+            "inf",
+            "infinity",
+            "nan",
+            "NaN mbps",
+            "+1 mbps",
+            "--1",
+            "1e400",
+            "1e400 mbps",
+            // Finite product, but bytes/s would be >= 2^64 and the old cast
+            // saturated to u64::MAX. 2^67 bits/s = 2^64 bytes/s.
+            "147573952589676412928",
+            "147573952589676412928 bps",
+            "147573952.589676412928 tbps",
+            "18446744073709551615 tbps",
+            "999999999999999999999999999999999999 gbps",
+        ] {
+            let error = parse_bandwidth(text).unwrap_err();
+            assert!(
+                error.contains("out of range")
+                    || error.contains("invalid bandwidth number")
+                    || error.contains("unsupported unit"),
+                "{text:?}: {error}"
+            );
+        }
+        assert!(Bandwidth::from_value(&json!("1e999"))
+            .unwrap()
+            .bps()
+            .is_err());
+        // Finite large values below the ceiling still parse through f64.
+        assert_eq!(parse_bandwidth("18446744073709551616"), Ok(1u64 << 61)); // 2^64 bits/s = 2^61 bytes/s
+        assert_eq!(parse_bandwidth("100 mbps"), Ok(12_500_000));
+        assert_eq!(parse_bandwidth("8 bps"), Ok(1));
+    }
+
     // -- quicParams --------------------------------------------------------
 
     #[test]
@@ -1744,6 +1828,49 @@ mod tests {
         assert_eq!(PortList::default().pick(9), None);
         // Large ranges are not expanded to pick.
         assert_eq!(PortList::parse("1-65535").unwrap().pick(65534), Some(65535));
+    }
+
+    #[test]
+    fn port_list_refuses_configs_that_expand_beyond_the_limit() {
+        // Every duplicate full range used to repeat 65535 entries per copy.
+        let huge = "1-65535,".repeat(50) + "1-65535";
+        let error = PortList::parse(&huge).unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+        assert!(PortList::parse(&format!("1-65535,{}", huge)).is_err());
+        // Count includes overlaps: full range plus one more is over.
+        let error = PortList::parse("1-65535,1").unwrap_err();
+        assert!(error.contains("65536"), "{error}");
+        // Exactly the whole port space is still accepted and pickable without
+        // expanding the list.
+        let full = PortList::parse("1-65535").unwrap();
+        assert_eq!(full.len(), MAX_EXPANDED_PORTS);
+        assert_eq!(full.pick(0), Some(1));
+        assert_eq!(full.pick(65534), Some(65535));
+        assert_eq!(full.pick(65535), Some(1));
+        assert!(full.contains(1) && full.contains(65535));
+        // Ordinary overlapping lists under the cap keep working.
+        let list = PortList::parse("1-1024,1,100-200").unwrap();
+        assert_eq!(list.len(), 1024 + 1 + 101);
+        assert_eq!(list.ports().len(), list.len() as usize);
+        assert_eq!(list.pick(1024), Some(1));
+        assert!(list.contains(150));
+        // UdpHop uses the same validated representation for remotePorts.
+        let error = UdpHopSettings::from_value(&json!({
+            "mode": "intervalRemote",
+            "remotePorts": "1-65535,1-65535"
+        }))
+        .unwrap_err();
+        assert!(error.contains("remotePorts"), "{error}");
+        let hop = hop(json!({
+            "mode": "intervalRemote",
+            "remotePorts": "1-65535,1"
+        }));
+        assert!(hop.unwrap_err().contains("remotePorts"));
+        // A manually built over-cap value is refused before allocation.
+        let manual = PortList {
+            ranges: vec![(1, 65535), (1, 65535)],
+        };
+        assert!(std::panic::catch_unwind(|| manual.ports()).is_err());
     }
 
     // -- udphop ------------------------------------------------------------
