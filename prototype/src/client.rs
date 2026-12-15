@@ -642,20 +642,44 @@ where
     })
 }
 
+/// RFC 9110 `tchar`: the characters a field-name token may contain.
+fn is_http_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 /// Rejects request framing this proxy cannot safely relay. It forwards the
 /// body untouched, so a chunked request would reach the origin with a header
 /// the proxy did not decode; a second Content-Length is the classic smuggling
-/// ambiguity.
+/// ambiguity. Every line must have a colon and a non-empty RFC 9110 token as
+/// its field name: lenient downstream parsers may otherwise read delimiters or
+/// control characters here differently from this proxy.
 fn validate_http_framing(headers: &[Vec<u8>]) -> Result<()> {
     let mut transfer_encoding = false;
     let mut content_length = 0usize;
     for line in headers {
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
-            continue;
+            bail!("malformed HTTP header line without colon");
         };
         let name = &line[..colon];
         ensure!(
-            !name.is_empty() && !name.iter().any(u8::is_ascii_whitespace),
+            !name.is_empty() && name.iter().copied().all(is_http_tchar),
             "malformed HTTP header name"
         );
         if name.eq_ignore_ascii_case(b"transfer-encoding") {
@@ -1117,6 +1141,71 @@ mod tests {
                 answer
             );
         }
+    }
+
+    #[test]
+    fn http_tchar_is_exactly_the_rfc_9110_token_set() {
+        for byte in 0..=u8::MAX {
+            let expected = byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
+            assert_eq!(is_http_tchar(byte), expected, "{byte:#04x}");
+        }
+        for forbidden in [
+            b' ', b'\t', b'\r', b'\n', 0x0b, 0x0c, b':', b'(', b')', b'<', b'>', b'@', b',', b';',
+            b'\\', b'"', b'/', b'[', b']', b'?', b'=', b'{', b'}', 0x7f, 0x80, 0xff,
+        ] {
+            assert!(!is_http_tchar(forbidden), "{forbidden:#04x}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_rejects_non_tchar_and_colonless_header_names_with_400() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        for sent in [
+            b"POST http://a.test/ HTTP/1.1\r\nContent-Length\x0b: 0\r\n\r\n".as_slice(),
+            b"POST http://a.test/ HTTP/1.1\r\nTransfer-Encoding\x0c: chunked\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nX(Bad): 1\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nX@Bad: 1\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nX/Bad: 1\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nX\x7fBad: 1\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nX\x00Bad: 1\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\n: value\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nHost\r\n\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\nX-No-Colon\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (request, answer) = run(&proxy, sent).await;
+            assert!(
+                request.is_err(),
+                "malformed field name was accepted: {:?}",
+                sent.escape_ascii()
+            );
+            assert!(
+                answer.starts_with(b"HTTP/1.1 400 "),
+                "missing 400 for {:?}: {:?}",
+                sent.escape_ascii(),
+                answer
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_forwards_valid_token_names_and_obs_text_values() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let sent = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\
+            X-Token!#$%&'*+-.^_`|~09: caf\xe9\r\n\r\n";
+        let (request, answer) = run(&proxy, sent).await;
+        assert!(answer.is_empty(), "unexpected response: {:?}", answer);
+        let Request::Connect { pending, .. } = request.unwrap() else {
+            panic!("expected a forward request");
+        };
+        let expected = b"X-Token!#$%&'*+-.^_`|~09: caf\xe9\r\n";
+        assert!(
+            pending
+                .windows(expected.len())
+                .any(|window| window == expected),
+            "{:?}",
+            pending.escape_ascii()
+        );
+        assert!(pending.ends_with(b"Connection: close\r\n\r\n"));
     }
 
     #[tokio::test]
