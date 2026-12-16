@@ -9,7 +9,7 @@
 #   sh install.sh --status             состояние ядер и последние строки журнала применения
 #   sh install.sh --uninstall          снять схему (override возвращается к исходному)
 # Параметры: --dir ПУТЬ  --compose ФАЙЛ[,ФАЙЛ...]  --restart no|now|ЧЧ:ММ  --yes  --repo ВЛАДЕЛЕЦ/РЕПО
-#            --pin-tag ТЕГ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
+#            --pin-tag ТЕГ  --pin-sha256 ХЕШ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
 # --compose нужен, если compose-файл называется нестандартно (stack.yml) или нода собрана из нескольких файлов.
 #            Для уже запущенной ноды набор файлов берётся из меток контейнера сам.
 
@@ -24,6 +24,7 @@ YES=0
 DRY=0
 ACTION=install
 PIN=
+PIN_SHA=
 EVERY=21600
 NOSCHED=0
 RECREATE=0
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --uninstall) ACTION=uninstall ;;
         --repo) REPO=${2:-}; shift ;;
         --pin-tag) PIN=${2:-}; shift ;;
+        --pin-sha256) PIN_SHA=${2:-}; shift ;;
         --check-every) EVERY=${2:-}; shift ;;
         --no-schedule) NOSCHED=1 ;;
         --recreate) RECREATE=1 ;;
@@ -55,6 +57,11 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+if [ -n "$PIN_SHA" ]; then
+    PIN_SHA=$(printf '%s' "$PIN_SHA" | tr 'A-F' 'a-f')
+    case "$PIN_SHA" in *[!0-9a-f]*|'') die "--pin-sha256: нужен sha256 из 64 hex-символов" ;; esac
+    [ "${#PIN_SHA}" = 64 ] || die "--pin-sha256: нужен sha256 из 64 hex-символов"
+fi
 command -v docker >/dev/null 2>&1 || die "docker не найден"
 docker compose version >/dev/null 2>&1 || die "нужен docker compose v2 (плагин): 'docker compose version' не работает"
 command -v python3 >/dev/null 2>&1 || die "нужен python3 (разбор конфигурации compose)"
@@ -165,14 +172,23 @@ for k, v in carry.items():
 out += ['    depends_on:', '      %s:' % updater, '        condition: service_healthy']
 for n, c in dep_other.items():
     out.append('      %s: %s' % (n, j(c)))
+# The node gets only the data it needs, with executables/checksums read-only.
+# The updater owns the full data directory and the host-only state is never
+# mounted into either container.
 out += ['    volumes:',
         '      - ./xrust-auto/xray-wrapper.sh:/usr/local/bin/xray:ro',
-        '      - ./xrust-auto/data:/opt/xrust-auto']
+        '      - ./xrust-auto/data/bin:/opt/xrust-auto/bin:ro',
+        '      - ./xrust-auto/data/stock:/opt/xrust-auto/stock:ro',
+        '      - ./xrust-auto/data/trusted:/opt/xrust-auto/trusted:ro',
+        '      - ./xrust-auto/data/state:/opt/xrust-auto/state',
+        '      - ./xrust-auto/data/bad:/opt/xrust-auto/bad']
 for x in vol_other:
     out.append('      - %s' % j(x))
 env = {'XRUST_REPO': os.environ['XD_REPO'], 'XRUST_CHECK_EVERY': os.environ['XD_EVERY']}
 if os.environ.get('XD_PIN'):
     env['XRUST_PIN_TAG'] = os.environ['XD_PIN']
+if os.environ.get('XD_PIN_SHA'):
+    env['XRUST_PIN_SHA256'] = os.environ['XD_PIN_SHA']
 out += ['', '  %s:' % updater, '    image: %s' % j(img), '    restart: always', '    network_mode: host',
         '    entrypoint: ["/bin/sh", "/xrust-updater.sh"]', '    command: []',
         '    environment: %s' % j(env),
@@ -369,11 +385,18 @@ dc() { ( cd "$DIR" && docker compose $COMPOSE_ARGS "$@" ); }
 if [ "$ACTION" = status ]; then
     [ "$installed" = 1 ] || die "в $DIR xrust-auto не установлен"
     S=$X/data/state
+    H=$X/host
     say "Каталог: $DIR  (сервис $SERVICE)"
     say "Режим применения: ${MODE:-?}${AT:+ в $AT}"
-    for f in pending good prev running last-failure; do printf '  %-13s %s\n' "$f" "$(cat "$S/$f" 2>/dev/null || echo -)"; done
+    for f in pending good prev running last-failure; do
+        v=-
+        if [ -f "$S/$f" ] && [ ! -L "$S/$f" ]; then IFS= read -r v < "$S/$f" || :; fi
+        [ -n "$v" ] || v=-
+        printf '  %-13s %s\n' "$f" "$v"
+    done
+    printf '  %-13s %s\n' applied "$(cat "$H/applied" 2>/dev/null || echo -)"
     say "  bad:          $(ls "$X/data/bad" 2>/dev/null | tr '\n' ' ')"
-    say "Последние строки $X/apply.log:"; tail -n 8 "$X/apply.log" 2>/dev/null | sed 's/^/  /'
+    say "Последние строки $H/apply.log:"; tail -n 8 "$H/apply.log" 2>/dev/null | sed 's/^/  /'
     for u in "$UNIT" xrust-apply; do unit_is_ours "$u" && { command -v systemctl >/dev/null 2>&1 && systemctl list-timers "$u.timer" --no-pager 2>/dev/null | head -n 3; break; }; done
     exit 0
 fi
@@ -427,7 +450,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     [ "$DRY" = 1 ] || docker pull "$image" >/dev/null || die "docker pull $image не удался"
 fi
 if docker image inspect "$image" >/dev/null 2>&1; then
-    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
+    miss=$(docker run --rm --network none --entrypoint sh "$image" -c 'for b in wget sha256sum timeout setpriv awk grep sed cut tr cmp find date wc head tail mv cp flock openssl; do command -v $b >/dev/null 2>&1 || printf "%s " $b; done' 2>/dev/null)
     [ -z "$miss" ] || die "в образе $image нет утилит: $miss (проверено на remnawave/node 3.4.3 и 3.4.6)"
     lnk=$(docker run --rm --network none --entrypoint sh "$image" -c 'readlink /usr/local/bin/rw-core' 2>/dev/null)
     [ "$lnk" = /usr/local/bin/xray ] || die "в образе rw-core указывает на '$lnk', а не на /usr/local/bin/xray: схема подмены неприменима"
@@ -470,7 +493,7 @@ fi
 [ "$NOSCHED" = 1 ] && [ "$MODE" != manual ] && { warn "--no-schedule: таймер не ставлю, режим $MODE превращается в ручной запуск xrust-apply.sh"; }
 
 # ---------------------------------------------------------------- генерация override
-export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN"
+export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN" XD_PIN_SHA="$PIN_SHA"
 XD_MASK=0 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.yml" || die "не удалось сформировать override"
 { head -n 1 "$TMP/override.yml" | grep -q 'xrust-auto:managed'; } || die "внутренняя ошибка генерации"
 XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.masked.yml" 2>/dev/null
@@ -500,7 +523,10 @@ avail=$(df -Pk "$DIR" | awk 'NR==2 {print $4}')
 [ "${avail:-0}" -gt 512000 ] || die "на разделе с $DIR меньше 500 МБ свободного места"
 
 # ---------------------------------------------------------------- установка
+[ -L "$X/host" ] && die "$X/host не должен быть symlink"
 mkdir -p "$X/orig" "$X/data" || die "не создать $X"
+(umask 077; mkdir -p "$X/host") || die "не создать host-only каталог $X/host"
+chmod 700 "$X/host" || die "не выставить права 0700 на $X/host"
 if [ -n "$OLD" ] && [ "$OLD" != "$X/orig/override.yml" ]; then
     cp -p "$OLD" "$X/orig/override.yml"; say "копия прежнего override: $X/orig/override.yml"
 fi
@@ -543,13 +569,27 @@ if ! dc config -q >/dev/null 2>"$TMP/cfg.err"; then
 fi
 say "override записан и проверен: $OURS_FILE"
 
-# нужен ли пересоздание ноды для подключения обёртки
+# Нужно ли пересоздание ноды: old override монтировал весь data/, новая схема
+# монтирует data/trusted read-only и data/bin/stock read-only. Считаем обёртку
+# подключённой только если видны все новые точки монтирования.
 cid=$(node_container "$SERVICE")
-mounted=0; [ -n "$cid" ] && docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" | grep -q '/opt/xrust-auto' && mounted=1
-# каталог состояния создаём ДО записи флага: `: > файл` в несуществующий каталог в dash завершает весь скрипт
-mkdir -p "$X/data/state" "$X/data/bin" "$X/data/bad" "$X/data/stock" "$X/data/tmp" || die "не создать $X/data"
-if [ -n "$cid" ] && [ "$mounted" = 0 ]; then : > "$X/data/state/recreate"
-elif [ -z "$cid" ]; then rm -f "$X/data/state/recreate"; fi
+mounted=0
+if [ -n "$cid" ]; then
+    dests=$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$cid" 2>/dev/null)
+    case " $dests " in
+        *" /opt/xrust-auto/trusted "*" /opt/xrust-auto/bin "*" /opt/xrust-auto/stock "*) mounted=1 ;;
+    esac
+fi
+# Каталоги данных создаём до запуска updater и до записи host-флага.
+mkdir -p "$X/data/state" "$X/data/bin" "$X/data/bad" "$X/data/stock" "$X/data/trusted" "$X/data/tmp" || die "не создать $X/data"
+# Убираем legacy-маркеры из container-writable state: авторитетный applied и
+# recreate теперь только в host-only $X/host.
+rm -f "$X/data/state/recreate" "$X/data/state/applied" "$X/data/state/apply.lock" 2>/dev/null
+if [ -n "$cid" ] && [ "$mounted" = 0 ]; then
+    (umask 077; : > "$X/host/recreate") || die "не записать $X/host/recreate"
+elif [ -z "$cid" ]; then
+    rm -f "$X/host/recreate"
+fi
 
 # updater: только он, нода не трогается
 say "Запускаю $UPDATER (скачивание и проверка ядра)..."
@@ -565,7 +605,11 @@ if [ "$(docker inspect -f '{{.State.Health.Status}}' "$ucid" 2>/dev/null)" != he
 fi
 docker logs "$ucid" 2>&1 | sed 's/^/  updater: /' | tail -n 5
 S=$X/data/state
-pend=$(cat "$S/pending" 2>/dev/null)
+pend=
+if [ -f "$S/pending" ] && [ ! -L "$S/pending" ]; then
+    IFS= read -r pend < "$S/pending" || :
+fi
+case "$pend" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) pend= ;; esac
 if [ -n "$pend" ]; then
     out=$(docker exec "$ucid" sh /xrust-updater.sh selftest "$pend" 2>&1); rc=$?
     say "Тест ядра $pend: $out (код $rc)"
@@ -636,14 +680,14 @@ case "$MODE" in
         if [ "$NOSCHED" = 1 ]; then say "Запустите: sh $X/xrust-apply.sh"
         else
             say "Применяю сейчас: тест ядра, пересоздание ноды, ожидание испытания (до 4 минут)..."
-            sh "$X/xrust-apply.sh"; tail -n 4 "$X/apply.log" 2>/dev/null | sed 's/^/  apply: /'
+            sh "$X/xrust-apply.sh"; tail -n 4 "$X/host/apply.log" 2>/dev/null | sed 's/^/  apply: /'
         fi ;;
     time) say "Ядро будет применено ежедневно в $AT (время сервера), если в очереди будет проверенное ядро. Нода сейчас НЕ перезапускалась." ;;
     manual)
         say "Нода НЕ перезапущена. Чтобы применить ядро, когда вам удобно:"
-        if [ -e "$S/recreate" ]; then say "  cd $DIR && docker compose ${COMPOSE_ARGS} up -d $SERVICE      # один раз: пересоздаст ноду с обёрткой"
+        if [ -e "$X/host/recreate" ]; then say "  cd $DIR && docker compose ${COMPOSE_ARGS} up -d $SERVICE      # один раз: пересоздаст ноду с обёрткой"
         else say "  Restart ноды в панели Remnawave или: docker restart \$(cd $DIR && docker compose ${COMPOSE_ARGS} ps -q $SERVICE)"; fi
         say "  либо с проверкой ядра перед перезапуском: sh $X/xrust-apply.sh" ;;
 esac
 say ""
-say "Состояние: sh install.sh --status --dir $DIR   Журнал: $X/apply.log   Снять: sh install.sh --uninstall --dir $DIR"
+say "Состояние: sh install.sh --status --dir $DIR   Журнал: $X/host/apply.log   Снять: sh install.sh --uninstall --dir $DIR"

@@ -215,29 +215,34 @@ where
 }
 
 pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String]) -> Option<IpAddr> {
-    if trusted.is_empty()
-        || !trusted
+    // Only the configured header names are ever read. Presence of an unrelated
+    // allowlisted header must not make an untrusted X-Forwarded-For or
+    // X-Real-IP believable. Names are matched the way HTTP header names are:
+    // ASCII case-insensitively.
+    let trusts = |name: &str| {
+        trusted
             .iter()
-            .any(|name| headers.contains_key(name.as_str()))
-    {
-        return None;
-    }
-    // Xray prefers X-Real-IP when it is present; X-Forwarded-For stays the
-    // fallback. This core keeps XFF first so the existing local nginx setup
-    // (which puts the client first and the CDN edge in X-Real-IP) does not
-    // regress; X-Real-IP is used when XFF is absent or unparseable.
-    if let Some(ip) = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .and_then(|value| value.trim().parse().ok())
+            .any(|trusted| trusted.eq_ignore_ascii_case(name))
+    };
+    // When both are explicitly trusted, XFF keeps priority (client first, CDN
+    // edge in X-Real-IP); an absent or invalid XFF may fall back to trusted
+    // X-Real-IP, never to an unconfigured value.
+    if trusts("x-forwarded-for")
+        && let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| value.trim().parse().ok())
     {
         return Some(ip);
     }
-    headers
-        .get("x-real-ip")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse().ok())
+    if trusts("x-real-ip") {
+        return headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok());
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,13 +1049,43 @@ mod tests {
     }
 
     #[test]
-    fn xff_stays_first_when_both_headers_exist() {
+    fn trusted_headers_do_not_enable_fallbacks_outside_the_allowlist() {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-forwarded-for", "203.0.113.9, 192.0.2.1".parse().unwrap());
         headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
         assert_eq!(
             forwarded_client_ip(&headers, &["X-Real-IP".into()]),
+            Some("198.51.100.7".parse().unwrap()),
+            "an untrusted XFF must not override a trusted X-Real-IP"
+        );
+        assert_eq!(
+            forwarded_client_ip(&headers, &["x-forwarded-for".into()]),
             Some("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(
+            forwarded_client_ip(&headers, &["X-Forwarded-For".into(), "x-real-ip".into()]),
+            Some("203.0.113.9".parse().unwrap()),
+            "when both headers are trusted, XFF keeps priority"
+        );
+        assert_eq!(
+            forwarded_client_ip(&headers, &["X-Real-IP".into(), "X-Forwarded-For".into()]),
+            Some("203.0.113.9".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn invalid_trusted_xff_never_falls_back_to_an_untrusted_real_ip() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            forwarded_client_ip(&headers, &["X-Forwarded-For".into()]),
+            None
+        );
+        assert_eq!(
+            forwarded_client_ip(&headers, &["X-Forwarded-For".into(), "X-Real-IP".into()]),
+            Some("198.51.100.7".parse().unwrap()),
+            "fallback is allowed only to another explicitly trusted header"
         );
     }
 

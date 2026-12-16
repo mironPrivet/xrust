@@ -212,6 +212,15 @@ impl HeaderParser {
         self.source
     }
 
+    /// Marks an already-read header as consumed. An outer reader that parsed
+    /// the header before the stream wrapper must use this so the wrapper does
+    /// not expect a second header.
+    pub(crate) fn mark_parsed(&mut self, source: Option<SocketAddr>) {
+        self.buf.clear();
+        self.done = true;
+        self.source = source;
+    }
+
     /// Consumes the header from the front of `data` and returns the rest
     /// (payload). Everything is consumed while the header is incomplete. Once
     /// done, returns `data` untouched. After an error the parser must not be
@@ -403,6 +412,11 @@ impl ProxyState {
         self.local = Some(local);
         self.remote = Some(remote);
         self.source = source;
+    }
+
+    /// The server side's header was consumed by an outer layer.
+    pub(crate) fn mark_parsed(&mut self, source: Option<SocketAddr>) {
+        self.parser.mark_parsed(source);
     }
 
     /// Client: the header, once.

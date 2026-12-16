@@ -1159,6 +1159,25 @@ mod handshake_tests {
         }
     }
 
+    /// Receives one datagram through a wrapped socket.
+    async fn recv_one(socket: &Arc<dyn AsyncUdpSocket>) -> (RecvMeta, Vec<u8>) {
+        let mut storage = vec![0u8; 4096];
+        let mut meta = [RecvMeta::default()];
+        let count = tokio::time::timeout(Duration::from_secs(5), async {
+            std::future::poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut storage)];
+                socket.poll_recv(cx, &mut buffers, &mut meta)
+            })
+            .await
+        })
+        .await
+        .expect("timed out receiving a masked datagram")
+        .unwrap();
+        assert_eq!(count, 1);
+        let len = meta[0].len;
+        (meta[0], storage[..len].to_vec())
+    }
+
     /// Datagrams queued on a raw socket, in arrival order.
     fn drain(raw: &std::net::UdpSocket, count: usize) -> Vec<Vec<u8>> {
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1242,6 +1261,102 @@ mod handshake_tests {
             assert_eq!(meta[0].addr, raw_addr);
             assert_eq!(&storage[..meta[0].len], b"data");
         }
+    }
+
+    #[tokio::test]
+    async fn wrapped_client_sockets_keep_independent_capture_reuse_state() {
+        let cfg = serde_json::json!([{"type": "header-custom", "settings": {
+            "client": [
+                {"type": "hex", "packet": "cafe"},
+                {"rand": 16, "capture": "sid"}
+            ],
+            "server": [{"reuse": "sid"}]
+        }}]);
+        let client_mask = compile(cfg.clone(), true).unwrap();
+        let server_mask = compile(cfg, false).unwrap();
+
+        let server_raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server_raw.local_addr().unwrap();
+        let server = server_mask
+            .wrap(server_raw, None, || bail!("no hop"))
+            .unwrap();
+
+        let raw_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let raw_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_a = raw_a.local_addr().unwrap();
+        let addr_b = raw_b.local_addr().unwrap();
+        assert_ne!(addr_a, addr_b);
+        // Two independent QUIC-style client sockets produced from one mask.
+        let a = client_mask
+            .wrap(raw_a, Some(server_addr), || bail!("no hop"))
+            .unwrap();
+        let b = client_mask
+            .wrap(raw_b, Some(server_addr), || bail!("no hop"))
+            .unwrap();
+
+        // Both connections send before either reads its reply.
+        send(&a, server_addr, b"A").await;
+        send(&b, server_addr, b"B").await;
+
+        // The listener decodes each datagram using the header it captured for
+        // that source. The wrapped clients only see the payload after their own
+        // header was verified.
+        let (meta_a, payload_a) = recv_one(&server).await;
+        let (meta_b, payload_b) = recv_one(&server).await;
+        assert_eq!(meta_a.addr, addr_a);
+        assert_eq!(meta_b.addr, addr_b);
+        assert_eq!(payload_a, b"A");
+        assert_eq!(payload_b, b"B");
+
+        // The server answers each source with the identifier it captured on
+        // that connection, over the same wrapped listener socket. Each client
+        // must still have its own captured identifier to accept the reply.
+        send(&server, addr_a, b"ra").await;
+        send(&server, addr_b, b"rb").await;
+        let (meta, reply_a) = recv_one(&a).await;
+        assert_eq!(meta.addr, server_addr);
+        let (meta, reply_b) = recv_one(&b).await;
+        assert_eq!(meta.addr, server_addr);
+        assert_eq!(reply_a, b"ra");
+        assert_eq!(reply_b, b"rb");
+
+        // State persists within a socket: its next request still gets a
+        // matching reply from the same listener.
+        send(&a, server_addr, b"A2").await;
+        let (meta, payload_a2) = recv_one(&server).await;
+        assert_eq!(meta.addr, addr_a);
+        assert_eq!(payload_a2, b"A2");
+        send(&server, addr_a, b"ra2").await;
+        let (meta, reply_a2) = recv_one(&a).await;
+        assert_eq!(meta.addr, server_addr);
+        assert_eq!(reply_a2, b"ra2");
+    }
+
+    #[tokio::test]
+    async fn standalone_wrapped_sockets_keep_independent_pending_handshakes() {
+        let client_mask = compile(serde_json::json!([standalone()]), true).unwrap();
+        let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let raw_addr = raw.local_addr().unwrap();
+
+        let sock_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a = client_mask
+            .wrap(sock_a, Some(raw_addr), || bail!("no hop"))
+            .unwrap();
+        send(&a, raw_addr, b"A").await;
+        assert_eq!(drain(&raw, 2), vec![vec![1, 2], b"A".to_vec()]);
+
+        // A second wrapped socket must send its own handshake request right
+        // away instead of waiting on the first socket's pending entry.
+        let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = client_mask
+            .wrap(sock_b, Some(raw_addr), || bail!("no hop"))
+            .unwrap();
+        send(&b, raw_addr, b"B").await;
+        assert_eq!(drain(&raw, 2), vec![vec![1, 2], b"B".to_vec()]);
+
+        // The first socket still suppresses an immediate duplicate request.
+        send(&a, raw_addr, b"A2").await;
+        assert_eq!(drain(&raw, 1), vec![b"A2".to_vec()]);
     }
 
     #[tokio::test]

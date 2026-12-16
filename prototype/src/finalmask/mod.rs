@@ -288,6 +288,14 @@ impl Fragment {
                 .any(|f| f.target != PacketTarget::TlsHello)
     }
 
+    /// Whether the pipeline contains a `proxy-protocol` mask.
+    pub fn has_proxy_protocol(&self) -> bool {
+        self.masks
+            .masks()
+            .iter()
+            .any(|mask| matches!(mask, TcpMask::ProxyProtocol(_)))
+    }
+
     /// Checks whether all `Filter` masks in the pipeline permit `peer_ip`.
     pub fn permits_peer(&self, peer_ip: IpAddr) -> bool {
         self.masks.permits_peer(peer_ip)
@@ -348,10 +356,21 @@ impl Fragment {
         socket: tokio::net::TcpStream,
         is_server: bool,
     ) -> MaskedTcpStream<tokio::net::TcpStream> {
+        self.wrap_tcp_with_source(socket, is_server, None)
+    }
+
+    /// [`Self::wrap_tcp`] with the original inbound source for the
+    /// `proxy-protocol` client header.
+    pub fn wrap_tcp_with_source(
+        self: &Arc<Self>,
+        socket: tokio::net::TcpStream,
+        is_server: bool,
+        source: Option<SocketAddr>,
+    ) -> MaskedTcpStream<tokio::net::TcpStream> {
         let addrs = socket.local_addr().ok().zip(socket.peer_addr().ok());
         let masked = self.wrap(socket, is_server);
         match addrs {
-            Some((local, remote)) => masked.with_addrs(local, remote, None),
+            Some((local, remote)) => masked.with_addrs(local, remote, source),
             None => masked,
         }
     }
@@ -399,6 +418,13 @@ impl<S> MaskedTcpStream<S> {
         source: Option<SocketAddr>,
     ) -> Self {
         self.addrs = Some((local, remote, source));
+        self
+    }
+
+    /// Server side: the PROXY header was already read by an outer layer. The
+    /// wrapper skips it and keeps `source` as the effective peer.
+    pub fn with_proxy_source(mut self, source: Option<SocketAddr>) -> Self {
+        self.session.set_proxy_source(source);
         self
     }
 
@@ -562,10 +588,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
                 );
             }
             let had_queue = !self.queue.is_empty();
-            if self.poll_drain(cx)?.is_pending() {
-                break Poll::Pending;
-            }
             progress |= had_queue;
+            match self.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => break Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    // The queue may still hold handshake writes. They cannot
+                    // be delivered after this I/O error, so remember the
+                    // failure and wake the other half before returning it.
+                    self.fail(error.kind(), error.to_string());
+                    let _ = Pin::new(&mut self.inner).poll_flush(cx);
+                    break Poll::Ready(Err(error));
+                }
+            }
             if let Some((kind, msg)) = &self.failure {
                 let err = io::Error::new(*kind, msg.clone());
                 // Best effort: let the error sequence reach the peer.
@@ -612,6 +647,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
                 &mut self.read_waker
             };
             *slot = Some(cx.waker().clone());
+        } else {
+            // Do not leave a stale waker behind once this half is ready.
+            let slot = if write_half {
+                &mut self.write_waker
+            } else {
+                &mut self.read_waker
+            };
+            *slot = None;
         }
         if progress || polled.is_ready() {
             let other = if write_half {
@@ -1141,6 +1184,36 @@ mod handshake_tests {
     }
 
     #[tokio::test]
+    async fn split_halves_do_not_lose_waker_during_delayed_handshake() {
+        let p = pipeline(serde_json::json!([{"type": "header-custom", "settings": {
+            "clients": [[{"type": "str", "packet": "A", "delay": "500"}]],
+            "servers": []}}]));
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let (mut read_half, mut write_half) = tokio::io::split(p.wrap(io, false));
+
+        let writer = tokio::spawn(async move {
+            write_half.write_all(b"payload").await.unwrap();
+            write_half.flush().await.unwrap();
+        });
+        // Wait until the writer has queued the delayed handshake chunk and is
+        // parked on the delay timer, then make the read half poll the same
+        // handshake (and replace the timer's waker).
+        let mut first = [0u8; 1];
+        timed(peer.read_exact(&mut first)).await.unwrap();
+        assert_eq!(first, *b"A");
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1];
+            let _ = read_half.read(&mut buf).await;
+        });
+
+        timed(writer).await.unwrap();
+        let mut payload = [0u8; 7];
+        timed(peer.read_exact(&mut payload)).await.unwrap();
+        assert_eq!(&payload, b"payload");
+        reader.abort();
+    }
+
+    #[tokio::test]
     async fn header_custom_mismatch_sends_errors_and_fails_the_read() {
         let p = pipeline(serde_json::json!([{"type": "header-custom", "settings": {
             "clients": [[{"packet": [1, 2, 4]}]], "servers": [[{"packet": [7]}]],
@@ -1203,6 +1276,19 @@ mod handshake_tests {
     }
 
     #[tokio::test]
+    async fn proxy_protocol_already_read_skips_the_second_header() {
+        let p = pipeline(serde_json::json!([{"type": "proxy-protocol"}]));
+        let (mut client, server_io) = tokio::io::duplex(1024);
+        let source = addr("203.0.113.5:5555");
+        let mut server = p.wrap(server_io, true).with_proxy_source(Some(source));
+        client.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        timed(server.read_exact(&mut got)).await.unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(server.peer_source(), Some(source));
+    }
+
+    #[tokio::test]
     async fn proxy_protocol_wire_bytes_and_unknown_without_addrs() {
         let p =
             pipeline(serde_json::json!([{"type": "proxy-protocol", "settings": {"version": 1}}]));
@@ -1222,6 +1308,32 @@ mod handshake_tests {
         let mut got = vec![0u8; 15];
         timed(raw.read_exact(&mut got)).await.unwrap();
         assert!(got.starts_with(b"PROXY UNKNOWN"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_client_header_uses_the_explicit_source() {
+        let p =
+            pipeline(serde_json::json!([{"type": "proxy-protocol", "settings": {"version": 1}}]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(listen).await.unwrap();
+        let (raw, _) = listener.accept().await.unwrap();
+        let source = addr("203.0.113.5:5555");
+        let mut client = p.wrap_tcp_with_source(client, false, Some(source));
+        client.write_all(b"x").await.unwrap();
+        let mut reader = tokio::io::BufReader::new(raw);
+        let mut line = Vec::new();
+        tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut line)
+            .await
+            .unwrap();
+        let line = String::from_utf8(line).unwrap();
+        assert!(
+            line.starts_with("PROXY TCP4 203.0.113.5 127.0.0.1 5555 "),
+            "{line:?}"
+        );
+        let mut payload = [0u8; 1];
+        reader.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload, [b'x']);
     }
 
     #[tokio::test]

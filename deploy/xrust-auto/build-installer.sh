@@ -9,11 +9,11 @@ for f in xray-wrapper.sh xrust-updater.sh xrust-apply.sh; do
     done
 done
 python3 - <<'E'
-t = open('installer.in.sh').read()
+t = open('installer.in.sh', encoding='utf-8').read()
 for key, src in (('WRAPPER', 'xray-wrapper.sh'), ('UPDATER', 'xrust-updater.sh'), ('APPLY', 'xrust-apply.sh')):
-    body = open(src).read().rstrip('\n')
+    body = open(src, encoding='utf-8').read().rstrip('\n')
     t = t.replace('@@%s@@' % key, body)
-open('install.sh', 'w').write(t)
+open('install.sh', 'w', encoding='utf-8', newline='\n').write(t)
 E
 chmod 755 install.sh
 dash -n install.sh 2>/dev/null || sh -n install.sh

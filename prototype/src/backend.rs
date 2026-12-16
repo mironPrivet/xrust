@@ -63,7 +63,13 @@ impl Backend {
                     let first_res = if has_alt {
                         match timeout(
                             BALANCER_ATTEMPT_TIMEOUT,
-                            dial(router, &route.egress, &route.target, &route.addresses),
+                            dial_with_source(
+                                router,
+                                &route.egress,
+                                &route.target,
+                                &route.addresses,
+                                Some(flow.peer),
+                            ),
                         )
                         .await
                         {
@@ -74,7 +80,14 @@ impl Backend {
                             )),
                         }
                     } else {
-                        dial(router, &route.egress, &route.target, &route.addresses).await
+                        dial_with_source(
+                            router,
+                            &route.egress,
+                            &route.target,
+                            &route.addresses,
+                            Some(flow.peer),
+                        )
+                        .await
                     };
                     match first_res {
                         Ok(stream) => {
@@ -107,7 +120,13 @@ impl Backend {
                                     let attempt_res = if more_alts {
                                         match timeout(
                                             BALANCER_ATTEMPT_TIMEOUT,
-                                            dial(router, &alt_egress, &route.target, &alt_addrs),
+                                            dial_with_source(
+                                                router,
+                                                &alt_egress,
+                                                &route.target,
+                                                &alt_addrs,
+                                                Some(flow.peer),
+                                            ),
                                         )
                                         .await
                                         {
@@ -118,7 +137,14 @@ impl Backend {
                                             )),
                                         }
                                     } else {
-                                        dial(router, &alt_egress, &route.target, &alt_addrs).await
+                                        dial_with_source(
+                                            router,
+                                            &alt_egress,
+                                            &route.target,
+                                            &alt_addrs,
+                                            Some(flow.peer),
+                                        )
+                                        .await
                                     };
                                     match attempt_res {
                                         Ok(stream) => {
@@ -187,6 +213,18 @@ pub async fn dial(
     target: &Target,
     addresses: &[SocketAddr],
 ) -> Result<Box<dyn Tunnel>> {
+    dial_with_source(router, egress, target, addresses, None).await
+}
+
+/// Like [`dial`], with the original inbound source for an outbound
+/// `proxy-protocol` header.
+pub async fn dial_with_source(
+    router: &Router,
+    egress: &Egress,
+    target: &Target,
+    addresses: &[SocketAddr],
+    source: Option<SocketAddr>,
+) -> Result<Box<dyn Tunnel>> {
     Ok(match egress {
         Egress::Direct(direct) => {
             if let Some(proxy_tag) = direct.dialer_proxy() {
@@ -209,12 +247,14 @@ pub async fn dial(
             if let Some(mux) = proxy.mux() {
                 if mux.tcp_enabled() && !proxy.vision {
                     return mux
-                        .open_tcp(target, || proxy.open_mux_transport(router))
+                        .open_tcp(target, || {
+                            proxy.open_mux_transport_with_source(router, source)
+                        })
                         .await;
                 }
             }
             let hint_sink = router.hint_sink(&proxy.tag);
-            match proxy.open(router, target, 1).await? {
+            match proxy.open_with_source(router, target, 1, source).await? {
                 (VlessStream::Plain(stream), _) => {
                     Box::new(RelayTcp::with_hints(stream, hint_sink))
                 }

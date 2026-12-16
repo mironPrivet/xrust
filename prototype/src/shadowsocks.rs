@@ -44,6 +44,20 @@ const METHOD: &str = "chacha20-ietf-poly1305";
 
 type Salt = [u8; SALT_SIZE];
 
+/// What a Shadowsocks listener is compiled for. A change requires a fresh
+/// listener; only user entries within the same mode can be updated in place.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BindKey {
+    pub addresses: Vec<SocketAddr>,
+    pub tcp: bool,
+    pub udp: bool,
+    pub method: Option<Method>,
+    /// A 2022 listener with per-user keys and identity headers.
+    pub many: bool,
+    /// A 2022 relay listener, which keeps forwarding ciphertext.
+    pub relay: bool,
+}
+
 pub struct Inbound {
     pub tag: String,
     /// The configured method/cipher string, used to decide whether API-added
@@ -79,7 +93,45 @@ pub struct Modern {
     replay: Arc<Mutex<HashMap<(Uuid, u64), (ss2022::Window, Instant)>>>,
 }
 
+/// API-facing capabilities of a Shadowsocks 2022 listener. Unlike [`Modern`]
+/// this is a plain snapshot carrying neither key material nor replay state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModernInfo {
+    method: Method,
+    many: bool,
+    relay: bool,
+}
+
+impl ModernInfo {
+    /// The cipher of the 2022 listener.
+    pub fn method(self) -> Method {
+        self.method
+    }
+
+    /// A relay inbound forwards to fixed destinations rather than a user list.
+    pub fn is_relay(self) -> bool {
+        self.relay
+    }
+
+    /// Whether the gRPC user manager may add, remove or list users of the
+    /// listener this snapshot came from. Only a multi-user, non-relay 2022
+    /// inbound is user-managed. Single-key AES and ChaCha servers authenticate
+    /// one configured key and have no user list.
+    pub fn supports_user_management(self) -> bool {
+        self.many && !self.relay
+    }
+}
+
 impl Modern {
+    /// Snapshot this listener's API-facing capabilities.
+    pub fn info(&self) -> ModernInfo {
+        ModernInfo {
+            method: self.method,
+            many: self.many,
+            relay: self.relay,
+        }
+    }
+
     fn accept_udp_packet(&self, user: Uuid, session: u64, packet: u64) -> bool {
         let now = Instant::now();
         let key = (user, session);
@@ -355,6 +407,86 @@ struct ProfileClient {
     port: u16,
 }
 
+/// Shadowsocks listeners whose sockets are already bound. Used by reload to
+/// validate a replacement listener before stopping the current one; sockets
+/// for addresses still owned by the old listener are bound in `start`.
+pub(crate) struct PreparedInbound {
+    inbound: Arc<Inbound>,
+    tcp: HashMap<SocketAddr, TcpListener>,
+    udp: HashMap<SocketAddr, UdpSocket>,
+}
+
+impl PreparedInbound {
+    pub(crate) fn inbound(&self) -> &Arc<Inbound> {
+        &self.inbound
+    }
+
+    fn bind_address(&mut self, address: SocketAddr) -> Result<()> {
+        let inbound = self.inbound.clone();
+        if inbound.tcp && !self.tcp.contains_key(&address) {
+            let socket =
+                inbound.bind_socket(address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
+            socket.listen(crate::LISTEN_BACKLOG)?;
+            self.tcp
+                .insert(address, TcpListener::from_std(socket.into())?);
+        }
+        if inbound.udp && !self.udp.contains_key(&address) {
+            let socket =
+                inbound.bind_socket(address, socket2::Type::DGRAM, socket2::Protocol::UDP)?;
+            self.udp
+                .insert(address, UdpSocket::from_std(socket.into())?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(
+        mut self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        let inbound = self.inbound.clone();
+        // Bind addresses that were retained by the old listener after it has
+        // stopped. Do this for every address before spawning even one loop.
+        for address in &inbound.addresses {
+            self.bind_address(*address)?;
+        }
+        let mut handles = Vec::new();
+        for address in &inbound.addresses {
+            if let Some(listener) = self.tcp.remove(address) {
+                handles.push(tokio::spawn(serve_tcp(
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
+                )));
+            }
+            if let Some(listener) = self.udp.remove(address) {
+                let listener = Arc::new(listener);
+                if inbound.modern.is_some() {
+                    handles.push(tokio::spawn(serve_modern_udp(
+                        listener,
+                        inbound.clone(),
+                        backend.clone(),
+                        traffic.clone(),
+                        shutdown.clone(),
+                    )));
+                } else {
+                    handles.push(tokio::spawn(serve_udp(
+                        listener,
+                        inbound.clone(),
+                        backend.clone(),
+                        traffic.clone(),
+                        shutdown.clone(),
+                    )));
+                }
+            }
+        }
+        Ok(handles)
+    }
+}
+
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let profile: Profile =
@@ -549,104 +681,66 @@ impl Inbound {
         })
     }
 
-    pub(crate) fn bind_key(&self) -> (Vec<SocketAddr>, bool, bool, Option<Method>) {
-        (
-            self.addresses.clone(),
-            self.tcp,
-            self.udp,
-            self.modern.as_ref().map(|m| m.method),
-        )
+    pub(crate) fn bind_key(&self) -> BindKey {
+        BindKey {
+            addresses: self.addresses.clone(),
+            tcp: self.tcp,
+            udp: self.udp,
+            method: self.modern.as_ref().map(|m| m.method),
+            many: self.modern.as_ref().is_some_and(|m| m.many),
+            relay: self.modern.as_ref().is_some_and(|m| m.relay),
+        }
     }
 
-    pub fn start_handles(
-        self,
-        backend: Arc<Backend>,
-        traffic: Arc<Traffic>,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        // Bind every socket before spawning any accept loop: a range that is
-        // only partially free must not leave half its ports listening.
-        let (tcp, udp) = {
-            let bind = |address: SocketAddr, kind, protocol| -> Result<socket2::Socket> {
-                let ipv4_wildcard =
-                    matches!(address, SocketAddr::V4(ip) if ip.ip().is_unspecified());
-                let address = match address {
-                    SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
-                        (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
-                    }
-                    address => address,
-                };
-                let socket = socket2::Socket::new(
-                    socket2::Domain::for_address(address),
-                    kind,
-                    Some(protocol),
-                )?;
-                if address.is_ipv6() {
-                    socket.set_only_v6(!ipv4_wildcard && self.socket_options.v6only)?;
-                }
-                match kind {
-                    socket2::Type::STREAM => {
-                        crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
-                    }
-                    _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
-                }
-                socket.set_nonblocking(true)?;
-                if kind == socket2::Type::STREAM {
-                    socket.set_reuse_address(true)?;
-                }
-                socket.bind(&address.into())?;
-                Ok(socket)
-            };
-            let mut tcp = Vec::new();
-            if self.tcp {
-                for address in &self.addresses {
-                    let socket = bind(*address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
-                    socket.listen(crate::LISTEN_BACKLOG)?;
-                    tcp.push(TcpListener::from_std(socket.into())?);
-                }
+    fn bind_socket(
+        &self,
+        address: SocketAddr,
+        kind: socket2::Type,
+        protocol: socket2::Protocol,
+    ) -> Result<socket2::Socket> {
+        let ipv4_wildcard = matches!(address, SocketAddr::V4(ip) if ip.ip().is_unspecified());
+        let address = match address {
+            SocketAddr::V4(ip) if ip.ip().is_unspecified() => {
+                (std::net::Ipv6Addr::UNSPECIFIED, ip.port()).into()
             }
-            let mut udp = Vec::new();
-            if self.udp {
-                for address in &self.addresses {
-                    udp.push(UdpSocket::from_std(
-                        bind(*address, socket2::Type::DGRAM, socket2::Protocol::UDP)?.into(),
-                    )?);
-                }
-            }
-            (tcp, udp)
+            address => address,
         };
-        let inbound = Arc::new(self);
-        let mut handles = Vec::new();
-        for listener in tcp {
-            handles.push(tokio::spawn(serve_tcp(
-                listener,
-                inbound.clone(),
-                backend.clone(),
-                traffic.clone(),
-                shutdown.clone(),
-            )));
+        let socket =
+            socket2::Socket::new(socket2::Domain::for_address(address), kind, Some(protocol))?;
+        if address.is_ipv6() {
+            socket.set_only_v6(!ipv4_wildcard && self.socket_options.v6only)?;
         }
-        for listener in udp {
-            let listener = Arc::new(listener);
-            if inbound.modern.is_some() {
-                handles.push(tokio::spawn(serve_modern_udp(
-                    listener,
-                    inbound.clone(),
-                    backend.clone(),
-                    traffic.clone(),
-                    shutdown.clone(),
-                )));
-            } else {
-                handles.push(tokio::spawn(serve_udp(
-                    listener,
-                    inbound.clone(),
-                    backend.clone(),
-                    traffic.clone(),
-                    shutdown.clone(),
-                )));
+        match kind {
+            socket2::Type::STREAM => {
+                crate::address::apply_tcp_listener_options(&socket, &self.socket_options)?
+            }
+            _ => crate::address::apply_udp_socket_options(&socket, &self.socket_options)?,
+        }
+        socket.set_nonblocking(true)?;
+        if kind == socket2::Type::STREAM {
+            socket.set_reuse_address(true)?;
+        }
+        socket.bind(&address.into())?;
+        Ok(socket)
+    }
+
+    /// Binds the sockets that are free now. Addresses in `deferred` belong to
+    /// the old listener and are bound by [`PreparedInbound::start`] after it
+    /// has stopped.
+    pub(crate) fn prepare(self, deferred: &HashSet<SocketAddr>) -> Result<PreparedInbound> {
+        let inbound = Arc::new(self);
+        let mut prepared = PreparedInbound {
+            inbound,
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+        };
+        let addresses = prepared.inbound.addresses.clone();
+        for address in addresses {
+            if !deferred.contains(&address) {
+                prepared.bind_address(address)?;
             }
         }
-        Ok(handles)
+        Ok(prepared)
     }
 }
 
@@ -2005,11 +2099,11 @@ impl Uplink {
     }
 }
 
-/// One 2022 client session, known by the id in its packets.
+/// One 2022 client session, scoped to the user that owns the packet id.
+/// Session ids are chosen by clients and are not unique across users.
 struct Session {
     sender: Uplink,
     peer: Arc<Mutex<SocketAddr>>,
-    client: Client,
 }
 
 async fn serve_modern_udp(
@@ -2026,7 +2120,9 @@ async fn serve_modern_udp(
         &format!("listening udp on {listener} [{}]", inbound.tag),
     );
     let mut data = vec![0; MAX_DATAGRAM];
-    let mut sessions = HashMap::<u64, Session>::new();
+    // Replay windows, relay workers, and client addresses are all keyed by
+    // the authenticated user as well as the client-chosen session id.
+    let mut sessions = HashMap::<(Uuid, u64), Session>::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cleanup.tick().await;
@@ -2055,12 +2151,6 @@ async fn serve_modern_udp(
             };
             let id = u64::from_be_bytes(header[..8].try_into()?);
             let number = u64::from_be_bytes(header[8..].try_into()?);
-            if sessions
-                .get(&id)
-                .is_some_and(|session| session.sender.is_closed())
-            {
-                sessions.remove(&id);
-            }
             let Ok(client) = inbound.named(Some(identity)) else {
                 continue;
             };
@@ -2073,7 +2163,14 @@ async fn serve_modern_udp(
             if !modern.accept_udp_packet(client.id(), id, number) {
                 continue;
             }
-            if !sessions.contains_key(&id) {
+            let key = (client.id(), id);
+            if sessions
+                .get(&key)
+                .is_some_and(|session| session.sender.is_closed())
+            {
+                sessions.remove(&key);
+            }
+            if !sessions.contains_key(&key) {
                 if sessions.len() >= MAX_UDP_SESSIONS {
                     continue;
                 }
@@ -2094,16 +2191,9 @@ async fn serve_modern_udp(
                     )
                     .await;
                 });
-                sessions.insert(
-                    id,
-                    Session {
-                        sender,
-                        peer: at,
-                        client,
-                    },
-                );
+                sessions.insert(key, Session { sender, peer: at });
             }
-            let session = sessions.get_mut(&id).context("session just inserted")?;
+            let session = sessions.get_mut(&key).context("session just inserted")?;
             *session.peer.lock().unwrap() = peer;
             let _ = session.sender.try_send(Packet { target, data });
             continue;
@@ -2114,19 +2204,8 @@ async fn serve_modern_udp(
             else {
                 continue;
             };
-            if sessions
-                .get(&id)
-                .is_some_and(|session| session.sender.is_closed())
-            {
-                sessions.remove(&id);
-            }
-            let known = sessions.get(&id);
-            let client = match known {
-                Some(session) => session.client.clone(),
-                None => match inbound.named(None) {
-                    Ok(client) => client,
-                    Err(_) => continue,
-                },
+            let Ok(client) = inbound.named(None) else {
+                continue;
             };
             let Some((psk, _)) = client.psk.clone() else {
                 continue;
@@ -2140,19 +2219,10 @@ async fn serve_modern_udp(
             };
             let id = u64::from_be_bytes(header[..8].try_into()?);
             let number = u64::from_be_bytes(header[8..].try_into()?);
-            if sessions
-                .get(&id)
-                .is_some_and(|session| session.sender.is_closed())
-            {
-                sessions.remove(&id);
-            }
-            let known = sessions.get(&id);
-            let client = match known {
-                Some(session) => session.client.clone(),
-                None => match inbound.named(identity) {
-                    Ok(client) => client,
-                    Err(_) => continue,
-                },
+            // Select the user from the authenticated identity on every
+            // packet; never infer ownership from the client-chosen id.
+            let Ok(client) = inbound.named(identity) else {
+                continue;
             };
             let Some((psk, _)) = client.psk.clone() else {
                 continue;
@@ -2168,7 +2238,14 @@ async fn serve_modern_udp(
         if !modern.accept_udp_packet(client.id(), id, number) {
             continue;
         }
-        if !sessions.contains_key(&id) {
+        let key = (client.id(), id);
+        if sessions
+            .get(&key)
+            .is_some_and(|session| session.sender.is_closed())
+        {
+            sessions.remove(&key);
+        }
+        if !sessions.contains_key(&key) {
             if sessions.len() >= MAX_UDP_SESSIONS {
                 continue;
             }
@@ -2191,16 +2268,9 @@ async fn serve_modern_udp(
                 )
                 .await;
             });
-            sessions.insert(
-                id,
-                Session {
-                    sender,
-                    peer: at,
-                    client,
-                },
-            );
+            sessions.insert(key, Session { sender, peer: at });
         }
-        let session = sessions.get_mut(&id).context("session just inserted")?;
+        let session = sessions.get_mut(&key).context("session just inserted")?;
         *session.peer.lock().unwrap() = peer;
         session.sender.try_send(Packet {
             target,
@@ -3384,5 +3454,116 @@ mod relay_tests {
         let inbound = Inbound::parse(relay_profile()).unwrap();
         let unknown = Method::Aes128.key(DESTINATION_KEY).unwrap();
         assert!(inbound.named(Some(ss2022::key_hash(&unknown))).is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_udp_sessions_with_the_same_id_stay_with_their_owners() {
+        let method = Method::Aes128;
+        let server = method.key(SERVER_KEY).unwrap();
+        let key_a = method.key(USER_KEY).unwrap();
+        let key_b = method.key(DESTINATION_KEY).unwrap();
+        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = listener.local_addr().unwrap();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let inbound = Inbound::parse(serde_json::json!({
+            "tag": "ss-relay", "listen": "127.0.0.1", "port": relay_addr.port(),
+            "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": SERVER_KEY,
+                "network": "udp",
+                "clients": [
+                    {"password": USER_KEY, "email": "a@test",
+                     "address": "127.0.0.1", "port": echo_addr.port()},
+                    {"password": DESTINATION_KEY, "email": "b@test",
+                     "address": "127.0.0.1", "port": echo_addr.port()}
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(inbound.modern.as_ref().unwrap().relay);
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"}
+        ]))
+        .unwrap();
+        let backend = Arc::new(Backend::Native(
+            crate::routing::Router::new(
+                crate::routing::RoutingConfig::default(),
+                outbounds,
+                Some(vec![echo_addr]),
+                None,
+            )
+            .unwrap(),
+        ));
+        let traffic = Arc::new(Traffic::default());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(serve_modern_udp(
+            listener.clone(),
+            Arc::new(inbound),
+            backend,
+            traffic,
+            stop_rx,
+        ));
+        let client_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys_a = Keys::parse(method, &format!("{SERVER_KEY}:{USER_KEY}")).unwrap();
+        let keys_b = Keys::parse(method, &format!("{SERVER_KEY}:{DESTINATION_KEY}")).unwrap();
+        let target = Target::socket(echo_addr);
+        let same_session = 0x1122_3344_5566_7788;
+        let wire_a = keys_a
+            .seal_datagram(same_session, 0, &target, b"from-a")
+            .unwrap();
+        let wire_b = keys_b
+            .seal_datagram(same_session, 0, &target, b"from-b")
+            .unwrap();
+        let forwarded = |packet: &[u8], key: &[u8]| {
+            let (header, _) = ss2022::relay_identity(method, &server, packet).unwrap();
+            ss2022::relay_packet(method, key, &header, packet).unwrap()
+        };
+        let forwarded_a = forwarded(&wire_a, &key_a);
+        let forwarded_b = forwarded(&wire_b, &key_b);
+
+        client_a.send_to(&wire_a, relay_addr).await.unwrap();
+        let mut outgoing_a = vec![0u8; 4096];
+        let (size_a, worker_a) = timeout(Duration::from_secs(2), echo.recv_from(&mut outgoing_a))
+            .await
+            .expect("relay must forward user A's packet")
+            .unwrap();
+        outgoing_a.truncate(size_a);
+        assert_eq!(outgoing_a, forwarded_a);
+
+        client_b.send_to(&wire_b, relay_addr).await.unwrap();
+        let mut outgoing_b = vec![0u8; 4096];
+        let (size_b, worker_b) = timeout(Duration::from_secs(2), echo.recv_from(&mut outgoing_b))
+            .await
+            .expect("relay must forward user B's packet")
+            .unwrap();
+        outgoing_b.truncate(size_b);
+        assert_eq!(outgoing_b, forwarded_b);
+        assert_ne!(
+            worker_a, worker_b,
+            "the two users must own independent relay workers"
+        );
+
+        echo.send_to(&outgoing_a, worker_a).await.unwrap();
+        echo.send_to(&outgoing_b, worker_b).await.unwrap();
+        let mut reply_a = vec![0u8; 4096];
+        let (size_a, source_a) = timeout(Duration::from_secs(2), client_a.recv_from(&mut reply_a))
+            .await
+            .expect("user A must receive its own reply")
+            .unwrap();
+        assert_eq!(source_a, relay_addr);
+        assert_eq!(&reply_a[..size_a], outgoing_a.as_slice());
+        let mut reply_b = vec![0u8; 4096];
+        let (size_b, source_b) = timeout(Duration::from_secs(2), client_b.recv_from(&mut reply_b))
+            .await
+            .expect("user B must receive its own reply")
+            .unwrap();
+        assert_eq!(source_b, relay_addr);
+        assert_eq!(&reply_b[..size_b], outgoing_b.as_slice());
+
+        stop_tx.send(true).unwrap();
+        server_task.await.unwrap().unwrap();
     }
 }

@@ -2,10 +2,10 @@
 //! `transport/internet/hysteria`: one HTTP/3 request authenticates a QUIC
 //! connection, whose streams then carry TCP and whose datagrams carry UDP.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -211,11 +211,130 @@ pub struct Inbound {
     down: u64,
     quic: Params,
     udp_mask: UdpMask,
+    /// Shared by all QUIC connections of this inbound.
+    defrag: Arc<DefragBudget>,
 }
 
 pub struct StartedInbound {
     pub endpoints: Vec<quinn::Endpoint>,
     pub tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+}
+
+/// Hysteria QUIC endpoints whose sockets are already bound. Used by reload to
+/// validate a replacement listener before stopping the current one; sockets
+/// for addresses still owned by the old listener are bound in `start`.
+pub struct PreparedInbound {
+    inbound: Arc<Inbound>,
+    endpoints: HashMap<SocketAddr, quinn::Endpoint>,
+}
+
+impl PreparedInbound {
+    pub fn inbound(&self) -> &Arc<Inbound> {
+        &self.inbound
+    }
+
+    fn bind_address(&mut self, address: SocketAddr) -> Result<()> {
+        if self.endpoints.contains_key(&address) {
+            return Ok(());
+        }
+        let inbound = self.inbound.clone();
+        let endpoint = quic::listen_with(
+            address,
+            inbound.server_config(Arc::default())?,
+            &inbound.udp_mask,
+            inbound.socket_options.mark as u32,
+            &inbound.socket_options.interface,
+            inbound.socket_options.v6only,
+        )?;
+        self.endpoints.insert(address, endpoint);
+        Ok(())
+    }
+
+    pub fn start(
+        mut self,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<StartedInbound> {
+        let inbound = self.inbound.clone();
+        // Bind addresses that were retained by the old listener after it has
+        // stopped. Do this for every address before spawning even one loop.
+        for address in &inbound.addresses {
+            self.bind_address(*address)?;
+        }
+        let mut endpoints = Vec::with_capacity(inbound.addresses.len());
+        for address in &inbound.addresses {
+            if let Some(endpoint) = self.endpoints.remove(address) {
+                endpoints.push(endpoint);
+            }
+        }
+        let mut handles = Vec::new();
+        for endpoint in endpoints.clone() {
+            let inbound = inbound.clone();
+            let backend = backend.clone();
+            let traffic = traffic.clone();
+            let shutdown = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                crate::log::info(
+                    "proxy/hysteria/inbound",
+                    &format!(
+                        "listening UDP on {} [{}]",
+                        endpoint.local_addr()?,
+                        crate::state::display_tag(&inbound.tag)
+                    ),
+                );
+                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+                let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
+                let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+                loop {
+                    let incoming = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        next = endpoint.accept() => {
+                            let Some(incoming) = next else {
+                                break;
+                            };
+                            incoming
+                        }
+                    };
+                    let peer = canonical_address(incoming.remote_address());
+                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                        incoming.refuse();
+                        continue;
+                    }
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let active = traffic.metrics.track_connection(&counters);
+                    let (inbound, backend, traffic) =
+                        (inbound.clone(), backend.clone(), traffic.clone());
+                    let listener = canonical_address(endpoint.local_addr()?);
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let _active = active;
+                        let tag = inbound.tag.clone();
+                        if let Err(error) =
+                            connection(incoming, listener, inbound, backend, traffic).await
+                        {
+                            crate::inbound_pipeline::log_inbound_error(
+                                &tag,
+                                "hysteria2",
+                                Some(peer),
+                                "session",
+                                &error,
+                            );
+                        }
+                    });
+                }
+                bail!("Hysteria endpoint closed")
+            }));
+        }
+        Ok(StartedInbound {
+            endpoints,
+            tasks: handles,
+        })
+    }
 }
 
 impl Inbound {
@@ -311,6 +430,7 @@ impl Inbound {
             down,
             quic,
             udp_mask,
+            defrag: Arc::new(DefragBudget::default()),
         })
     }
 
@@ -382,92 +502,32 @@ impl Inbound {
         Ok(())
     }
 
+    /// Binds the QUIC endpoints that are free now. Addresses in `deferred`
+    /// belong to the old listener and are bound by [`PreparedInbound::start`]
+    /// after it has stopped.
+    pub(crate) fn prepare(self, deferred: &HashSet<SocketAddr>) -> Result<PreparedInbound> {
+        let inbound = Arc::new(self);
+        let mut prepared = PreparedInbound {
+            inbound,
+            endpoints: HashMap::new(),
+        };
+        let addresses = prepared.inbound.addresses.clone();
+        for address in addresses {
+            if !deferred.contains(&address) {
+                prepared.bind_address(address)?;
+            }
+        }
+        Ok(prepared)
+    }
+
     pub fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<StartedInbound> {
-        // Bind every QUIC endpoint before spawning any accept loop: a range
-        // that is only partially free must not leave half its ports listening.
-        let mut endpoints = Vec::new();
-        for address in &self.addresses {
-            endpoints.push(quic::listen_with(
-                *address,
-                self.server_config(Arc::default())?,
-                &self.udp_mask,
-                self.socket_options.mark as u32,
-                &self.socket_options.interface,
-                self.socket_options.v6only,
-            )?);
-        }
-        let inbound = Arc::new(self);
-        let mut handles = Vec::new();
-        for endpoint in endpoints.clone() {
-            let inbound = inbound.clone();
-            let backend = backend.clone();
-            let traffic = traffic.clone();
-            let shutdown = shutdown.clone();
-            handles.push(tokio::spawn(async move {
-                crate::log::info(
-                    "proxy/hysteria/inbound",
-                    &format!(
-                        "listening UDP on {} [{}]",
-                        endpoint.local_addr()?,
-                        crate::state::display_tag(&inbound.tag)
-                    ),
-                );
-                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-                let counters = traffic.metrics.inbound_counters(&inbound.tag, "hysteria2");
-                let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
-                loop {
-                    let incoming = tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return Ok(()),
-                        next = endpoint.accept() => {
-                            let Some(incoming) = next else {
-                                break;
-                            };
-                            incoming
-                        }
-                    };
-                    let peer = canonical_address(incoming.remote_address());
-                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-                        incoming.refuse();
-                        continue;
-                    }
-                    let Ok(slot) = slots.clone().try_acquire_owned() else {
-                        incoming.refuse();
-                        continue;
-                    };
-                    let active = traffic.metrics.track_connection(&counters);
-                    let (inbound, backend, traffic) =
-                        (inbound.clone(), backend.clone(), traffic.clone());
-                    let listener = canonical_address(endpoint.local_addr()?);
-                    tokio::spawn(async move {
-                        let _slot = slot;
-                        let _active = active;
-                        let tag = inbound.tag.clone();
-                        if let Err(error) =
-                            connection(incoming, listener, inbound, backend, traffic).await
-                        {
-                            crate::inbound_pipeline::log_inbound_error(
-                                &tag,
-                                "hysteria2",
-                                Some(peer),
-                                "session",
-                                &error,
-                            );
-                        }
-                    });
-                }
-                bail!("Hysteria endpoint closed")
-            }));
-        }
-        Ok(StartedInbound {
-            endpoints,
-            tasks: handles,
-        })
+        self.prepare(&HashSet::new())?
+            .start(backend, traffic, shutdown)
     }
 }
 
@@ -978,23 +1038,131 @@ impl Datagram {
     }
 }
 
-const MAX_DEFRAG_BYTES: usize = 1 << 20;
+/// One UDP packet can be at most 65 535 bytes; a partial packet never needs
+/// more than that.
+const MAX_DEFRAG_BYTES: usize = 65_536;
+/// Budget for all unfinished Hysteria fragments of one inbound. Whole UDP
+/// datagrams never enter the budget: they are forwarded immediately.
+const MAX_DEFRAG_TOTAL_BYTES: usize = 8 << 20;
+const MAX_DEFRAG_PARTIALS: usize = 256;
 const DEFRAG_TTL: Duration = Duration::from_secs(5);
+const DEFRAG_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct DefragBudgetState {
+    bytes: usize,
+    partials: usize,
+}
+
+/// Shared by every UDP session of one Hysteria inbound. It bounds both the
+/// bytes held by unfinished fragments and the number of active partial
+/// packets, so one authenticated connection cannot multiply the old 1 MiB
+/// per-session cap by `MAX_UDP_SESSIONS` and exhaust memory.
+#[derive(Default)]
+struct DefragBudget {
+    state: Mutex<DefragBudgetState>,
+    dropped: AtomicU64,
+}
+
+impl DefragBudget {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DefragBudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note_drop(&self) {
+        self.dropped.fetch_add(1, Relaxed);
+    }
+
+    fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Relaxed)
+    }
+
+    fn try_start(&self) -> bool {
+        let mut state = self.lock();
+        if state.partials >= MAX_DEFRAG_PARTIALS {
+            drop(state);
+            self.note_drop();
+            return false;
+        }
+        state.partials += 1;
+        true
+    }
+
+    fn release_partial(&self) {
+        let mut state = self.lock();
+        state.partials = state.partials.saturating_sub(1);
+    }
+
+    fn try_grow(&self, bytes: usize) -> bool {
+        let mut state = self.lock();
+        if state.bytes.saturating_add(bytes) > MAX_DEFRAG_TOTAL_BYTES {
+            drop(state);
+            self.note_drop();
+            return false;
+        }
+        state.bytes += bytes;
+        true
+    }
+
+    fn shrink(&self, bytes: usize) {
+        let mut state = self.lock();
+        state.bytes = state.bytes.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    fn usage(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.bytes, state.partials)
+    }
+}
 
 /// Collects the fragments of one packet at a time, as Xray does.
-#[derive(Default)]
 pub(crate) struct Defragmenter {
     packet: u16,
     parts: Vec<Option<Bytes>>,
     bytes: usize,
     started: Option<tokio::time::Instant>,
+    budget: Arc<DefragBudget>,
+}
+
+impl Default for Defragmenter {
+    fn default() -> Self {
+        Self::new(Arc::new(DefragBudget::default()))
+    }
 }
 
 impl Defragmenter {
+    fn new(budget: Arc<DefragBudget>) -> Self {
+        Self {
+            packet: 0,
+            parts: Vec::new(),
+            bytes: 0,
+            started: None,
+            budget,
+        }
+    }
+
     fn reset(&mut self) {
+        if !self.parts.is_empty() {
+            self.budget.release_partial();
+        }
+        self.budget.shrink(self.bytes);
         self.parts.clear();
         self.bytes = 0;
         self.started = None;
+    }
+
+    /// Drops a partial packet after [`DEFRAG_TTL`] even if no further fragment
+    /// for it arrives. Called before every datagram and by the periodic sweep.
+    fn expire(&mut self, now: tokio::time::Instant) {
+        if self
+            .started
+            .is_some_and(|started| now.duration_since(started) >= DEFRAG_TTL)
+        {
+            self.reset();
+        }
     }
 
     pub fn push(&mut self, datagram: &Datagram) -> Option<Bytes> {
@@ -1014,6 +1182,8 @@ impl Defragmenter {
         count: u8,
         data: Bytes,
     ) -> Option<Bytes> {
+        let now = tokio::time::Instant::now();
+        self.expire(now);
         if count <= 1 {
             // A whole datagram is not part of the packet being assembled;
             // dropping the partial packet here would lose it for good.
@@ -1022,25 +1192,34 @@ impl Defragmenter {
         if fragment >= count {
             return None;
         }
-        let now = tokio::time::Instant::now();
         let stale = self
             .started
             .is_none_or(|started| now.duration_since(started) >= DEFRAG_TTL);
         if stale || packet != self.packet || self.parts.len() != usize::from(count) {
+            self.reset();
+            if !self.budget.try_start() {
+                return None;
+            }
             self.packet = packet;
             self.parts = vec![None; usize::from(count)];
-            self.bytes = 0;
             self.started = Some(now);
         }
         let index = usize::from(fragment);
-        if let Some(old) = &self.parts[index] {
-            self.bytes = self.bytes.saturating_sub(old.len());
-        }
-        self.bytes += data.len();
-        if self.bytes > MAX_DEFRAG_BYTES {
+        let old = self.parts[index].as_ref().map_or(0, Bytes::len);
+        let new_bytes = self.bytes.saturating_sub(old).saturating_add(data.len());
+        if new_bytes > MAX_DEFRAG_BYTES {
+            self.budget.note_drop();
             self.reset();
             return None;
         }
+        if new_bytes > self.bytes {
+            if !self.budget.try_grow(new_bytes - self.bytes) {
+                return None;
+            }
+        } else if new_bytes < self.bytes {
+            self.budget.shrink(self.bytes - new_bytes);
+        }
+        self.bytes = new_bytes;
         self.parts[index] = Some(data);
         if self.parts.iter().any(Option::is_none) {
             return None;
@@ -1050,9 +1229,17 @@ impl Defragmenter {
         for part in self.parts.drain(..) {
             data.put_slice(&part.unwrap());
         }
+        self.budget.shrink(total);
+        self.budget.release_partial();
         self.bytes = 0;
         self.started = None;
         Some(data.freeze())
+    }
+}
+
+impl Drop for Defragmenter {
+    fn drop(&mut self) {
+        self.reset();
     }
 }
 
@@ -1082,11 +1269,31 @@ impl Uplink {
 async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) -> Result<()> {
     let mut sessions = HashMap::<u32, Uplink>::new();
     let mut relays = JoinSet::new();
+    let mut sweep = tokio::time::interval(DEFRAG_SWEEP_INTERVAL);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    sweep.tick().await;
     loop {
         let data = tokio::select! {
             data = connection.read_datagram() => data?,
             Some(_) = relays.join_next() => {
                 sessions.retain(|_, uplink| !uplink.packets.is_closed());
+                continue;
+            }
+            _ = sweep.tick() => {
+                let now = tokio::time::Instant::now();
+                for uplink in sessions.values_mut() {
+                    uplink.fragments.expire(now);
+                }
+                let dropped = session.inbound.defrag.take_dropped();
+                if dropped > 0 {
+                    crate::log::warn(
+                        "proxy/hysteria/inbound",
+                        &format!(
+                            "dropped {dropped} oversized or incomplete UDP fragment(s) [{}]",
+                            crate::state::display_tag(&session.inbound.tag)
+                        ),
+                    );
+                }
                 continue;
             }
         };
@@ -1110,6 +1317,7 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
                 // carries replies and watches the idle time.
                 let (packets, input) = mpsc::channel(64);
                 let activity = Arc::new(Activity::new());
+                let defrag = session.inbound.defrag.clone();
                 let (connection, session, id) =
                     (connection.clone(), session.clone(), datagram.session);
                 let relay_activity = activity.clone();
@@ -1126,7 +1334,7 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
                 });
                 let uplink = Uplink {
                     packets,
-                    fragments: Defragmenter::default(),
+                    fragments: Defragmenter::new(defrag),
                     activity,
                     last: None,
                 };
@@ -1171,6 +1379,10 @@ pub(crate) struct Replies {
     /// Packet ids of fragmented replies, and the last source address as
     /// sent: replies of a session mostly come from one address.
     state: std::sync::Mutex<(u16, Option<(Target, Arc<str>)>)>,
+    /// Serializes whole fragmented replies. The receiver's defragmenter holds
+    /// one packet at a time, so fragments of another reply must not be queued
+    /// between ours while a send is waiting for room.
+    fragment_gate: tokio::sync::Mutex<()>,
     /// Set when a reply could not be queued: the session ends, as it did
     /// when replies had a task of their own.
     failed: tokio::sync::Notify,
@@ -1183,9 +1395,8 @@ impl Replies {
         let Some(limit) = self.connection.max_datagram_size() else {
             return Ok(());
         };
-        let (next, address) = {
+        let address = {
             let mut state = self.state.lock().unwrap();
-            state.0 = state.0.wrapping_add(1).max(1);
             if state
                 .1
                 .as_ref()
@@ -1193,23 +1404,38 @@ impl Replies {
             {
                 state.1 = Some((reply.target.clone(), reply.target.authority().into()));
             }
-            (state.0, state.1.as_ref().expect("reply address").1.clone())
+            state.1.as_ref().expect("reply address").1.clone()
         };
         if let Some(whole) = encode_whole(self.id, &address, &reply.data, limit) {
             return self.queue(whole).await;
         }
-        let datagram = Datagram {
-            session: self.id,
-            packet: 0,
-            fragment: 0,
-            count: 1,
-            address: address.to_string(),
-            data: reply.data.into(),
-        };
-        for part in datagram.fragments(limit, next) {
-            self.queue(part.encode()).await?;
-        }
-        Ok(())
+        // Packet ids belong only to fragmented replies. Allocate one and send
+        // every fragment under the same gate, including queue backpressure.
+        send_fragmented(
+            &self.fragment_gate,
+            || {
+                let next = {
+                    let mut state = self.state.lock().unwrap();
+                    state.0 = state.0.wrapping_add(1).max(1);
+                    state.0
+                };
+                let datagram = Datagram {
+                    session: self.id,
+                    packet: 0,
+                    fragment: 0,
+                    count: 1,
+                    address: address.to_string(),
+                    data: reply.data.into(),
+                };
+                datagram
+                    .fragments(limit, next)
+                    .into_iter()
+                    .map(|fragment| fragment.encode())
+                    .collect()
+            },
+            |part| self.queue(part),
+        )
+        .await
     }
 
     /// Queues a datagram, waiting for room; a failure ends the session (a
@@ -1222,6 +1448,26 @@ impl Replies {
         }
         result.map_err(drop)
     }
+}
+
+/// Sends one fragmented reply while holding the session's fragment gate.
+/// `prepare` runs under the gate too, so packet-id allocation order matches
+/// the order in which complete replies reach the connection.
+async fn send_fragmented<P, F, Fut>(
+    gate: &tokio::sync::Mutex<()>,
+    prepare: P,
+    mut queue: F,
+) -> Result<(), ()>
+where
+    P: FnOnce() -> Vec<Bytes>,
+    F: FnMut(Bytes) -> Fut,
+    Fut: Future<Output = Result<(), ()>>,
+{
+    let _gate = gate.lock().await;
+    for part in prepare() {
+        queue(part).await?;
+    }
+    Ok(())
 }
 
 async fn udp_session(
@@ -1244,6 +1490,7 @@ async fn udp_session(
         id,
         activity: activity.clone(),
         state: Default::default(),
+        fragment_gate: tokio::sync::Mutex::new(()),
         failed: tokio::sync::Notify::new(),
     });
     tokio::select! {
@@ -1496,6 +1743,66 @@ mod tests {
     }
 
     #[test]
+    fn defrag_budget_is_shared_and_bounded() {
+        let budget = Arc::new(DefragBudget::default());
+        let piece = MAX_DEFRAG_TOTAL_BYTES / MAX_DEFRAG_PARTIALS;
+        let mut defrag = Vec::new();
+        for _ in 0..MAX_DEFRAG_PARTIALS {
+            let mut one = Defragmenter::new(budget.clone());
+            assert!(
+                one.push_part(1, 0, 2, Bytes::from(vec![0u8; piece]))
+                    .is_none()
+            );
+            defrag.push(one);
+        }
+        assert_eq!(
+            budget.usage(),
+            (MAX_DEFRAG_TOTAL_BYTES, MAX_DEFRAG_PARTIALS)
+        );
+
+        let mut extra = Defragmenter::new(budget.clone());
+        assert!(extra.push_part(2, 0, 2, Bytes::from_static(b"x")).is_none());
+        assert!(extra.parts.is_empty());
+        assert_eq!(
+            budget.usage(),
+            (MAX_DEFRAG_TOTAL_BYTES, MAX_DEFRAG_PARTIALS)
+        );
+
+        drop(defrag);
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
+    fn defrag_budget_is_released_when_a_packet_completes() {
+        let budget = Arc::new(DefragBudget::default());
+        let mut one = Defragmenter::new(budget.clone());
+        assert!(
+            one.push_part(1, 0, 2, Bytes::from_static(b"left"))
+                .is_none()
+        );
+        assert_eq!(budget.usage(), (4, 1));
+        assert_eq!(
+            one.push_part(1, 1, 2, Bytes::from_static(b"right")),
+            Some(Bytes::from_static(b"leftright"))
+        );
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_datagram_expires_a_stale_partial() {
+        let budget = Arc::new(DefragBudget::default());
+        let mut one = Defragmenter::new(budget.clone());
+        assert!(one.push_part(1, 0, 2, Bytes::from_static(b"a")).is_none());
+        assert_eq!(budget.usage(), (1, 1));
+        tokio::time::advance(DEFRAG_TTL + Duration::from_secs(1)).await;
+        assert_eq!(
+            one.push_part(2, 0, 1, Bytes::from_static(b"whole")),
+            Some(Bytes::from_static(b"whole"))
+        );
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
     fn a_whole_datagram_between_fragments_does_not_drop_the_partial_packet() {
         let mut defragmenter = Defragmenter::default();
         let first = Datagram {
@@ -1617,6 +1924,80 @@ mod tests {
         assert!(uplink.target(Bytes::from_static(b"a.test")).is_none());
         // A bad address does not replace the cached one.
         assert_eq!(uplink.target(Bytes::from_static(b"a.test:443")).unwrap(), b);
+    }
+
+    #[tokio::test]
+    async fn concurrent_fragmented_replies_are_not_interleaved() {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let (queued, mut wire) = mpsc::channel::<Bytes>(64);
+        let payload = |byte: u8| vec![byte; 700];
+        let parts = |session: u32, packet: u16, data: Vec<u8>| {
+            Datagram {
+                session,
+                packet: 0,
+                fragment: 0,
+                count: 1,
+                address: "example.test:53".into(),
+                data: data.into(),
+            }
+            .fragments(160, packet)
+            .into_iter()
+            .map(|fragment| {
+                assert!(fragment.count > 1, "the reply must be fragmented");
+                fragment.encode()
+            })
+            .collect::<Vec<_>>()
+        };
+        let send = |parts: Vec<Bytes>| {
+            let gate = gate.clone();
+            let queued = queued.clone();
+            async move {
+                send_fragmented(
+                    &gate,
+                    || parts,
+                    |part| {
+                        let queued = queued.clone();
+                        async move {
+                            tokio::task::yield_now().await;
+                            queued.send(part).await.map_err(drop)
+                        }
+                    },
+                )
+                .await
+            }
+        };
+        let first = parts(7, 41, payload(0x11));
+        let second = parts(7, 42, payload(0x22));
+        let (one, two) = tokio::join!(send(first), send(second));
+        assert_eq!(one, Ok(()));
+        assert_eq!(two, Ok(()));
+        drop(queued);
+
+        let mut received = Vec::new();
+        while let Some(datagram) = wire.recv().await {
+            received.push(RawDatagram::parse(datagram).expect("encoded datagram"));
+        }
+        assert!(
+            received.windows(2).all(|pair| {
+                pair[0].packet == pair[1].packet || pair[0].fragment + 1 == pair[0].count
+            }),
+            "fragments of two replies were interleaved"
+        );
+        let mut reassembler = Defragmenter::default();
+        let mut whole = Vec::new();
+        for datagram in received {
+            if let Some(data) = reassembler.push_part(
+                datagram.packet,
+                datagram.fragment,
+                datagram.count,
+                datagram.data,
+            ) {
+                whole.push(data);
+            }
+        }
+        assert_eq!(whole.len(), 2);
+        assert!(whole.iter().any(|data| *data == payload(0x11)));
+        assert!(whole.iter().any(|data| *data == payload(0x22)));
     }
 
     #[tokio::test(start_paused = true)]

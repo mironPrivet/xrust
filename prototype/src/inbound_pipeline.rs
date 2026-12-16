@@ -8,9 +8,11 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use ipnet::IpNet;
 use socket2::{SockRef, TcpKeepalive};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
+use xcommon::finalmask::proxy_protocol::HeaderParser;
 
 use crate::log::{self, Level};
 use crate::metrics::{ActiveConnGuard, InboundCounters};
@@ -222,6 +224,38 @@ pub async fn read_proxy_protocol(
     Ok((canonical_address(source), canonical_address(destination)))
 }
 
+/// Reads the finalmask PROXY header before the stream wrapper is created, so
+/// the effective peer is known before transport/TLS setup and routing.
+/// The finalmask parser is used here (not the legacy one) so the accepted
+/// header set, bounds and `LOCAL`/`UNKNOWN` handling stay identical.
+pub async fn read_finalmask_proxy_header(
+    socket: &mut TcpStream,
+    peer: SocketAddr,
+    listen_address: SocketAddr,
+    trusted: &[IpNet],
+) -> Result<Option<SocketAddr>> {
+    ensure!(
+        !trusted.is_empty(),
+        "finalmask proxy-protocol requires trustedProxyProtocolSources"
+    );
+    ensure!(
+        (listen_address.ip().is_loopback() && peer.ip().is_loopback())
+            || trusted.iter().any(|network| network.contains(&peer.ip())),
+        "PROXY protocol sender is not trusted"
+    );
+    let source = timeout(CONNECT_TIMEOUT, async {
+        let mut parser = HeaderParser::new();
+        let mut byte = [0u8; 1];
+        while !parser.is_done() {
+            socket.read_exact(&mut byte).await?;
+            let _ = parser.feed(&byte)?;
+        }
+        Ok::<_, anyhow::Error>(parser.source())
+    })
+    .await??;
+    Ok(source.map(canonical_address))
+}
+
 /// Emits a structured inbound diagnostic event respecting `log.maskAddress` and
 /// per-inbound `log.inbounds[]` configuration.
 pub fn log_inbound_event(
@@ -294,6 +328,40 @@ mod tests {
         assert_eq!(log.record(start + Duration::from_secs(2)), None);
         // Drops at +1s, +2s and +6s have accumulated since the first report.
         assert_eq!(log.record(start + Duration::from_secs(6)), Some(3));
+    }
+
+    #[tokio::test]
+    async fn finalmask_proxy_header_is_read_and_trusted() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut client = TcpStream::connect(addr).await?;
+        let (mut server, accepted) = listener.accept().await?;
+        let trusted = ["127.0.0.1/32".parse::<IpNet>()?];
+        client
+            .write_all(b"PROXY TCP4 203.0.113.7 127.0.0.1 4321 443\r\npayload")
+            .await?;
+        let source = read_finalmask_proxy_header(&mut server, accepted, addr, &trusted).await?;
+        assert_eq!(source, Some("203.0.113.7:4321".parse()?));
+        let mut rest = [0u8; 7];
+        server.read_exact(&mut rest).await?;
+        assert_eq!(&rest, b"payload");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let public = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            addr.port(),
+        );
+        let _client = TcpStream::connect(addr).await?;
+        let (mut server, accepted) = listener.accept().await?;
+        let wrong = ["10.0.0.0/8".parse::<IpNet>()?];
+        let error = read_finalmask_proxy_header(&mut server, accepted, public, &wrong)
+            .await
+            .expect_err("untrusted finalmask PROXY sender must be refused");
+        assert!(format!("{error:#}").contains("not trusted"), "{error:#}");
+        Ok(())
     }
 
     #[tokio::test]

@@ -85,14 +85,24 @@ impl Api {
     fn alter_shadowsocks(
         &self,
         users: &crate::shadowsocks::Users,
-        modern: Option<crate::ss2022::Method>,
+        modern: Option<crate::shadowsocks::ModernInfo>,
         operation: TypedMessage,
     ) -> Result<Response<AlterInboundResponse>, Status> {
         let mut users = users.write().unwrap();
         // Xray: the 2022 relay server is not a UserManager.
-        if users.values().any(|client| client.is_relay()) {
+        if modern.is_some_and(crate::shadowsocks::ModernInfo::is_relay)
+            || users.values().any(|client| client.is_relay())
+        {
             return Err(Status::unimplemented(
                 "Shadowsocks 2022 relay inbound does not support user changes",
+            ));
+        }
+        // Single-key AES-2022 and ChaCha-2022 authenticate the server key, not
+        // a mutable user list. Removing the sole built-in client would break
+        // the listener, and an added client would never be used.
+        if modern.is_some_and(|info| !info.supports_user_management()) {
+            return Err(Status::unimplemented(
+                "Shadowsocks 2022 single-user inbound does not support user changes",
             ));
         }
         match operation.r#type.as_str() {
@@ -103,14 +113,6 @@ impl Api {
                 let account = user
                     .account
                     .ok_or_else(|| Status::invalid_argument("account missing"))?;
-                // Xray: only the multi-user 2022 inbound is a UserManager; the
-                // 2022-blake3-chacha20-poly1305 server never has a user list.
-                // (Single-key aes servers need `Modern::many`, private to shadowsocks.rs.)
-                if modern.is_some_and(|method| method.is_chacha()) {
-                    return Err(Status::unimplemented(
-                        "Shadowsocks 2022 single-user inbound does not support AddUser",
-                    ));
-                }
                 let expected = match modern {
                     Some(_) => crate::ss2022::ACCOUNT_TYPE,
                     None => crate::shadowsocks::ACCOUNT_TYPE,
@@ -121,8 +123,8 @@ impl Api {
                     ));
                 }
                 let client = match modern {
-                    Some(method) => crate::shadowsocks::Client::modern(
-                        method,
+                    Some(info) => crate::shadowsocks::Client::modern(
+                        info.method(),
                         user.email,
                         decode::<crate::shadowsocks::ModernAccount>(&account.value)?.key,
                     ),
@@ -303,7 +305,7 @@ impl Api {
         tag: &str,
     ) -> Option<(
         Arc<crate::shadowsocks::Users>,
-        Option<crate::ss2022::Method>,
+        Option<crate::shadowsocks::ModernInfo>,
     )> {
         if let Some(dyn_in) = self.state.dynamic_inbounds.read().unwrap().get(tag)
             && let Some(users) = &dyn_in.ss_users
@@ -327,6 +329,32 @@ fn api_visible_tag(tag: &str) -> Result<(), Status> {
         return Err(Status::not_found("unknown inbound"));
     }
     Ok(())
+}
+
+/// Why a Shadowsocks inbound may not expose its internal credentials as an
+/// API user list. Relays carry destinations, and single-key 2022 listeners
+/// hold one built-in server credential that is not a manageable user.
+fn shadowsocks_user_listing_error(
+    users: &crate::shadowsocks::Users,
+    modern: Option<crate::shadowsocks::ModernInfo>,
+) -> Option<Status> {
+    if modern.is_some_and(crate::shadowsocks::ModernInfo::is_relay)
+        || users
+            .read()
+            .unwrap()
+            .values()
+            .any(|client| client.is_relay())
+    {
+        return Some(Status::unimplemented(
+            "Shadowsocks 2022 relay inbound does not support user listing",
+        ));
+    }
+    if modern.is_some_and(|info| !info.supports_user_management()) {
+        return Some(Status::unimplemented(
+            "Shadowsocks 2022 single-user inbound does not support user listing",
+        ));
+    }
+    None
 }
 
 /// Xray's `Del` validators refuse an empty email; `GetInboundUsers` uses it
@@ -1739,7 +1767,7 @@ fn pb_shadowsocks_inbound(config: &PbSsInbound) -> Result<serde_json::Value, Sta
         })
         .collect::<Result<Vec<_>, Status>>()?;
     let mut settings = serde_json::json!({
-        "network": pb_networks(&config.network),
+        "network": pb_networks(&config.network)?,
         "clients": clients,
     });
     if config.users.is_empty() {
@@ -1752,26 +1780,35 @@ fn pb_shadowsocks_inbound(config: &PbSsInbound) -> Result<serde_json::Value, Sta
     }))
 }
 
-fn pb_networks(networks: &[i32]) -> String {
+/// Decodes Xray's typed `Network` enum list. Only TCP (2) and UDP (3) are
+/// defined for these inbounds; an unknown value is an error instead of being
+/// dropped and silently changing the listener's transports. An empty list
+/// keeps the protocol's Xray default (TCP here).
+fn pb_networks(networks: &[i32]) -> Result<String, Status> {
     let mut parts = Vec::new();
-    for network in networks {
+    for &network in networks {
         match network {
             2 if !parts.contains(&"tcp") => parts.push("tcp"),
             3 if !parts.contains(&"udp") => parts.push("udp"),
-            _ => {}
+            2 | 3 => {}
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "unsupported network enum {other}; expected TCP (2) or UDP (3)"
+                )));
+            }
         }
     }
-    if parts.is_empty() {
+    Ok(if parts.is_empty() {
         "tcp".to_owned()
     } else {
         parts.join(",")
-    }
+    })
 }
 
 /// Xray's 2022 server configs default an empty network list to both TCP and UDP.
-fn pb_networks_both(networks: &[i32]) -> String {
+fn pb_networks_both(networks: &[i32]) -> Result<String, Status> {
     if networks.is_empty() {
-        "tcp,udp".to_owned()
+        Ok("tcp,udp".to_owned())
     } else {
         pb_networks(networks)
     }
@@ -1794,7 +1831,7 @@ fn pb_shadowsocks_2022_inbound(config: &PbSs2022Server) -> Result<serde_json::Va
             "method": config.method,
             "password": config.key,
             "email": config.email,
-            "network": pb_networks_both(&config.network),
+            "network": pb_networks_both(&config.network)?,
         },
     }))
 }
@@ -1825,7 +1862,7 @@ fn pb_shadowsocks_2022_multi_inbound(
         "settings": {
             "method": config.method,
             "password": config.key,
-            "network": pb_networks_both(&config.network),
+            "network": pb_networks_both(&config.network)?,
             "clients": clients,
         },
     }))
@@ -1869,11 +1906,7 @@ fn pb_shadowsocks_2022_relay_inbound(config: &PbSs2022Relay) -> Result<serde_jso
             }))
         })
         .collect::<Result<Vec<_>, Status>>()?;
-    let network = if config.network.is_empty() {
-        "tcp,udp".to_owned()
-    } else {
-        pb_networks(&config.network)
-    };
+    let network = pb_networks_both(&config.network)?;
     Ok(serde_json::json!({
         "protocol": "shadowsocks",
         "settings": {
@@ -1895,7 +1928,7 @@ fn pb_dokodemo_inbound(config: &PbDokodemo) -> Result<serde_json::Value, Status>
     let mut settings = serde_json::json!({
         "address": address,
         "port": config.rewrite_port,
-        "network": pb_networks(&config.allowed_networks),
+        "network": pb_networks(&config.allowed_networks)?,
         "followRedirect": config.follow_redirect,
     });
     if !config.port_map.is_empty() {
@@ -1914,11 +1947,23 @@ fn pb_socks_inbound(config: &PbSocksServer) -> Result<serde_json::Value, Status>
         .iter()
         .map(|(user, pass)| serde_json::json!({"user": user, "pass": pass}))
         .collect::<Vec<_>>();
-    let auth = if config.auth_type == 1 {
-        "password"
-    } else {
-        "noauth"
+    // Only the two enum values Xray defines for SocksServerConfig.auth_type
+    // are valid. Unknown values and the unset enum (-1) must never turn into
+    // an unauthenticated listener.
+    let auth = match config.auth_type {
+        0 => "noauth",
+        1 => "password",
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "unsupported SOCKS auth_type {other}; expected NO_AUTH (0) or PASSWORD (1)"
+            )));
+        }
     };
+    if auth == "password" && accounts.is_empty() {
+        return Err(Status::invalid_argument(
+            "SOCKS password authentication requires at least one account",
+        ));
+    }
     Ok(serde_json::json!({
         "protocol": "socks",
         "settings": {
@@ -2029,16 +2074,27 @@ fn dynamic_inbound_json(config: InboundHandlerConfig) -> Result<DynamicInboundCo
             .as_object_mut()
             .ok_or_else(|| Status::invalid_argument("inbound JSON must be an object"))?;
         for (key, value) in receiver.as_object().into_iter().flatten() {
-            if key == "streamSettings" && object.contains_key(key) {
-                continue;
-            }
+            // Receiver fields describe the listener that is actually bound:
+            // they win over stale embedded port/listen/transport/sniffing.
             object.insert(key.clone(), value.clone());
         }
     }
     let object = raw
         .as_object_mut()
         .ok_or_else(|| Status::invalid_argument("inbound JSON must be an object"))?;
+    // The request's handler tag is authoritative, even if the JSON carried an
+    // older embedded tag (and even when the handler is untagged).
     object.insert("tag".to_owned(), serde_json::json!(tag));
+    // JSON handlers are listed as the normalized config that was applied, so
+    // a ListInbounds -> RemoveInbound -> AddInbound round-trip rebuilds the
+    // same listener instead of losing fields supplied by receiver_settings.
+    // Typed handlers keep their protobuf bytes and receiver separately.
+    let proxy_value = if is_json {
+        serde_json::to_vec(&raw)
+            .map_err(|err| Status::invalid_argument(format!("cannot encode inbound JSON: {err}")))?
+    } else {
+        proxy_value
+    };
     Ok(DynamicInboundConfig {
         tag,
         raw,
@@ -2107,7 +2163,7 @@ impl HandlerService for Api {
         &self,
         request: Request<AddInboundRequest>,
     ) -> Result<Response<AddInboundResponse>, Status> {
-        let mut inbound = request
+        let inbound = request
             .into_inner()
             .inbound
             .ok_or_else(|| Status::invalid_argument("inbound config missing"))?;
@@ -2117,9 +2173,13 @@ impl HandlerService for Api {
             ));
         }
         if inbound.tag.is_empty() {
-            // Xray keeps untagged handlers in a separate list; here the map
-            // key is private and `display_tag` reports the empty tag.
-            inbound.tag = crate::state::new_untagged_tag();
+            // Dynamic inbounds are addressed by tag for List/Remove and user
+            // management. An invisible private key would leave a listener that
+            // the API created but can never remove. Config-file untagged
+            // inbounds remain supported.
+            return Err(Status::invalid_argument(
+                "dynamic inbound tag must not be empty; pass a non-empty tag to add or remove it",
+            ));
         }
         let _guard = self.state.mutations.lock().await;
         if self.is_removed(&inbound.tag) {
@@ -2594,16 +2654,9 @@ impl HandlerService for Api {
     ) -> Result<Response<GetInboundUserResponse>, Status> {
         let request = request.into_inner();
         api_visible_tag(&request.tag)?;
-        if let Some((users, _)) = self.shadowsocks_inbound(&request.tag) {
-            if users
-                .read()
-                .unwrap()
-                .values()
-                .any(|client| client.is_relay())
-            {
-                return Err(Status::unimplemented(
-                    "Shadowsocks 2022 relay inbound does not support user listing",
-                ));
+        if let Some((users, modern)) = self.shadowsocks_inbound(&request.tag) {
+            if let Some(error) = shadowsocks_user_listing_error(&users, modern) {
+                return Err(error);
             }
             let users = users
                 .read()
@@ -2694,16 +2747,9 @@ impl HandlerService for Api {
     ) -> Result<Response<GetInboundUsersCountResponse>, Status> {
         let tag = request.into_inner().tag;
         api_visible_tag(&tag)?;
-        let count = if let Some((users, _)) = self.shadowsocks_inbound(&tag) {
-            if users
-                .read()
-                .unwrap()
-                .values()
-                .any(|client| client.is_relay())
-            {
-                return Err(Status::unimplemented(
-                    "Shadowsocks 2022 relay inbound does not support user listing",
-                ));
+        let count = if let Some((users, modern)) = self.shadowsocks_inbound(&tag) {
+            if let Some(error) = shadowsocks_user_listing_error(&users, modern) {
+                return Err(error);
             }
             users.read().unwrap().len()
         } else if !self.is_removed(&tag)
@@ -3466,7 +3512,7 @@ mod tests {
                 "clients": serde_json::Value::Null,
             },
         });
-        api.add_inbound(Request::new(inbound_request("", config)))
+        api.add_inbound(Request::new(inbound_request("dynamic-ss", config)))
             .await
             .unwrap();
         tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -3489,40 +3535,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn untagged_inbounds_do_not_collide_and_list_as_empty_tags() {
+    async fn add_inbound_requires_a_tag_and_tagged_dynamic_roundtrip_works() {
         let (api, reloader) = listener_api();
         let user = uuid::Uuid::new_v4();
-        let mut ports = Vec::new();
-        for _ in 0..2 {
-            let port = free_tcp_port();
-            ports.push(port);
-            let config = serde_json::json!({
-                "protocol": "vless",
-                "listen": "127.0.0.1",
-                "port": port,
-                "settings": {
-                    "decryption": "none",
-                    "clients": [{"id": user.to_string(), "email": "u@test"}],
-                },
-            });
-            api.add_inbound(Request::new(inbound_request("", config)))
-                .await
-                .unwrap();
-        }
-        for port in &ports {
-            tokio::net::TcpStream::connect(("127.0.0.1", *port))
-                .await
-                .expect("untagged AddInbound must start a listener");
-        }
-        reloader
-            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+        let port = free_tcp_port();
+        let config = serde_json::json!({
+            "protocol": "vless",
+            "listen": "127.0.0.1",
+            "port": port,
+            "settings": {
+                "decryption": "none",
+                "clients": [{"id": user.to_string(), "email": "u@test"}],
+            },
+        });
+        let error = api
+            .add_inbound(Request::new(inbound_request("", config.clone())))
             .await
-            .expect("the private tags of untagged dynamic inbounds must survive replay");
-        for port in &ports {
-            tokio::net::TcpStream::connect(("127.0.0.1", *port))
-                .await
-                .expect("an untagged API inbound must survive a reload");
-        }
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("tag"), "{}", error.message());
+        assert!(
+            api.state.dynamic_inbounds.read().unwrap().is_empty(),
+            "a rejected empty tag must not leave a hidden dynamic inbound"
+        );
+        assert_refused(port).await;
+
+        api.add_inbound(Request::new(inbound_request("dyn-tagged", config)))
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tagged AddInbound must start a listener");
         let list = api
             .list_inbounds(Request::new(ListInboundsRequest {
                 is_only_tags: false,
@@ -3530,8 +3573,78 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(list.inbounds.len(), 2);
-        assert!(list.inbounds.iter().all(|inbound| inbound.tag.is_empty()));
+        assert_eq!(list.inbounds.len(), 1);
+        assert_eq!(list.inbounds[0].tag, "dyn-tagged");
+        assert!(list.inbounds.iter().all(|inbound| !inbound.tag.is_empty()));
+        // An unchanged dynamic inbound survives a config reload...
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the tagged dynamic inbound must survive reload");
+        // ...and RemoveInbound really stops it, including after another reload.
+        api.remove_inbound(Request::new(RemoveInboundRequest {
+            tag: "dyn-tagged".into(),
+        }))
+        .await
+        .unwrap();
+        assert_refused(port).await;
+        reloader
+            .reload_from_json(r#"{"outbounds":[{"tag":"DIRECT","protocol":"freedom"}]}"#)
+            .await
+            .unwrap();
+        assert_refused(port).await;
+        assert!(api.state.dynamic_inbounds.read().unwrap().is_empty());
+        assert!(
+            api.list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .inbounds
+            .is_empty()
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn configured_untagged_inbounds_still_start_and_list_with_empty_tag() {
+        let (api, reloader) = listener_api();
+        let user = uuid::Uuid::new_v4();
+        let port = free_tcp_port();
+        let config = serde_json::json!({
+            "inbounds": [{
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "u@test"}],
+                },
+            }],
+            "outbounds": [{"tag": "DIRECT", "protocol": "freedom"}],
+        });
+        reloader
+            .reload_from_json(&config.to_string())
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("an untagged inbound from the config file must still start");
+        let list = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.inbounds.len(), 1);
+        assert_eq!(list.inbounds[0].tag, "");
+        // Config untagged handlers keep their Xray listing; the API's
+        // tag-addressed Remove cannot address an empty tag.
         assert_eq!(
             api.remove_inbound(Request::new(RemoveInboundRequest { tag: String::new() }))
                 .await
@@ -3539,17 +3652,7 @@ mod tests {
                 .code(),
             tonic::Code::NotFound
         );
-        let keys: Vec<String> = api
-            .state
-            .dynamic_inbounds
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        for key in keys {
-            assert!(reloader.stop_inbound(&key).await);
-        }
+        reloader.stop_all().await;
     }
 
     #[tokio::test]
@@ -3757,6 +3860,136 @@ mod tests {
             .expect("a reload must restore a configured inbound");
     }
 
+    #[tokio::test]
+    async fn listed_json_inbound_keeps_receiver_fields_and_authoritative_tag() {
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let id = uuid::Uuid::new_v4();
+        let receiver = PbReceiverConfig {
+            port_list: Some(PbPortList {
+                range: vec![PbPortRange {
+                    from: u32::from(port),
+                    to: u32::from(port),
+                }],
+            }),
+            listen: Some(PbIpOrDomain {
+                address: Some(PbAddress::Ip(vec![127, 0, 0, 1])),
+            }),
+            ..Default::default()
+        };
+        let proxy_json = serde_json::json!({
+            "tag": "stale-embedded-tag",
+            "protocol": "vless",
+            "settings": {
+                "decryption": "none",
+                "clients": [{"id": id.to_string(), "email": "dyn@test"}],
+            },
+        });
+        let request = AddInboundRequest {
+            inbound: Some(InboundHandlerConfig {
+                tag: "live-tag".into(),
+                receiver_settings: Some(TypedMessage {
+                    r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                    value: receiver.encode_to_vec(),
+                }),
+                proxy_settings: Some(TypedMessage {
+                    r#type: "json".into(),
+                    value: serde_json::to_vec(&proxy_json).unwrap(),
+                }),
+            }),
+        };
+        api.add_inbound(Request::new(request)).await.unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("JSON handler combined with typed receiver must listen");
+
+        let listed = api
+            .list_inbounds(Request::new(ListInboundsRequest {
+                is_only_tags: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let handler = listed
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == "live-tag")
+            .expect("dynamic inbound listed")
+            .clone();
+        assert!(
+            handler.receiver_settings.is_some(),
+            "typed receiver settings must survive ListInbounds"
+        );
+        let proxy = handler.proxy_settings.as_ref().unwrap();
+        assert_eq!(proxy.r#type, "json");
+        let value: serde_json::Value = serde_json::from_slice(&proxy.value).unwrap();
+        assert_eq!(value["tag"], "live-tag");
+        assert!(
+            value.to_string().find("stale-embedded-tag").is_none(),
+            "embedded stale tag leaked into ListInbounds: {value}"
+        );
+        assert_eq!(value["port"], port.to_string());
+        assert_eq!(value["listen"], "127.0.0.1");
+
+        api.remove_inbound(Request::new(RemoveInboundRequest {
+            tag: "live-tag".into(),
+        }))
+        .await
+        .unwrap();
+        assert_refused(port).await;
+        api.add_inbound(Request::new(AddInboundRequest {
+            inbound: Some(handler),
+        }))
+        .await
+        .expect("listed config must be accepted by AddInbound again");
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("round-tripped inbound must bind the same listener");
+        reloader.stop_all().await;
+    }
+
+    #[test]
+    fn typed_socks_auth_type_is_strictly_validated() {
+        let noauth = PbSocksServer {
+            auth_type: 0,
+            accounts: HashMap::new(),
+            udp_enabled: false,
+        };
+        assert_eq!(
+            pb_socks_inbound(&noauth).unwrap()["settings"]["auth"],
+            "noauth"
+        );
+        for auth_type in [-1, 2, i32::MAX] {
+            let invalid = PbSocksServer {
+                auth_type,
+                accounts: HashMap::new(),
+                udp_enabled: false,
+            };
+            let error = pb_socks_inbound(&invalid).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{auth_type}");
+        }
+        let mut accounts = HashMap::new();
+        accounts.insert("user".to_owned(), "pass".to_owned());
+        let password = PbSocksServer {
+            auth_type: 1,
+            accounts: accounts.clone(),
+            udp_enabled: true,
+        };
+        let built = pb_socks_inbound(&password).unwrap();
+        assert_eq!(built["settings"]["auth"], "password");
+        assert_eq!(built["settings"]["accounts"].as_array().unwrap().len(), 1);
+        let missing_accounts = PbSocksServer {
+            auth_type: 1,
+            accounts: HashMap::new(),
+            udp_enabled: false,
+        };
+        assert_eq!(
+            pb_socks_inbound(&missing_accounts).unwrap_err().code(),
+            tonic::Code::InvalidArgument,
+            "password auth with no accounts must not become an open listener"
+        );
+    }
+
     #[test]
     fn typed_vless_receiver_settings_build_a_startable_config() {
         let receiver = PbReceiverConfig {
@@ -3886,6 +4119,106 @@ mod tests {
     }
 
     #[test]
+    fn typed_network_enums_reject_unknown_values_instead_of_defaulting() {
+        // Empty lists keep each protocol's Xray default.
+        assert_eq!(pb_networks(&[]).unwrap(), "tcp");
+        assert_eq!(pb_networks_both(&[]).unwrap(), "tcp,udp");
+        assert_eq!(pb_networks(&[2]).unwrap(), "tcp");
+        assert_eq!(pb_networks(&[3]).unwrap(), "udp");
+        assert_eq!(pb_networks(&[2, 3]).unwrap(), "tcp,udp");
+        assert_eq!(pb_networks(&[3, 2, 3]).unwrap(), "udp,tcp");
+        assert_eq!(pb_networks_both(&[2]).unwrap(), "tcp");
+        assert_eq!(pb_networks_both(&[3]).unwrap(), "udp");
+        assert_eq!(pb_networks_both(&[2, 3]).unwrap(), "tcp,udp");
+        for bad in [-1, 0, 1, 4, 99] {
+            assert_eq!(
+                pb_networks(&[bad]).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "pb_networks([{bad}])"
+            );
+            assert_eq!(
+                pb_networks_both(&[bad]).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "pb_networks_both([{bad}])"
+            );
+        }
+        // A valid value beside an unknown one must not hide the unknown enum.
+        let mixed_cases: &[&[i32]] = &[&[2, 4], &[4, 2], &[2, 3, 0]];
+        for mixed in mixed_cases {
+            let error = pb_networks(mixed).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(
+                error.message().contains("network enum"),
+                "{}",
+                error.message()
+            );
+        }
+
+        let ss = PbSsInbound {
+            users: Vec::new(),
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_inbound(&ss).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let single = PbSs2022Server {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            email: String::new(),
+            _level: 0,
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_2022_inbound(&single).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let multi = PbSs2022MultiUser {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            users: Vec::new(),
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_2022_multi_inbound(&multi)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let relay = PbSs2022Relay {
+            method: "2022-blake3-aes-128-gcm".into(),
+            key: RELAY_SERVER_KEY.into(),
+            destinations: vec![PbSs2022RelayDestination {
+                key: RELAY_USER_KEY.into(),
+                address: Some(PbIpOrDomain {
+                    address: Some(PbAddress::Domain("relay.test".into())),
+                }),
+                port: 1080,
+                email: "relay@test".into(),
+                level: 0,
+            }],
+            network: vec![4],
+        };
+        assert_eq!(
+            pb_shadowsocks_2022_relay_inbound(&relay)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let doko = PbDokodemo {
+            rewrite_address: None,
+            rewrite_port: 0,
+            port_map: HashMap::new(),
+            follow_redirect: false,
+            allowed_networks: vec![4],
+        };
+        assert_eq!(
+            pb_dokodemo_inbound(&doko).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
     fn typed_relay_inbound_builds_relay_json() {
         let config = PbSs2022Relay {
             method: "2022-blake3-aes-128-gcm".into(),
@@ -3938,6 +4271,8 @@ mod tests {
     async fn relay_inbound_rejects_user_listing_and_lists_as_relay() {
         let api = test_api(HashMap::new());
         let inbound = relay_inbound();
+        let modern = inbound.modern.as_ref().unwrap().info();
+        assert!(modern.is_relay() && !modern.supports_user_management());
         api.state
             .shadowsocks
             .write()
@@ -3947,7 +4282,7 @@ mod tests {
             .ss2022
             .write()
             .unwrap()
-            .insert("relay".into(), crate::ss2022::Method::Aes128);
+            .insert("relay".into(), modern);
 
         let list = api
             .list_inbounds(Request::new(ListInboundsRequest {
@@ -3981,6 +4316,48 @@ mod tests {
             .unwrap_err(),
         ] {
             assert_eq!(error.code(), tonic::Code::Unimplemented);
+        }
+
+        // A relay's entries are destinations: neither adding users nor
+        // removing a configured destination is a supported mutation.
+        for error in [
+            api.alter_inbound(Request::new(add_ss2022_req(
+                "relay",
+                "new@test",
+                RELAY_USER_KEY,
+            )))
+            .await
+            .unwrap_err(),
+            api.alter_inbound(Request::new(remove_user_req("relay", "relay@test")))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+            assert!(error.message().contains("relay"), "{}", error.message());
+        }
+        assert_eq!(inbound.users.read().unwrap().len(), 1);
+    }
+
+    fn add_ss2022_req(tag: &str, email: &str, key: &str) -> AlterInboundRequest {
+        let op = AddUserOperation {
+            user: Some(User {
+                level: 0,
+                email: email.to_owned(),
+                account: Some(TypedMessage {
+                    r#type: crate::ss2022::ACCOUNT_TYPE.into(),
+                    value: crate::shadowsocks::ModernAccount {
+                        key: key.to_owned(),
+                    }
+                    .encode_to_vec(),
+                }),
+            }),
+        };
+        AlterInboundRequest {
+            tag: tag.to_owned(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: op.encode_to_vec(),
+            }),
         }
     }
 
@@ -4113,14 +4490,31 @@ mod tests {
         );
 
         // chacha20 2022 has no user list: AddUser is unimplemented, as in Xray.
-        api.state.shadowsocks.write().unwrap().insert(
-            "ss-chacha".to_owned(),
-            Arc::new(RwLock::new(Default::default())),
+        let chacha = crate::shadowsocks::Inbound::parse(serde_json::json!({
+            "tag": "ss-chacha", "port": 18448, "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-chacha20-poly1305",
+                "password": key,
+                "email": "chacha@test",
+            },
+        }))
+        .unwrap();
+        let chacha_info = chacha.modern.as_ref().unwrap().info();
+        assert_eq!(
+            chacha_info.method(),
+            crate::ss2022::Method::ChaCha20Poly1305
         );
-        api.state.ss2022.write().unwrap().insert(
-            "ss-chacha".to_owned(),
-            crate::ss2022::Method::parse("2022-blake3-chacha20-poly1305").unwrap(),
-        );
+        assert!(!chacha_info.supports_user_management());
+        api.state
+            .shadowsocks
+            .write()
+            .unwrap()
+            .insert("ss-chacha".to_owned(), chacha.users.clone());
+        api.state
+            .ss2022
+            .write()
+            .unwrap()
+            .insert("ss-chacha".to_owned(), chacha_info);
         let op = AddUserOperation {
             user: Some(User {
                 level: 0,
@@ -4145,6 +4539,669 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(
+            status.message().contains("single-user"),
+            "{}",
+            status.message()
+        );
+
+        // The built-in single-key credential is not an API user: it cannot be
+        // removed and must not be exposed by either listing RPC.
+        let remove = api
+            .alter_inbound(Request::new(remove_user_req("ss-chacha", "CHACHA@TEST")))
+            .await
+            .unwrap_err();
+        assert_eq!(remove.code(), tonic::Code::Unimplemented);
+        assert!(
+            remove.message().contains("single-user"),
+            "{}",
+            remove.message()
+        );
+        for error in [
+            api.get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "ss-chacha".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+            api.get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "ss-chacha".into(),
+                email: "chacha@test".into(),
+            }))
+            .await
+            .unwrap_err(),
+            api.get_inbound_users_count(Request::new(GetInboundUserRequest {
+                tag: "ss-chacha".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+            assert!(
+                error.message().contains("single-user"),
+                "{}",
+                error.message()
+            );
+        }
+        assert_eq!(chacha.users.read().unwrap().len(), 1);
+    }
+
+    /// Opens a real Shadowsocks 2022 TCP request through the listener and
+    /// reports whether the authenticated target accepted the connection.
+    async fn ss2022_tcp_reaches_target(port: u16, keys: &crate::ss2022::Keys) -> bool {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (seen, seen_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_secs(2), target.accept()).await
+            {
+                use tokio::io::AsyncReadExt as _;
+                let mut byte = [0u8; 1];
+                let _ = socket.read(&mut byte).await;
+                let _ = seen.send(());
+            }
+        });
+        let Ok((_salt, wire, _key)) =
+            keys.request(&crate::routing::Target::socket(target_addr), b"hi")
+        else {
+            task.abort();
+            return false;
+        };
+        let Ok(mut client) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            task.abort();
+            return false;
+        };
+        {
+            use tokio::io::AsyncWriteExt as _;
+            if client.write_all(&wire).await.is_err() {
+                task.abort();
+                return false;
+            }
+        }
+        let reached = tokio::time::timeout(Duration::from_secs(2), seen_rx)
+            .await
+            .is_ok_and(|result| result.is_ok());
+        drop(client);
+        task.abort();
+        reached
+    }
+
+    /// An authenticated Shadowsocks 2022 TCP session that has already
+    /// delivered its first payload to the target and is waiting there.
+    struct ActiveSs2022Session {
+        _client: tokio::net::TcpStream,
+        ready: tokio::sync::oneshot::Receiver<()>,
+        closed: tokio::task::JoinHandle<bool>,
+    }
+
+    async fn open_ss2022_session(
+        port: u16,
+        keys: &crate::ss2022::Keys,
+        payload: &[u8],
+    ) -> ActiveSs2022Session {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let expected = payload.to_vec();
+        let closed = tokio::spawn(async move {
+            let Ok(Ok((mut upstream, _))) =
+                tokio::time::timeout(Duration::from_secs(5), target.accept()).await
+            else {
+                panic!("authenticated Shadowsocks request did not reach the target");
+            };
+            let mut got = vec![0u8; expected.len()];
+            upstream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected);
+            let _ = ready_tx.send(());
+            let mut trailing = [0u8; 1];
+            match upstream.read(&mut trailing).await {
+                Ok(0) | Err(_) => true,
+                Ok(_) => false,
+            }
+        });
+        let (_salt, wire, _key) = keys
+            .request(&crate::routing::Target::socket(target_addr), payload)
+            .unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client.write_all(&wire).await.unwrap();
+        ActiveSs2022Session {
+            _client: client,
+            ready: ready_rx,
+            closed,
+        }
+    }
+
+    async fn wait_ss2022_session_ready(session: &mut ActiveSs2022Session) {
+        tokio::time::timeout(Duration::from_secs(5), &mut session.ready)
+            .await
+            .expect("Shadowsocks target did not receive the first payload")
+            .expect("target task ended before reporting readiness");
+    }
+
+    async fn assert_ss2022_session_revoked(session: &mut ActiveSs2022Session) {
+        match tokio::time::timeout(Duration::from_secs(2), &mut session.closed).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => panic!("target received unexpected data on the old session"),
+            Ok(Err(error)) => panic!("target task failed: {error}"),
+            Err(_) => {
+                session.closed.abort();
+                panic!("old Shadowsocks session kept relaying after its credentials were revoked");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_single_key_aes_2022_api_is_read_only_and_keeps_relaying() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let server_key = STANDARD.encode([1u8; 16]);
+        let extra_key = STANDARD.encode([2u8; 16]);
+        let config = serde_json::json!({
+            "inbounds": [{
+                "tag": "ss-single",
+                "listen": "127.0.0.1",
+                "port": port,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": server_key.clone(),
+                    "email": "server@test",
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom",
+                "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+        });
+        reloader
+            .reload_from_json(&config.to_string())
+            .await
+            .unwrap();
+
+        let (users, info) = api
+            .shadowsocks_inbound("ss-single")
+            .expect("started Shadowsocks inbound is tracked by the API");
+        let info = info.expect("2022 inbound keeps its capability metadata");
+        assert_eq!(info.method(), crate::ss2022::Method::Aes128);
+        assert!(!info.is_relay());
+        assert!(!info.supports_user_management());
+        let original_id = users.read().unwrap().keys().next().copied().unwrap();
+
+        let added = api
+            .alter_inbound(Request::new(add_ss2022_req(
+                "ss-single",
+                "new@test",
+                &extra_key,
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(added.code(), tonic::Code::Unimplemented);
+        assert!(
+            added.message().contains("single-user"),
+            "{}",
+            added.message()
+        );
+        assert_eq!(
+            users.read().unwrap().len(),
+            1,
+            "AddUser must not insert an unused credential into a single-key listener"
+        );
+
+        let removed = api
+            .alter_inbound(Request::new(remove_user_req("ss-single", "SERVER@TEST")))
+            .await
+            .unwrap_err();
+        assert_eq!(removed.code(), tonic::Code::Unimplemented);
+        assert!(
+            removed.message().contains("single-user"),
+            "{}",
+            removed.message()
+        );
+        {
+            let users = users.read().unwrap();
+            assert_eq!(users.len(), 1);
+            let original = users
+                .get(&original_id)
+                .expect("built-in credential remains");
+            assert_eq!(original.user.email, "server@test");
+        }
+
+        for error in [
+            api.get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "ss-single".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+            api.get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "ss-single".into(),
+                email: "server@test".into(),
+            }))
+            .await
+            .unwrap_err(),
+            api.get_inbound_users_count(Request::new(GetInboundUserRequest {
+                tag: "ss-single".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+            assert!(
+                error.message().contains("single-user"),
+                "{}",
+                error.message()
+            );
+        }
+
+        let keys = crate::ss2022::Keys::parse(crate::ss2022::Method::Aes128, &server_key).unwrap();
+        assert!(
+            ss2022_tcp_reaches_target(port, &keys).await,
+            "the original single-key credential must keep relaying after rejected API mutations"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_multi_user_aes_2022_api_adds_lists_and_removes_users() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let server_key = STANDARD.encode([7u8; 16]);
+        let alice_key = STANDARD.encode([8u8; 16]);
+        let bob_key = STANDARD.encode([9u8; 16]);
+        let config = serde_json::json!({
+            "inbounds": [{
+                "tag": "ss-multi",
+                "listen": "127.0.0.1",
+                "port": port,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": server_key.clone(),
+                    "clients": [{"password": alice_key, "email": "alice@test"}],
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom",
+                "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+        });
+        reloader
+            .reload_from_json(&config.to_string())
+            .await
+            .unwrap();
+
+        let (users, info) = api.shadowsocks_inbound("ss-multi").unwrap();
+        let info = info.expect("multi-user inbound keeps its capability metadata");
+        assert!(!info.is_relay());
+        assert!(info.supports_user_management());
+        assert_eq!(users.read().unwrap().len(), 1);
+
+        api.alter_inbound(Request::new(add_ss2022_req(
+            "ss-multi", "Bob@Test", &bob_key,
+        )))
+        .await
+        .unwrap();
+        {
+            let users = users.read().unwrap();
+            assert_eq!(users.len(), 2);
+            assert!(
+                users
+                    .values()
+                    .any(|client| client.user.email == "alice@test")
+            );
+            assert!(users.values().any(|client| client.user.email == "Bob@Test"));
+        }
+        let listed = api
+            .get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "ss-multi".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut emails: Vec<_> = listed.users.into_iter().map(|user| user.email).collect();
+        emails.sort();
+        assert_eq!(emails, ["Bob@Test", "alice@test"]);
+
+        let server_key_copy = server_key.clone();
+        let keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server_key_copy}:{bob_key}"),
+        )
+        .unwrap();
+        assert!(
+            ss2022_tcp_reaches_target(port, &keys).await,
+            "an API-added multi-user credential must authenticate on the live listener"
+        );
+
+        for (email, expected) in [("ALICE@TEST", 1usize), ("bob@test", 0usize)] {
+            api.alter_inbound(Request::new(remove_user_req("ss-multi", email)))
+                .await
+                .unwrap();
+            let users = users.read().unwrap();
+            assert_eq!(users.len(), expected);
+            assert!(
+                !users
+                    .values()
+                    .any(|client| client.user.email.eq_ignore_ascii_case(email))
+            );
+        }
+        let count = api
+            .get_inbound_users_count(Request::new(GetInboundUserRequest {
+                tag: "ss-multi".into(),
+                email: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(count.count, 0);
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_method_change_revokes_active_sessions_and_readded_user_connects() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let server128 = STANDARD.encode([1u8; 16]);
+        let cfg_key = STANDARD.encode([2u8; 16]);
+        let bob_old_key = STANDARD.encode([3u8; 16]);
+        let server256 = STANDARD.encode([4u8; 32]);
+        let bob_new_key = STANDARD.encode([5u8; 32]);
+        let config = |method: &str, server: &str, clients: serde_json::Value| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {"method": method, "password": server, "clients": clients},
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        reloader
+            .reload_from_json(
+                &config(
+                    "2022-blake3-aes-128-gcm",
+                    &server128,
+                    serde_json::json!([{"password": cfg_key, "email": "cfg@test"}]),
+                )
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        api.alter_inbound(Request::new(add_ss2022_req("ss", "bob@test", &bob_old_key)))
+            .await
+            .unwrap();
+
+        let (users, info) = api.shadowsocks_inbound("ss").unwrap();
+        let info = info.unwrap();
+        assert_eq!(info.method(), crate::ss2022::Method::Aes128);
+        assert!(info.supports_user_management());
+        let limit = || crate::shaper::SpeedLimit {
+            uplink_bps: 8_000,
+            downlink_bps: 8_000,
+            burst_bytes: 1_000,
+        };
+        for email in ["cfg@test", "bob@test"] {
+            api.state
+                .stats
+                .shaper
+                .configure_user(email, 0, Some(limit()));
+            assert!(api.state.stats.shaper.has_user(email));
+        }
+        let (cfg_user, bob_id, bob_user) = {
+            let guard = users.read().unwrap();
+            let cfg = guard
+                .values()
+                .find(|client| client.user.email == "cfg@test")
+                .unwrap()
+                .user
+                .clone();
+            let (bob_id, bob) = guard
+                .iter()
+                .find(|(_, client)| client.user.email == "bob@test")
+                .map(|(id, client)| (*id, client.user.clone()))
+                .unwrap();
+            (cfg, bob_id, bob)
+        };
+        assert!(bob_user.is_dynamic());
+
+        let cfg_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server128}:{cfg_key}"),
+        )
+        .unwrap();
+        let bob_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server128}:{bob_old_key}"),
+        )
+        .unwrap();
+        let mut cfg_session = open_ss2022_session(port, &cfg_keys, b"cfg-before").await;
+        let mut bob_session = open_ss2022_session(port, &bob_keys, b"bob-before").await;
+        wait_ss2022_session_ready(&mut cfg_session).await;
+        wait_ss2022_session_ready(&mut bob_session).await;
+
+        // AES-128 -> AES-256 changes the cipher and the server identity key.
+        reloader
+            .reload_from_json(
+                &config("2022-blake3-aes-256-gcm", &server256, serde_json::json!([])).to_string(),
+            )
+            .await
+            .unwrap();
+        let (new_users, new_info) = api.shadowsocks_inbound("ss").unwrap();
+        let new_info = new_info.unwrap();
+        assert_eq!(new_info.method(), crate::ss2022::Method::Aes256);
+        assert!(new_info.supports_user_management());
+        assert!(
+            !new_users.read().unwrap().contains_key(&bob_id),
+            "the API user belonged to the old credentials and must leave the API"
+        );
+        assert!(new_users.read().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(1), cfg_user.revoked())
+            .await
+            .expect("the old configured credential's signal must be revoked");
+        tokio::time::timeout(Duration::from_secs(1), bob_user.revoked())
+            .await
+            .expect("the old API credential's signal must be revoked");
+        assert_ss2022_session_revoked(&mut cfg_session).await;
+        assert_ss2022_session_revoked(&mut bob_session).await;
+        assert!(!api.state.stats.shaper.has_user("cfg@test"));
+        assert!(!api.state.stats.shaper.has_user("bob@test"));
+
+        // The new listener is still multi-user AES-256: AddUser must work and
+        // the new credential must authenticate a new session.
+        api.alter_inbound(Request::new(add_ss2022_req("ss", "bob@test", &bob_new_key)))
+            .await
+            .unwrap();
+        assert!(new_users.read().unwrap().contains_key(&bob_id));
+        let new_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes256,
+            &format!("{server256}:{bob_new_key}"),
+        )
+        .unwrap();
+        assert!(
+            ss2022_tcp_reaches_target(port, &new_keys).await,
+            "a newly added user must authenticate on the reloaded listener"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_single_key_password_rotation_revokes_the_built_in_user() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let port = free_tcp_port();
+        let old_server = STANDARD.encode([21u8; 16]);
+        let new_server = STANDARD.encode([22u8; 16]);
+        let config = |server: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm",
+                        "password": server,
+                        "email": "server@test",
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        reloader
+            .reload_from_json(&config(&old_server).to_string())
+            .await
+            .unwrap();
+        let (users, _) = api.shadowsocks_inbound("ss").unwrap();
+        let old_user = users.read().unwrap().values().next().unwrap().user.clone();
+        api.state.stats.shaper.configure_user(
+            "server@test",
+            0,
+            Some(crate::shaper::SpeedLimit {
+                uplink_bps: 8_000,
+                downlink_bps: 8_000,
+                burst_bytes: 1_000,
+            }),
+        );
+        let old_keys =
+            crate::ss2022::Keys::parse(crate::ss2022::Method::Aes128, &old_server).unwrap();
+        let mut active = open_ss2022_session(port, &old_keys, b"built-in-before").await;
+        wait_ss2022_session_ready(&mut active).await;
+
+        // Same method and address: only the built-in credential rotates.
+        reloader
+            .reload_from_json(&config(&new_server).to_string())
+            .await
+            .unwrap();
+        let (new_users, info) = api.shadowsocks_inbound("ss").unwrap();
+        assert!(!info.unwrap().supports_user_management());
+        assert_eq!(new_users.read().unwrap().len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), old_user.revoked())
+            .await
+            .expect("an old single-key credential must be revoked when its password rotates");
+        assert_ss2022_session_revoked(&mut active).await;
+        assert!(
+            !api.state.stats.shaper.has_user("server@test"),
+            "the revoked built-in user's shaper bucket must be removed"
+        );
+        let new_keys =
+            crate::ss2022::Keys::parse(crate::ss2022::Method::Aes128, &new_server).unwrap();
+        assert!(
+            ss2022_tcp_reaches_target(port, &new_keys).await,
+            "the new single-key password must authenticate on the replacement listener"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_compatible_recreate_keeps_api_user_and_active_session() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let (api, reloader) = listener_api();
+        let first = free_tcp_port();
+        let second = free_tcp_port();
+        let server = STANDARD.encode([11u8; 16]);
+        let cfg_key = STANDARD.encode([12u8; 16]);
+        let bob_key = STANDARD.encode([13u8; 16]);
+        let config = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss",
+                    "listen": "127.0.0.1",
+                    "port": ports,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm",
+                        "password": server.clone(),
+                        "clients": [{"password": cfg_key.clone(), "email": "cfg@test"}],
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        reloader
+            .reload_from_json(&config(&first.to_string()).to_string())
+            .await
+            .unwrap();
+        api.alter_inbound(Request::new(add_ss2022_req("ss", "bob@test", &bob_key)))
+            .await
+            .unwrap();
+        let (users, _) = api.shadowsocks_inbound("ss").unwrap();
+        let (bob_id, bob_user) = users
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(_, client)| client.user.email == "bob@test")
+            .map(|(id, client)| (*id, client.user.clone()))
+            .unwrap();
+        api.state.stats.shaper.configure_user(
+            "bob@test",
+            0,
+            Some(crate::shaper::SpeedLimit {
+                uplink_bps: 8_000,
+                downlink_bps: 8_000,
+                burst_bytes: 1_000,
+            }),
+        );
+        let bob_keys = crate::ss2022::Keys::parse(
+            crate::ss2022::Method::Aes128,
+            &format!("{server}:{bob_key}"),
+        )
+        .unwrap();
+        let mut active = open_ss2022_session(first, &bob_keys, b"before-reload").await;
+        wait_ss2022_session_ready(&mut active).await;
+
+        // Adding a port recreates the listener with the same method and user
+        // keys. The API user is moved to the new listener, not revoked.
+        reloader
+            .reload_from_json(&config(&format!("{first},{second}")).to_string())
+            .await
+            .unwrap();
+        let (users, info) = api.shadowsocks_inbound("ss").unwrap();
+        assert!(info.unwrap().supports_user_management());
+        assert!(users.read().unwrap().contains_key(&bob_id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), bob_user.revoked())
+                .await
+                .is_err(),
+            "a carried API user with unchanged credentials must not be cancelled"
+        );
+        match tokio::time::timeout(Duration::from_millis(150), &mut active.closed).await {
+            Err(_) => {}
+            Ok(Ok(true)) => panic!("the carried user's active session was closed by the reload"),
+            Ok(Ok(false)) => panic!("target saw unexpected bytes on the carried session"),
+            Ok(Err(error)) => panic!("target task failed: {error}"),
+        }
+        assert!(
+            api.state.stats.shaper.has_user("bob@test"),
+            "the carried shaper bucket must not be dropped by reload"
+        );
+        assert!(
+            ss2022_tcp_reaches_target(second, &bob_keys).await,
+            "the new listener must authenticate the carried API user on its added port"
+        );
+        active.closed.abort();
+        reloader.stop_all().await;
     }
 
     #[tokio::test]

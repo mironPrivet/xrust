@@ -97,6 +97,90 @@ async fn every_port_in_a_spec_is_bound_before_the_actors_start() {
     }
 }
 
+#[tokio::test]
+async fn multiport_handshakes_share_replay_and_flood_state() {
+    let (client_priv, client_pub) = generate_keypair().unwrap();
+    let (server_priv, server_pub) = generate_keypair().unwrap();
+    let psk = [0x5au8; 32];
+    let first_port = free_udp_port();
+    let second_port = loop {
+        let port = free_udp_port();
+        if port != first_port {
+            break port;
+        }
+    };
+    let inbound = Inbound::parse(serde_json::json!({
+        "tag": "wg-multiport",
+        "listen": "127.0.0.1",
+        "port": format!("{first_port},{second_port}"),
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": b64(&server_priv),
+            "address": ["10.99.0.1/32"],
+            "peers": [{
+                "publicKey": b64(&client_pub),
+                "preSharedKey": b64(&psk),
+                "allowedIPs": ["10.99.0.2/32"],
+                "email": "alice@test"
+            }]
+        }
+    }))
+    .unwrap();
+    let backend = Arc::new(Backend::Native(direct_router()));
+    let traffic = Arc::new(Traffic::default());
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handles = inbound
+        .start_handles(backend, traffic, shutdown_rx)
+        .unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut client = PeerCrypto::new(client_priv, server_pub, psk, [0; 3], None).unwrap();
+    let (induction, _) = client.initiate_handshake().unwrap();
+    socket
+        .send_to(&induction, ("127.0.0.1", first_port))
+        .await
+        .unwrap();
+    let mut reply = [0u8; 256];
+    let (size, source) = timeout(Duration::from_secs(2), socket.recv_from(&mut reply))
+        .await
+        .expect("first port must answer a fresh initiation")
+        .unwrap();
+    assert_eq!(source.port(), first_port);
+    assert_eq!(size, 92);
+    assert_eq!(reply[0], 2, "WireGuard handshake response");
+
+    // The exact same captured initiation arrives at the sibling port.
+    socket
+        .send_to(&induction, ("127.0.0.1", second_port))
+        .await
+        .unwrap();
+    let replay = timeout(Duration::from_millis(400), socket.recv_from(&mut reply)).await;
+    assert!(
+        replay.is_err(),
+        "an initiation accepted on port {first_port} must not be accepted again on port {second_port}"
+    );
+
+    // A genuinely new initiation for the same peer still works on the sibling
+    // port once the shared per-peer initiation interval has elapsed.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let (fresh, _) = client.initiate_handshake().unwrap();
+    assert_ne!(fresh, induction);
+    socket
+        .send_to(&fresh, ("127.0.0.1", second_port))
+        .await
+        .unwrap();
+    let (size, source) = timeout(Duration::from_secs(2), socket.recv_from(&mut reply))
+        .await
+        .expect("sibling port must answer a new initiation")
+        .unwrap();
+    assert_eq!(source.port(), second_port);
+    assert_eq!(size, 92);
+    assert_eq!(reply[0], 2);
+
+    for handle in handles {
+        handle.abort();
+    }
+}
+
 fn free_tcp_port() -> u16 {
     let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     s.local_addr().unwrap().port()

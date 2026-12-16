@@ -54,6 +54,9 @@ use super::{
 
 /// Longest `header/http` request the server skips.
 const MAX_HTTP_PREAMBLE: usize = 16 * 1024;
+/// Longest raw `noise` preamble (all items together) a TCP mask may send or
+/// strip. Bounds both config-time random allocation and per-connection state.
+pub const MAX_TCP_NOISE_PREAMBLE: usize = 64 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +192,7 @@ impl TcpMask {
             "noise" => {
                 let s: NoiseSettings = parse(kind, settings)?;
                 let mut items = Vec::with_capacity(s.noise.len());
+                let mut preamble_bytes = 0usize;
                 for raw in s.noise {
                     let static_bytes = parse_packet_bytes(&raw.kind, &raw.packet)?;
                     ensure!(
@@ -201,6 +205,23 @@ impl TcpMask {
                         raw.rand.from,
                         raw.rand.to
                     );
+                    let item_len = if static_bytes.is_empty() {
+                        raw.rand.from as usize
+                    } else {
+                        static_bytes.len()
+                    };
+                    ensure!(
+                        item_len <= MAX_TCP_NOISE_PREAMBLE,
+                        "tcp noise item of {item_len} bytes exceeds maximum preamble of {MAX_TCP_NOISE_PREAMBLE} bytes"
+                    );
+                    preamble_bytes = preamble_bytes
+                        .checked_add(item_len)
+                        .filter(|total| *total <= MAX_TCP_NOISE_PREAMBLE)
+                        .ok_or_else(|| {
+                            super::Error::new(format!(
+                                "tcp noise preamble exceeds maximum of {MAX_TCP_NOISE_PREAMBLE} bytes"
+                            ))
+                        })?;
                     let (min, max) = byte_range(raw.rand_range, "noise")?;
                     items.push(PreambleItem {
                         static_bytes,
@@ -485,6 +506,16 @@ impl TcpSession {
         self.addrs = (Some(local), Some(remote));
         if let Some(proxy) = &mut self.proxy {
             proxy.set_addrs(local, remote, source);
+        }
+    }
+
+    /// Tells the server side that its PROXY header was already read by an
+    /// outer layer. The wrapper then skips the header instead of requiring a
+    /// second one; `source` is the effective peer, or `None` for
+    /// `LOCAL`/`UNKNOWN`.
+    pub fn set_proxy_source(&mut self, source: Option<SocketAddr>) {
+        if let Some(proxy) = &mut self.proxy {
+            proxy.mark_parsed(source);
         }
     }
 
@@ -969,6 +1000,46 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn tcp_noise_rand_and_total_preamble_are_bounded() {
+        let compile_noise = |noise: serde_json::Value| {
+            TcpMask::compile(&CRYPTO, "noise", &serde_json::json!({"noise": noise}))
+        };
+        for rand in [
+            serde_json::json!(u32::MAX),
+            serde_json::json!(MAX_TCP_NOISE_PREAMBLE + 1),
+        ] {
+            let error = compile_noise(serde_json::json!([{"rand": rand}]))
+                .expect_err("oversized tcp noise rand must be rejected")
+                .to_string();
+            assert!(error.contains("exceeds"), "{error}");
+        }
+        // Exact per-item boundary compiles and produces that many bytes, no more.
+        let max_mask = compile_noise(serde_json::json!([{"rand": MAX_TCP_NOISE_PREAMBLE}]))
+            .unwrap()
+            .unwrap();
+        let mut session = TcpMasks::new(&CRYPTO, vec![max_mask]).session(false);
+        assert_eq!(wire(session.take_preamble()).len(), MAX_TCP_NOISE_PREAMBLE);
+        // The bound applies to the sum of items, not just each item.
+        let half = MAX_TCP_NOISE_PREAMBLE / 2;
+        let ok = compile_noise(serde_json::json!([{"rand": half}, {"rand": half}])).unwrap();
+        let mut session = TcpMasks::new(&CRYPTO, vec![ok.unwrap()]).session(false);
+        assert_eq!(wire(session.take_preamble()).len(), MAX_TCP_NOISE_PREAMBLE);
+        let error = compile_noise(serde_json::json!([
+            {"rand": half + 1}, {"rand": half}
+        ]))
+        .expect_err("items summing above the preamble budget must be rejected")
+        .to_string();
+        assert!(error.contains("preamble"), "{error}");
+        // Static and random items share the same budget.
+        let static_item = serde_json::json!({"type": "hex", "packet": "00".repeat(half + 1)});
+        assert!(compile_noise(serde_json::json!([
+            static_item, {"rand": half}
+        ]))
+        .is_err());
+        assert!(compile_noise(serde_json::json!([{"type": "str", "packet": "N"}])).is_ok());
     }
 
     #[test]

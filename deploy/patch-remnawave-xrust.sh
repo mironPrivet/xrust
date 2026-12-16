@@ -53,6 +53,7 @@
 # Options:
 #   -c, --container <NAME>   Target Remnawave container (default: auto-detect)
 #   -l, --lang <ru|en>       Preselect language for interactive mode
+#   --force                  Allow --override to back up and replace a foreign docker-compose.override.yml
 #   -h, --help               Show this help
 # ==============================================================================
 set -eu
@@ -65,6 +66,7 @@ MODE="interactive"
 LANG_CODE=""
 ARG1=""
 ARG2=""
+FORCE_OVERRIDE=0
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -80,7 +82,7 @@ warn()  { printf "${YELLOW}[xrust-patch]${NC} %s\n" "$*"; }
 err()   { printf "${RED}[xrust-patch] ERROR:${NC} %s\n" "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ==============================================================================
@@ -148,6 +150,10 @@ else
                 ;;
             --status)
                 MODE="status"
+                shift
+                ;;
+            --force)
+                FORCE_OVERRIDE=1
                 shift
                 ;;
             -h|--help)
@@ -2174,6 +2180,10 @@ install_override_in_dir() {
                 warn "$(t ovr_skipped)"
                 return 1
             fi
+        elif [ "$FORCE_OVERRIDE" -ne 1 ]; then
+            warn "$(t existing_ovr_warn)"
+            printf '%s\n' "Refusing to replace foreign $override_file without --force. Re-run with --force to back it up and replace it, or merge it manually." >&2
+            return 1
         fi
         bak="${override_file}.bak.$(date +%Y%m%d-%H%M%S)"
         cp "$override_file" "$bak"

@@ -55,6 +55,9 @@ const ERROR: u8 = 2;
 const TCP: u8 = 1;
 const UDP: u8 = 2;
 
+/// Reserved reverse-Mux session carrying `reverse.Control` from Portal to
+/// Bridge. User traffic is allocated ids >= 2 and can never become control.
+const CONTROL_SESSION_ID: u16 = 1;
 const MAX_SESSIONS: usize = 256;
 const MAX_CHUNK: usize = 8192;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -598,7 +601,6 @@ impl PortalWorker {
             let draining = draining;
             let closed = closed;
             tokio::spawn(async move {
-                const CONTROL_ID: u16 = 1;
                 let control_target = Target {
                     host: Host::Name(INTERNAL_DOMAIN.into()),
                     port: 0,
@@ -634,9 +636,9 @@ impl PortalWorker {
                         let encoded = ctl.encode_to_vec();
                         let frame = if first_frame {
                             first_frame = false;
-                            encode_new_udp(CONTROL_ID, &control_target, Some(&encoded))
+                            encode_new_udp(CONTROL_SESSION_ID, &control_target, Some(&encoded))
                         } else {
-                            encode_keep_udp(CONTROL_ID, None, &encoded)
+                            encode_keep_udp(CONTROL_SESSION_ID, None, &encoded)
                         };
                         if tx.send(frame).await.is_err() {
                             break;
@@ -644,7 +646,7 @@ impl PortalWorker {
                     }
 
                     if should_drain {
-                        let _ = tx.send(encode_end(CONTROL_ID, false)).await;
+                        let _ = tx.send(encode_end(CONTROL_SESSION_ID, false)).await;
                         break;
                     }
                 }
@@ -1206,7 +1208,15 @@ async fn run_bridge_worker(
                 let net = network.context("missing reverse Mux network")?;
                 let dest = target.take().context("missing reverse Mux destination")?;
 
-                if is_internal_domain(&dest) {
+                // Control is the reserved session id 1 carrying UDP
+                // `reverse:0`. A user stream that merely targets host
+                // "reverse" has an allocated id >= 2 and is ordinary traffic;
+                // its bytes must never be decoded as reverse.Control.
+                if id == CONTROL_SESSION_ID {
+                    if net != UDP || !is_internal_domain(&dest) {
+                        let _ = replies.send(encode_response(id, None, None, true)).await;
+                        continue;
+                    }
                     sessions.insert(
                         id,
                         BridgeSession {
@@ -1576,6 +1586,78 @@ mod tests {
         let encoded = drain.encode_to_vec();
         assert_eq!(encoded, vec![0x08, 0x01, 0x9a, 0x06, 0x02, 0x11, 0x22]);
         assert_eq!(Control::decode(encoded.as_slice()).unwrap(), drain);
+    }
+
+    #[tokio::test]
+    async fn user_stream_targeting_reverse_cannot_change_bridge_control_state() {
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"}
+        ]))
+        .unwrap();
+        let backend = Arc::new(Backend::Native(
+            crate::routing::Router::new(
+                crate::routing::RoutingConfig::default(),
+                outbounds,
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        let (portal_side, bridge_side) = tokio::io::duplex(64 * 1024);
+        let stream: Box<dyn Tunnel> = Box::new(bridge_side);
+        let state = Arc::new(AtomicI32::new(CONTROL_STATE_ACTIVE));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_bridge_worker(
+            stream,
+            "bridge".into(),
+            backend,
+            Arc::new(Traffic::default()),
+            state.clone(),
+            active.clone(),
+            Duration::from_secs(60),
+            stop_rx,
+        ));
+        let mut portal = portal_side;
+        let control_target = Target {
+            host: Host::Name(INTERNAL_DOMAIN.into()),
+            port: 0,
+        };
+        let drain = Control {
+            state: CONTROL_STATE_DRAIN,
+            random: vec![0x08, 0x01],
+        }
+        .encode_to_vec();
+
+        // Exactly what an ordinary authenticated user produces when traffic
+        // is routed to the reverse portal with destination host "reverse".
+        let spoof = encode_new_udp(2, &control_target, Some(&drain));
+        portal.write_all(&spoof).await.unwrap();
+        portal.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            state.load(Ordering::Acquire),
+            CONTROL_STATE_ACTIVE,
+            "user data on an allocated session id must not be decoded as reverse.Control"
+        );
+
+        // Real PortalWorker heartbeats use reserved session id 1 and still work.
+        let heartbeat = encode_new_udp(CONTROL_SESSION_ID, &control_target, Some(&drain));
+        portal.write_all(&heartbeat).await.unwrap();
+        portal.flush().await.unwrap();
+        timeout(Duration::from_secs(1), async {
+            while state.load(Ordering::Acquire) != CONTROL_STATE_DRAIN {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reserved control session must update bridge state");
+        stop_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("bridge worker stopped")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

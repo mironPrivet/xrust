@@ -8,7 +8,7 @@ pub mod stack;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,9 +32,9 @@ use crate::udp::{self, ContextInfo, Packet};
 use crate::{CONNECT_TIMEOUT, canonical_address};
 
 use self::noise::{
-    COOKIE_REPLY_LEN, HANDSHAKE_INIT_LEN, HANDSHAKE_RESP_LEN, MSG_COOKIE_REPLY, MSG_HANDSHAKE_INIT,
-    MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA, PeerCrypto, parse_handshake_initiation,
-    public_from_private,
+    COOKIE_REPLY_LEN, HANDSHAKE_INIT_LEN, HANDSHAKE_RESP_LEN, HandshakeReplay, MSG_COOKIE_REPLY,
+    MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA, PeerCrypto,
+    parse_handshake_initiation, public_from_private,
 };
 use self::stack::{
     ChannelDevice, TcpBridge, WgTcpStream, build_interface, build_udp_packet, new_tcp_socket,
@@ -81,6 +81,32 @@ impl HandshakeLimiter {
         } else {
             false
         }
+    }
+}
+
+/// Handshake state shared by every listener actor of one inbound. Transport
+/// sessions stay in each actor's `PeerCrypto`, while an initiation accepted
+/// on one port cannot be replayed or flood handshakes on another port.
+struct InboundHandshakeState {
+    peers: Vec<Arc<Mutex<HandshakeReplay>>>,
+    limiter: Mutex<HandshakeLimiter>,
+}
+
+impl InboundHandshakeState {
+    fn new(peer_count: usize, now: Instant) -> Self {
+        Self {
+            peers: (0..peer_count)
+                .map(|_| Arc::new(Mutex::new(HandshakeReplay::default())))
+                .collect(),
+            limiter: Mutex::new(HandshakeLimiter::new(now)),
+        }
+    }
+
+    fn allow_limiter(&self, now: Instant) -> bool {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .allow(now)
     }
 }
 
@@ -1254,6 +1280,10 @@ impl Inbound {
         for address in &self.addresses {
             sockets.push(bind_inbound_udp(*address, &self.socket_options)?);
         }
+        let handshake = Arc::new(InboundHandshakeState::new(
+            self.config.peers.len(),
+            Instant::now(),
+        ));
         let inbound = Arc::new(self);
         let mut handles = Vec::new();
         for socket in sockets {
@@ -1262,6 +1292,7 @@ impl Inbound {
             let backend = backend.clone();
             let traffic = traffic.clone();
             let shutdown = shutdown.clone();
+            let handshake = handshake.clone();
             handles.push(tokio::spawn(async move {
                 crate::log::info(
                     "proxy/wireguard/inbound",
@@ -1270,7 +1301,7 @@ impl Inbound {
                         crate::state::display_tag(&inbound.tag)
                     ),
                 );
-                run_inbound_actor(inbound, socket, backend, traffic, shutdown).await
+                run_inbound_actor(inbound, socket, backend, traffic, shutdown, handshake).await
             }));
         }
         Ok(handles)
@@ -1378,6 +1409,7 @@ async fn run_inbound_actor(
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    handshake: Arc<InboundHandshakeState>,
 ) -> Result<()> {
     let listener_addr = canonical_address(socket.local_addr()?);
     let epoch = Instant::now();
@@ -1391,7 +1423,6 @@ async fn run_inbound_actor(
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
     let mut flows = TcpFlows::default();
-    let mut hs_limiter = HandshakeLimiter::new(Instant::now());
 
     let allowed = inbound.config.build_allowed_ips();
     let mut peers: Vec<InboundPeer> = Vec::with_capacity(inbound.config.peers.len());
@@ -1407,6 +1438,7 @@ async fn run_inbound_actor(
             p.keepalive,
         )?;
         crypto.set_mtu(inbound.config.mtu);
+        crypto.set_shared_handshake_replay(handshake.peers[idx].clone());
         pub_to_peer.insert(p.public_key, idx);
         peers.push(InboundPeer {
             crypto,
@@ -1540,7 +1572,7 @@ async fn run_inbound_actor(
                         &udp_reply_tx,
                         &socket,
                         epoch,
-                        &mut hs_limiter,
+                        &handshake,
                     ).await;
                 }
             }
@@ -1590,15 +1622,16 @@ async fn handle_inbound_wire_packet(
     udp_reply_tx: &mpsc::Sender<InboundUdpReply>,
     socket: &UdpSocket,
     epoch: Instant,
-    hs_limiter: &mut HandshakeLimiter,
+    handshake: &InboundHandshakeState,
 ) {
     if raw.len() < 8 {
         return;
     }
     match raw[0] {
         MSG_HANDSHAKE_INIT if raw.len() == HANDSHAKE_INIT_LEN => {
-            // Unauthenticated packets reach an X25519 here: bound the global rate.
-            if !hs_limiter.allow(Instant::now()) {
+            // Unauthenticated packets reach an X25519 here: bound the rate
+            // across every port of this inbound, not once per actor.
+            if !handshake.allow_limiter(Instant::now()) {
                 return;
             }
             let Ok(parsed) = parse_handshake_initiation(

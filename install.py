@@ -53,7 +53,8 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def validate_binary(path: Path) -> str:
+def validate_elf(path: Path) -> None:
+    """Static checks only; never executes the candidate."""
     if not path.is_file() or path.stat().st_size < 1_000_000:
         raise InstallError('Нужен существующий бинарник Rust-ядра размером более 1 МиБ.')
     with path.open('rb') as source:
@@ -64,6 +65,10 @@ def validate_binary(path: Path) -> str:
     expected = {'x86_64': 62, 'aarch64': 183}.get(platform.machine())
     if expected is None or machine != expected:
         raise InstallError(f'Архитектура ELF ({machine}) не соответствует серверу ({platform.machine()}).')
+
+
+def validate_binary(path: Path) -> str:
+    validate_elf(path)
     version = run([str(path), 'version'], timeout=10)
     if 'Rust' not in version and 'rust' not in version:
         raise InstallError(f'Бинарник не распознан как Rust-ядро: {version[:160]}')
@@ -160,12 +165,18 @@ def install(project: Path, source: Path) -> None:
     if os.geteuid() != 0:
         raise InstallError('Установка требует root: запустите sudo python3 install.py.')
     info = preflight(project)
-    version = validate_binary(source)
+    # Compute and show the hash and do static ELF checks before executing the
+    # candidate. The `version` probe runs only after explicit confirmation.
+    validate_elf(source)
     digest = sha256(source)
-    print(f'Образ: {info["image"]}\nЯдро: {version}\nSHA-256: {digest}')
+    print(f'Образ: {info["image"]}\nФайл: {source}\nSHA-256: {digest}')
     answer = input('Заменить ядро только в сервисе remnanode? Напишите УСТАНОВИТЬ: ')
     if answer != 'УСТАНОВИТЬ':
         print('Отменено без изменений.'); return
+    version = validate_binary(source)
+    if sha256(source) != digest:
+        raise InstallError('Файл изменился после подтверждения; установка отменена.')
+    print(f'Ядро: {version}')
     target_dir = INSTALL_ROOT / digest
     target_dir.mkdir(parents=True, exist_ok=False)
     target = target_dir / 'xray'

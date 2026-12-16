@@ -1238,40 +1238,65 @@ async fn session(
         u64::try_from(inbound.socket_options.tcp_keep_alive_interval).unwrap_or(0),
     )?;
     let local_listener = canonical_address(socket.local_addr()?);
-    if let Some(mask) = &inbound.fragment {
-        ensure!(
-            mask.permits_peer(peer.ip()),
-            "peer blocked by finalmask filter"
-        );
-    }
-    let (peer, listener) = if inbound.socket_options.accept_proxy_protocol {
-        // Trust is decided by the configured listener, not by the accepted
-        // socket's local address: a wildcard 0.0.0.0 listener must not trust a
-        // loopback peer just because this connection arrived on loopback.
-        let listen_address = inbound
-            .addresses
-            .iter()
-            .find(|address| address.port() == local_listener.port())
-            .copied()
-            .or_else(|| inbound.addresses.first().copied())
-            .unwrap_or(local_listener);
-        inbound_pipeline::read_proxy_protocol(
+    // Trust is decided by the configured listener, not by the accepted
+    // socket's local address: a wildcard 0.0.0.0 listener must not trust a
+    // loopback peer just because this connection arrived on loopback.
+    let listen_address = inbound
+        .addresses
+        .iter()
+        .find(|address| address.port() == local_listener.port())
+        .copied()
+        .or_else(|| inbound.addresses.first().copied())
+        .unwrap_or(local_listener);
+    let finalmask_proxy = inbound
+        .fragment
+        .as_ref()
+        .is_some_and(finalmask::Fragment::has_proxy_protocol);
+    ensure!(
+        !(finalmask_proxy && inbound.socket_options.accept_proxy_protocol),
+        "finalmask proxy-protocol cannot be combined with acceptProxyProtocol"
+    );
+    let (peer, listener, proxy_source) = if inbound.socket_options.accept_proxy_protocol {
+        let (peer, listener) = inbound_pipeline::read_proxy_protocol(
             &mut socket,
             peer,
             local_listener,
             listen_address,
             &inbound.socket_options.trusted_proxy_protocol_sources,
         )
-        .await?
+        .await?;
+        (peer, listener, None)
+    } else if finalmask_proxy {
+        let source = inbound_pipeline::read_finalmask_proxy_header(
+            &mut socket,
+            peer,
+            listen_address,
+            &inbound.socket_options.trusted_proxy_protocol_sources,
+        )
+        .await?;
+        (source.unwrap_or(peer), local_listener, Some(source))
     } else {
-        (peer, local_listener)
+        (peer, local_listener, None)
     };
+    if let Some(mask) = &inbound.fragment {
+        ensure!(
+            mask.permits_peer(peer.ip()),
+            "peer blocked by finalmask filter"
+        );
+    }
     if let Some(mask) = inbound
         .fragment
         .as_ref()
         .filter(|m| m.needs_stream_wrapper())
     {
-        let masked = Arc::new(mask.clone()).wrap_tcp(socket, true);
+        let masked =
+            Arc::new(mask.clone())
+                .wrap_tcp(socket, true)
+                .with_addrs(local_listener, peer, None);
+        let masked = match proxy_source {
+            Some(source) => masked.with_proxy_source(source),
+            None => masked,
+        };
         Box::pin(serve_transport(
             masked, peer, listener, inbound, backend, traffic,
         ))

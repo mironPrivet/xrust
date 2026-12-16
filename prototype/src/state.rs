@@ -312,15 +312,6 @@ pub(crate) fn display_tag(tag: &str) -> &str {
     }
 }
 
-/// A unique internal key for an inbound added through the API without a tag.
-pub(crate) fn new_untagged_tag() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{INTERNAL_TAG_PREFIX}dynamic-{}",
-        NEXT.fetch_add(1, Relaxed)
-    )
-}
-
 #[derive(Clone)]
 pub struct User {
     /// The account UUID as configured; nil for protocols without one.
@@ -436,7 +427,7 @@ pub struct DynamicInbound {
     pub config: serde_json::Value,
     pub users: Option<Arc<Users>>,
     pub ss_users: Option<Arc<crate::shadowsocks::Users>>,
-    pub ss2022: Option<crate::ss2022::Method>,
+    pub ss2022: Option<crate::shadowsocks::ModernInfo>,
 }
 
 /// What `HandlerService.ListInbounds` reports for one configured inbound.
@@ -454,8 +445,9 @@ pub struct InboundView {
 
 pub struct State {
     pub inbounds: RwLock<HashMap<String, Arc<Users>>>,
-    /// The method of each Shadowsocks 2022 inbound.
-    pub ss2022: RwLock<HashMap<String, crate::ss2022::Method>>,
+    /// The method and user-management capabilities of each Shadowsocks 2022
+    /// inbound.
+    pub ss2022: RwLock<HashMap<String, crate::shadowsocks::ModernInfo>>,
     pub shadowsocks: RwLock<HashMap<String, Arc<crate::shadowsocks::Users>>>,
     pub hysteria: RwLock<HashMap<String, Arc<crate::hysteria::Users>>>,
     /// Handlers that came from the profile, by internal tag. Dynamic inbounds

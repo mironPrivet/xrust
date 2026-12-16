@@ -2009,7 +2009,12 @@ impl Router {
                     let ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
                     resolved_ips = Some(ips);
                     let policy = self.policy.read().unwrap();
-                    system_dns &= policy.dns.is_none();
+                    // Reload may have changed policy while DNS was pending.
+                    // Re-evaluate every guard from the policy that now decides
+                    // the route, before any private address is handed to the
+                    // dialer.
+                    open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                    system_dns = policy.dns.is_none();
                     let (start_idx, effective_trie_hit) =
                         if self.rules_gen.load(Acquire) == gen_before {
                             (resume_rule_idx, trie_hit)
@@ -2034,7 +2039,8 @@ impl Router {
                         .unwrap_or_default();
                     resolved_ips = Some(addrs.iter().map(SocketAddr::ip).collect());
                     let policy = self.policy.read().unwrap();
-                    system_dns &= policy.dns.is_none();
+                    open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                    system_dns = policy.dns.is_none();
                     let matched_rule_idx = if self.rules_gen.load(Acquire) == gen_before {
                         policy.match_ip_pass(&query, &addrs)
                     } else {
@@ -2442,6 +2448,96 @@ mod tests {
         assert!(groups.matches("8.8.8.8".parse().unwrap()));
         // Negating IPv4 CIDRs must not falsely match IPv6 addresses.
         assert!(!groups.matches("2001:db8::1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn private_network_guard_follows_policy_changes_made_during_dns() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+
+        let dns_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = dns_socket.local_addr().unwrap();
+        let (queried_tx, queried_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let dns_task = tokio::spawn(async move {
+            let mut packet = [0u8; 512];
+            let (size, peer) = dns_socket.recv_from(&mut packet).await.unwrap();
+            let mut reply = Message::from_vec(&packet[..size]).unwrap();
+            let question = reply.queries[0].clone();
+            assert_eq!(question.query_type(), RecordType::A);
+            reply.metadata.message_type = MessageType::Response;
+            reply.add_answer(Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::A(A(Ipv4Addr::new(10, 9, 8, 7))),
+            ));
+            queried_tx.send(()).unwrap();
+            let _ = release_rx.await;
+            dns_socket
+                .send_to(&reply.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(json!([
+            {"tag": "DIRECT", "protocol": "freedom"}
+        ]))
+        .unwrap();
+        let dns_config: crate::dns::Config = serde_json::from_value(json!({
+            "servers": [{"address": "127.0.0.1", "port": dns_addr.port()}],
+            "queryStrategy": "UseIPv4"
+        }))
+        .unwrap();
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPOnDemand",
+            "rules": [{
+                "type": "field", "ip": ["10.0.0.0/8"], "outboundTag": "DIRECT"
+            }]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, Some(dns_config)).unwrap();
+        router.insert_local("in".into());
+        let target = Target {
+            host: Host::Name("guard-while-resolving.test".into()),
+            port: 80,
+        };
+        let flow = Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "192.0.2.5:2000".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+        let sniffing = Sniffing::default();
+        let detected = Detected::default();
+        let routing_future = router.route(&target, "tcp", flow, &sniffing, &detected);
+        tokio::pin!(routing_future);
+        tokio::select! {
+            _ = queried_rx => {}
+            result = &mut routing_future => {
+                panic!("route completed before DNS was released: {:?}", result.map(|r| r.addresses));
+            }
+        }
+        // This is the state a reload removing the inbound from `local` and
+        // dropping the dns section leaves behind while the original configured
+        // lookup is still in flight. The fresh policy must govern both the
+        // private-network guard and prefetched-address handling.
+        router.set_local(std::collections::HashSet::new());
+        router.policy.write().unwrap().dns = None;
+        release_tx.send(()).unwrap();
+        let denied = match routing_future.await {
+            Ok(route) => panic!(
+                "a non-local inbound must not receive a private address after reload: {:?}",
+                route.addresses
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{denied:#}").contains("not permitted"),
+            "{denied:#}"
+        );
+        dns_task.await.unwrap();
     }
 
     #[tokio::test]

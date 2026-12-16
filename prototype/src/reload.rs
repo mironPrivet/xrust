@@ -96,7 +96,7 @@ enum RunningKind {
         key: (Vec<SocketAddr>, bool, bool),
     },
     Shadowsocks {
-        key: (Vec<SocketAddr>, bool, bool, Option<crate::ss2022::Method>),
+        key: crate::shadowsocks::BindKey,
         users: Arc<crate::shadowsocks::Users>,
         config_users: HashSet<uuid::Uuid>,
         /// The configured method/cipher, to reject carried API users whose
@@ -219,6 +219,43 @@ enum PreboundVless {
     #[cfg(unix)]
     Unix(UnixListener),
     Http3(HashMap<SocketAddr, quinn::Endpoint>),
+}
+
+/// A running VLESS Unix listener that phase 2 stopped for replacement. The
+/// listener path cannot be rebound until its accept loop is gone, so the old
+/// live inbound is kept here until the replacement has bound the path; if that
+/// fails, the old listener is restored instead of leaving the path dead.
+#[cfg(unix)]
+struct StoppedUnixVless {
+    tag: String,
+    key: VlessBindKey,
+    live: LiveInbound,
+    users: Arc<Users>,
+    config_users: HashSet<uuid::Uuid>,
+    view: Option<crate::state::InboundView>,
+}
+
+/// What step 2e should do for one Shadowsocks inbound. A prepared entry already
+/// owns every socket that was free in phase 1; only addresses still used by
+/// the listener being stopped are bound after the stop.
+enum ShadowsocksApply {
+    Live(crate::shadowsocks::Inbound),
+    Prepared(crate::shadowsocks::PreparedInbound),
+}
+
+impl ShadowsocksApply {
+    fn inbound(&self) -> &crate::shadowsocks::Inbound {
+        match self {
+            Self::Live(inbound) => inbound,
+            Self::Prepared(prepared) => prepared.inbound(),
+        }
+    }
+}
+
+/// What step 2f should do for one Hysteria inbound.
+enum HysteriaApply {
+    Live(crate::hysteria::Inbound),
+    Prepared(crate::hysteria::PreparedInbound),
 }
 
 /// Coordinates atomic hot-reload of all runtime sections:
@@ -524,7 +561,7 @@ impl ConfigReloader {
         // ── Phase 1: Validate & prepare everything without mutating live state ──
         let backend = self.backend.clone();
         let allowed_internal = dynamic_tags.clone();
-        let (parsed, prepared_log, prepared_router, new_prints) =
+        let (mut parsed, prepared_log, prepared_router, new_prints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut parsed: ReloadConfig =
                     config::parse_reload_parts_allowing(value, &allowed_internal)?;
@@ -592,12 +629,27 @@ impl ConfigReloader {
             .filter(|(tag, print)| mgr.fingerprints.get(*tag) == Some(*print))
             .map(|(tag, _)| tag.clone())
             .collect();
+        let tags_to_stop: Vec<String> = mgr
+            .running
+            .iter()
+            .filter(|(tag, running)| {
+                !desired_tags.contains(*tag)
+                    || will_recreate_running(tag, running, &parsed, &unchanged_udp)
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        let stopping_tags: HashSet<&str> = tags_to_stop.iter().map(String::as_str).collect();
         let mut ports_to_be_freed: HashSet<SocketAddr> = HashSet::new();
-        for (tag, running) in &mgr.running {
-            let will_stop = !desired_tags.contains(tag)
-                || will_recreate_running(tag, running, &parsed, &unchanged_udp);
-            if will_stop {
+        let mut unix_paths_to_be_freed: HashSet<PathBuf> = HashSet::new();
+        for tag in &tags_to_stop {
+            if let Some(running) = mgr.running.get(tag) {
                 ports_to_be_freed.extend(running_addrs(&running.kind));
+                #[cfg(unix)]
+                if let RunningKind::Vless { key, .. } = &running.kind
+                    && let Some((path, _)) = &key.unix
+                {
+                    unix_paths_to_be_freed.insert(path.clone());
+                }
             }
         }
 
@@ -612,8 +664,11 @@ impl ConfigReloader {
                 Some(RunningKind::Vless { key, .. }) if *key == VlessBindKey::from_inbound(inbound)
             );
             if !can_live {
-                let pre = prebind_vless(inbound, &ports_to_be_freed)?;
-                prebound_vless.insert(inbound.tag.clone(), pre);
+                if let Some(pre) =
+                    prebind_vless(inbound, &ports_to_be_freed, &unix_paths_to_be_freed)?
+                {
+                    prebound_vless.insert(inbound.tag.clone(), pre);
+                }
             }
         }
         let mut prebound_local: HashMap<String, HashMap<SocketAddr, TcpListener>> = HashMap::new();
@@ -636,6 +691,46 @@ impl ConfigReloader {
                     );
                 }
                 prebound_local.insert(inbound.tag.clone(), listeners);
+            }
+        }
+
+        // Prepare Shadowsocks/Hysteria replacements in phase 1 too. Sockets
+        // on new addresses are bound now, so an occupied second port rejects
+        // the reload before the old listener is stopped. Addresses retained
+        // from the old listener are bound only when the prepared inbound is
+        // started after that stop.
+        let mut shadowsocks_apply = Vec::with_capacity(parsed.shadowsocks.len());
+        for inbound in std::mem::take(&mut parsed.shadowsocks) {
+            let tag = inbound.tag.clone();
+            let needs_start =
+                stopping_tags.contains(tag.as_str()) || !mgr.running.contains_key(&tag);
+            if needs_start {
+                let prepared = inbound.prepare(&ports_to_be_freed).with_context(|| {
+                    format!(
+                        "prepare Shadowsocks inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    )
+                })?;
+                shadowsocks_apply.push(ShadowsocksApply::Prepared(prepared));
+            } else {
+                shadowsocks_apply.push(ShadowsocksApply::Live(inbound));
+            }
+        }
+        let mut hysteria_apply = Vec::with_capacity(parsed.hysteria.len());
+        for inbound in std::mem::take(&mut parsed.hysteria) {
+            let tag = inbound.tag.clone();
+            let needs_start =
+                stopping_tags.contains(tag.as_str()) || !mgr.running.contains_key(&tag);
+            if needs_start {
+                let prepared = inbound.prepare(&ports_to_be_freed).with_context(|| {
+                    format!(
+                        "prepare Hysteria inbound '{}'",
+                        crate::state::display_tag(&tag)
+                    )
+                })?;
+                hysteria_apply.push(HysteriaApply::Prepared(prepared));
+            } else {
+                hysteria_apply.push(HysteriaApply::Live(inbound));
             }
         }
 
@@ -665,15 +760,8 @@ impl ConfigReloader {
 
         // Step 2a: Gracefully drain removed or recreated inbounds (accept loops stop & drop
         // listeners; already-accepted active connections keep running undisturbed).
-        let tags_to_stop: Vec<String> = mgr
-            .running
-            .iter()
-            .filter(|(tag, running)| {
-                !desired_tags.contains(*tag)
-                    || will_recreate_running(tag, running, &parsed, &unchanged_udp)
-            })
-            .map(|(tag, _)| tag.clone())
-            .collect();
+        // `tags_to_stop` was computed in phase 1 and is also the set of
+        // addresses whose replacements were deferred until now.
 
         // Users added through the API outlive a recreate of their inbound.
         let mut carried: HashMap<String, Vec<(uuid::Uuid, crate::state::User)>> = HashMap::new();
@@ -681,10 +769,43 @@ impl ConfigReloader {
             HashMap::new();
         let mut carried_hysteria: HashMap<String, Vec<(String, crate::hysteria::Client)>> =
             HashMap::new();
+        // Configured VLESS views of Unix listeners restored after a failed bind.
+        let mut restored_views: HashMap<String, crate::state::InboundView> = HashMap::new();
+        #[cfg(unix)]
+        let mut stopped_unix_vless: HashMap<PathBuf, StoppedUnixVless> = HashMap::new();
         let mut stopping = Vec::new();
         for tag in tags_to_stop {
             let is_removed = !desired_tags.contains(&tag);
             if let Some(running) = mgr.running.remove(&tag) {
+                #[cfg(unix)]
+                if let RunningKind::Vless {
+                    key,
+                    live,
+                    users,
+                    config_users,
+                    ..
+                } = &running.kind
+                    && let Some((path, _)) = &key.unix
+                {
+                    let view = self
+                        .state
+                        .configured_inbounds
+                        .read()
+                        .unwrap()
+                        .get(&tag)
+                        .cloned();
+                    stopped_unix_vless.insert(
+                        path.clone(),
+                        StoppedUnixVless {
+                            tag: tag.clone(),
+                            key: key.clone(),
+                            live: live.clone(),
+                            users: users.clone(),
+                            config_users: config_users.clone(),
+                            view,
+                        },
+                    );
+                }
                 if !is_removed && !self.state.removed_inbounds.read().unwrap().contains(&tag) {
                     match &running.kind {
                         RunningKind::Vless {
@@ -702,35 +823,73 @@ impl ConfigReloader {
                             carried.insert(tag.clone(), dynamic);
                         }
                         RunningKind::Shadowsocks {
+                            key: old_key,
                             users,
                             config_users,
                             method: old_method,
                             ..
                         } => {
-                            let method_matches = parsed
-                                .shadowsocks
+                            let next = shadowsocks_apply
                                 .iter()
-                                .find(|inbound| inbound.tag == tag)
-                                .is_some_and(|inbound| {
-                                    inbound.method.as_str() == old_method.as_str()
-                                });
-                            if method_matches {
-                                let dynamic = users
-                                    .read()
-                                    .unwrap()
-                                    .iter()
-                                    .filter(|(key, _)| !config_users.contains(*key))
-                                    .map(|(key, client)| (*key, client.clone()))
-                                    .collect();
-                                carried_ss.insert(tag.clone(), dynamic);
-                            } else if !users.read().unwrap().is_empty() {
-                                crate::log::warn(
-                                    "app/reload",
-                                    &format!(
-                                        "Shadowsocks inbound '{}': API users were not carried across a method change",
-                                        crate::state::display_tag(&tag)
-                                    ),
-                                );
+                                .map(ShadowsocksApply::inbound)
+                                .find(|inbound| inbound.tag == tag);
+                            let credentials_compatible = next.is_some_and(|inbound| {
+                                let new_key = inbound.bind_key();
+                                inbound.method.as_str() == old_method.as_str()
+                                    && old_key.method == new_key.method
+                                    && old_key.many == new_key.many
+                                    && old_key.relay == new_key.relay
+                            });
+                            if credentials_compatible {
+                                let next = next.expect("compatible replacement was found above");
+                                let next_users = next.users.read().unwrap();
+                                let old_users = users.read().unwrap();
+                                // API users can be carried into a legacy or
+                                // multi-user listener only; single-key and
+                                // relays accept no extra credentials.
+                                let accepts_dynamic = next
+                                    .modern
+                                    .as_ref()
+                                    .is_none_or(|modern| modern.info().supports_user_management());
+                                let mut carried = Vec::new();
+                                for (id, client) in old_users.iter() {
+                                    let still_valid = match next_users.get(id) {
+                                        Some(replacement) => {
+                                            same_shadowsocks_credentials(client, replacement)
+                                        }
+                                        None => !config_users.contains(id) && accepts_dynamic,
+                                    };
+                                    if still_valid {
+                                        // Keep the old Client so its User signal,
+                                        // meter and active sessions stay attached.
+                                        carried.push((*id, client.clone()));
+                                    } else {
+                                        // Removed config users and rotated keys
+                                        // must not outlive the replacement.
+                                        client.user.cancel();
+                                        forget_shadowsocks_limits(&self.state.stats, client);
+                                    }
+                                }
+                                drop(old_users);
+                                drop(next_users);
+                                carried_ss.insert(tag.clone(), carried);
+                            } else {
+                                let old_users = users.read().unwrap();
+                                if !old_users.is_empty() {
+                                    crate::log::warn(
+                                        "app/reload",
+                                        &format!(
+                                            "Shadowsocks inbound '{}': API users were not carried across a method or user-mode change",
+                                            crate::state::display_tag(&tag)
+                                        ),
+                                    );
+                                }
+                                // Every session authenticated by the old method
+                                // or mode is revoked, including pure config users.
+                                for client in old_users.values() {
+                                    client.user.cancel();
+                                    forget_shadowsocks_limits(&self.state.stats, client);
+                                }
                             }
                         }
                         RunningKind::Hysteria {
@@ -769,7 +928,10 @@ impl ConfigReloader {
         for inbound in parsed.inbounds {
             let tag = inbound.tag.clone();
             let new_key = VlessBindKey::from_inbound(&inbound);
-            let was_removed = self.state.removed_inbounds.write().unwrap().remove(&tag);
+            // Read-only until this start attempt succeeds. A failed rebind must
+            // leave an API removal marker intact; `start_vless` clears it only
+            // after the new listeners are live.
+            let was_removed = self.state.removed_inbounds.read().unwrap().contains(&tag);
             if let Some(RunningInbound {
                 kind:
                     RunningKind::Vless {
@@ -813,11 +975,21 @@ impl ConfigReloader {
                     crate::start_probes(&updated_arc);
                 }
                 *live.write().unwrap() = updated_arc;
+                if was_removed {
+                    self.state.removed_inbounds.write().unwrap().remove(&tag);
+                }
                 summary.inbounds_updated += 1;
             } else {
+                #[cfg(unix)]
+                let unix_path = inbound.unix.as_ref().map(|unix| unix.path.clone());
                 let pre = prebound_vless.remove(&tag);
                 match self.start_vless(&mut mgr, inbound, pre) {
                     Ok(()) => {
+                        #[cfg(unix)]
+                        if let Some(path) = &unix_path {
+                            // The replacement owns the path now; no rollback.
+                            stopped_unix_vless.remove(path);
+                        }
                         if let Some(dynamic) = carried.remove(&tag)
                             && let Some(RunningInbound {
                                 kind: RunningKind::Vless { users, .. },
@@ -833,10 +1005,28 @@ impl ConfigReloader {
                         }
                         summary.inbounds_added += 1;
                     }
-                    Err(error) => errors.push(error.context(format!(
-                        "start inbound '{}'",
-                        crate::state::display_tag(&tag)
-                    ))),
+                    Err(error) => {
+                        let context =
+                            format!("start inbound '{}'", crate::state::display_tag(&tag));
+                        #[cfg(unix)]
+                        if let Some(path) = &unix_path
+                            && let Some(old) = stopped_unix_vless.remove(path)
+                        {
+                            match self.revive_unix_vless(&mut mgr, old) {
+                                Ok(Some((tag, view))) => {
+                                    restored_views.insert(tag, view);
+                                }
+                                Ok(None) => {}
+                                Err(restore) => {
+                                    errors.push(error.context(format!(
+                                        "{context}: restoring the previous Unix listener failed: {restore:#}"
+                                    )));
+                                    continue;
+                                }
+                            }
+                        }
+                        errors.push(error.context(context));
+                    }
                 }
             }
         }
@@ -882,92 +1072,159 @@ impl ConfigReloader {
         }
 
         // Step 2e: Apply Shadowsocks inbounds (live-update users in place when bind key matches).
-        for inbound in parsed.shadowsocks {
-            let tag = inbound.tag.clone();
-            let new_key = inbound.bind_key();
-            if let Some(RunningInbound {
-                kind:
-                    RunningKind::Shadowsocks {
-                        key,
-                        users: existing_users,
-                        config_users,
-                        ..
-                    },
-                ..
-            }) = mgr.running.get_mut(&tag)
-                && *key == new_key
-            {
-                if !dynamic_tags.contains(&tag) {
-                    sync_shadowsocks_users(existing_users, &inbound.users, config_users);
-                }
-                summary.inbounds_updated += 1;
-            } else {
-                match self.start_shadowsocks(&mut mgr, inbound) {
-                    Ok(()) => {
-                        if let Some(dynamic) = carried_ss.remove(&tag)
-                            && let Some(RunningInbound {
-                                kind: RunningKind::Shadowsocks { users, .. },
+        for apply in shadowsocks_apply {
+            match apply {
+                ShadowsocksApply::Live(inbound) => {
+                    let tag = inbound.tag.clone();
+                    let new_key = inbound.bind_key();
+                    if let Some(RunningInbound {
+                        kind:
+                            RunningKind::Shadowsocks {
+                                key,
+                                users: existing_users,
+                                config_users,
                                 ..
-                            }) = mgr.running.get(&tag)
-                        {
-                            let mut users = users.write().unwrap();
-                            for (id, client) in dynamic {
-                                if !users.contains_key(&id) {
+                            },
+                        ..
+                    }) = mgr.running.get_mut(&tag)
+                        && *key == new_key
+                    {
+                        if !dynamic_tags.contains(&tag) {
+                            sync_shadowsocks_users(
+                                existing_users,
+                                &inbound.users,
+                                &self.state.stats,
+                                config_users,
+                            );
+                        }
+                        summary.inbounds_updated += 1;
+                    } else {
+                        match self.start_shadowsocks(&mut mgr, inbound) {
+                            Ok(()) => {
+                                if let Some(dynamic) = carried_ss.remove(&tag)
+                                    && let Some(RunningInbound {
+                                        kind: RunningKind::Shadowsocks { users, .. },
+                                        ..
+                                    }) = mgr.running.get(&tag)
+                                {
+                                    let mut users = users.write().unwrap();
+                                    for (id, client) in dynamic {
+                                        // Replace the freshly parsed config clone
+                                        // with the established account when its
+                                        // credentials are unchanged.
+                                        users.insert(id, client);
+                                    }
+                                }
+                                summary.inbounds_added += 1;
+                            }
+                            Err(error) => errors.push(error.context(format!(
+                                "start inbound '{}'",
+                                crate::state::display_tag(&tag)
+                            ))),
+                        }
+                    }
+                }
+                ShadowsocksApply::Prepared(prepared) => {
+                    let tag = prepared.inbound().tag.clone();
+                    match self.start_shadowsocks_prepared(&mut mgr, prepared) {
+                        Ok(()) => {
+                            if let Some(dynamic) = carried_ss.remove(&tag)
+                                && let Some(RunningInbound {
+                                    kind: RunningKind::Shadowsocks { users, .. },
+                                    ..
+                                }) = mgr.running.get(&tag)
+                            {
+                                let mut users = users.write().unwrap();
+                                for (id, client) in dynamic {
                                     users.insert(id, client);
                                 }
                             }
+                            summary.inbounds_added += 1;
                         }
-                        summary.inbounds_added += 1;
+                        Err(error) => errors.push(error.context(format!(
+                            "start inbound '{}'",
+                            crate::state::display_tag(&tag)
+                        ))),
                     }
-                    Err(error) => errors.push(error.context(format!(
-                        "start inbound '{}'",
-                        crate::state::display_tag(&tag)
-                    ))),
                 }
             }
         }
 
         // Step 2f: Apply Hysteria inbounds (live-update users in place when address matches).
-        for inbound in parsed.hysteria {
-            let tag = inbound.tag.clone();
-            if let Some(RunningInbound {
-                kind:
-                    RunningKind::Hysteria {
-                        addresses,
-                        users: existing_users,
-                        config_users,
-                        ..
-                    },
-                ..
-            }) = mgr.running.get_mut(&tag)
-                && *addresses == inbound.addresses
-            {
-                if !dynamic_tags.contains(&tag) {
-                    sync_hysteria_users(existing_users, &inbound.users, config_users);
-                }
-                summary.inbounds_updated += 1;
-            } else {
-                match self.start_hysteria(&mut mgr, inbound) {
-                    Ok(()) => {
-                        if let Some(dynamic) = carried_hysteria.remove(&tag)
-                            && let Some(RunningInbound {
-                                kind: RunningKind::Hysteria { users, .. },
+        for apply in hysteria_apply {
+            match apply {
+                HysteriaApply::Live(inbound) => {
+                    let tag = inbound.tag.clone();
+                    if let Some(RunningInbound {
+                        kind:
+                            RunningKind::Hysteria {
+                                addresses,
+                                users: existing_users,
+                                config_users,
                                 ..
-                            }) = mgr.running.get(&tag)
-                        {
-                            let mut users = users.write().unwrap();
-                            for (auth, client) in dynamic {
-                                if !users.contains_key(&auth) {
-                                    users.insert(auth, client);
+                            },
+                        ..
+                    }) = mgr.running.get_mut(&tag)
+                        && *addresses == inbound.addresses
+                    {
+                        if !dynamic_tags.contains(&tag) {
+                            sync_hysteria_users(
+                                existing_users,
+                                &inbound.users,
+                                &self.state.stats,
+                                config_users,
+                            );
+                        }
+                        summary.inbounds_updated += 1;
+                    } else {
+                        match self.start_hysteria(&mut mgr, inbound) {
+                            Ok(()) => {
+                                if let Some(dynamic) = carried_hysteria.remove(&tag)
+                                    && let Some(RunningInbound {
+                                        kind: RunningKind::Hysteria { users, .. },
+                                        ..
+                                    }) = mgr.running.get(&tag)
+                                {
+                                    let mut users = users.write().unwrap();
+                                    for (auth, client) in dynamic {
+                                        if !users.contains_key(&auth) {
+                                            users.insert(auth, client);
+                                        }
+                                    }
+                                }
+                                summary.inbounds_added += 1;
+                            }
+                            Err(error) => errors.push(error.context(format!(
+                                "start inbound '{}'",
+                                crate::state::display_tag(&tag)
+                            ))),
+                        }
+                    }
+                }
+                HysteriaApply::Prepared(prepared) => {
+                    let tag = prepared.inbound().tag.clone();
+                    match self.start_hysteria_prepared(&mut mgr, prepared) {
+                        Ok(()) => {
+                            if let Some(dynamic) = carried_hysteria.remove(&tag)
+                                && let Some(RunningInbound {
+                                    kind: RunningKind::Hysteria { users, .. },
+                                    ..
+                                }) = mgr.running.get(&tag)
+                            {
+                                let mut users = users.write().unwrap();
+                                for (auth, client) in dynamic {
+                                    if !users.contains_key(&auth) {
+                                        users.insert(auth, client);
+                                    }
                                 }
                             }
+                            summary.inbounds_added += 1;
                         }
-                        summary.inbounds_added += 1;
+                        Err(error) => errors.push(error.context(format!(
+                            "start inbound '{}'",
+                            crate::state::display_tag(&tag)
+                        ))),
                     }
-                    Err(error) => errors.push(error.context(format!(
-                        "start inbound '{}'",
-                        crate::state::display_tag(&tag)
-                    ))),
                 }
             }
         }
@@ -1025,6 +1282,11 @@ impl ConfigReloader {
                     views.insert(tag, view);
                 }
             }
+            // A rolled-back Unix listener keeps its previous raw handler view,
+            // not the failed replacement's configuration.
+            for (tag, view) in restored_views {
+                views.insert(tag, view);
+            }
         }
 
         let cert_reloader = self.cert_reloader.clone();
@@ -1060,6 +1322,52 @@ impl ConfigReloader {
         self.state.shadowsocks.write().unwrap().remove(tag);
         self.state.ss2022.write().unwrap().remove(tag);
         self.state.hysteria.write().unwrap().remove(tag);
+    }
+
+    /// Best-effort rollback when a deferred Unix replacement cannot bind the
+    /// path after the old accept loop stopped. Rebinds the old path/mode and
+    /// puts the original inbound, users and live handle back under its tag.
+    #[cfg(unix)]
+    fn revive_unix_vless(
+        &self,
+        mgr: &mut InboundManager,
+        old: StoppedUnixVless,
+    ) -> Result<Option<(String, crate::state::InboundView)>> {
+        let inbound = old.live.read().unwrap().clone();
+        let unix = inbound
+            .unix
+            .as_ref()
+            .context("previous VLESS listener is not a Unix socket")?;
+        let listener = crate::bind_unix(unix).context("rebinding the previous Unix socket")?;
+        let tag = old.tag;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(crate::serve_unix(
+            listener,
+            old.live.clone(),
+            self.backend.clone(),
+            self.state.stats.clone(),
+            shutdown_rx,
+        ));
+        self.state
+            .inbounds
+            .write()
+            .unwrap()
+            .insert(tag.clone(), old.users.clone());
+        mgr.running.insert(
+            tag.clone(),
+            RunningInbound {
+                kind: RunningKind::Vless {
+                    key: old.key,
+                    live: old.live,
+                    users: old.users,
+                    config_users: old.config_users,
+                    endpoints: Vec::new(),
+                },
+                shutdown_tx,
+                tasks: vec![handle],
+            },
+        );
+        Ok(old.view.map(|view| (tag, view)))
     }
 
     fn start_vless(
@@ -1256,27 +1564,45 @@ impl ConfigReloader {
         mgr: &mut InboundManager,
         inbound: crate::shadowsocks::Inbound,
     ) -> Result<()> {
-        let tag = inbound.tag.clone();
-        let key = inbound.bind_key();
-        let method = inbound.method.clone();
-        let users = inbound.users.clone();
-        let config_users: HashSet<uuid::Uuid> = users.read().unwrap().keys().copied().collect();
-        let modern_method = inbound.modern.as_ref().map(|m| m.method);
+        let prepared = inbound.prepare(&HashSet::new())?;
+        self.start_shadowsocks_prepared(mgr, prepared)
+    }
+
+    fn start_shadowsocks_prepared(
+        &self,
+        mgr: &mut InboundManager,
+        prepared: crate::shadowsocks::PreparedInbound,
+    ) -> Result<()> {
+        let (tag, key, method, users, config_users, modern_info) = {
+            let inbound = prepared.inbound();
+            (
+                inbound.tag.clone(),
+                inbound.bind_key(),
+                inbound.method.clone(),
+                inbound.users.clone(),
+                inbound
+                    .users
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect::<HashSet<uuid::Uuid>>(),
+                inbound
+                    .modern
+                    .as_ref()
+                    .map(crate::shadowsocks::Modern::info),
+            )
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let tasks =
-            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+        let tasks = prepared.start(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .shadowsocks
             .write()
             .unwrap()
             .insert(tag.clone(), users.clone());
-        if let Some(method) = modern_method {
-            self.state
-                .ss2022
-                .write()
-                .unwrap()
-                .insert(tag.clone(), method);
+        if let Some(info) = modern_info {
+            self.state.ss2022.write().unwrap().insert(tag.clone(), info);
         } else {
             self.state.ss2022.write().unwrap().remove(&tag);
         }
@@ -1301,13 +1627,33 @@ impl ConfigReloader {
         mgr: &mut InboundManager,
         inbound: crate::hysteria::Inbound,
     ) -> Result<()> {
-        let tag = inbound.tag.clone();
-        let addresses = inbound.addresses.clone();
-        let users = inbound.users.clone();
-        let config_users: HashSet<String> = users.read().unwrap().keys().cloned().collect();
+        let prepared = inbound.prepare(&HashSet::new())?;
+        self.start_hysteria_prepared(mgr, prepared)
+    }
+
+    fn start_hysteria_prepared(
+        &self,
+        mgr: &mut InboundManager,
+        prepared: crate::hysteria::PreparedInbound,
+    ) -> Result<()> {
+        let (tag, addresses, users, config_users) = {
+            let inbound = prepared.inbound();
+            (
+                inbound.tag.clone(),
+                inbound.addresses.clone(),
+                inbound.users.clone(),
+                inbound
+                    .users
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<HashSet<String>>(),
+            )
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let crate::hysteria::StartedInbound { endpoints, tasks } =
-            inbound.start_handles(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
+            prepared.start(self.backend.clone(), self.state.stats.clone(), shutdown_rx)?;
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state
             .hysteria
@@ -1548,10 +1894,24 @@ fn report_cert_reload(refreshed: usize) {
     }
 }
 
-fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<PreboundVless> {
+fn prebind_vless(
+    inbound: &Inbound,
+    retained: &HashSet<SocketAddr>,
+    retained_unix: &HashSet<PathBuf>,
+) -> Result<Option<PreboundVless>> {
+    #[cfg(not(unix))]
+    let _ = retained_unix;
     if let Some(unix) = &inbound.unix {
         #[cfg(unix)]
-        return Ok(PreboundVless::Unix(crate::bind_unix(unix)?));
+        {
+            // The running listener still owns this pathname. Binding now
+            // either collides with it or requires probing a live socket;
+            // phase 2 binds once the old accept loop has stopped.
+            if retained_unix.contains(&unix.path) {
+                return Ok(None);
+            }
+            return Ok(Some(PreboundVless::Unix(crate::bind_unix(unix)?)));
+        }
         #[cfg(not(unix))]
         bail!(
             "Unix socket inbound '{}' is not supported on this OS",
@@ -1576,7 +1936,7 @@ fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<Pr
                 )?,
             );
         }
-        return Ok(PreboundVless::Http3(endpoints));
+        return Ok(Some(PreboundVless::Http3(endpoints)));
     }
     let mut listeners = HashMap::new();
     for address in &inbound.addresses {
@@ -1585,7 +1945,7 @@ fn prebind_vless(inbound: &Inbound, retained: &HashSet<SocketAddr>) -> Result<Pr
         }
         listeners.insert(*address, crate::bind(inbound, *address)?);
     }
-    Ok(PreboundVless::Tcp(listeners))
+    Ok(Some(PreboundVless::Tcp(listeners)))
 }
 
 fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
@@ -1613,7 +1973,7 @@ fn running_addrs(kind: &RunningKind) -> Vec<SocketAddr> {
             addresses.clone()
         }
         RunningKind::Dokodemo { key } => key.0.clone(),
-        RunningKind::Shadowsocks { key, .. } => key.0.clone(),
+        RunningKind::Shadowsocks { key, .. } => key.addresses.clone(),
         RunningKind::Tun { .. } | RunningKind::ReverseBridge => Vec::new(),
     }
 }
@@ -1719,9 +2079,47 @@ fn sync_vless_users(
     *config_users = next_guard.keys().copied().collect();
 }
 
+/// Drops the per-account shaper bucket and connection-limit counter of a
+/// revoked Shadowsocks user. Its meter is keyed by email, or by the
+/// Shadowsocks account id when the email is empty (not `User::id`, which is a
+/// separate field). Traffic counters stay readable for billing, as in Xray.
+fn forget_shadowsocks_limits(stats: &crate::state::Traffic, client: &crate::shadowsocks::Client) {
+    if !client.user.email.is_empty() {
+        stats.remove_user(&client.user.email);
+    } else if !client.id().is_nil() {
+        let key = client.id().to_string();
+        stats.shaper.remove_user(&key);
+        stats.user_limiter.remove_user(&key);
+    }
+}
+
+/// Hysteria meters use the UUID in `auth` when an anonymous account has no
+/// email; mirror that key when its bucket is removed.
+fn forget_hysteria_limits(stats: &crate::state::Traffic, client: &crate::hysteria::Client) {
+    if !client.user.email.is_empty() {
+        stats.remove_user(&client.user.email);
+    } else if let Ok(id) = uuid::Uuid::parse_str(&client.auth)
+        && !id.is_nil()
+    {
+        let key = id.to_string();
+        stats.shaper.remove_user(&key);
+        stats.user_limiter.remove_user(&key);
+    }
+}
+
+fn same_shadowsocks_credentials(
+    old: &crate::shadowsocks::Client,
+    new: &crate::shadowsocks::Client,
+) -> bool {
+    old.user.email == new.user.email
+        && old.same_key(new)
+        && old.relay_target() == new.relay_target()
+}
+
 fn sync_shadowsocks_users(
     existing: &crate::shadowsocks::Users,
     next: &crate::shadowsocks::Users,
+    stats: &crate::state::Traffic,
     config_users: &mut HashSet<uuid::Uuid>,
 ) {
     let next_guard = next.read().unwrap();
@@ -1731,18 +2129,18 @@ fn sync_shadowsocks_users(
             true
         } else {
             client.user.cancel();
+            forget_shadowsocks_limits(stats, client);
             false
         }
     });
     for (key, new_client) in next_guard.iter() {
-        let unchanged = old_guard.get(key).is_some_and(|old_client| {
-            old_client.user.email == new_client.user.email
-                && old_client.same_key(new_client)
-                && old_client.relay_target() == new_client.relay_target()
-        });
+        let unchanged = old_guard
+            .get(key)
+            .is_some_and(|old_client| same_shadowsocks_credentials(old_client, new_client));
         if !unchanged && let Some(old) = old_guard.insert(*key, new_client.clone()) {
             // The key changed: sessions on the old key must not outlive it.
             old.user.cancel();
+            forget_shadowsocks_limits(stats, &old);
         }
     }
     *config_users = next_guard.keys().copied().collect();
@@ -1751,6 +2149,7 @@ fn sync_shadowsocks_users(
 fn sync_hysteria_users(
     existing: &crate::hysteria::Users,
     next: &crate::hysteria::Users,
+    stats: &crate::state::Traffic,
     config_users: &mut HashSet<String>,
 ) {
     let next_guard = next.read().unwrap();
@@ -1760,6 +2159,7 @@ fn sync_hysteria_users(
             true
         } else {
             client.user.cancel();
+            forget_hysteria_limits(stats, client);
             false
         }
     });
@@ -1770,6 +2170,7 @@ fn sync_hysteria_users(
         if !unchanged && let Some(old) = old_guard.insert(key.clone(), new_client.clone()) {
             // The password changed: sessions on the old one must not outlive it.
             old.user.cancel();
+            forget_hysteria_limits(stats, &old);
         }
     }
     *config_users = next_guard.keys().cloned().collect();
@@ -1834,19 +2235,35 @@ fn settings_fingerprint(entry: &serde_json::Value) -> String {
     if let Some(settings) = copy.get_mut("settings").and_then(|v| v.as_object_mut()) {
         match protocol.as_str() {
             "shadowsocks" => {
-                let relay = settings
+                let method = settings
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::ss2022::Method::parse);
+                // Mirrors `shadowsocks::Inbound::parse`: `clients` replaces
+                // `users`, and an empty client list means single-key mode only
+                // for 2022 ChaCha. A single-key AES inbound has no list at all.
+                let clients = settings
                     .get("clients")
-                    .or_else(|| settings.get("users"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|v| v.first())
-                    .is_some_and(|client| client.get("address").is_some());
+                    .and_then(serde_json::Value::as_array)
+                    .or_else(|| settings.get("users").and_then(serde_json::Value::as_array));
+                let many = clients.is_some_and(|clients| {
+                    !(clients.is_empty() && method.is_some_and(|method| method.is_chacha()))
+                });
+                let relay = method.is_some()
+                    && many
+                    && clients
+                        .and_then(|clients| clients.first())
+                        .and_then(|client| client.get("address"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some();
                 for key in ["clients", "users"] {
                     if let Some(value) = settings.get_mut(key) {
                         *value = serde_json::Value::Array(Vec::new());
                     }
                 }
-                // The first destination selects relay mode; the user list
-                // itself is live-updated and must not force a recreate.
+                // The list itself is live-updated within a mode. The mode is
+                // compiled into the listener and must force a recreate.
+                copy["_xrust_many"] = serde_json::Value::Bool(many);
                 copy["_xrust_relay"] = serde_json::Value::Bool(relay);
             }
             "hysteria" | "hysteria2" => {
@@ -2007,6 +2424,75 @@ mod tests {
         let mut buf = vec![0u8; msg.len()];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(buf, msg);
+    }
+
+    async fn shadowsocks_tcp_accepts(
+        port: u16,
+        keys: &crate::ss2022::Keys,
+        payload: &[u8],
+    ) -> bool {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (accepted, accepted_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = target.accept().await {
+                let _ = accepted.send(());
+                let mut byte = [0u8; 1];
+                let _ = socket.read(&mut byte).await;
+            }
+        });
+        let Ok((_salt, wire, _key)) =
+            keys.request(&crate::routing::Target::socket(target_addr), payload)
+        else {
+            task.abort();
+            return false;
+        };
+        let Ok(mut client) = TcpStream::connect(("127.0.0.1", port)).await else {
+            task.abort();
+            return false;
+        };
+        if client.write_all(&wire).await.is_err() {
+            task.abort();
+            return false;
+        }
+        let ok = tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .is_ok_and(|result| result.is_ok());
+        drop(client);
+        task.abort();
+        ok
+    }
+
+    async fn shadowsocks_udp_echoes(
+        port: u16,
+        keys: &crate::ss2022::Keys,
+        target: SocketAddr,
+        session: u64,
+        packet: u64,
+        payload: &[u8],
+    ) -> bool {
+        let Ok(client) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+            return false;
+        };
+        let Ok(wire) = keys.seal_datagram(
+            session,
+            packet,
+            &crate::routing::Target::socket(target),
+            payload,
+        ) else {
+            return false;
+        };
+        if client.send_to(&wire, ("127.0.0.1", port)).await.is_err() {
+            return false;
+        }
+        let mut buf = vec![0u8; 4096];
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf)).await
+        else {
+            return false;
+        };
+        keys.open_datagram(session, &mut buf[..n])
+            .await
+            .is_ok_and(|reply| reply == payload)
     }
 
     async fn vless_raw_connect(
@@ -3396,7 +3882,8 @@ mod tests {
             crate::hysteria::Client::new("api-auth".into(), "api@test".into()).unwrap(),
         );
         let mut config_users = HashSet::new();
-        sync_hysteria_users(&existing, &next, &mut config_users);
+        let stats = crate::state::Traffic::default();
+        sync_hysteria_users(&existing, &next, &stats, &mut config_users);
         assert!(existing.read().unwrap().contains_key("api-auth"));
     }
 
@@ -3454,6 +3941,28 @@ mod tests {
             settings_fingerprint(&other_user),
             "a user edit must not tear the listener down"
         );
+        let mut single = base.clone();
+        single["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("clients");
+        assert_ne!(
+            settings_fingerprint(&base),
+            settings_fingerprint(&single),
+            "single-key and multi-user 2022 modes need different listeners"
+        );
+        let mut empty_list = base.clone();
+        empty_list["settings"]["clients"] = serde_json::json!([]);
+        assert_ne!(
+            settings_fingerprint(&single),
+            settings_fingerprint(&empty_list),
+            "an empty AES-2022 client list still selects multi-user mode"
+        );
+        assert_eq!(
+            settings_fingerprint(&base),
+            settings_fingerprint(&empty_list),
+            "adding or removing every user in a mode is a live update"
+        );
         assert_ne!(
             settings_fingerprint(&base),
             settings_fingerprint(&ss(
@@ -3467,6 +3976,43 @@ mod tests {
                 "address": "192.0.2.1", "port": 1080}]),
         );
         assert_ne!(settings_fingerprint(&base), settings_fingerprint(&relay));
+
+        let encode_key = |byte: u8| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode([byte; 16])
+        };
+        let server_key = encode_key(1);
+        let user_key = encode_key(2);
+        let inbound_key = |clients: Option<serde_json::Value>| {
+            let mut settings = serde_json::json!({
+                "method": "2022-blake3-aes-128-gcm", "password": server_key.clone(),
+            });
+            if let Some(clients) = clients {
+                settings["clients"] = clients;
+            }
+            let value = serde_json::json!({
+                "tag": "ss", "protocol": "shadowsocks", "port": 18452, "settings": settings,
+            });
+            let crate::config::ParsedInbound::Shadowsocks(inbound) =
+                crate::config::parse_inbound(value, &[]).unwrap()
+            else {
+                panic!("not Shadowsocks");
+            };
+            inbound.bind_key()
+        };
+        let single_key = inbound_key(None);
+        let multi_key = inbound_key(Some(serde_json::json!([
+            {"password": user_key.clone(), "email": "a@test"}
+        ])));
+        let other_key = inbound_key(Some(serde_json::json!([
+            {"password": encode_key(3), "email": "b@test"}
+        ])));
+        let relay_key = inbound_key(Some(serde_json::json!([
+            {"password": user_key, "email": "a@test", "address": "192.0.2.1", "port": 1080}
+        ])));
+        assert_eq!(multi_key, other_key, "user edits keep the same bind mode");
+        assert_ne!(single_key, multi_key);
+        assert_ne!(multi_key, relay_key);
 
         let hysteria = |auth: &str, clients: serde_json::Value| {
             serde_json::json!({
@@ -3644,6 +4190,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_hysteria_multi_port_reload_keeps_old_listener_and_api_user() {
+        let _log = crate::log::test_log_guard();
+        let (cert, key, _) = make_self_signed_pem("hy.test");
+        let pem = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let first = loop {
+            let port = free_tcp_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let cfg = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "hy", "listen": "127.0.0.1", "port": ports,
+                    "protocol": "hysteria",
+                    "settings": {"version": 2, "clients": []},
+                    "streamSettings": {
+                        "network": "hysteria", "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificate": pem(&cert), "key": pem(&key),
+                            "usage": "encipherment"}]},
+                        "hysteriaSettings": {"version": 2},
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg(&first.to_string())).await;
+
+        let auth = "dynamic-hysteria-auth";
+        let dynamic = crate::hysteria::Client::new(auth.to_owned(), "dyn@test".to_owned()).unwrap();
+        let users = state
+            .hysteria
+            .read()
+            .unwrap()
+            .get("hy")
+            .cloned()
+            .expect("initial Hysteria inbound");
+        users
+            .write()
+            .unwrap()
+            .insert(crate::hysteria::Client::key(auth), dynamic);
+
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let error = reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .expect_err("the occupied new UDP port must fail the reload");
+        let message = format!("{error:#}");
+        assert!(message.contains("Address already in use"), "{message}");
+        assert!(
+            message.contains("prepare Hysteria inbound 'hy'"),
+            "{message}"
+        );
+        assert!(
+            std::net::UdpSocket::bind(("127.0.0.1", first)).is_err(),
+            "a failed reload must keep the old Hysteria listener bound"
+        );
+        let live = state
+            .hysteria
+            .read()
+            .unwrap()
+            .get("hy")
+            .cloned()
+            .expect("the old Hysteria state must survive a failed prepare");
+        assert!(
+            live.read()
+                .unwrap()
+                .contains_key(&crate::hysteria::Client::key(auth))
+        );
+
+        drop(occupied);
+        reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .unwrap();
+        let live = state
+            .hysteria
+            .read()
+            .unwrap()
+            .get("hy")
+            .cloned()
+            .expect("reloaded Hysteria inbound");
+        assert!(
+            live.read()
+                .unwrap()
+                .contains_key(&crate::hysteria::Client::key(auth)),
+            "API user must survive the successful replacement too"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn failed_vless_restore_keeps_the_api_removal_marker() {
+        let _log = crate::log::test_log_guard();
+        // Let the OS choose a usable ephemeral port for this bind-conflict
+        // test instead of picking from the fixed test-port band.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "v", "listen": "127.0.0.1", "port": port, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg).await;
+        assert!(reloader.stop_inbound("v").await);
+        state
+            .removed_inbounds
+            .write()
+            .unwrap()
+            .insert("v".to_owned());
+
+        // Make the configured listener impossible to rebind during this reload.
+        let blocker = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let error = reloader
+            .reload_from_json(&cfg.to_string())
+            .await
+            .expect_err("the port is occupied");
+        let _ = error;
+        assert!(
+            state.removed_inbounds.read().unwrap().contains("v"),
+            "a failed restore must not make a removed inbound API-addable again"
+        );
+        assert!(!state.inbounds.read().unwrap().contains_key("v"));
+
+        drop(blocker);
+        reloader.reload_from_json(&cfg.to_string()).await.unwrap();
+        assert!(!state.removed_inbounds.read().unwrap().contains("v"));
+        TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("a successful reload restores the listener");
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn a_shadowsocks_server_key_change_recreates_the_listener() {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
@@ -3702,6 +4387,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shadowsocks_2022_user_mode_reload_recreates_listener_for_tcp_and_udp() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let _log = crate::log::test_log_guard();
+        let port = loop {
+            let port = free_tcp_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let server = STANDARD.encode([1u8; 16]);
+        let user = STANDARD.encode([2u8; 16]);
+        let method = crate::ss2022::Method::Aes128;
+        let single_keys = crate::ss2022::Keys::parse(method, &server).unwrap();
+        let multi_keys = crate::ss2022::Keys::parse(method, &format!("{server}:{user}")).unwrap();
+        let cfg = |clients: Option<serde_json::Value>| {
+            let mut settings = serde_json::json!({
+                "method": "2022-blake3-aes-128-gcm",
+                "password": server.clone(),
+                "network": "tcp,udp",
+            });
+            if let Some(clients) = clients {
+                settings["clients"] = clients;
+            }
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss", "listen": "127.0.0.1", "port": port,
+                    "protocol": "shadowsocks", "settings": settings,
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg(None)).await;
+        assert!(
+            shadowsocks_tcp_accepts(port, &single_keys, b"single-before").await,
+            "single-key TCP must work before reload"
+        );
+        assert!(
+            shadowsocks_udp_echoes(port, &single_keys, udp_echo_addr, 11, 1, b"single-udp").await,
+            "single-key UDP must work before reload"
+        );
+
+        reloader
+            .reload_from_json(
+                &cfg(Some(serde_json::json!([
+                    {"password": user.clone(), "email": "u@test"}
+                ])))
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            shadowsocks_tcp_accepts(port, &multi_keys, b"multi-tcp").await,
+            "multi-user TCP must work after single -> multi reload"
+        );
+        assert!(
+            shadowsocks_udp_echoes(port, &multi_keys, udp_echo_addr, 12, 2, b"multi-udp").await,
+            "multi-user UDP must work after single -> multi reload"
+        );
+        assert!(
+            !shadowsocks_tcp_accepts(port, &single_keys, b"stale-tcp").await,
+            "single-key TCP credentials must stop working in multi-user mode"
+        );
+        assert!(
+            !shadowsocks_udp_echoes(port, &single_keys, udp_echo_addr, 13, 3, b"stale-udp").await,
+            "single-key UDP packets must stop working in multi-user mode"
+        );
+
+        reloader
+            .reload_from_json(&cfg(None).to_string())
+            .await
+            .unwrap();
+        assert!(
+            shadowsocks_tcp_accepts(port, &single_keys, b"single-again").await,
+            "single-key TCP must work after multi -> single reload"
+        );
+        assert!(
+            shadowsocks_udp_echoes(
+                port,
+                &single_keys,
+                udp_echo_addr,
+                14,
+                4,
+                b"single-again-udp"
+            )
+            .await,
+            "single-key UDP must work after multi -> single reload"
+        );
+        assert!(
+            !shadowsocks_tcp_accepts(port, &multi_keys, b"stale-multi-tcp").await,
+            "multi-user TCP credentials must stop working in single-key mode"
+        );
+        assert!(
+            !shadowsocks_udp_echoes(port, &multi_keys, udp_echo_addr, 15, 5, b"stale-multi-udp")
+                .await,
+            "multi-user UDP packets must stop working in single-key mode"
+        );
+
+        udp_echo_task.abort();
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn shadowsocks_port_list_binds_tcp_and_udp_on_every_port() {
         let _log = crate::log::test_log_guard();
         let first = free_tcp_port();
@@ -3741,6 +4541,392 @@ mod tests {
                 "Shadowsocks UDP listener must survive a reload on port {port}"
             );
         }
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn failed_shadowsocks_multi_port_reload_keeps_old_listener_and_api_user() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let _log = crate::log::test_log_guard();
+        let server = STANDARD.encode([1u8; 16]);
+        let config_user = STANDARD.encode([2u8; 16]);
+        let dynamic_key = STANDARD.encode([3u8; 16]);
+        let method = crate::ss2022::Method::Aes128;
+        let first = loop {
+            let port = free_tcp_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let cfg = |ports: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "ss", "listen": "127.0.0.1", "port": ports,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-128-gcm", "password": server.clone(),
+                        "network": "tcp,udp",
+                        "clients": [{"password": config_user.clone(), "email": "u@test"}],
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        };
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg(&first.to_string())).await;
+
+        let dynamic =
+            crate::shadowsocks::Client::modern(method, "dyn@test".to_owned(), dynamic_key).unwrap();
+        let dynamic_id = dynamic.id();
+        let users = state
+            .shadowsocks
+            .read()
+            .unwrap()
+            .get("ss")
+            .cloned()
+            .expect("initial Shadowsocks inbound");
+        users.write().unwrap().insert(dynamic_id, dynamic);
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let error = reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .expect_err("the occupied new TCP port must fail the reload");
+        let message = format!("{error:#}");
+        assert!(message.contains("Address already in use"), "{message}");
+        assert!(
+            message.contains("prepare Shadowsocks inbound 'ss'"),
+            "{message}"
+        );
+        let probe = TcpStream::connect(("127.0.0.1", first))
+            .await
+            .expect("a failed reload must keep the old Shadowsocks TCP listener bound");
+        drop(probe);
+        assert!(
+            std::net::UdpSocket::bind(("127.0.0.1", first)).is_err(),
+            "a failed reload must keep the old Shadowsocks UDP listener bound"
+        );
+        let live = state
+            .shadowsocks
+            .read()
+            .unwrap()
+            .get("ss")
+            .cloned()
+            .expect("the old Shadowsocks state must survive a failed prepare");
+        assert!(live.read().unwrap().contains_key(&dynamic_id));
+
+        drop(occupied);
+        reloader
+            .reload_from_json(&cfg(&format!("{first},{occupied_port}")).to_string())
+            .await
+            .unwrap();
+        let live = state
+            .shadowsocks
+            .read()
+            .unwrap()
+            .get("ss")
+            .cloned()
+            .expect("reloaded Shadowsocks inbound");
+        assert!(
+            live.read().unwrap().contains_key(&dynamic_id),
+            "API user must survive the successful replacement too"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn hysteria_password_rotation_closes_old_sessions_and_accepts_only_new_auth() {
+        let _log = crate::log::test_log_guard();
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let (cert, key, der) = make_self_signed_pem("hy-rotate.test");
+        let pem = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let port = loop {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        let cfg = |auth: &str| {
+            serde_json::json!({
+                "inbounds": [{
+                    "tag": "hy",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "hysteria",
+                    "settings": {"version": 2, "clients": []},
+                    "streamSettings": {
+                        "network": "hysteria",
+                        "security": "tls",
+                        "tlsSettings": {"certificates": [{
+                            "certificate": pem(&cert),
+                            "key": pem(&key),
+                            "usage": "encipherment",
+                        }]},
+                        "hysteriaSettings": {"version": 2, "auth": auth},
+                    },
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+            })
+        };
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg("old-hy-password")).await;
+        let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
+        let crypto = crate::quic::client_crypto(
+            vec![pin.as_ref().try_into().unwrap()],
+            || Ok(Vec::new()),
+            b"h3",
+        )
+        .unwrap();
+        let outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            None,
+            None,
+        )
+        .unwrap();
+        let target = crate::routing::Target::socket(echo_addr);
+        let outbound = |auth: &str| {
+            crate::hysteria_out::Outbound::new(crate::hysteria_out::Settings {
+                server: crate::routing::Target::socket(SocketAddr::from(([127, 0, 0, 1], port))),
+                name: "hy-rotate.test".into(),
+                auth: auth.into(),
+                crypto: crypto.clone(),
+                params: crate::quic::Params::default(),
+                fingerprint: None,
+                mask: crate::udpmask::UdpMask::default(),
+                mark: 0,
+                device: String::new(),
+                strategy: crate::address::Strategy::default(),
+            })
+            .unwrap()
+        };
+
+        let old = outbound("old-hy-password");
+        let mut stream = old.tcp(&router, &target).await.unwrap();
+        stream.write_all(b"before-hy-rotation").await.unwrap();
+        let mut echoed = [0u8; 18];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"before-hy-rotation");
+
+        reloader
+            .reload_from_json(&cfg("new-hy-password").to_string())
+            .await
+            .unwrap();
+        let mut trailing = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut trailing)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("old Hysteria stream still delivered {n} bytes after rotation"),
+            Err(_) => panic!("old Hysteria session survived the password change"),
+        }
+
+        let stale = tokio::time::timeout(
+            Duration::from_secs(5),
+            outbound("old-hy-password").tcp(&router, &target),
+        )
+        .await;
+        assert!(
+            !matches!(stale, Ok(Ok(_))),
+            "the old Hysteria password must no longer authenticate"
+        );
+
+        let fresh = outbound("new-hy-password");
+        let mut stream = fresh.tcp(&router, &target).await.unwrap();
+        stream.write_all(b"after-hy-rotation").await.unwrap();
+        let mut echoed = [0u8; 17];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"after-hy-rotation");
+        drop(stream);
+        fresh.reset_connections();
+        old.reset_connections();
+        reloader.stop_all().await;
+        echo_task.abort();
+    }
+
+    /// A unique filesystem Unix socket path removed on drop.
+    #[cfg(unix)]
+    struct TestUnixSocket(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl TestUnixSocket {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "xrust-v4309-{label}-{}.sock",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+
+        fn listen(&self, mode: &str) -> String {
+            format!("{},{}", self.0.display(), mode)
+        }
+
+        fn mode(&self) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::symlink_metadata(&self.0)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        }
+
+        async fn reachable(&self) -> bool {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::UnixStream::connect(&self.0),
+                )
+                .await,
+                Ok(Ok(_stream))
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestUnixSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_vless_config(tag: &str, listen: &str, user: uuid::Uuid) -> serde_json::Value {
+        serde_json::json!({
+            "inbounds": [{
+                "tag": tag,
+                "listen": listen,
+                "port": 0,
+                "protocol": "vless",
+                "settings": {
+                    "decryption": "none",
+                    "clients": [{"id": user.to_string(), "email": "unix@test"}],
+                },
+                "streamSettings": {
+                    "network": "ws",
+                    "security": "none",
+                    "wsSettings": {"path": "/"},
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vless_reload_rebinds_after_mode_change() {
+        let _log = crate::log::test_log_guard();
+        let socket = TestUnixSocket::new("mode");
+        let user = uuid::Uuid::new_v4();
+        let (reloader, state, _backend) =
+            start_reloader_from_json(&unix_vless_config("unix-in", &socket.listen("0660"), user))
+                .await;
+        assert_eq!(socket.mode(), 0o660);
+        assert!(
+            socket.reachable().await,
+            "initial Unix listener is not reachable"
+        );
+
+        reloader
+            .reload_from_json(
+                &unix_vless_config("unix-in", &socket.listen("0600"), user).to_string(),
+            )
+            .await
+            .expect("reload changing a live Unix socket mode must rebind it after stopping the old listener");
+        assert_eq!(
+            socket.mode(),
+            0o600,
+            "new socket permissions were not applied"
+        );
+        assert!(
+            socket.reachable().await,
+            "the recreated Unix listener must accept connections on the same path"
+        );
+        assert!(state.inbounds.read().unwrap().contains_key("unix-in"));
+        reloader.stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vless_tag_rename_reuses_the_path_after_old_listener_stops() {
+        let _log = crate::log::test_log_guard();
+        let socket = TestUnixSocket::new("rename");
+        let user = uuid::Uuid::new_v4();
+        let (reloader, state, _backend) =
+            start_reloader_from_json(&unix_vless_config("unix-old", &socket.listen("0660"), user))
+                .await;
+        assert!(
+            socket.reachable().await,
+            "initial Unix listener is not reachable"
+        );
+
+        let summary = reloader
+            .reload_from_json(
+                &unix_vless_config("unix-new", &socket.listen("0660"), user).to_string(),
+            )
+            .await
+            .expect("renaming a tag while keeping its Unix path must reuse the path");
+        assert_eq!(summary.inbounds_removed, 1);
+        assert_eq!(summary.inbounds_added, 1);
+        let inbounds = state.inbounds.read().unwrap();
+        assert!(!inbounds.contains_key("unix-old"));
+        assert!(inbounds.contains_key("unix-new"));
+        drop(inbounds);
+        assert!(
+            socket.reachable().await,
+            "renamed Unix listener is not reachable"
+        );
+        reloader.stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_vless_reload_fails_early_on_foreign_path_and_keeps_old_listener() {
+        let _log = crate::log::test_log_guard();
+        let old_socket = TestUnixSocket::new("old");
+        let foreign_socket = TestUnixSocket::new("foreign");
+        let user = uuid::Uuid::new_v4();
+        let (reloader, state, _backend) = start_reloader_from_json(&unix_vless_config(
+            "unix-in",
+            &old_socket.listen("0660"),
+            user,
+        ))
+        .await;
+        // Another process owns the destination path. Its live socket must not
+        // be unlinked as stale, and phase 1 must reject the reload before the
+        // working old listener is stopped.
+        let _foreign = std::os::unix::net::UnixListener::bind(&foreign_socket.0).unwrap();
+        let error = reloader
+            .reload_from_json(
+                &unix_vless_config("unix-in", &foreign_socket.listen("0600"), user).to_string(),
+            )
+            .await
+            .expect_err("binding a path owned by another process must fail the reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("in use") || message.contains("Address already in use"),
+            "{message}"
+        );
+        assert_eq!(
+            old_socket.mode(),
+            0o660,
+            "old socket mode must be unchanged"
+        );
+        assert!(
+            old_socket.reachable().await,
+            "a failed reload must keep the old Unix listener serving"
+        );
+        assert!(state.inbounds.read().unwrap().contains_key("unix-in"));
+        assert!(
+            foreign_socket.0.exists(),
+            "the foreign listener's socket path must not be removed"
+        );
         reloader.stop_all().await;
     }
 

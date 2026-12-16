@@ -2853,6 +2853,19 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
             || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
         "finalmask tlshello fragmentation requires a TLS or REALITY inbound"
     );
+    if fragment
+        .as_ref()
+        .is_some_and(crate::finalmask::Fragment::has_proxy_protocol)
+    {
+        ensure!(
+            !stream.sockopt.accept_proxy_protocol,
+            "finalmask proxy-protocol cannot be combined with acceptProxyProtocol"
+        );
+        ensure!(
+            !stream.sockopt.trusted_proxy_protocol_sources.is_empty(),
+            "finalmask proxy-protocol requires trustedProxyProtocolSources"
+        );
+    }
     Ok(Inbound {
         tag: config.tag,
         addresses,
@@ -3767,7 +3780,7 @@ fn assemble(
         ss2022: RwLock::new(
             shadowsocks
                 .iter()
-                .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.method)))
+                .filter_map(|inbound| Some((inbound.tag.clone(), inbound.modern.as_ref()?.info())))
                 .collect(),
         ),
         inbounds: RwLock::new(
@@ -4631,6 +4644,60 @@ mod policy_timeout_tests {
                 "{field} above uint32 must be refused"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod finalmask_proxy_tests {
+    fn profile(trusted: Option<serde_json::Value>, legacy: bool) -> serde_json::Value {
+        let mut stream = serde_json::json!({
+            "network": "raw",
+            "security": "none",
+            "finalmask": {"tcp": [{"type": "proxy-protocol"}]}
+        });
+        if legacy {
+            stream["tcpSettings"] = serde_json::json!({"acceptProxyProtocol": true});
+        }
+        if let Some(trusted) = trusted {
+            stream["sockopt"] = serde_json::json!({"trustedProxyProtocolSources": trusted});
+        }
+        serde_json::json!({
+            "inbounds": [{
+                "tag": "v", "listen": "0.0.0.0", "port": 18447,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": stream
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        })
+    }
+
+    #[tokio::test]
+    async fn finalmask_proxy_requires_trusted_sources_and_rejects_legacy() {
+        let missing = super::from_profile(profile(None, false)).await;
+        assert!(
+            missing.is_err(),
+            "untrusted finalmask proxy must be rejected"
+        );
+
+        let trusted = super::from_profile(profile(Some(serde_json::json!(["10.0.0.0/8"])), false))
+            .await
+            .unwrap();
+        assert!(
+            trusted.inbounds[0]
+                .fragment
+                .as_ref()
+                .is_some_and(crate::finalmask::Fragment::has_proxy_protocol)
+        );
+
+        let both = super::from_profile(profile(Some(serde_json::json!(["10.0.0.0/8"])), true))
+            .await
+            .err()
+            .expect("legacy + finalmask PROXY must be rejected");
+        assert!(
+            format!("{both:#}").contains("cannot be combined"),
+            "{both:#}"
+        );
     }
 }
 
