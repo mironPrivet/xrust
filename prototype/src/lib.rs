@@ -9,6 +9,7 @@ mod backend;
 mod balancer;
 mod bbr;
 mod bdp;
+pub mod bench;
 mod cert_reload;
 mod cli;
 mod cli_api;
@@ -364,6 +365,7 @@ enum CliAction {
     Convert(Vec<String>),
     Doctor(Vec<String>),
     Probe(Vec<String>),
+    Bench(Vec<String>),
     Strict {
         paths: Vec<String>,
         json: bool,
@@ -468,6 +470,10 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         "probe" => {
             args.next();
             return Ok(CliAction::Probe(args.collect()));
+        }
+        "bench" => {
+            args.next();
+            return Ok(CliAction::Bench(args.collect()));
         }
         "run" => {
             args.next();
@@ -676,6 +682,7 @@ pub async fn run_cli() -> Result<()> {
         CliAction::Convert(args) => return cli::run_convert(&args),
         CliAction::Doctor(args) => return doctor::run_doctor(&args).await,
         CliAction::Probe(args) => return doctor::run_probe(&args).await,
+        CliAction::Bench(args) => return bench::run_bench(&args).await,
         CliAction::Run {
             paths,
             test_only,

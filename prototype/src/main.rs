@@ -65,6 +65,7 @@ fn is_run_mode(args: impl IntoIterator<Item = String>) -> bool {
             | "convert"
             | "doctor"
             | "probe"
+            | "bench"
     )
 }
 
@@ -87,6 +88,7 @@ mod tests {
         assert!(!is_run_mode(args(&["version"])));
         assert!(!is_run_mode(args(&["doctor"])));
         assert!(!is_run_mode(args(&["probe", "example.com:443"])));
+        assert!(!is_run_mode(args(&["bench", "--suite", "tcp"])));
         assert!(!is_run_mode(args(&[])));
     }
 }
