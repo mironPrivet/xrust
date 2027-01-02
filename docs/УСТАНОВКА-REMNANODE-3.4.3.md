@@ -9,7 +9,7 @@
 Требуются Docker, Git, место для сборки и доступ к исходникам. Cargo сам загрузит зависимости в версиях, зафиксированных в [prototype/Cargo.lock](../prototype/Cargo.lock). Ревизия `reality-rs` указана в [prototype/Cargo.toml](../prototype/Cargo.toml). Перед сборкой проверьте лицензии зависимостей.
 
 ```sh
-git clone https://github.com/mironPrivet/xrust.git
+git clone https://github.com/xrustnet/xrust.git
 cd xrust
 docker run --rm --cpus 2 --memory 3g -e CARGO_BUILD_JOBS=2 \
   -v "$PWD:/src" -w /src/prototype rust:bookworm cargo test --locked --release
