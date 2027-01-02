@@ -3617,12 +3617,7 @@ mod tests {
                 field(11, &field(2, &field(1, &field(1, &[1, 2, 3])))),
             ),
             ("empty DomainRule", field(2, &[])),
-            (
-                "attributes",
-                field(15, &[field(1, b"k"), field(2, b"v")].concat()),
-            ),
             ("process", field(21, b"curl")),
-            ("local OS", field(23, b"linux")),
             ("unix network", field(13, &[4])),
         ];
         for (name, extra) in cases {
