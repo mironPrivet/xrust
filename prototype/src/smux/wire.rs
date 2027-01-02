@@ -237,7 +237,11 @@ impl<S> PaddedIo<S> {
             }
             self.write_pos += n;
         }
-        self.write_buf.clear();
+        if self.write_remaining == 0 && self.write_buf.capacity() > 0 {
+            self.write_buf = Vec::new();
+        } else {
+            self.write_buf.clear();
+        }
         self.write_pos = 0;
         Poll::Ready(Ok(()))
     }
@@ -340,6 +344,51 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PaddedIo<S> {
         this.write_remaining -= 1;
         let _ = this.poll_flush_write_buf(cx)?;
         Poll::Ready(Ok(n))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        ready!(this.poll_flush_write_buf(cx))?;
+        if this.write_remaining == 0 {
+            return Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        }
+        let total = bufs
+            .iter()
+            .map(|s| s.len())
+            .fold(0usize, usize::saturating_add)
+            .min(usize::from(u16::MAX));
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let pad = padding().map_err(io::Error::other)?;
+        this.write_buf.clear();
+        this.write_buf.reserve(4 + total + pad.len());
+        this.write_buf
+            .extend_from_slice(&(total as u16).to_be_bytes());
+        this.write_buf
+            .extend_from_slice(&(pad.len() as u16).to_be_bytes());
+        let mut rem = total;
+        for slice in bufs {
+            if rem == 0 {
+                break;
+            }
+            let take = slice.len().min(rem);
+            this.write_buf.extend_from_slice(&slice[..take]);
+            rem -= take;
+        }
+        this.write_buf.extend_from_slice(&pad);
+        this.write_pos = 0;
+        this.write_remaining -= 1;
+        let _ = this.poll_flush_write_buf(cx)?;
+        Poll::Ready(Ok(total))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -594,4 +643,119 @@ pub(crate) fn datagram(target: Option<&Target>, data: &[u8]) -> Result<Vec<u8>> 
     let mut buf = Vec::new();
     datagram_into(target, data, &mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct PartialVectoredWriter {
+        max_write: usize,
+        vectored_calls: usize,
+        out: Vec<u8>,
+    }
+
+    impl AsyncWrite for PartialVectoredWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = buf.len().min(self.max_write);
+            self.out.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_calls += 1;
+            let mut rem = self.max_write;
+            let mut written = 0;
+            for slice in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = slice.len().min(rem);
+                self.out.extend_from_slice(&slice[..take]);
+                rem -= take;
+                written += take;
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn padded_io_vectored_write_preserves_framing_and_forwards_passthrough() {
+        let mut padded_io = PaddedIo::new(PartialVectoredWriter {
+            max_write: 17,
+            vectored_calls: 0,
+            out: Vec::new(),
+        });
+        assert!(padded_io.is_write_vectored());
+
+        // Empty vectored write must not consume a padding record.
+        let empty = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
+        let zero = poll_fn(|cx| Pin::new(&mut padded_io).poll_write_vectored(cx, &empty))
+            .await
+            .unwrap();
+        assert_eq!(zero, 0);
+        assert_eq!(padded_io.write_remaining, PAD_RECORDS);
+
+        let mut expected = Vec::new();
+        for idx in 0..(PAD_RECORDS + 4) {
+            let a = format!("rec-{idx:02}-");
+            let b = format!("payload-{idx:02};");
+            expected.extend_from_slice(a.as_bytes());
+            expected.extend_from_slice(b.as_bytes());
+
+            let combined = [a.as_bytes(), b.as_bytes()];
+            let mut offset = 0usize;
+            let total = a.len() + b.len();
+            while offset < total {
+                let (s1, s2) = if offset < combined[0].len() {
+                    (&combined[0][offset..], combined[1])
+                } else {
+                    (&[][..], &combined[1][offset - combined[0].len()..])
+                };
+                let slices = [
+                    io::IoSlice::new(&[]),
+                    io::IoSlice::new(s1),
+                    io::IoSlice::new(s2),
+                ];
+                let n = poll_fn(|cx| Pin::new(&mut padded_io).poll_write_vectored(cx, &slices))
+                    .await
+                    .unwrap();
+                assert!(n > 0);
+                offset += n;
+            }
+        }
+        padded_io.flush().await.unwrap();
+        assert_eq!(padded_io.write_remaining, 0);
+        assert!(
+            padded_io.io.vectored_calls >= 4,
+            "passthrough writes must forward to poll_write_vectored"
+        );
+
+        let mut reader = PaddedIo::new(&padded_io.io.out[..]);
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).await.unwrap();
+        assert_eq!(decoded, expected);
+    }
 }

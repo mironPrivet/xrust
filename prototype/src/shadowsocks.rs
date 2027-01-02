@@ -31,8 +31,11 @@ use crate::{CONNECT_TIMEOUT, canonical_address};
 const SALT_SIZE: usize = 32;
 const TAG_SIZE: usize = 16;
 const MAX_CHUNK: usize = 0x3fff;
+const MAX_MODERN_CHUNK: usize = 0xffff;
 /// Bytes moved per syscall; Go reads 64 KiB at a time here.
 pub(crate) const BATCH: usize = 4 * MAX_CHUNK;
+/// SS2022 SIP022 allows 65,535-byte chunks (one full 64 KiB chunk per write).
+pub(crate) const MODERN_BATCH: usize = MAX_MODERN_CHUNK;
 const MAX_DATAGRAM: usize = 65_507;
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const MAX_UDP_SESSIONS: usize = 4096;
@@ -119,6 +122,8 @@ pub struct Modern {
     key: Arc<[u8]>,
     /// Pre-expanded AES-ECB key schedule for `key` (None for ChaCha20).
     ecb: Option<Arc<ss2022::AesEcbKey>>,
+    /// Pre-initialized XChaCha20-Poly1305 AEAD context (ChaCha20 only).
+    xchacha: Option<Arc<ss2022::EvpAead>>,
     /// Users have keys of their own, named by an identity header.
     many: bool,
     /// Without `many`, the one user the server's key stands for.
@@ -170,8 +175,21 @@ impl Modern {
         }
     }
 
-    fn accept_udp_packet(&self, user: Uuid, session: u64, packet: u64) -> bool {
-        let now = Instant::now();
+    /// Read-only replay pre-check run before AEAD decryption so replayed
+    /// packets are dropped before crypto without letting unauthenticated
+    /// packets pollute the replay window.
+    fn is_udp_packet_fresh(&self, user: Uuid, session: u64, packet: u64) -> bool {
+        if packet == u64::MAX {
+            return false;
+        }
+        let windows = self.replay[replay_shard(user, session)].lock().unwrap();
+        match windows.get(&(user, session)) {
+            Some((window, _)) => window.fresh(packet),
+            None => true,
+        }
+    }
+
+    fn accept_udp_packet_at(&self, user: Uuid, session: u64, packet: u64, now: Instant) -> bool {
         let key = (user, session);
         let mut windows = self.replay[replay_shard(user, session)].lock().unwrap();
         if windows.len() >= MAX_REPLAY_PER_SHARD && !windows.contains_key(&key) {
@@ -188,6 +206,11 @@ impl Modern {
         }
         *seen = now;
         window.take(packet).is_ok()
+    }
+
+    #[cfg(test)]
+    fn accept_udp_packet(&self, user: Uuid, session: u64, packet: u64) -> bool {
+        self.accept_udp_packet_at(user, session, packet, Instant::now())
     }
 }
 
@@ -250,11 +273,19 @@ impl Cipher {
         }
     }
 
-    fn algorithm(self) -> &'static aead::Algorithm {
+    fn evp_aead_fn(self) -> unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD {
         match self {
-            Self::Aes128Gcm => &aead::AES_128_GCM,
-            Self::Aes256Gcm => &aead::AES_256_GCM,
-            Self::Chacha20Poly1305 | Self::XChacha20Poly1305 => &aead::CHACHA20_POLY1305,
+            Self::Aes128Gcm => aws_lc_sys::EVP_aead_aes_128_gcm,
+            Self::Aes256Gcm => aws_lc_sys::EVP_aead_aes_256_gcm,
+            Self::Chacha20Poly1305 => aws_lc_sys::EVP_aead_chacha20_poly1305,
+            Self::XChacha20Poly1305 => aws_lc_sys::EVP_aead_xchacha20_poly1305,
+        }
+    }
+
+    fn nonce_len(self) -> usize {
+        match self {
+            Self::XChacha20Poly1305 => 24,
+            Self::Aes128Gcm | Self::Aes256Gcm | Self::Chacha20Poly1305 => aead::NONCE_LEN,
         }
     }
 }
@@ -550,10 +581,16 @@ impl Inbound {
                 } else {
                     Some(Arc::new(ss2022::AesEcbKey::new(method, &key)?))
                 };
+                let xchacha = if method.is_chacha() {
+                    Some(Arc::new(ss2022::EvpAead::xchacha20_poly1305(&key)?))
+                } else {
+                    None
+                };
                 Some(Modern {
                     method,
                     key,
                     ecb,
+                    xchacha,
                     // A list, even an empty one the API will fill, means many users:
                     // the server's own key alone never admits anyone then.
                     many,
@@ -787,10 +824,6 @@ impl SaltShard {
                 self.seen.remove(&entry);
             }
         }
-        if self.seen.is_empty() {
-            self.seen.shrink_to_fit();
-            self.expiry.shrink_to_fit();
-        }
     }
 
     fn accept(&mut self, key_scope: [u8; 16], salt: Salt) -> Result<()> {
@@ -863,76 +896,11 @@ impl Salts {
 }
 
 enum SessionKey {
-    Standard(aead::LessSafeKey),
-    XChacha20([u8; 32]),
-}
-
-/// HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha §2.2).
-fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
-    #[inline]
-    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-        s[a] = s[a].wrapping_add(s[b]);
-        s[d] ^= s[a];
-        s[d] = s[d].rotate_left(16);
-        s[c] = s[c].wrapping_add(s[d]);
-        s[b] ^= s[c];
-        s[b] = s[b].rotate_left(12);
-        s[a] = s[a].wrapping_add(s[b]);
-        s[d] ^= s[a];
-        s[d] = s[d].rotate_left(8);
-        s[c] = s[c].wrapping_add(s[d]);
-        s[b] ^= s[c];
-        s[b] = s[b].rotate_left(7);
-    }
-    let u = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    let mut s = [
-        0x6170_7865,
-        0x3320_646e,
-        0x7962_2d32,
-        0x6b20_6574,
-        u(&key[0..4]),
-        u(&key[4..8]),
-        u(&key[8..12]),
-        u(&key[12..16]),
-        u(&key[16..20]),
-        u(&key[20..24]),
-        u(&key[24..28]),
-        u(&key[28..32]),
-        u(&nonce[0..4]),
-        u(&nonce[4..8]),
-        u(&nonce[8..12]),
-        u(&nonce[12..16]),
-    ];
-    for _ in 0..10 {
-        qr(&mut s, 0, 4, 8, 12);
-        qr(&mut s, 1, 5, 9, 13);
-        qr(&mut s, 2, 6, 10, 14);
-        qr(&mut s, 3, 7, 11, 15);
-        qr(&mut s, 0, 5, 10, 15);
-        qr(&mut s, 1, 6, 11, 12);
-        qr(&mut s, 2, 7, 8, 13);
-        qr(&mut s, 3, 4, 9, 14);
-    }
-    let mut out = [0u8; 32];
-    for (i, &w) in s[0..4].iter().chain(s[12..16].iter()).enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn xchacha20_subkey_and_nonce(
-    key: &[u8; 32],
-    nonce: &[u8; 24],
-) -> (aead::LessSafeKey, aead::Nonce) {
-    let n16: [u8; 16] = nonce[..16].try_into().unwrap();
-    let subkey = hchacha20(key, &n16);
-    let mut ietf_nonce = [0u8; aead::NONCE_LEN];
-    ietf_nonce[4..12].copy_from_slice(&nonce[16..24]);
-    let aead_key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &subkey)
-            .expect("fixed ChaCha20-Poly1305 subkey length"),
-    );
-    (aead_key, aead::Nonce::assume_unique_for_key(ietf_nonce))
+    Evp {
+        aead: ss2022::EvpAead,
+        xchacha: bool,
+    },
+    LessSafe(aead::LessSafeKey),
 }
 
 fn xnonce(sequence: u64) -> [u8; 24] {
@@ -942,56 +910,86 @@ fn xnonce(sequence: u64) -> [u8; 24] {
 }
 
 impl SessionKey {
+    fn from_evp_12(aead: ss2022::EvpAead) -> Self {
+        Self::Evp {
+            aead,
+            xchacha: false,
+        }
+    }
+
     fn open(&self, sequence: u64, data: &mut [u8]) -> Result<usize> {
         match self {
-            Self::Standard(key) => open(key, sequence, data),
-            Self::XChacha20(key) => {
-                let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, &xnonce(sequence));
-                aead_key
-                    .open_in_place(ietf_nonce, aead::Aad::empty(), data)
-                    .map(|body| body.len())
-                    .map_err(|_| anyhow::anyhow!("invalid Shadowsocks AEAD data"))
+            Self::Evp { aead, xchacha } => {
+                if *xchacha {
+                    let n = xnonce(sequence);
+                    aead.open_in_place(&n, data).map(|body| body.len())
+                } else {
+                    let n = ss2022::nonce_bytes(sequence);
+                    aead.open_in_place(&n, data).map(|body| body.len())
+                }
+            }
+            Self::LessSafe(key) => open(key, sequence, data),
+        }
+    }
+
+    fn open_into(&self, sequence: u64, ciphertext: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+        match self {
+            Self::Evp { aead, xchacha } => {
+                if *xchacha {
+                    let n = xnonce(sequence);
+                    aead.open_into(&n, ciphertext, out).map(|body| body.len())
+                } else {
+                    let n = ss2022::nonce_bytes(sequence);
+                    aead.open_into(&n, ciphertext, out).map(|body| body.len())
+                }
+            }
+            Self::LessSafe(key) => {
+                out.clear();
+                out.extend_from_slice(ciphertext);
+                let len = open(key, sequence, out)?;
+                out.truncate(len);
+                Ok(len)
             }
         }
     }
 
     #[cfg(test)]
     fn seal(&self, sequence: u64, data: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::Standard(key) => seal(key, sequence, data),
-            Self::XChacha20(key) => {
-                let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, &xnonce(sequence));
-                aead_key
-                    .seal_in_place_append_tag(ietf_nonce, aead::Aad::empty(), data)
-                    .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))
-            }
-        }
+        let tag = self.seal_separate_tag(sequence, data)?;
+        data.extend_from_slice(&tag);
+        Ok(())
     }
 
-    fn seal_separate_tag(&self, sequence: u64, data: &mut [u8]) -> Result<aead::Tag> {
+    fn seal_separate_tag(&self, sequence: u64, data: &mut [u8]) -> Result<[u8; TAG_SIZE]> {
         match self {
-            Self::Standard(key) => key
-                .seal_in_place_separate_tag(nonce(sequence), aead::Aad::empty(), data)
-                .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed")),
-            Self::XChacha20(key) => {
-                let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, &xnonce(sequence));
-                aead_key
-                    .seal_in_place_separate_tag(ietf_nonce, aead::Aad::empty(), data)
-                    .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))
+            Self::Evp { aead, xchacha } => {
+                if *xchacha {
+                    let n = xnonce(sequence);
+                    aead.seal_in_place_separate_tag(&n, data)
+                } else {
+                    let n = ss2022::nonce_bytes(sequence);
+                    aead.seal_in_place_separate_tag(&n, data)
+                }
             }
+            Self::LessSafe(key) => key
+                .seal_in_place_separate_tag(nonce(sequence), aead::Aad::empty(), data)
+                .map(|tag| tag.as_ref().try_into().expect("16-byte AEAD tag"))
+                .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed")),
         }
     }
 
     fn append_sealed(&self, sequence: u64, plain: &[u8], wire: &mut Vec<u8>) -> Result<()> {
         match self {
-            Self::Standard(key) => append_sealed(key, sequence, plain, wire),
-            Self::XChacha20(_) => {
-                let start = wire.len();
-                wire.extend_from_slice(plain);
-                let tag = self.seal_separate_tag(sequence, &mut wire[start..])?;
-                wire.extend_from_slice(tag.as_ref());
-                Ok(())
+            Self::Evp { aead, xchacha } => {
+                if *xchacha {
+                    let n = xnonce(sequence);
+                    aead.append_sealed(&n, plain, wire)
+                } else {
+                    let n = ss2022::nonce_bytes(sequence);
+                    aead.append_sealed(&n, plain, wire)
+                }
             }
+            Self::LessSafe(key) => append_sealed(key, sequence, plain, wire),
         }
     }
 }
@@ -1000,16 +998,78 @@ fn session_key_from_parts(cipher: Cipher, master: &[u8; 32], salt: &Salt) -> Ses
     let key_len = cipher.key_len();
     let mut key = [0; 32];
     subkey(&salt[..key_len], &master[..key_len], &mut key[..key_len]);
-    if cipher == Cipher::XChacha20Poly1305 {
-        return SessionKey::XChacha20(key);
+    let aead = ss2022::EvpAead::new_raw(cipher.evp_aead_fn(), &key[..key_len])
+        .expect("fixed AEAD key length");
+    SessionKey::Evp {
+        aead,
+        xchacha: cipher == Cipher::XChacha20Poly1305,
     }
-    SessionKey::Standard(aead::LessSafeKey::new(
-        aead::UnboundKey::new(cipher.algorithm(), &key[..key_len]).expect("fixed AEAD key length"),
-    ))
 }
 
 fn session_key(client: &Client, salt: &Salt) -> SessionKey {
     session_key_from_parts(client.cipher, &client.master, salt)
+}
+
+/// Zero-allocation one-shot legacy AEAD open directly into `scratch`.
+fn open_legacy_into(
+    cipher: Cipher,
+    master: &[u8; 32],
+    salt: &Salt,
+    ciphertext: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<usize> {
+    let key_len = cipher.key_len();
+    let mut key = [0u8; 32];
+    subkey(&salt[..key_len], &master[..key_len], &mut key[..key_len]);
+    let zero_nonce = [0u8; 24];
+    ss2022::evp_open_into_oneshot(
+        cipher.evp_aead_fn(),
+        &key[..key_len],
+        &zero_nonce[..cipher.nonce_len()],
+        ciphertext,
+        scratch,
+    )
+    .ok()
+    .map(|plain| plain.len())
+}
+
+/// Zero-allocation one-shot legacy AEAD open in place.
+fn open_legacy_in_place(
+    cipher: Cipher,
+    master: &[u8; 32],
+    salt: &Salt,
+    data: &mut [u8],
+) -> Result<usize> {
+    let key_len = cipher.key_len();
+    let mut key = [0u8; 32];
+    subkey(&salt[..key_len], &master[..key_len], &mut key[..key_len]);
+    let zero_nonce = [0u8; 24];
+    ss2022::evp_open_in_place_oneshot(
+        cipher.evp_aead_fn(),
+        &key[..key_len],
+        &zero_nonce[..cipher.nonce_len()],
+        data,
+    )
+    .map(|plain| plain.len())
+}
+
+/// Zero-allocation one-shot legacy AEAD seal in place, returning the 16-byte tag.
+fn seal_legacy_in_place(
+    cipher: Cipher,
+    master: &[u8; 32],
+    salt: &Salt,
+    data: &mut [u8],
+) -> Result<[u8; TAG_SIZE]> {
+    let key_len = cipher.key_len();
+    let mut key = [0u8; 32];
+    subkey(&salt[..key_len], &master[..key_len], &mut key[..key_len]);
+    let zero_nonce = [0u8; 24];
+    ss2022::evp_seal_in_place_oneshot(
+        cipher.evp_aead_fn(),
+        &key[..key_len],
+        &zero_nonce[..cipher.nonce_len()],
+        data,
+    )
 }
 
 /// HKDF-SHA1(salt, master, "ss-subkey") into `out` (at most 40 bytes).
@@ -1197,80 +1257,126 @@ fn authenticate(
     replay: bool,
     hint: Option<Uuid>,
 ) -> Result<(Client, SessionKey, Vec<u8>)> {
-    let mut plaintext = Vec::with_capacity(ciphertext.len());
+    let mut plaintext = Vec::with_capacity(ciphertext.len().saturating_sub(TAG_SIZE));
     let mut open_parts = |cipher: Cipher, master: &[u8; 32]| {
         #[cfg(test)]
         AUTH_OPEN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         let key = session_key_from_parts(cipher, master, &salt);
-        plaintext.clear();
-        plaintext.extend_from_slice(ciphertext);
-        let opened = key.open(0, &mut plaintext).ok()?;
-        plaintext.truncate(opened);
+        key.open_into(0, ciphertext, &mut plaintext).ok()?;
         Some(key)
     };
 
-    // Try the hinted user first without holding `users.read()` across crypto.
-    let mut hinted_id = None;
-    let mut found: Option<(Client, SessionKey)> = None;
-    if let Some(id) = hint {
-        let hinted_creds = {
-            let users = inbound.users.read().unwrap();
+    enum QuickAuth {
+        Empty,
+        /// Single-user legacy inbound: bypasses `legacy_snapshot` and `auth_budget`.
+        Single(Client),
+        /// Multi-user inbound with a hinted user to try first without a second `users.read()`.
+        HintedThenMulti(Client),
+        Multi,
+    }
+
+    let quick = {
+        let users = inbound.users.read().unwrap();
+        if users.is_empty() {
+            QuickAuth::Empty
+        } else if users.len() == 1 {
+            match users.values().next().filter(|client| client.psk.is_none()) {
+                Some(client) => QuickAuth::Single(client.clone()),
+                None => QuickAuth::Empty,
+            }
+        } else if let Some(client) = hint.and_then(|id| {
             users
                 .get(&id)
                 .filter(|client| client.psk.is_none())
-                .map(|client| (client.id, client.cipher, client.master))
-        };
-        if let Some((cid, cipher, master)) = hinted_creds {
-            hinted_id = Some(cid);
-            if let Some(key) = open_parts(cipher, &master) {
-                let client = {
-                    let users = inbound.users.read().unwrap();
-                    users
-                        .get(&cid)
-                        .filter(|client| client.psk.is_none() && client.master == master)
-                        .cloned()
-                };
-                if let Some(client) = client {
-                    found = Some((client, key));
-                }
+                .cloned()
+        }) {
+            QuickAuth::HintedThenMulti(client)
+        } else {
+            QuickAuth::Multi
+        }
+    };
+
+    let mut hinted_id = None;
+    let mut found: Option<(Client, SessionKey)> = None;
+    let mut search_multi = false;
+    match quick {
+        QuickAuth::Empty => {}
+        QuickAuth::Single(client) => {
+            if let Some(key) = open_parts(client.cipher, &client.master) {
+                found = Some((client, key));
             }
+        }
+        QuickAuth::HintedThenMulti(client) => {
+            hinted_id = Some(client.id);
+            if let Some(key) = open_parts(client.cipher, &client.master) {
+                found = Some((client, key));
+            } else {
+                search_multi = true;
+            }
+        }
+        QuickAuth::Multi => {
+            search_multi = true;
         }
     }
 
-    if found.is_none() {
+    if search_multi && found.is_none() {
         // Snapshot legacy users and immediately drop `users.read()`, then
         // charge small budget slices and drop `auth_budget` across crypto.
         let candidates = legacy_candidates(inbound);
-        let has_other = if hinted_id.is_some() {
-            candidates.iter().any(|c| Some(c.id) != hinted_id)
+        if candidates.len() == 1 {
+            let client = &candidates[0];
+            if hinted_id != Some(client.id)
+                && let Some(key) = open_parts(client.cipher, &client.master)
+            {
+                found = Some((client.clone(), key));
+            }
         } else {
-            !candidates.is_empty()
-        };
-        if has_other {
-            let cost = 1 + ciphertext.len() / 1024;
-            let total = candidates.len();
-            let auth_start = Instant::now();
-            let mut idx = 0usize;
-            let mut want = total.min(AUTH_BATCH_SIZE);
-            let (start, mut bucket, mut tick, mut granted) = {
-                let mut budget = inbound.auth_budget.lock().unwrap();
-                let start = budget.next_start(total);
-                let (bucket, tick, granted) = budget.charge_slice(peer, cost, want, auth_start);
-                (start, bucket, tick, granted)
+            let has_other = if hinted_id.is_some() {
+                candidates.iter().any(|c| Some(c.id) != hinted_id)
+            } else {
+                !candidates.is_empty()
             };
-            loop {
-                if granted == 0 {
-                    anyhow::bail!("Shadowsocks authentication rate limit reached");
-                }
-                let mut used = 0usize;
-                while used < granted && idx < total {
-                    let client = &candidates[(start + idx) % total];
-                    idx += 1;
-                    if hinted_id == Some(client.id) {
-                        continue;
+            if has_other {
+                let cost = 1 + ciphertext.len() / 1024;
+                let total = candidates.len();
+                let auth_start = Instant::now();
+                let mut idx = 0usize;
+                let mut want = total.min(AUTH_BATCH_SIZE);
+                let (start, mut bucket, mut tick, mut granted) = {
+                    let mut budget = inbound.auth_budget.lock().unwrap();
+                    let start = budget.next_start(total);
+                    let (bucket, tick, granted) = budget.charge_slice(peer, cost, want, auth_start);
+                    (start, bucket, tick, granted)
+                };
+                loop {
+                    if granted == 0 {
+                        anyhow::bail!("Shadowsocks authentication rate limit reached");
                     }
-                    used += 1;
-                    if let Some(key) = open_parts(client.cipher, &client.master) {
+                    let mut used = 0usize;
+                    while used < granted && idx < total {
+                        let client = &candidates[(start + idx) % total];
+                        idx += 1;
+                        if hinted_id == Some(client.id) {
+                            continue;
+                        }
+                        used += 1;
+                        if let Some(key) = open_parts(client.cipher, &client.master) {
+                            let unused = granted - used;
+                            if unused > 0 {
+                                inbound.auth_budget.lock().unwrap().refund(
+                                    bucket,
+                                    tick,
+                                    unused * cost,
+                                );
+                            }
+                            found = Some((client.clone(), key));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                    if idx >= total {
                         let unused = granted - used;
                         if unused > 0 {
                             inbound
@@ -1279,36 +1385,21 @@ fn authenticate(
                                 .unwrap()
                                 .refund(bucket, tick, unused * cost);
                         }
-                        found = Some((client.clone(), key));
                         break;
                     }
-                }
-                if found.is_some() {
-                    break;
-                }
-                if idx >= total {
-                    let unused = granted - used;
-                    if unused > 0 {
-                        inbound
-                            .auth_budget
-                            .lock()
-                            .unwrap()
-                            .refund(bucket, tick, unused * cost);
+                    if granted < want {
+                        anyhow::bail!("Shadowsocks authentication rate limit reached");
                     }
-                    break;
+                    want = (total - idx).min(AUTH_BATCH_SIZE);
+                    let (b, t, g) = inbound
+                        .auth_budget
+                        .lock()
+                        .unwrap()
+                        .charge_slice(peer, cost, want, auth_start);
+                    bucket = b;
+                    tick = t;
+                    granted = g;
                 }
-                if granted < want {
-                    anyhow::bail!("Shadowsocks authentication rate limit reached");
-                }
-                want = (total - idx).min(AUTH_BATCH_SIZE);
-                let (b, t, g) = inbound
-                    .auth_budget
-                    .lock()
-                    .unwrap()
-                    .charge_slice(peer, cost, want, auth_start);
-                bucket = b;
-                tick = t;
-                granted = g;
             }
         }
     }
@@ -1332,12 +1423,6 @@ pub(crate) fn open(key: &aead::LessSafeKey, sequence: u64, data: &mut [u8]) -> R
     key.open_in_place(nonce(sequence), aead::Aad::empty(), data)
         .map(|body| body.len())
         .map_err(|_| anyhow::anyhow!("invalid Shadowsocks AEAD data"))
-}
-
-#[cfg(test)]
-fn seal(key: &aead::LessSafeKey, sequence: u64, data: &mut Vec<u8>) -> Result<()> {
-    key.seal_in_place_append_tag(nonce(sequence), aead::Aad::empty(), data)
-        .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))
 }
 
 /// A random salt of the server's own: the peer's replay filter is its business,
@@ -1543,18 +1628,23 @@ async fn tcp_session(
         )
         .await?
     };
+    let copy_cap = if inbound.modern.is_some() {
+        MODERN_BATCH
+    } else {
+        BATCH
+    };
     let progress = half_close::Progress::default();
     let idle = origin.meter().policy().conn_idle_timeout();
     let (source, mut destination) = origin.into_split();
     let mut ss_reader = progress.reader(ss_reader);
     let mut source = progress.reader(source);
     let uplink = async {
-        half_close::copy_with_capacity(&mut ss_reader, &mut destination, BATCH).await?;
+        half_close::copy_with_capacity(&mut ss_reader, &mut destination, copy_cap).await?;
         destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        half_close::copy_with_capacity(&mut source, &mut ss_writer, BATCH).await?;
+        half_close::copy_with_capacity(&mut source, &mut ss_writer, copy_cap).await?;
         ss_writer.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -1603,7 +1693,7 @@ async fn relay_tcp(
     };
     // Xray's RelayInbound dispatches the next hop through the router, so
     // routing rules and the default outbound apply here too.
-    let origin = crate::open_metered_tcp_level(
+    let mut origin = crate::open_metered_tcp_level(
         backend,
         &target,
         &inbound.sniffing,
@@ -1613,28 +1703,12 @@ async fn relay_tcp(
         client.user.level,
     )
     .await?;
-    let progress = half_close::Progress::default();
-    let idle = origin.meter().policy().conn_idle_timeout();
-    let (source, mut destination) = origin.into_split();
-    let (recv, mut send) = socket.into_split();
-    let mut recv = progress.reader(recv);
-    let mut source = progress.reader(source);
-    // `destination` is the metered writer, so these handshake bytes are
-    // counted as uplink just like the following copy.
-    destination.write_all(&forwarded).await?;
-    let uplink = async {
-        half_close::copy_with_capacity(&mut recv, &mut destination, BATCH).await?;
-        destination.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let downlink = async {
-        half_close::copy_with_capacity(&mut source, &mut send, BATCH).await?;
-        send.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let relay = half_close::join(uplink, downlink, progress.clone());
+    // `origin` is `Metered<Box<dyn Tunnel>>`, so these handshake bytes are
+    // counted as uplink before handing off to `relay_plain_tcp` (enabling
+    // Linux `splice(2)` zero-copy forwarding on plain TCP legs).
+    origin.write_all(&forwarded).await?;
     tokio::select! {
-        result = half_close::until_idle(relay, progress, idle) => result,
+        result = crate::relay_plain_tcp(socket, origin) => result,
         _ = client.user.revoked() => Ok(()),
     }
 }
@@ -1702,7 +1776,7 @@ impl SsReaderState {
     }
 
     fn modern_with_wire(
-        key: aead::LessSafeKey,
+        key: ss2022::EvpAead,
         initial_plain: Vec<u8>,
         wire: Vec<u8>,
         wire_pos: usize,
@@ -1716,20 +1790,40 @@ impl SsReaderState {
             }
         };
         Self {
-            key: Some(SessionKey::Standard(key)),
+            key: Some(SessionKey::from_evp_12(key)),
             sequence: 2,
-            max_chunk: usize::from(u16::MAX),
+            max_chunk: MAX_MODERN_CHUNK,
             phase,
             wire,
             wire_pos,
         }
     }
 
+    #[cfg(test)]
+    fn modern_less_safe(key: aead::LessSafeKey, initial_plain: Vec<u8>) -> Self {
+        let phase = if initial_plain.is_empty() {
+            ReadPhase::NeedLen
+        } else {
+            ReadPhase::Initial {
+                data: initial_plain,
+                pos: 0,
+            }
+        };
+        Self {
+            key: Some(SessionKey::LessSafe(key)),
+            sequence: 2,
+            max_chunk: MAX_MODERN_CHUNK,
+            phase,
+            wire: Vec::new(),
+            wire_pos: 0,
+        }
+    }
+
     fn modern_at(key: aead::LessSafeKey, sequence: u64) -> Self {
         Self {
-            key: Some(SessionKey::Standard(key)),
+            key: Some(SessionKey::LessSafe(key)),
             sequence,
-            max_chunk: usize::from(u16::MAX),
+            max_chunk: MAX_MODERN_CHUNK,
             phase: ReadPhase::NeedLen,
             wire: Vec::new(),
             wire_pos: 0,
@@ -1743,7 +1837,7 @@ impl SsReaderState {
         Self {
             key: None,
             sequence: 0,
-            max_chunk: usize::from(u16::MAX),
+            max_chunk: MAX_MODERN_CHUNK,
             phase: ReadPhase::ModernClientHeader {
                 keys,
                 request_salt,
@@ -1810,9 +1904,9 @@ impl SsReaderState {
                         }
                     }
                     if dst.remaining() == 0 {
-                        if matches!(self.phase, ReadPhase::NeedLen) {
-                            self.release_wire_if_empty();
-                        }
+                        // Hold `self.wire` across consecutive ready reads; only
+                        // release it to `SS_WIRE_POOL` on `Poll::Pending`, EOF,
+                        // or `Drop`.
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -1931,15 +2025,15 @@ impl SsReaderState {
                             salt_len,
                         } => {
                             let (key, first_len) = keys
-                                .open_response_header(
+                                .open_response_header_evp(
                                     &request_salt[..*salt_len],
                                     &mut self.wire[start..end],
                                 )
                                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                            self.key = Some(SessionKey::Standard(key));
+                            self.key = Some(SessionKey::from_evp_12(key));
                             self.wire_pos = end;
                             self.sequence = 1;
-                            self.max_chunk = usize::from(u16::MAX);
+                            self.max_chunk = MAX_MODERN_CHUNK;
                             self.phase = ReadPhase::NeedChunk { len: first_len };
                         }
                         ReadPhase::NeedLen => {
@@ -2005,12 +2099,15 @@ impl<R> SsChunkReader<R> {
 
     #[cfg(test)]
     fn modern(inner: R, key: aead::LessSafeKey, initial_plain: Vec<u8>) -> Self {
-        Self::modern_with_wire(inner, key, initial_plain, Vec::new(), 0)
+        Self {
+            inner,
+            state: SsReaderState::modern_less_safe(key, initial_plain),
+        }
     }
 
     fn modern_with_wire(
         inner: R,
-        key: aead::LessSafeKey,
+        key: ss2022::EvpAead,
         initial_plain: Vec<u8>,
         wire: Vec<u8>,
         wire_pos: usize,
@@ -2057,7 +2154,7 @@ enum WriterMode<'a> {
         method: Method,
         psk: &'a [u8],
         request_salt: Vec<u8>,
-        state: Option<(aead::LessSafeKey, u64)>,
+        state: Option<(ss2022::EvpAead, u64)>,
     },
     ModernClientStarted {
         key: aead::LessSafeKey,
@@ -2065,8 +2162,10 @@ enum WriterMode<'a> {
     },
 }
 
-const SS_WIRE_POOL_LIMIT: usize = 2;
-const SS_WIRE_BUF_CAP: usize = BATCH + 4 * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64;
+const SS_WIRE_POOL_LIMIT: usize = 24;
+/// Pooled wire buffer capacity sized to fit legacy 4-chunk batches, modern
+/// 64 KiB (`0xFFFF`) chunks + response header, and `ModernUnsent` initial requests.
+const SS_WIRE_BUF_CAP: usize = 68 * 1024;
 
 thread_local! {
     static SS_WIRE_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2202,9 +2301,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
         if src.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = src.len().min(BATCH);
+        let (batch_limit, chunk_limit) = match &this.mode {
+            WriterMode::Legacy { .. } => (BATCH, MAX_CHUNK),
+            WriterMode::Modern { .. } | WriterMode::ModernClientStarted { .. } => {
+                (MODERN_BATCH, MAX_MODERN_CHUNK)
+            }
+        };
+        let take = src.len().min(batch_limit);
         let input = &src[..take];
-        let chunks = take.div_ceil(MAX_CHUNK);
+        let chunks = take.div_ceil(chunk_limit);
         let needed = take + chunks * (2 + 2 * TAG_SIZE) + SALT_SIZE + 64;
         if this.wire.capacity() < needed {
             this.wire = take_wire_buf(needed);
@@ -2244,22 +2349,25 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
                 state,
             } => match state {
                 Some((key, sequence)) => {
-                    for chunk in input.chunks(MAX_CHUNK) {
-                        append_sealed(
-                            key,
-                            *sequence,
+                    for chunk in input.chunks(MAX_MODERN_CHUNK) {
+                        key.append_sealed(
+                            &ss2022::nonce_bytes(*sequence),
                             &(chunk.len() as u16).to_be_bytes(),
                             &mut this.wire,
                         )
                         .map_err(io::Error::other)?;
-                        append_sealed(key, *sequence + 1, chunk, &mut this.wire)
-                            .map_err(io::Error::other)?;
+                        key.append_sealed(
+                            &ss2022::nonce_bytes(*sequence + 1),
+                            chunk,
+                            &mut this.wire,
+                        )
+                        .map_err(io::Error::other)?;
                         *sequence += 2;
                     }
                 }
                 None => {
-                    let first_len = input.len().min(MAX_CHUNK);
-                    let key = ss2022::encode_response_header(
+                    let first_len = input.len().min(MAX_MODERN_CHUNK);
+                    let key = ss2022::encode_response_header_evp(
                         *method,
                         psk,
                         request_salt,
@@ -2268,23 +2376,26 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
                     )
                     .map_err(io::Error::other)?;
                     let mut sequence = 2;
-                    for chunk in input[first_len..].chunks(MAX_CHUNK) {
-                        append_sealed(
-                            &key,
-                            sequence,
+                    for chunk in input[first_len..].chunks(MAX_MODERN_CHUNK) {
+                        key.append_sealed(
+                            &ss2022::nonce_bytes(sequence),
                             &(chunk.len() as u16).to_be_bytes(),
                             &mut this.wire,
                         )
                         .map_err(io::Error::other)?;
-                        append_sealed(&key, sequence + 1, chunk, &mut this.wire)
-                            .map_err(io::Error::other)?;
+                        key.append_sealed(
+                            &ss2022::nonce_bytes(sequence + 1),
+                            chunk,
+                            &mut this.wire,
+                        )
+                        .map_err(io::Error::other)?;
                         sequence += 2;
                     }
                     *state = Some((key, sequence));
                 }
             },
             WriterMode::ModernClientStarted { key, sequence } => {
-                for chunk in input.chunks(usize::from(u16::MAX)) {
+                for chunk in input.chunks(MAX_MODERN_CHUNK) {
                     append_sealed(
                         key,
                         *sequence,
@@ -2334,7 +2445,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
             && state.is_none()
         {
             let key =
-                ss2022::encode_response_header(*method, psk, request_salt, &[], &mut this.wire)
+                ss2022::encode_response_header_evp(*method, psk, request_salt, &[], &mut this.wire)
                     .map_err(io::Error::other)?;
             *state = Some((key, 2));
             ready!(this.poll_drain_wire(cx))?;
@@ -2353,7 +2464,7 @@ enum Opening {
     },
     Modern {
         client: Client,
-        key: aead::LessSafeKey,
+        key: ss2022::EvpAead,
         salt: Vec<u8>,
         target: Target,
         /// The first payload bytes decrypted from the request header.
@@ -2408,27 +2519,6 @@ impl Inbound {
             .context("unknown Shadowsocks 2022 user")
     }
 
-    /// Resolves `(user_id, psk)` for a 2022 UDP packet in O(1) without cloning `Client`.
-    fn named_psk(&self, identity: Option<[u8; 16]>) -> Result<(Uuid, Arc<[u8]>)> {
-        let users = self.users.read().unwrap();
-        let client = self
-            .find_modern_client(&users, identity)
-            .context("unknown Shadowsocks 2022 user")?;
-        let (psk, _) = client.psk.as_ref().context("not a 2022 account")?;
-        Ok((client.id, Arc::clone(psk)))
-    }
-
-    /// Resolves `(user_id, ecb, relay_target)` for a 2022 relay UDP packet in O(1) without cloning `Client`.
-    fn named_relay(&self, identity: [u8; 16]) -> Result<(Uuid, Arc<ss2022::AesEcbKey>, Target)> {
-        let users = self.users.read().unwrap();
-        let client = self
-            .find_modern_client(&users, Some(identity))
-            .context("unknown Shadowsocks 2022 user")?;
-        let ecb = client.ecb.as_ref().context("not an AES 2022 account")?;
-        let target = client.relay.clone().context("not a relay destination")?;
-        Ok((client.id, Arc::clone(ecb), target))
-    }
-
     fn client_by_id(&self, id: Uuid) -> Result<Client> {
         let users = self.users.read().unwrap();
         users
@@ -2446,7 +2536,7 @@ async fn accept_modern(
     let salt_len = modern.method.key_length();
     let fixed_off = salt_len + if modern.many { 16 } else { 0 };
     let prefix_len = fixed_off + ss2022::FIXED_REQUEST + TAG_SIZE;
-    let mut wire = PooledWire::new(BATCH);
+    let mut wire = PooledWire::new(MODERN_BATCH);
     while wire.0.len() < prefix_len {
         let n = socket.read_buf(&mut wire.0).await?;
         if n == 0 {
@@ -2462,8 +2552,8 @@ async fn accept_modern(
     };
     let client = inbound.named(identity)?;
     let (psk, _) = client.psk.as_ref().context("not a 2022 account")?;
-    let key = modern.method.session(psk, &salt);
-    let body_len = ss2022::parse_request_fixed(&key, &mut wire.0[fixed_off..prefix_len])?;
+    let key = modern.method.session_evp(psk, &salt)?;
+    let body_len = ss2022::parse_request_fixed_evp(&key, &mut wire.0[fixed_off..prefix_len])?;
     let body_end = prefix_len + body_len + TAG_SIZE;
     if wire.0.capacity() < body_end {
         wire.0.reserve(body_end - wire.0.len());
@@ -2474,7 +2564,8 @@ async fn accept_modern(
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
     }
-    let (target, payload) = ss2022::parse_request_body(&key, &mut wire.0[prefix_len..body_end])?;
+    let (target, payload) =
+        ss2022::parse_request_body_evp(&key, &mut wire.0[prefix_len..body_end])?;
     // Only an authentic request may take a place in the replay cache.
     let mut seen = [0; SALT_SIZE];
     seen[..salt.len()].copy_from_slice(&salt);
@@ -2522,19 +2613,26 @@ async fn serve_udp(
         "transport/internet/udp",
         &format!("listening udp on {listener} [{}]", inbound.tag),
     );
-    let mut data = vec![0; MAX_DATAGRAM];
+    let mut batch = crate::tproxy::UdpRecvBatch::new_without_orig_dst(
+        crate::tproxy::DEFAULT_RECV_BATCH_SIZE,
+        MAX_DATAGRAM,
+    );
     let mut sessions = HashMap::<(SocketAddr, Uuid), Uplink>::new();
     // Whom each peer last authenticated as, with that session: its next packets
     // try that user first, and a live session is found with one lookup.
     let mut known = HashMap::<SocketAddr, (Uuid, Option<Uplink>)>::new();
-    // Ciphertext copy for the known-peer path: a failed open leaves the buffer
-    // unspecified, and the full search needs the original.
+    // Generation-stamped local snapshot of legacy user keys so steady-state
+    // packets avoid taking `inbound.users.read()` per packet.
+    let mut local_gen: Option<u64> = None;
+    let mut local_users = HashMap::<Uuid, (Cipher, [u8; 32])>::new();
+    // Reusable plaintext buffer for the known-peer path: a failed open leaves
+    // the original datagram in `batch` untouched for the full search.
     let mut scratch = Vec::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cleanup.tick().await;
     loop {
-        let (size, peer) = tokio::select! {
+        tokio::select! {
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
                     return Ok(());
@@ -2548,82 +2646,106 @@ async fn serve_udp(
                 continue;
             }
             // A failed receive (ICMP error, ENOBUFS) must not end the listener.
-            received = socket.recv_from(&mut data) => match received {
-                Ok(received) => received,
-                Err(_) => continue,
+            received = batch.recv_from(&socket) => match received {
+                Ok(_) => {}
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
             },
-        };
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
         }
-        if size < SALT_SIZE + TAG_SIZE + 1 {
-            continue;
-        }
-        let salt: Salt = data[..SALT_SIZE].try_into()?;
-        let hint = known.get(&peer);
-        if let Some((id, Some(sender))) = hint
-            && !sender.is_closed()
-            && let Some(length) =
-                open_as(&inbound, *id, &salt, &data[SALT_SIZE..size], &mut scratch)
         {
-            // The peer's current user and session: no search, no clone of the user.
-            if let Ok(packet) = parse_datagram(&mut scratch[..length]).await {
-                sender.try_send(packet);
+            let users = inbound.users.read().unwrap();
+            let cur_gen = users.generation();
+            if local_gen != Some(cur_gen) {
+                local_users.clear();
+                for client in users.values() {
+                    if client.psk.is_none() {
+                        local_users.insert(client.id, (client.cipher, client.master));
+                    }
+                }
+                local_gen = Some(cur_gen);
             }
-            continue;
         }
-        // Not this user's key any more (or tampered, or no live session): the
-        // full search decides, on the untouched ciphertext.
-        let Ok((client, _, mut plaintext)) = authenticate(
-            &inbound,
-            peer.ip(),
-            salt,
-            &data[SALT_SIZE..size],
-            false,
-            hint.map(|(id, _)| *id),
-        ) else {
-            continue;
-        };
-        let fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
-        if fits {
-            known.insert(peer, (client.id, None));
-        }
-        let Ok(packet) = parse_datagram(&mut plaintext).await else {
-            continue;
-        };
-        let key = (peer, client.id);
-        if sessions.get(&key).is_some_and(Uplink::is_closed) {
-            sessions.remove(&key);
-        }
-        if sessions.len() >= MAX_UDP_SESSIONS && !sessions.contains_key(&key) {
-            continue;
-        }
-        let sender = sessions.entry(key).or_insert_with(|| {
-            let (uplink, input, activity) = Uplink::new();
-            let (socket, inbound, backend, traffic) = (
-                socket.clone(),
-                inbound.clone(),
-                backend.clone(),
-                traffic.clone(),
-            );
-            let client = client.clone();
-            tokio::spawn(async move {
-                let answers = Answers::Legacy(peer);
-                let _ = udp_session(
-                    socket, answers, listener, &inbound, &backend, traffic, client, input, activity,
-                )
-                .await;
+        let batch_now = Instant::now();
+        for pkt in batch.iter() {
+            let data = pkt.data;
+            let peer = pkt.peer;
+            if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                continue;
+            }
+            if data.len() < SALT_SIZE + TAG_SIZE + 1 {
+                continue;
+            }
+            let salt: Salt = data[..SALT_SIZE].try_into()?;
+            let hint = known.get(&peer);
+            if let Some((id, Some(sender))) = hint
+                && !sender.is_closed()
+                && let Some((cipher, master)) = local_users.get(id)
+                && let Some(length) =
+                    open_legacy_into(*cipher, master, &salt, &data[SALT_SIZE..], &mut scratch)
+            {
+                // The peer's current user and session: no lock, no search, no copy on direct path.
+                if let Ok((target, payload)) = parse_datagram(&mut scratch[..length]) {
+                    sender.send_slice(target, payload, &inbound.sniffing, batch_now);
+                }
+                continue;
+            }
+            // Not this user's key any more (or tampered, or no live session): the
+            // full search decides, on the untouched ciphertext.
+            let Ok((client, _, mut plaintext)) = authenticate(
+                &inbound,
+                peer.ip(),
+                salt,
+                &data[SALT_SIZE..],
+                false,
+                hint.map(|(id, _)| *id),
+            ) else {
+                continue;
+            };
+            let fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
+            if fits {
+                known.insert(peer, (client.id, None));
+            }
+            let Ok((target, payload)) = parse_datagram(&mut plaintext) else {
+                continue;
+            };
+            let key = (peer, client.id);
+            if sessions.get(&key).is_some_and(Uplink::is_closed) {
+                sessions.remove(&key);
+            }
+            if sessions.len() >= MAX_UDP_SESSIONS && !sessions.contains_key(&key) {
+                continue;
+            }
+            let sender = sessions.entry(key).or_insert_with(|| {
+                let (uplink, input, activity, direct) = Uplink::new();
+                let (socket, inbound, backend, traffic) = (
+                    socket.clone(),
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                );
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let answers = Answers::Legacy(peer);
+                    let _ = udp_session(
+                        socket, answers, listener, &inbound, &backend, traffic, client, input,
+                        activity, direct,
+                    )
+                    .await;
+                });
+                uplink
             });
-            uplink
-        });
-        if fits {
-            known.insert(peer, (client.id, Some(sender.clone())));
+            if fits {
+                known.insert(peer, (client.id, Some(sender.clone())));
+            }
+            sender.send_slice(target, payload, &inbound.sniffing, batch_now);
         }
-        sender.try_send(packet);
     }
 }
 
 /// Opens a legacy datagram with user `id`'s key into `scratch`; the plaintext length.
+#[cfg(test)]
 fn open_as(
     inbound: &Inbound,
     id: Uuid,
@@ -2636,25 +2758,16 @@ fn open_as(
         let client = users.get(&id).filter(|client| client.psk.is_none())?;
         (client.cipher, client.master)
     };
-    scratch.clear();
-    scratch.extend_from_slice(ciphertext);
-    session_key_from_parts(cipher, &master, salt)
-        .open(0, &mut scratch[..])
-        .ok()
+    open_legacy_into(cipher, &master, salt, ciphertext, scratch)
 }
 
-/// Parses an opened legacy datagram: address, then payload.
-async fn parse_datagram(plaintext: &mut [u8]) -> Result<Packet> {
+/// Parses an opened legacy datagram in place: address, then borrowed payload slice.
+fn parse_datagram(plaintext: &mut [u8]) -> Result<(Target, &[u8])> {
     let first = plaintext
         .first_mut()
         .context("empty Shadowsocks datagram")?;
     *first &= 0x0f;
-    let mut body = &plaintext[..];
-    let target = read_socks_target(&mut body).await?;
-    Ok(Packet {
-        target,
-        data: Bytes::copy_from_slice(body),
-    })
+    ss2022::parse_socks_target(plaintext)
 }
 
 /// How a UDP session's replies are sealed and where they go.
@@ -2675,33 +2788,76 @@ impl Answers {
     }
 }
 
-/// The listener's end of a UDP session: packets go straight to the session's
-/// relay, and count as its activity.
+/// The listener's end of a UDP session: packets take the published direct route
+/// fast path when available (zero channel hop, zero `Bytes` copy) or fall back
+/// to the session's relay channel.
 #[derive(Clone)]
 struct Uplink {
     packets: mpsc::Sender<Packet>,
     activity: Arc<udp::Activity>,
+    direct: Arc<udp::Direct>,
 }
 
 impl Uplink {
-    fn new() -> (Self, mpsc::Receiver<Packet>, Arc<udp::Activity>) {
+    fn new() -> (
+        Self,
+        mpsc::Receiver<Packet>,
+        Arc<udp::Activity>,
+        Arc<udp::Direct>,
+    ) {
         let (packets, input) = mpsc::channel(32);
         let activity = Arc::new(udp::Activity::new());
+        let direct = Arc::new(udp::Direct::default());
         let uplink = Self {
             packets,
             activity: activity.clone(),
+            direct: direct.clone(),
         };
-        (uplink, input, activity)
+        (uplink, input, activity, direct)
     }
 
     fn is_closed(&self) -> bool {
         self.packets.is_closed()
     }
 
-    /// Queues `packet` for the relay; a full queue drops it.
-    fn try_send(&self, packet: Packet) {
-        self.activity.touch();
-        let _ = self.packets.try_send(packet);
+    /// Sends `payload` to `target` via the direct UDP shortcut if published,
+    /// otherwise queues it onto the session relay channel.
+    fn send_slice(&self, target: Target, payload: &[u8], sniffing: &Sniffing, now: Instant) {
+        self.activity.touch_at(now);
+        if !sniffing.udp_bittorrent(payload) && self.direct.try_send(&target, payload) {
+            return;
+        }
+        self.direct.queue();
+        if self
+            .packets
+            .try_send(Packet {
+                target,
+                data: Bytes::copy_from_slice(payload),
+            })
+            .is_err()
+        {
+            self.direct.unqueue();
+        }
+    }
+
+    /// Same as [`Self::send_slice`], borrowing `target` so the direct fast path
+    /// avoids cloning `Target` (`Host::Name`).
+    fn send_slice_ref(&self, target: &Target, payload: &[u8], sniffing: &Sniffing, now: Instant) {
+        self.activity.touch_at(now);
+        if !sniffing.udp_bittorrent(payload) && self.direct.try_send(target, payload) {
+            return;
+        }
+        self.direct.queue();
+        if self
+            .packets
+            .try_send(Packet {
+                target: target.clone(),
+                data: Bytes::copy_from_slice(payload),
+            })
+            .is_err()
+        {
+            self.direct.unqueue();
+        }
     }
 }
 
@@ -2713,7 +2869,7 @@ struct Session {
     last_peer: SocketAddr,
     /// Cached AEAD subkey for `(user_id, client_session_id)` paired with the
     /// `Arc<[u8]>` PSK it was derived from so key rotation invalidates it.
-    rx_key: Option<(Arc<[u8]>, aead::LessSafeKey)>,
+    rx_key: Option<(Arc<[u8]>, ss2022::EvpAead)>,
 }
 
 async fn serve_modern_udp(
@@ -2729,15 +2885,25 @@ async fn serve_modern_udp(
         "transport/internet/udp",
         &format!("listening udp on {listener} [{}]", inbound.tag),
     );
-    let mut data = vec![0; MAX_DATAGRAM];
+    let mut batch = crate::tproxy::UdpRecvBatch::new_without_orig_dst(
+        crate::tproxy::DEFAULT_RECV_BATCH_SIZE,
+        MAX_DATAGRAM,
+    );
     // Replay windows, relay workers, and client addresses are all keyed by
     // the authenticated user as well as the client-chosen session id.
     let mut sessions = HashMap::<(Uuid, u64), Session>::new();
+    // Generation-stamped local user maps refreshed at most once per batch so
+    // steady-state packets never take `inbound.users.read()` or clone `Arc`s.
+    let mut local_gen: Option<u64> = None;
+    let mut local_relay = HashMap::<[u8; 16], (Uuid, Arc<ss2022::AesEcbKey>, Target)>::new();
+    let mut local_many = HashMap::<[u8; 16], (Uuid, Arc<[u8]>)>::new();
+    let mut local_single: Option<(Uuid, Arc<[u8]>)> = None;
+    let mut scratch = Vec::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     cleanup.tick().await;
     loop {
-        let (size, peer) = tokio::select! {
+        tokio::select! {
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
                     return Ok(());
@@ -2748,95 +2914,149 @@ async fn serve_modern_udp(
                 sessions.retain(|_, session| !session.sender.is_closed());
                 continue;
             }
-            received = socket.recv_from(&mut data) => match received {
-                Ok(received) => received,
-                Err(_) => continue,
-            },
-        };
-        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
-            continue;
-        }
-        let packet = &mut data[..size];
-        if modern.relay {
-            let Some(server_ecb) = modern.ecb.as_deref() else {
-                continue;
-            };
-            let Ok((header, identity)) = ss2022::relay_identity_with_ecb(server_ecb, packet) else {
-                continue;
-            };
-            let id = u64::from_be_bytes(header[..8].try_into()?);
-            let number = u64::from_be_bytes(header[8..].try_into()?);
-            let Ok((user_id, user_ecb, target)) = inbound.named_relay(identity) else {
-                continue;
-            };
-            let Ok(data) = ss2022::relay_packet_with_ecb(&user_ecb, &header, packet) else {
-                continue;
-            };
-            if !modern.accept_udp_packet(user_id, id, number) {
-                continue;
-            }
-            let key = (user_id, id);
-            if sessions
-                .get(&key)
-                .is_some_and(|session| session.sender.is_closed())
-            {
-                sessions.remove(&key);
-            }
-            if !sessions.contains_key(&key) {
-                if sessions.len() >= MAX_UDP_SESSIONS {
+            received = batch.recv_from(&socket) => match received {
+                Ok(_) => {}
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
-                let Ok(owner) = inbound.client_by_id(user_id) else {
+            },
+        }
+        {
+            let users = inbound.users.read().unwrap();
+            let cur_gen = users.generation();
+            if local_gen != Some(cur_gen) {
+                if modern.relay {
+                    local_relay.clear();
+                    for client in users.values() {
+                        if let (Some((_, hash)), Some(ecb), Some(target)) =
+                            (&client.psk, &client.ecb, &client.relay)
+                        {
+                            local_relay.insert(*hash, (client.id, Arc::clone(ecb), target.clone()));
+                        }
+                    }
+                } else if modern.many {
+                    local_many.clear();
+                    for client in users.values() {
+                        if let Some((psk, hash)) = &client.psk {
+                            local_many.insert(*hash, (client.id, Arc::clone(psk)));
+                        }
+                    }
+                } else {
+                    local_single = inbound.find_modern_client(&users, None).and_then(|client| {
+                        client
+                            .psk
+                            .as_ref()
+                            .map(|(psk, _)| (client.id, Arc::clone(psk)))
+                    });
+                }
+                local_gen = Some(cur_gen);
+            }
+        }
+        let batch_now = Instant::now();
+        let now_secs = ss2022::unix_secs_now();
+        for pkt in batch.iter() {
+            let packet = pkt.data;
+            let peer = pkt.peer;
+            if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                continue;
+            }
+            if modern.relay {
+                let Some(server_ecb) = modern.ecb.as_deref() else {
                     continue;
                 };
-                let (sender, input, activity) = Uplink::new();
-                let at = Arc::new(Mutex::new(peer));
-                let answers = Answers::Relay(at.clone());
-                let (socket, inbound, backend, traffic) = (
-                    socket.clone(),
-                    inbound.clone(),
-                    backend.clone(),
-                    traffic.clone(),
-                );
-                tokio::spawn(async move {
-                    let _ = udp_session(
-                        socket, answers, listener, &inbound, &backend, traffic, owner, input,
-                        activity,
-                    )
-                    .await;
-                });
-                sessions.insert(
-                    key,
-                    Session {
-                        sender,
-                        peer: at,
-                        last_peer: peer,
-                        rx_key: None,
-                    },
-                );
-            }
-            let session = sessions.get_mut(&key).context("session just inserted")?;
-            if session.last_peer != peer {
-                *session.peer.lock().unwrap() = peer;
-                session.last_peer = peer;
-            }
-            session.sender.try_send(Packet {
-                target,
-                data: Bytes::from(data),
-            });
-            continue;
-        }
-        let (user_id, id, number, psk, derived_rx_key, target, payload) =
-            if modern.method.is_chacha() {
-                let Ok((id, number, target, payload)) =
-                    ss2022::open_chacha_client_packet(&modern.key, packet).await
+                let Ok((header, identity)) = ss2022::relay_identity_with_ecb(server_ecb, packet)
                 else {
                     continue;
                 };
-                let Ok((user_id, psk)) = inbound.named_psk(None) else {
+                let id = u64::from_be_bytes(header[..8].try_into()?);
+                let number = u64::from_be_bytes(header[8..].try_into()?);
+                let Some((user_id, user_ecb, target)) = local_relay.get(&identity) else {
                     continue;
                 };
-                (user_id, id, number, psk, None, target, payload)
+                let user_id = *user_id;
+                if !modern.is_udp_packet_fresh(user_id, id, number) {
+                    continue;
+                }
+                let Ok(forwarded) =
+                    ss2022::relay_packet_with_ecb_into(user_ecb, &header, packet, &mut scratch)
+                else {
+                    continue;
+                };
+                if !modern.accept_udp_packet_at(user_id, id, number, batch_now) {
+                    continue;
+                }
+                let key = (user_id, id);
+                if sessions
+                    .get(&key)
+                    .is_some_and(|session| session.sender.is_closed())
+                {
+                    sessions.remove(&key);
+                }
+                if !sessions.contains_key(&key) {
+                    if sessions.len() >= MAX_UDP_SESSIONS {
+                        continue;
+                    }
+                    let Ok(owner) = inbound.client_by_id(user_id) else {
+                        continue;
+                    };
+                    let (sender, input, activity, direct) = Uplink::new();
+                    let at = Arc::new(Mutex::new(peer));
+                    let answers = Answers::Relay(at.clone());
+                    let (socket, inbound, backend, traffic) = (
+                        socket.clone(),
+                        inbound.clone(),
+                        backend.clone(),
+                        traffic.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let _ = udp_session(
+                            socket, answers, listener, &inbound, &backend, traffic, owner, input,
+                            activity, direct,
+                        )
+                        .await;
+                    });
+                    sessions.insert(
+                        key,
+                        Session {
+                            sender,
+                            peer: at,
+                            last_peer: peer,
+                            rx_key: None,
+                        },
+                    );
+                }
+                let session = sessions.get_mut(&key).context("session just inserted")?;
+                if session.last_peer != peer {
+                    *session.peer.lock().unwrap() = peer;
+                    session.last_peer = peer;
+                }
+                session
+                    .sender
+                    .send_slice_ref(target, forwarded, &inbound.sniffing, batch_now);
+                continue;
+            }
+            let (user_id, id, number, psk, derived_rx_key, target, payload): (
+                Uuid,
+                u64,
+                u64,
+                &Arc<[u8]>,
+                Option<ss2022::EvpAead>,
+                Target,
+                &[u8],
+            ) = if modern.method.is_chacha() {
+                let Some(xchacha) = modern.xchacha.as_deref() else {
+                    continue;
+                };
+                let Some((user_id, psk)) = local_single.as_ref() else {
+                    continue;
+                };
+                let Ok((id, number, target, payload)) =
+                    ss2022::open_chacha_client_packet_into(xchacha, packet, now_secs, &mut scratch)
+                else {
+                    continue;
+                };
+                (*user_id, id, number, psk, None, target, payload)
             } else {
                 let Some(server_ecb) = modern.ecb.as_deref() else {
                     continue;
@@ -2850,102 +3070,128 @@ async fn serve_modern_udp(
                 let number = u64::from_be_bytes(header[8..].try_into()?);
                 // Select the user from the authenticated identity on every
                 // packet; never infer ownership from the client-chosen id.
-                let Ok((user_id, psk)) = inbound.named_psk(identity) else {
+                let Some((user_id, psk)) = (match identity {
+                    Some(id_hash) => local_many.get(&id_hash),
+                    None => local_single.as_ref(),
+                }) else {
                     continue;
                 };
-                let body = &mut packet[if modern.many { 32 } else { 16 }..];
+                let user_id = *user_id;
+                // Read-only replay pre-check BEFORE AEAD decryption so replayed
+                // packets never spend AEAD or KDF work; unauthenticated packets
+                // cannot pollute the window because mutation happens only below.
+                if !modern.is_udp_packet_fresh(user_id, id, number) {
+                    continue;
+                }
+                let body = &packet[if modern.many { 32 } else { 16 }..];
                 let cached_key = sessions
                     .get(&(user_id, id))
                     .filter(|s| !s.sender.is_closed())
                     .and_then(|s| s.rx_key.as_ref())
-                    .filter(|(cached_psk, _)| Arc::ptr_eq(cached_psk, &psk))
+                    .filter(|(cached_psk, _)| Arc::ptr_eq(cached_psk, psk))
                     .map(|(_, key)| key);
                 if let Some(rx_key) = cached_key {
-                    let Ok((target, payload)) =
-                        ss2022::packet_payload_with_key(rx_key, &header, body).await
-                    else {
+                    let Ok((target, payload)) = ss2022::packet_payload_with_evp_into(
+                        rx_key,
+                        &header,
+                        body,
+                        now_secs,
+                        &mut scratch,
+                    ) else {
                         continue;
                     };
                     (user_id, id, number, psk, None, target, payload)
                 } else {
-                    let rx_key = modern.method.session(&psk, &header[..8]);
-                    let Ok((target, payload)) =
-                        ss2022::packet_payload_with_key(&rx_key, &header, body).await
-                    else {
+                    let Ok(rx_key) = modern.method.session_evp(psk, &header[..8]) else {
+                        continue;
+                    };
+                    let Ok((target, payload)) = ss2022::packet_payload_with_evp_into(
+                        &rx_key,
+                        &header,
+                        body,
+                        now_secs,
+                        &mut scratch,
+                    ) else {
                         continue;
                     };
                     (user_id, id, number, psk, Some(rx_key), target, payload)
                 }
             };
-        if !modern.accept_udp_packet(user_id, id, number) {
-            continue;
-        }
-        let key = (user_id, id);
-        if sessions.get(&key).is_some_and(|session| {
-            session.sender.is_closed()
-                || session
-                    .rx_key
+            if !modern.accept_udp_packet_at(user_id, id, number, batch_now) {
+                continue;
+            }
+            let key = (user_id, id);
+            if sessions.get(&key).is_some_and(|session| {
+                session.sender.is_closed()
+                    || session
+                        .rx_key
+                        .as_ref()
+                        .is_some_and(|(cached_psk, _)| !Arc::ptr_eq(cached_psk, psk))
+            }) {
+                sessions.remove(&key);
+            }
+            if !sessions.contains_key(&key) {
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    continue;
+                }
+                let Ok(owner) = inbound.client_by_id(user_id) else {
+                    continue;
+                };
+                if !owner
+                    .psk
                     .as_ref()
-                    .is_some_and(|(cached_psk, _)| !Arc::ptr_eq(cached_psk, &psk))
-        }) {
-            sessions.remove(&key);
-        }
-        if !sessions.contains_key(&key) {
-            if sessions.len() >= MAX_UDP_SESSIONS {
-                continue;
-            }
-            let Ok(owner) = inbound.client_by_id(user_id) else {
-                continue;
-            };
-            if !owner
-                .psk
-                .as_ref()
-                .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &psk))
+                    .is_some_and(|(cur, _)| Arc::ptr_eq(cur, psk))
+                {
+                    continue;
+                }
+                let (sender, input, activity, direct) = Uplink::new();
+                let at = Arc::new(Mutex::new(peer));
+                let Ok(replies) = ss2022::Replies::with_precomputed(
+                    modern.method,
+                    psk,
+                    owner.ecb.clone(),
+                    modern.xchacha.clone(),
+                    id,
+                ) else {
+                    continue;
+                };
+                let answers = Answers::Modern(replies, at.clone());
+                let (socket, inbound, backend, traffic) = (
+                    socket.clone(),
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                );
+                tokio::spawn(async move {
+                    let _ = udp_session(
+                        socket, answers, listener, &inbound, &backend, traffic, owner, input,
+                        activity, direct,
+                    )
+                    .await;
+                });
+                sessions.insert(
+                    key,
+                    Session {
+                        sender,
+                        peer: at,
+                        last_peer: peer,
+                        rx_key: derived_rx_key.map(|k| (Arc::clone(psk), k)),
+                    },
+                );
+            } else if let Some(k) = derived_rx_key
+                && let Some(session) = sessions.get_mut(&key)
             {
-                continue;
+                session.rx_key = Some((Arc::clone(psk), k));
             }
-            let (sender, input, activity) = Uplink::new();
-            let at = Arc::new(Mutex::new(peer));
-            let Ok(replies) = ss2022::Replies::with_ecb(modern.method, &psk, owner.ecb.clone(), id)
-            else {
-                continue;
-            };
-            let answers = Answers::Modern(replies, at.clone());
-            let (socket, inbound, backend, traffic) = (
-                socket.clone(),
-                inbound.clone(),
-                backend.clone(),
-                traffic.clone(),
-            );
-            tokio::spawn(async move {
-                let _ = udp_session(
-                    socket, answers, listener, &inbound, &backend, traffic, owner, input, activity,
-                )
-                .await;
-            });
-            sessions.insert(
-                key,
-                Session {
-                    sender,
-                    peer: at,
-                    last_peer: peer,
-                    rx_key: derived_rx_key.map(|k| (psk, k)),
-                },
-            );
-        } else if let Some(k) = derived_rx_key
-            && let Some(session) = sessions.get_mut(&key)
-        {
-            session.rx_key = Some((psk, k));
+            let session = sessions.get_mut(&key).context("session just inserted")?;
+            if session.last_peer != peer {
+                *session.peer.lock().unwrap() = peer;
+                session.last_peer = peer;
+            }
+            session
+                .sender
+                .send_slice(target, payload, &inbound.sniffing, batch_now);
         }
-        let session = sessions.get_mut(&key).context("session just inserted")?;
-        if session.last_peer != peer {
-            *session.peer.lock().unwrap() = peer;
-            session.last_peer = peer;
-        }
-        session.sender.try_send(Packet {
-            target,
-            data: Bytes::from(payload),
-        });
     }
 }
 
@@ -2974,8 +3220,8 @@ fn seal_legacy_reply(
         "Shadowsocks UDP packet too large"
     );
     wire.extend_from_slice(&reply.data);
-    let tag = session_key(client, salt).seal_separate_tag(0, &mut wire[SALT_SIZE..])?;
-    wire.extend_from_slice(tag.as_ref());
+    let tag = seal_legacy_in_place(client.cipher, &client.master, salt, &mut wire[SALT_SIZE..])?;
+    wire.extend_from_slice(&tag);
     Ok(())
 }
 
@@ -2989,6 +3235,7 @@ async fn udp_session(
     client: Client,
     input: mpsc::Receiver<Packet>,
     activity: Arc<udp::Activity>,
+    direct: Arc<udp::Direct>,
 ) -> Result<()> {
     let ctx = ContextInfo {
         backend,
@@ -3015,17 +3262,12 @@ async fn udp_session(
                 (wire.len() <= MAX_DATAGRAM).then_some(peer)
             })
         }
-        Answers::Modern(sealer, peer) => {
-            let sealer = Mutex::new(sealer);
-            Box::new(move |reply, wire| {
-                sealer
-                    .lock()
-                    .unwrap()
-                    .seal_into(&reply.target, &reply.data, wire)
-                    .ok()?;
-                (wire.len() <= MAX_DATAGRAM).then(|| *peer.lock().unwrap())
-            })
-        }
+        Answers::Modern(sealer, peer) => Box::new(move |reply, wire| {
+            // Read the peer address first and never hold any lock across AES-ECB/AEAD.
+            let dest = *peer.lock().unwrap();
+            sealer.seal_into(&reply.target, &reply.data, wire).ok()?;
+            (wire.len() <= MAX_DATAGRAM).then_some(dest)
+        }),
         // A relay passes the next hop's packets back as they are.
         Answers::Relay(peer) => Box::new(move |reply, wire| {
             wire.clear();
@@ -3038,7 +3280,7 @@ async fn udp_session(
     // activity; the session ends after UDP_IDLE without uplink packets.
     tokio::select! {
         () = udp::until_idle(&activity, UDP_IDLE) => Ok(()),
-        result = udp::relay_packets(input, replies, &ctx) => result,
+        result = udp::relay_packets_with(input, replies, &ctx, Some(&direct)) => result,
         _ = client.user.revoked() => Ok(()),
     }
 }
@@ -3115,6 +3357,16 @@ mod write_tests {
     }
 }
 
+/// Per-flow outbound SS2022 UDP session state: owns the pre-derived TX AEAD
+/// key and last-seen `(server_session, rx_key)` so outbound UDP avoids global
+/// `Keys` mutex scans and `rotate_left` churn on every packet.
+struct RemoteUdpSession {
+    id: u64,
+    packet: AtomicU64,
+    tx_key: Option<ss2022::EvpAead>,
+    rx_key: Mutex<Option<(u64, Arc<ss2022::EvpAead>)>>,
+}
+
 /// The client side: a Shadowsocks server used as an outbound.
 #[derive(Clone)]
 pub struct Remote {
@@ -3122,8 +3374,8 @@ pub struct Remote {
     client: Client,
     /// Set for the 2022 methods.
     modern: Option<Arc<Keys>>,
-    /// This UDP flow's 2022 session id and next packet number.
-    session: Arc<(u64, AtomicU64)>,
+    /// This UDP flow's 2022 session id, packet counter, and per-flow AEAD keys.
+    session: Arc<RemoteUdpSession>,
 }
 
 #[derive(Deserialize)]
@@ -3188,6 +3440,7 @@ impl Remote {
             ),
         };
         ensure!(settings.port != 0, "invalid Shadowsocks port");
+        let session = new_session(modern.as_deref());
         Ok(Self {
             server: Target {
                 host,
@@ -3200,14 +3453,14 @@ impl Remote {
                 legacy_cipher,
             )?,
             modern,
-            session: new_session(),
+            session,
         })
     }
 
     /// This server with a UDP session of its own, one for each flow.
     pub fn flow(&self) -> Self {
         Self {
-            session: new_session(),
+            session: new_session(self.modern.as_deref()),
             ..self.clone()
         }
     }
@@ -3250,8 +3503,15 @@ impl Remote {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         if let Some(keys) = &self.modern {
-            let packet = self.session.1.fetch_add(1, Relaxed);
-            return keys.seal_datagram_into(self.session.0, packet, target, data, out);
+            let packet = self.session.packet.fetch_add(1, Relaxed);
+            return keys.seal_datagram_with_key_into(
+                self.session.id,
+                packet,
+                self.session.tx_key.as_ref(),
+                target,
+                data,
+                out,
+            );
         }
         ensure!(
             data.len() <= MAX_UDP_PACKET.saturating_sub(SALT_SIZE + TAG_SIZE),
@@ -3271,8 +3531,13 @@ impl Remote {
             "Shadowsocks UDP packet too large"
         );
         out.extend_from_slice(data);
-        let tag = session_key(&self.client, &salt).seal_separate_tag(0, &mut out[SALT_SIZE..])?;
-        out.extend_from_slice(tag.as_ref());
+        let tag = seal_legacy_in_place(
+            self.client.cipher,
+            &self.client.master,
+            &salt,
+            &mut out[SALT_SIZE..],
+        )?;
+        out.extend_from_slice(&tag);
         Ok(())
     }
 
@@ -3286,7 +3551,11 @@ impl Remote {
     /// Decrypts a datagram from the server in place, returning the payload slice.
     pub(crate) fn open_datagram_in_place<'a>(&self, packet: &'a mut [u8]) -> Result<&'a [u8]> {
         if let Some(keys) = &self.modern {
-            return keys.open_datagram_in_place(self.session.0, packet);
+            return keys.open_datagram_in_place_with_cache(
+                self.session.id,
+                &self.session.rx_key,
+                packet,
+            );
         }
         ensure!(
             packet.len() > SALT_SIZE + TAG_SIZE,
@@ -3294,7 +3563,7 @@ impl Remote {
         );
         let (salt, body) = packet.split_at_mut(SALT_SIZE);
         let salt: Salt = (&*salt).try_into()?;
-        let size = session_key(&self.client, &salt).open(0, body)?;
+        let size = open_legacy_in_place(self.client.cipher, &self.client.master, &salt, body)?;
         ss2022::skip_socks_target(&body[..size])
     }
 
@@ -3320,11 +3589,18 @@ impl Remote {
     }
 }
 
-fn new_session() -> Arc<(u64, AtomicU64)> {
-    let mut id = [0; 8];
+fn new_session(modern: Option<&Keys>) -> Arc<RemoteUdpSession> {
+    let mut id_bytes = [0; 8];
     // A failed generator gives a session the server may confuse, never a leak.
-    let _ = rand::fill(&mut id);
-    Arc::new((u64::from_be_bytes(id), AtomicU64::new(0)))
+    let _ = rand::fill(&mut id_bytes);
+    let id = u64::from_be_bytes(id_bytes);
+    let tx_key = modern.and_then(|keys| keys.derive_udp_session_key(id));
+    Arc::new(RemoteUdpSession {
+        id,
+        packet: AtomicU64::new(0),
+        tx_key,
+        rx_key: Mutex::new(None),
+    })
 }
 
 enum OutboundWriterMode {
@@ -3341,7 +3617,7 @@ enum OutboundWriterMode {
         target: Target,
     },
     ModernActive {
-        key: aead::LessSafeKey,
+        key: ss2022::EvpAead,
         sequence: u64,
     },
 }
@@ -3415,13 +3691,13 @@ impl<S> OutboundStream<S> {
     }
 
     fn encode_initial_request(&mut self, src: &[u8]) -> io::Result<usize> {
-        let take = src.len().min(BATCH);
-        let input = &src[..take];
         match &self.writer.mode {
             OutboundWriterMode::LegacyUnsent {
                 client,
                 target_header,
             } => {
+                let take = src.len().min(BATCH);
+                let input = &src[..take];
                 let total_plain = target_header.len() + take;
                 let chunks = total_plain.div_ceil(MAX_CHUNK).max(1);
                 let needed = SALT_SIZE + total_plain + chunks * (2 + 2 * TAG_SIZE);
@@ -3446,7 +3722,7 @@ impl<S> OutboundStream<S> {
                 let tag = key
                     .seal_separate_tag(1, &mut self.writer.wire[body_start..])
                     .map_err(io::Error::other)?;
-                self.writer.wire.extend_from_slice(tag.as_ref());
+                self.writer.wire.extend_from_slice(&tag);
                 let mut sequence = 2u64;
                 for chunk in input[first_take..].chunks(MAX_CHUNK) {
                     key.append_sealed(
@@ -3463,6 +3739,8 @@ impl<S> OutboundStream<S> {
                 Ok(take)
             }
             OutboundWriterMode::ModernUnsent { keys, target } => {
+                let take = src.len().min(MODERN_BATCH);
+                let input = &src[..take];
                 let first_len = take.min(MAX_CHUNK);
                 let needed = SALT_SIZE + 16 * 4 + 1024 + take + 4 * (2 + 2 * TAG_SIZE);
                 if self.writer.wire.capacity() < needed {
@@ -3472,20 +3750,23 @@ impl<S> OutboundStream<S> {
                 }
                 self.writer.wire_pos = 0;
                 let (salt, key) = keys
-                    .request_into(target, &input[..first_len], &mut self.writer.wire)
+                    .request_into_evp(target, &input[..first_len], &mut self.writer.wire)
                     .map_err(io::Error::other)?;
                 self.reader.set_modern_request_salt(&salt);
                 let mut sequence = 2u64;
-                for chunk in input[first_len..].chunks(usize::from(u16::MAX)) {
-                    append_sealed(
-                        &key,
-                        sequence,
+                for chunk in input[first_len..].chunks(MAX_MODERN_CHUNK) {
+                    key.append_sealed(
+                        &ss2022::nonce_bytes(sequence),
                         &(chunk.len() as u16).to_be_bytes(),
                         &mut self.writer.wire,
                     )
                     .map_err(io::Error::other)?;
-                    append_sealed(&key, sequence + 1, chunk, &mut self.writer.wire)
-                        .map_err(io::Error::other)?;
+                    key.append_sealed(
+                        &ss2022::nonce_bytes(sequence + 1),
+                        chunk,
+                        &mut self.writer.wire,
+                    )
+                    .map_err(io::Error::other)?;
                     sequence += 2;
                 }
                 self.writer.mode = OutboundWriterMode::ModernActive { key, sequence };
@@ -3653,24 +3934,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for OutboundStream<S> {
                 take
             }
             OutboundWriterMode::ModernActive { key, sequence } => {
-                let take = src.len().min(BATCH);
+                let take = src.len().min(MODERN_BATCH);
                 let input = &src[..take];
-                let max_chunk = usize::from(u16::MAX);
-                let chunks = take.div_ceil(max_chunk);
+                let chunks = take.div_ceil(MAX_MODERN_CHUNK);
                 let needed = take + chunks * (2 + 2 * TAG_SIZE);
                 if this.writer.wire.capacity() < needed {
                     this.writer.wire = take_wire_buf(needed);
                 }
-                for chunk in input.chunks(max_chunk) {
-                    append_sealed(
-                        key,
-                        *sequence,
+                for chunk in input.chunks(MAX_MODERN_CHUNK) {
+                    key.append_sealed(
+                        &ss2022::nonce_bytes(*sequence),
                         &(chunk.len() as u16).to_be_bytes(),
                         &mut this.writer.wire,
                     )
                     .map_err(io::Error::other)?;
-                    append_sealed(key, *sequence + 1, chunk, &mut this.writer.wire)
-                        .map_err(io::Error::other)?;
+                    key.append_sealed(
+                        &ss2022::nonce_bytes(*sequence + 1),
+                        chunk,
+                        &mut this.writer.wire,
+                    )
+                    .map_err(io::Error::other)?;
                     *sequence += 2;
                 }
                 take
@@ -3952,9 +4235,9 @@ mod remote_tests {
                 false,
                 None,
             )?;
-            let parsed = parse_datagram(&mut plain).await?;
-            assert_eq!(parsed.target, target);
-            assert_eq!(parsed.data.as_ref(), b"inbound xchacha udp");
+            let (parsed_target, parsed_data) = parse_datagram(&mut plain)?;
+            assert_eq!(parsed_target, target);
+            assert_eq!(parsed_data, b"inbound xchacha udp");
 
             let mut scratch = Vec::new();
             let len = open_as(&inbound, client.id, &salt, &wire[SALT_SIZE..], &mut scratch)
@@ -4135,6 +4418,7 @@ mod audit_fix_tests {
             ecb: Some(Arc::new(
                 ss2022::AesEcbKey::new(Method::Aes128, &[0u8; 16]).unwrap(),
             )),
+            xchacha: None,
             many: true,
             single: None,
             relay: false,
@@ -4142,11 +4426,20 @@ mod audit_fix_tests {
         };
         let sibling_port = modern.clone();
         let user = Uuid::new_v4();
+        // Pre-AEAD replay pre-check is read-only and never pollutes the window.
+        assert!(modern.is_udp_packet_fresh(user, 42, 7));
+        assert!(modern.is_udp_packet_fresh(user, 42, 7));
+        assert!(!modern.is_udp_packet_fresh(user, 42, u64::MAX));
         assert!(modern.accept_udp_packet(user, 42, 7));
+        assert!(
+            !sibling_port.is_udp_packet_fresh(user, 42, 7),
+            "pre-AEAD replay check must reject already accepted packets"
+        );
         assert!(
             !sibling_port.accept_udp_packet(user, 42, 7),
             "the same packet must not pass through a second listener"
         );
+        assert!(sibling_port.is_udp_packet_fresh(user, 42, 8));
         assert!(sibling_port.accept_udp_packet(user, 42, 8));
     }
 
@@ -4317,18 +4610,47 @@ mod audit_fix_tests {
         assert_eq!(&wire[SALT_SIZE..], &old[..]);
     }
 
-    #[tokio::test]
-    async fn parsed_datagram_keeps_payload_and_strips_flags() {
+    #[test]
+    fn parsed_datagram_keeps_payload_and_strips_flags() {
         let mut plain = b"\x31\x7f\x00\x00\x01\x00\x35hello".to_vec();
-        let packet = parse_datagram(&mut plain).await.unwrap();
-        assert_eq!(packet.target.port, 53);
+        let (target, data) = parse_datagram(&mut plain).unwrap();
+        assert_eq!(target.port, 53);
         assert_eq!(
-            packet.target.host,
+            target.host,
             crate::routing::Host::Ip("127.0.0.1".parse().unwrap())
         );
-        assert_eq!(packet.data.as_ref(), b"hello");
-        assert!(parse_datagram(&mut []).await.is_err());
-        assert!(parse_datagram(&mut [0x09, 1]).await.is_err());
+        assert_eq!(data, b"hello");
+        assert!(parse_datagram(&mut []).is_err());
+        assert!(parse_datagram(&mut [0x09, 1]).is_err());
+    }
+
+    #[test]
+    fn single_user_legacy_auth_bypasses_budget_and_snapshot() {
+        let inbound = parse(serde_json::json!({
+            "method": METHOD, "password": "only-user-pass"}))
+        .unwrap();
+        let client = inbound
+            .users
+            .read()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let salt = [11; SALT_SIZE];
+        let wire = packet(&client, salt, b"single-user-payload");
+        let peer: IpAddr = "192.0.2.55".parse().unwrap();
+        let (authed, _, plain) = authenticate(&inbound, peer, salt, &wire, false, None).unwrap();
+        assert_eq!(authed.id, client.id);
+        assert_eq!(plain, b"single-user-payload");
+        assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
+        assert!(inbound.legacy_snapshot.lock().unwrap().generation.is_none());
+        // Failed auth on single-user inbound also bypasses budget and snapshot.
+        let mut bad = wire.clone();
+        bad[0] ^= 1;
+        assert!(authenticate(&inbound, peer, salt, &bad, false, None).is_err());
+        assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
+        assert!(inbound.legacy_snapshot.lock().unwrap().generation.is_none());
     }
 
     #[test]
@@ -4667,9 +4989,8 @@ mod relay_tests {
         assert!(none.is_none());
         assert_eq!(seen, header);
         let mut body = forwarded[16..].to_vec();
-        let (opened, data) = ss2022::packet_payload(method, &destination_key, &seen, &mut body)
-            .await
-            .unwrap();
+        let (opened, data) =
+            ss2022::packet_payload(method, &destination_key, &seen, &mut body).unwrap();
         assert_eq!(opened, target);
         assert_eq!(data, b"query");
     }
@@ -4702,9 +5023,7 @@ mod relay_tests {
             let (seen, none) = ss2022::packet_identity(method, &user, &forwarded, false).unwrap();
             assert!(none.is_none());
             let mut body = forwarded[16..].to_vec();
-            let (opened, data) = ss2022::packet_payload(method, &user, &seen, &mut body)
-                .await
-                .unwrap();
+            let (opened, data) = ss2022::packet_payload(method, &user, &seen, &mut body).unwrap();
             assert_eq!(opened, target);
             assert_eq!(data, payload);
         }
@@ -5052,6 +5371,124 @@ mod relay_tests {
         legacy_remote.seal_datagram_into(&target, b"udp-2", &mut pkt)?;
         assert!(pkt.capacity() >= cap);
         assert_eq!(legacy_remote.open_datagram_in_place(&mut pkt)?, b"udp-2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ss2022_downlink_emits_64k_chunks_and_roundtrips() -> Result<()> {
+        let psk = vec![0x66u8; 32];
+        let request_salt = vec![0x22u8; 32];
+        let psk_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &psk);
+        let client = Client::modern(Method::Aes256, "u64k@test".into(), psk_b64)?;
+
+        // Write 2 full 65,535-byte chunks + 777 trailing bytes.
+        let payload: Vec<u8> = (0..(2 * MAX_MODERN_CHUNK + 777))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let (srv_io, mut cli_io) = tokio::io::duplex(512 * 1024);
+        let req_salt_srv = request_salt.clone();
+        let writer_task = tokio::spawn(async move {
+            let mut w = SsChunkWriter::modern(srv_io, Method::Aes256, &client, req_salt_srv)?;
+            w.write_all(&payload).await?;
+            w.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        // Verify the first response chunk length is a full 0xFFFF (65,535) bytes, not 0x3FFF.
+        let mut hdr = vec![0u8; 32 + 1 + 8 + 32 + 2 + ss2022::TAG];
+        cli_io.read_exact(&mut hdr).await?;
+        let key = Method::Aes256.session(&psk, &hdr[..32]);
+        let fixed = &mut hdr[32..];
+        open(&key, 0, fixed)?;
+        let first_len = usize::from(u16::from_be_bytes([fixed[41], fixed[42]]));
+        assert_eq!(
+            first_len, MAX_MODERN_CHUNK,
+            "SS2022 downlink must emit 65,535-byte chunks"
+        );
+        let mut first = vec![0u8; first_len + ss2022::TAG];
+        cli_io.read_exact(&mut first).await?;
+        let n = open(&key, 1, &mut first)?;
+        first.truncate(n);
+
+        // Verify the second chunk is also 65,535 bytes on the wire.
+        let mut len2_buf = [0u8; 2 + ss2022::TAG];
+        cli_io.read_exact(&mut len2_buf).await?;
+        open(&key, 2, &mut len2_buf)?;
+        let len2 = usize::from(u16::from_be_bytes([len2_buf[0], len2_buf[1]]));
+        assert_eq!(len2, MAX_MODERN_CHUNK);
+        let mut chunk2 = vec![0u8; len2 + ss2022::TAG];
+        cli_io.read_exact(&mut chunk2).await?;
+        let n2 = open(&key, 3, &mut chunk2)?;
+        chunk2.truncate(n2);
+
+        // Read the remaining trailing chunk through SsChunkReader::modern_at.
+        let mut reader = SsChunkReader::modern_at(cli_io, key, 4);
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).await?;
+        writer_task.await??;
+
+        let mut got = Vec::with_capacity(expected.len());
+        got.extend_from_slice(&first);
+        got.extend_from_slice(&chunk2);
+        got.extend_from_slice(&tail);
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_flow_uses_per_flow_ss2022_udp_tx_and_rx_keys() -> Result<()> {
+        for (method_name, key_len) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+            ("2022-blake3-chacha20-poly1305", 32),
+        ] {
+            let method = Method::parse(method_name).unwrap();
+            let psk = vec![0x33u8; key_len];
+            let psk_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &psk);
+            let base = Remote::parse(serde_json::json!({
+                "address": "192.0.2.1",
+                "port": 8388,
+                "method": method_name,
+                "password": psk_b64,
+            }))?;
+            let flow = base.flow();
+            assert_ne!(base.session.id, flow.session.id);
+            assert_eq!(flow.session.tx_key.is_some(), !method.is_chacha());
+
+            let target = Target::socket("9.9.9.9:53".parse().unwrap());
+            let mut wire = Vec::new();
+            flow.seal_datagram_into(&target, b"flow-req", &mut wire)?;
+            if method.is_chacha() {
+                let (sid, num, got_target, got_payload) =
+                    ss2022::open_chacha_client_packet(&psk, &mut wire)?;
+                assert_eq!(sid, flow.session.id);
+                assert_eq!(num, 0);
+                assert_eq!(got_target, target);
+                assert_eq!(got_payload, b"flow-req");
+            } else {
+                let (hdr, id) = ss2022::packet_identity(method, &psk, &wire, false)?;
+                assert!(id.is_none());
+                assert_eq!(
+                    u64::from_be_bytes(hdr[..8].try_into().unwrap()),
+                    flow.session.id
+                );
+                let (got_target, got_payload) =
+                    ss2022::packet_payload(method, &psk, &hdr, &mut wire[16..])?;
+                assert_eq!(got_target, target);
+                assert_eq!(got_payload, b"flow-req");
+            }
+
+            let replies = ss2022::Replies::new(method, &psk, flow.session.id)?;
+            let mut r1 = replies.seal(&target, b"flow-resp-1")?;
+            let mut r2 = replies.seal(&target, b"flow-resp-2")?;
+            assert_eq!(flow.open_datagram_in_place(&mut r1)?, b"flow-resp-1");
+            assert_eq!(flow.open_datagram_in_place(&mut r2)?, b"flow-resp-2");
+            assert_eq!(
+                flow.session.rx_key.lock().unwrap().is_some(),
+                !method.is_chacha()
+            );
+        }
         Ok(())
     }
 }

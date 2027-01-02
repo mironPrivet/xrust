@@ -22,6 +22,49 @@ const MASK_DOT: u8 = 2;
 const MASK_SHIFT: u32 = 30;
 const CHILD_MASK: u32 = (1 << MASK_SHIFT) - 1;
 const VALUE_BLOCK: usize = 32;
+const LINEAR_SCAN_THRESHOLD: usize = 16;
+const HIGH_FANOUT_THRESHOLD: usize = 256;
+const FANOUT_BUCKETS: usize = 43;
+
+/// Packs up to the first 4 bytes of `label` big-endian, zero-padded on the right.
+/// Strictly monotone with lexicographic `&[u8]` comparison: if
+/// `label_prefix_key(a) < label_prefix_key(b)`, then `a < b` for all byte slices.
+#[inline]
+fn label_prefix_key(label: &[u8]) -> u32 {
+    match label.len() {
+        0 => 0,
+        1 => u32::from(label[0]) << 24,
+        2 => (u32::from(label[0]) << 24) | (u32::from(label[1]) << 16),
+        3 => (u32::from(label[0]) << 24) | (u32::from(label[1]) << 16) | (u32::from(label[2]) << 8),
+        _ => u32::from_be_bytes([label[0], label[1], label[2], label[3]]),
+    }
+}
+
+/// Monotonic mapping from a byte to a bucket in `0..FANOUT_BUCKETS`.
+/// Every DNS label byte (`-`, `0-9`, `_`, `a-z`) gets its own dedicated bucket,
+/// while all remaining bytes (`0..=255`) preserve strict byte-order monotonicity.
+#[inline]
+fn first_byte_bucket(b: u8) -> usize {
+    match b {
+        0..=0x2C => 0,
+        b'-' => 1,
+        0x2E..=0x2F => 2,
+        b'0'..=b'9' => 3 + usize::from(b - b'0'),
+        0x3A..=0x5E => 13,
+        b'_' => 14,
+        0x60 => 15,
+        b'a'..=b'z' => 16 + usize::from(b - b'a'),
+        0x7B..=0xFF => 42,
+    }
+}
+
+#[inline]
+fn label_bucket(label: &[u8]) -> usize {
+    match label.first() {
+        Some(&b) => first_byte_bucket(b),
+        None => 0,
+    }
+}
 
 #[derive(Default)]
 struct FastHasher(u64);
@@ -304,10 +347,13 @@ impl<T> Builder<T> {
         sorted_ids
             .sort_unstable_by(|&a, &b| self.labels.get_bytes(a).cmp(self.labels.get_bytes(b)));
         let mut label_offset: Vec<u32> = vec![0u32; num_labels];
+        let mut label_prefix: Vec<u32> = vec![0u32; num_labels];
         let mut labels: Vec<u8> = Vec::with_capacity(total_label_bytes);
         for id in sorted_ids {
+            let bytes = self.labels.get_bytes(id);
             label_offset[id as usize] = labels.len() as u32;
-            labels.extend_from_slice(self.labels.get_bytes(id));
+            label_prefix[id as usize] = label_prefix_key(bytes);
+            labels.extend_from_slice(bytes);
             labels.push(b'.');
         }
         self.labels = LabelInterner::new();
@@ -332,6 +378,7 @@ impl<T> Builder<T> {
 
         let is_zst = std::mem::size_of::<T>() == 0;
         let mut sealed_nodes: Vec<Node> = Vec::with_capacity(n + 1);
+        let mut prefix_keys: Vec<u32> = Vec::with_capacity(n);
         let mut values: Vec<T> = Vec::new();
         let mut value_base: Vec<u32> = if is_zst {
             Vec::new()
@@ -356,8 +403,10 @@ impl<T> Builder<T> {
                 }
                 mask |= MASK_DOT;
             }
+            let label_id = node.label as usize;
+            prefix_keys.push(label_prefix[label_id]);
             sealed_nodes.push(Node {
-                label: label_offset[node.label as usize],
+                label: label_offset[label_id],
                 child_mask: first_child[new_idx] | (u32::from(mask) << MASK_SHIFT),
             });
         }
@@ -366,8 +415,41 @@ impl<T> Builder<T> {
             child_mask: n as u32,
         });
 
+        let mut fanout_nodes: Vec<u32> = Vec::new();
+        let mut fanout_tables: Vec<[u32; FANOUT_BUCKETS + 1]> = Vec::new();
+        for new_idx in 0..n {
+            let start = sealed_nodes[new_idx].first_child();
+            let end = sealed_nodes[new_idx + 1].first_child();
+            if end - start >= HIGH_FANOUT_THRESHOLD {
+                let mut counts = [0u32; FANOUT_BUCKETS];
+                for child in &sealed_nodes[start..end] {
+                    let first = labels[child.label as usize];
+                    // Stored labels are `.`-terminated and never contain `.`.
+                    let b = if first == b'.' {
+                        0
+                    } else {
+                        first_byte_bucket(first)
+                    };
+                    counts[b] += 1;
+                }
+                let mut offsets = [0u32; FANOUT_BUCKETS + 1];
+                let mut cur = start as u32;
+                for (slot, &count) in offsets[..FANOUT_BUCKETS].iter_mut().zip(&counts) {
+                    *slot = cur;
+                    cur += count;
+                }
+                offsets[FANOUT_BUCKETS] = cur;
+                debug_assert_eq!(cur as usize, end);
+                fanout_nodes.push(new_idx as u32);
+                fanout_tables.push(offsets);
+            }
+        }
+
         Sealed {
             nodes: sealed_nodes.into_boxed_slice(),
+            prefix_keys: prefix_keys.into_boxed_slice(),
+            fanout_nodes: fanout_nodes.into_boxed_slice(),
+            fanout_tables: fanout_tables.into_boxed_slice(),
             values: values.into_boxed_slice(),
             value_base: value_base.into_boxed_slice(),
             labels: labels.into_boxed_slice(),
@@ -396,6 +478,13 @@ impl Node {
 
 struct Sealed<T> {
     nodes: Box<[Node]>,
+    /// First 4 label bytes packed big-endian (zero-padded right) for each node,
+    /// avoiding `labels` arena dereferences during child search until a prefix matches.
+    prefix_keys: Box<[u32]>,
+    /// Sorted BFS node indices whose child fanout is `>= HIGH_FANOUT_THRESHOLD`.
+    fanout_nodes: Box<[u32]>,
+    /// Parallel monotonic first-byte bucket offsets `[start..end)` for `fanout_nodes`.
+    fanout_tables: Box<[[u32; FANOUT_BUCKETS + 1]]>,
     values: Box<[T]>,
     value_base: Box<[u32]>,
     labels: Box<[u8]>,
@@ -425,12 +514,65 @@ impl<T> Sealed<T> {
 
     #[inline]
     fn find_child(&self, node: usize, label: &[u8]) -> Option<usize> {
-        let start = self.nodes[node].first_child();
-        let end = self.nodes[node + 1].first_child();
-        self.nodes[start..end]
-            .binary_search_by(|c| self.cmp_label(c.label, label))
-            .ok()
-            .map(|i| start + i)
+        let mut lo = self.nodes[node].first_child();
+        let mut hi = self.nodes[node + 1].first_child();
+        let len = hi - lo;
+        if len == 0 {
+            return None;
+        }
+        if len >= HIGH_FANOUT_THRESHOLD {
+            let key = node as u32;
+            let t_idx = if self.fanout_nodes.len() <= 16 {
+                self.fanout_nodes.iter().position(|&n| n == key)
+            } else {
+                self.fanout_nodes.binary_search(&key).ok()
+            };
+            if let Some(t_idx) = t_idx {
+                let b = label_bucket(label);
+                let table = &self.fanout_tables[t_idx];
+                lo = table[b] as usize;
+                hi = table[b + 1] as usize;
+                if lo == hi {
+                    return None;
+                }
+            }
+        }
+        let query_pk = label_prefix_key(label);
+        let keys = &self.prefix_keys[lo..hi];
+        if keys.len() <= LINEAR_SCAN_THRESHOLD {
+            for (i, &pk) in keys.iter().enumerate() {
+                if pk < query_pk {
+                    continue;
+                }
+                if pk > query_pk {
+                    return None;
+                }
+                let idx = lo + i;
+                match self.cmp_label(self.nodes[idx].label, label) {
+                    Ordering::Equal => return Some(idx),
+                    Ordering::Greater => return None,
+                    Ordering::Less => {}
+                }
+            }
+            return None;
+        }
+        let mut left = 0usize;
+        let mut right = keys.len();
+        while left < right {
+            let mid = left + ((right - left) >> 1);
+            let pk = keys[mid];
+            let ord = if pk != query_pk {
+                pk.cmp(&query_pk)
+            } else {
+                self.cmp_label(self.nodes[lo + mid].label, label)
+            };
+            match ord {
+                Ordering::Less => left = mid + 1,
+                Ordering::Greater => right = mid,
+                Ordering::Equal => return Some(lo + mid),
+            }
+        }
+        None
     }
 
     #[inline]
@@ -459,6 +601,9 @@ impl<T> Sealed<T> {
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
         self.nodes.len() * std::mem::size_of::<Node>()
+            + self.prefix_keys.len() * std::mem::size_of::<u32>()
+            + self.fanout_nodes.len() * std::mem::size_of::<u32>()
+            + self.fanout_tables.len() * std::mem::size_of::<[u32; FANOUT_BUCKETS + 1]>()
             + self.values.len() * std::mem::size_of::<T>()
             + self.value_base.len() * std::mem::size_of::<u32>()
             + self.labels.len()
@@ -1045,5 +1190,76 @@ mod tests {
         );
         // Remove all matching -> None.
         assert_eq!(trie.search_min_filtered("sub.zeta.com", |_| false), None);
+    }
+
+    #[test]
+    fn prefix_keys_and_high_fanout_bucket_table_are_lossless() {
+        let mut trie = DomainTrie::<u32>::new();
+        let mut inserted = Vec::new();
+        let mut id = 1u32;
+
+        // 1-3 byte labels, shared 4-byte prefixes, digits, hyphens, underscores,
+        // and non-DNS ASCII/UTF-8 bytes under `.com` (> 256 children to trigger fanout table).
+        for short in [
+            "a", "ab", "abc", "abcd", "abcde", "abcdf", "a1", "0", "9", "-", "_", "!", "~", "A",
+            "Z", "ä",
+        ] {
+            let d = format!("{short}.com");
+            trie.insert_exact(&d, id);
+            inserted.push((d, id));
+            id += 1;
+        }
+        for c in b'a'..=b'z' {
+            for i in 0..15 {
+                let d = format!("{}{i:02}-node.com", c as char);
+                trie.insert_suffix(&d, id);
+                inserted.push((d, id));
+                id += 1;
+            }
+        }
+        for i in 0..20 {
+            let d = format!("{i}-num.com");
+            trie.insert_exact(&d, id);
+            inserted.push((d, id));
+            id += 1;
+        }
+        trie.seal();
+
+        if let TrieState::Sealed(ref s) = trie.state {
+            assert!(
+                !s.fanout_nodes.is_empty(),
+                "expected high-fanout table for .com with > 256 children"
+            );
+            assert_eq!(s.prefix_keys.len() + 1, s.nodes.len());
+        } else {
+            panic!("expected sealed trie");
+        }
+
+        for (d, expected) in &inserted {
+            assert_eq!(
+                trie.search_min_normalized(d),
+                Some(*expected),
+                "mismatch for {d}"
+            );
+        }
+        for miss in [
+            "",
+            ".com",
+            "com",
+            "abce.com",
+            "abcdd.com",
+            "zzzz.com",
+            "0000.com",
+            "?.com",
+            "\x7f.com",
+            "ö.com",
+            "a..com",
+        ] {
+            assert_eq!(
+                trie.search_min_normalized(miss),
+                None,
+                "unexpected match for {miss:?}"
+            );
+        }
     }
 }

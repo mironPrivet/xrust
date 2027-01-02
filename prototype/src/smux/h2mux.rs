@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Context as _, Result};
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -19,11 +19,11 @@ pub(crate) const MIN_MAX_READ_FRAME_SIZE: u32 = 16_384;
 pub(crate) const MAX_MAX_READ_FRAME_SIZE: u32 = 16_777_215;
 const MAX_CONCURRENT_STREAMS: u32 = 250;
 const H2_CLIENT_INITIAL_WINDOW: u32 = 4 << 20;
-// Keep server initial stream window below 512 KiB so slow/stalled readers
-// still exert flow-control backpressure while 4x above RFC 7540's 64 KiB default.
 const H2_SERVER_INITIAL_WINDOW: u32 = 4 << 20;
 const H2_CONNECTION_WINDOW: u32 = 16 << 20;
 const H2_CLIENT_MAX_FRAME_SIZE: u32 = 64 * 1024;
+const H2_MAX_SEND_BUFFER_SIZE: usize = 256 * 1024;
+const H2_WRITE_SLAB_CAP: usize = 128 * 1024;
 
 pub(super) struct ActiveGuard(Arc<AtomicUsize>);
 
@@ -43,6 +43,7 @@ impl Drop for ActiveGuard {
 enum RecvState {
     Pending(h2::client::ResponseFuture),
     Ready(h2::RecvStream),
+    Error(Option<io::Error>),
     Done,
 }
 
@@ -55,6 +56,7 @@ pub(super) struct H2ReadHalf {
 
 pub(super) struct H2WriteHalf {
     send: h2::SendStream<Bytes>,
+    slab: BytesMut,
     write_closed: bool,
     _active: Option<Arc<ActiveGuard>>,
 }
@@ -68,17 +70,24 @@ impl AsyncRead for H2ReadHalf {
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+
+        let initial_filled = dst.filled().len();
+        let mut to_release = 0usize;
+
         if !self.buf.is_empty() {
             let n = self.buf.len().min(dst.remaining());
             dst.put_slice(&self.buf[..n]);
             self.buf.advance(n);
-            return Poll::Ready(Ok(()));
+            if self.buf.is_empty() {
+                self.buf = Bytes::new();
+            }
+            to_release += n;
         }
 
-        loop {
+        while dst.remaining() > 0 {
             match &mut self.recv {
                 RecvState::Pending(fut) => match Pin::new(fut).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => break,
                     Poll::Ready(Err(err)) => {
                         self.recv = RecvState::Done;
                         return Poll::Ready(Err(h2_err(err)));
@@ -95,9 +104,15 @@ impl AsyncRead for H2ReadHalf {
                     }
                 },
                 RecvState::Ready(stream) => match stream.poll_data(cx) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => break,
                     Poll::Ready(None) => {
+                        if to_release > 0 {
+                            let _ = stream.flow_control().release_capacity(to_release);
+                        }
                         self.recv = RecvState::Done;
+                        if dst.filled().len() > initial_filled {
+                            return Poll::Ready(Ok(()));
+                        }
                         if self.status_pending {
                             self.status_pending = false;
                             return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
@@ -105,14 +120,21 @@ impl AsyncRead for H2ReadHalf {
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Ready(Some(Err(err))) => {
+                        if to_release > 0 {
+                            let _ = stream.flow_control().release_capacity(to_release);
+                        }
+                        let io_err = h2_err(err);
+                        if dst.filled().len() > initial_filled {
+                            self.recv = RecvState::Error(Some(io_err));
+                            return Poll::Ready(Ok(()));
+                        }
                         self.recv = RecvState::Done;
-                        return Poll::Ready(Err(h2_err(err)));
+                        return Poll::Ready(Err(io_err));
                     }
                     Poll::Ready(Some(Ok(mut chunk))) => {
                         if chunk.is_empty() {
                             continue;
                         }
-                        let _ = stream.flow_control().release_capacity(chunk.len());
                         if self.status_pending {
                             self.status_pending = false;
                             if chunk[0] != 0 {
@@ -120,6 +142,7 @@ impl AsyncRead for H2ReadHalf {
                                 return Poll::Ready(Err(io::Error::other("H2MUX stream rejected")));
                             }
                             chunk.advance(1);
+                            to_release += 1;
                             if chunk.is_empty() {
                                 continue;
                             }
@@ -127,14 +150,37 @@ impl AsyncRead for H2ReadHalf {
                         let n = chunk.len().min(dst.remaining());
                         dst.put_slice(&chunk[..n]);
                         chunk.advance(n);
+                        to_release += n;
                         if !chunk.is_empty() {
                             self.buf = chunk;
+                            break;
                         }
-                        return Poll::Ready(Ok(()));
                     }
                 },
-                RecvState::Done => return Poll::Ready(Ok(())),
+                RecvState::Error(err) => {
+                    if dst.filled().len() > initial_filled {
+                        break;
+                    }
+                    let err = err
+                        .take()
+                        .unwrap_or_else(|| io::Error::other("h2mux stream error"));
+                    self.recv = RecvState::Done;
+                    return Poll::Ready(Err(err));
+                }
+                RecvState::Done => break,
             }
+        }
+
+        if to_release > 0
+            && let RecvState::Ready(stream) = &mut self.recv
+        {
+            let _ = stream.flow_control().release_capacity(to_release);
+        }
+
+        if dst.filled().len() > initial_filled || matches!(self.recv, RecvState::Done) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
         }
     }
 }
@@ -155,21 +201,32 @@ impl AsyncWrite for H2WriteHalf {
             return Poll::Ready(Ok(0));
         }
 
-        self.send.reserve_capacity(buf.len());
-        match ready!(self.send.poll_capacity(cx)) {
-            None => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2mux send stream closed",
-            ))),
-            Some(Err(err)) => Poll::Ready(Err(h2_err(err))),
-            Some(Ok(cap)) => {
-                let n = cap.min(buf.len());
-                self.send
-                    .send_data(Bytes::copy_from_slice(&buf[..n]), false)
-                    .map_err(h2_err)?;
-                Poll::Ready(Ok(n))
+        let mut cap = self.send.capacity();
+        if cap == 0 {
+            self.send.reserve_capacity(buf.len());
+            cap = self.send.capacity();
+            if cap == 0 {
+                cap = match ready!(self.send.poll_capacity(cx)) {
+                    None => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "h2mux send stream closed",
+                        )));
+                    }
+                    Some(Err(err)) => return Poll::Ready(Err(h2_err(err))),
+                    Some(Ok(cap)) => cap,
+                };
             }
         }
+
+        let n = cap.min(buf.len());
+        if self.slab.capacity() < n {
+            self.slab.reserve(n.max(H2_WRITE_SLAB_CAP));
+        }
+        self.slab.extend_from_slice(&buf[..n]);
+        let payload = self.slab.split().freeze();
+        self.send.send_data(payload, false).map_err(h2_err)?;
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -209,6 +266,7 @@ impl H2ServerStream {
             },
             write: H2WriteHalf {
                 send,
+                slab: BytesMut::new(),
                 write_closed: false,
                 _active: None,
             },
@@ -267,6 +325,7 @@ impl H2ClientStream {
             },
             write: H2WriteHalf {
                 send,
+                slab: BytesMut::new(),
                 write_closed: false,
                 _active: Some(active),
             },
@@ -325,8 +384,7 @@ where
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_frame_size(frame_size)
         .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
-        .initial_window_size(64 * 1024)
-        .initial_connection_window_size(1 << 20);
+        .max_send_buffer_size(H2_MAX_SEND_BUFFER_SIZE);
 
     let mut conn = builder
         .handshake(io)
@@ -378,6 +436,7 @@ impl H2Carrier {
             .initial_window_size(H2_CLIENT_INITIAL_WINDOW)
             .initial_connection_window_size(H2_CONNECTION_WINDOW)
             .max_frame_size(H2_CLIENT_MAX_FRAME_SIZE)
+            .max_send_buffer_size(H2_MAX_SEND_BUFFER_SIZE)
             .handshake::<_, Bytes>(io)
             .await
             .context("h2mux client handshake")?;
@@ -480,11 +539,17 @@ impl H2Carrier {
 
 async fn write_all_h2(send: &mut h2::SendStream<Bytes>, mut data: &[u8]) -> Result<()> {
     while !data.is_empty() {
-        send.reserve_capacity(data.len());
-        let cap = poll_fn(|cx| send.poll_capacity(cx))
-            .await
-            .context("h2mux send stream closed before request written")?
-            .context("h2mux send stream capacity error")?;
+        let mut cap = send.capacity();
+        if cap == 0 {
+            send.reserve_capacity(data.len());
+            cap = send.capacity();
+            if cap == 0 {
+                cap = poll_fn(|cx| send.poll_capacity(cx))
+                    .await
+                    .context("h2mux send stream closed before request written")?
+                    .context("h2mux send stream capacity error")?;
+            }
+        }
         let n = cap.min(data.len());
         send.send_data(Bytes::copy_from_slice(&data[..n]), false)
             .context("h2mux send request bytes")?;
@@ -584,6 +649,55 @@ mod tests {
             .expect("h2mux driver task did not exit promptly after close()")
             .expect("drop notification channel unexpectedly closed");
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_half_drains_multiple_frames_and_write_slab_reuses_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+        let server_task = tokio::spawn(async move {
+            let _ = serve(server_io, 0, |mut stream| async move {
+                // Consume request bytes and verify bulk write integrity (> 2x 128 KiB slab).
+                let mut req = vec![0u8; 300 * 1024];
+                stream.read_exact(&mut req).await.unwrap();
+                for (idx, &b) in req.iter().enumerate() {
+                    assert_eq!(b, (idx % 251) as u8);
+                }
+                // Send status byte + multiple small frames to exercise multi-frame draining.
+                stream.write_all(&[0]).await.unwrap();
+                stream.write_all(b"aaaa").await.unwrap();
+                stream.write_all(b"bbbb").await.unwrap();
+                stream.write_all(b"cccc").await.unwrap();
+                stream.write_all(b"dddd").await.unwrap();
+                stream.shutdown().await.unwrap();
+            })
+            .await;
+        });
+
+        let carrier = H2Carrier::connect(client_io)
+            .await
+            .expect("h2mux client connect");
+        let mut stream = carrier.open(&[]).await.expect("open h2mux stream");
+
+        let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        // Give server time to enqueue all small DATA frames.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Read first 6 bytes to leave remainder in H2ReadHalf.buf, then read the rest.
+        let mut head = [0u8; 6];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"aaaabb");
+
+        let mut tail = Vec::new();
+        stream.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"bbccccdddd");
+
+        carrier.close();
         server_task.abort();
     }
 }

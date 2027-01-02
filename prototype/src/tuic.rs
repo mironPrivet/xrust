@@ -8,11 +8,12 @@
 //! - Congestion control: `cubic`, `new_reno`, `bbr`, plus optional 0-RTT handshake.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{
-    AtomicU16, AtomicU64,
+    AtomicU16, AtomicU64, AtomicUsize,
     Ordering::{self, Relaxed},
 };
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -20,7 +21,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::FutureExt;
 use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -426,11 +427,13 @@ impl Command {
         }
     }
 
-    /// Encodes the command into a `Bytes` buffer.
+    /// Encodes the command into a `Bytes` buffer using the shared thread-local TX slab.
     pub fn encode(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::with_capacity(self.encoded_len());
-        self.encode_into(&mut buf)?;
-        Ok(buf.freeze())
+        let needed = self.encoded_len();
+        quic::with_tx_slab(needed, |buf| {
+            self.encode_into(buf)?;
+            Ok(buf.split().freeze())
+        })
     }
 
     /// Encodes the command into `buf`.
@@ -560,7 +563,7 @@ impl Command {
 
     /// Zero-copy decode of a command from a `Bytes` buffer (e.g. a QUIC datagram),
     /// slicing the payload directly out of `data` instead of copying.
-    pub fn decode_bytes(data: Bytes) -> Result<(Self, usize)> {
+    pub fn decode_bytes(mut data: Bytes) -> Result<(Self, usize)> {
         ensure!(data.len() >= 2, "truncated TUIC command header");
         let version = data[0];
         ensure!(
@@ -588,7 +591,8 @@ impl Command {
                     size,
                     data.len().saturating_sub(payload_start)
                 );
-                let payload = data.slice(payload_start..payload_end);
+                data.advance(payload_start);
+                data.truncate(usize::from(size));
                 Ok((
                     Self::Packet {
                         assoc_id,
@@ -597,7 +601,7 @@ impl Command {
                         frag_id,
                         size,
                         addr,
-                        payload,
+                        payload: data,
                     },
                     payload_end,
                 ))
@@ -741,8 +745,8 @@ fn encode_target_as_tuic_addr(target: &Target, buf: &mut impl BufMut) -> Result<
     Ok(())
 }
 
-/// Fast path for unfragmented UDP packets: encodes directly into one pre-sized
-/// `BytesMut` without cloning `Target`/`Address` or allocating `Vec<Command>`.
+/// Fast path for unfragmented UDP packets: encodes directly into the shared
+/// thread-local TX slab without cloning `Target`/`Address` or allocating `Vec<Command>`.
 fn encode_single_packet_for_target(
     assoc_id: u16,
     pkt_id: u16,
@@ -756,17 +760,181 @@ fn encode_single_packet_for_target(
         return Ok(None);
     }
     let size = u16::try_from(payload.len()).context("UDP payload exceeds u16::MAX")?;
-    let mut buf = BytesMut::with_capacity(total_len);
-    buf.put_u8(VERSION);
-    buf.put_u8(CMD_PACKET);
-    buf.put_u16(assoc_id);
-    buf.put_u16(pkt_id);
-    buf.put_u8(1);
-    buf.put_u8(0);
-    buf.put_u16(size);
-    encode_target_as_tuic_addr(target, &mut buf)?;
-    buf.put_slice(payload);
-    Ok(Some(buf.freeze()))
+    quic::with_tx_slab(total_len, |buf| {
+        buf.put_u8(VERSION);
+        buf.put_u8(CMD_PACKET);
+        buf.put_u16(assoc_id);
+        buf.put_u16(pkt_id);
+        buf.put_u8(1);
+        buf.put_u8(0);
+        buf.put_u16(size);
+        encode_target_as_tuic_addr(target, buf)?;
+        buf.put_slice(payload);
+        Ok(Some(buf.split().freeze()))
+    })
+}
+
+struct FragmentPlan {
+    first_cap: usize,
+    next_cap: usize,
+    frag_total: u8,
+}
+
+fn plan_fragmentation(
+    first_header_len: usize,
+    payload_len: usize,
+    max_packet_size: usize,
+) -> Result<FragmentPlan> {
+    let first_cap = max_packet_size
+        .checked_sub(first_header_len)
+        .filter(|&c| c > 0)
+        .context("max_packet_size too small for TUIC packet header and address")?;
+    let next_header_len = PACKET_FIXED_HEADER_LEN + Address::None.encoded_len();
+    let next_cap = max_packet_size
+        .checked_sub(next_header_len)
+        .filter(|&c| c > 0)
+        .context("max_packet_size too small for continuation fragment")?;
+
+    let remaining = payload_len.saturating_sub(first_cap);
+    let extra_frags = remaining.div_ceil(next_cap);
+    let total_frags = 1usize
+        .checked_add(extra_frags)
+        .context("TUIC UDP fragment count overflow")?;
+    ensure!(
+        total_frags <= usize::from(u8::MAX),
+        "TUIC UDP packet requires {} fragments (max {})",
+        total_frags,
+        u8::MAX
+    );
+    Ok(FragmentPlan {
+        first_cap,
+        next_cap,
+        frag_total: total_frags as u8,
+    })
+}
+
+fn encode_fragment_for_target(
+    assoc_id: u16,
+    pkt_id: u16,
+    frag_total: u8,
+    frag_id: u8,
+    target: Option<&Target>,
+    chunk: &[u8],
+) -> Result<Bytes> {
+    let size = u16::try_from(chunk.len()).context("fragment exceeds u16::MAX")?;
+    let addr_len = match target {
+        Some(t) => target_tuic_addr_len(t),
+        None => 1,
+    };
+    let total_len = PACKET_FIXED_HEADER_LEN + addr_len + chunk.len();
+    quic::with_tx_slab(total_len, |buf| {
+        buf.put_u8(VERSION);
+        buf.put_u8(CMD_PACKET);
+        buf.put_u16(assoc_id);
+        buf.put_u16(pkt_id);
+        buf.put_u8(frag_total);
+        buf.put_u8(frag_id);
+        buf.put_u16(size);
+        match target {
+            Some(t) => encode_target_as_tuic_addr(t, buf)?,
+            None => buf.put_u8(ADDR_TYPE_NONE),
+        }
+        buf.put_slice(chunk);
+        Ok(buf.split().freeze())
+    })
+}
+
+/// Streams encoded TUIC v5 UDP packet fragment(s) directly from the shared TX slab
+/// into `emit` without allocating intermediate `Vec<Bytes>` / `Vec<Command>` or
+/// cloning `Address` per fragment.
+fn encode_fragmented_packets_for_target<E>(
+    assoc_id: u16,
+    pkt_id: u16,
+    target: &Target,
+    payload: &[u8],
+    max_packet_size: usize,
+    mut emit: impl FnMut(Bytes) -> std::result::Result<(), E>,
+) -> Result<std::result::Result<(), E>> {
+    let first_header_len = PACKET_FIXED_HEADER_LEN + target_tuic_addr_len(target);
+    if first_header_len + payload.len() <= max_packet_size {
+        let encoded = encode_fragment_for_target(assoc_id, pkt_id, 1, 0, Some(target), payload)?;
+        return Ok(emit(encoded));
+    }
+    let plan = plan_fragmentation(first_header_len, payload.len(), max_packet_size)?;
+    let first_end = payload.len().min(plan.first_cap);
+    let encoded = encode_fragment_for_target(
+        assoc_id,
+        pkt_id,
+        plan.frag_total,
+        0,
+        Some(target),
+        &payload[..first_end],
+    )?;
+    if let Err(err) = emit(encoded) {
+        return Ok(Err(err));
+    }
+    let mut offset = first_end;
+    let mut frag_id = 1u8;
+    while offset < payload.len() {
+        let end = payload.len().min(offset + plan.next_cap);
+        let encoded = encode_fragment_for_target(
+            assoc_id,
+            pkt_id,
+            plan.frag_total,
+            frag_id,
+            None,
+            &payload[offset..end],
+        )?;
+        if let Err(err) = emit(encoded) {
+            return Ok(Err(err));
+        }
+        offset = end;
+        frag_id += 1;
+    }
+    Ok(Ok(()))
+}
+
+/// Decodes a complete TUIC command from an owned `Bytes` chunk without cloning;
+/// returns the original unmodified `Bytes` on incomplete/invalid input.
+fn try_decode_uni_bytes(mut data: Bytes) -> std::result::Result<Command, Bytes> {
+    if data.len() < 2 || data[0] != VERSION {
+        return Err(data);
+    }
+    match data[1] {
+        CMD_PACKET => {
+            if data.len() < PACKET_FIXED_HEADER_LEN {
+                return Err(data);
+            }
+            let assoc_id = u16::from_be_bytes([data[2], data[3]]);
+            let pkt_id = u16::from_be_bytes([data[4], data[5]]);
+            let frag_total = data[6];
+            let frag_id = data[7];
+            let size = u16::from_be_bytes([data[8], data[9]]);
+            let Ok((addr, addr_len)) = Address::decode_slice(&data[10..]) else {
+                return Err(data);
+            };
+            let payload_start = 10 + addr_len;
+            let payload_end = payload_start + usize::from(size);
+            if data.len() < payload_end {
+                return Err(data);
+            }
+            data.advance(payload_start);
+            data.truncate(usize::from(size));
+            Ok(Command::Packet {
+                assoc_id,
+                pkt_id,
+                frag_total,
+                frag_id,
+                size,
+                addr,
+                payload: data,
+            })
+        }
+        _ => match Command::decode_slice(&data) {
+            Ok((cmd, _)) => Ok(cmd),
+            Err(_) => Err(data),
+        },
+    }
 }
 
 /// Result of a non-blocking single-poll probe on a QUIC unidirectional stream.
@@ -779,9 +947,9 @@ enum UniProbe<T> {
 /// Attempts a non-blocking single-poll read of a complete TUIC command from `recv`.
 fn try_read_uni_command(recv: &mut quinn::RecvStream) -> UniProbe<Command> {
     match std::pin::pin!(recv.read_chunk(MAX_UNI_FRAME_BYTES, true)).now_or_never() {
-        Some(Ok(Some(chunk))) => match Command::decode_bytes(chunk.bytes.clone()) {
-            Ok((cmd, _)) => UniProbe::Ready(cmd),
-            Err(_) => UniProbe::NeedMore(Some(chunk.bytes)),
+        Some(Ok(Some(chunk))) => match try_decode_uni_bytes(chunk.bytes) {
+            Ok(cmd) => UniProbe::Ready(cmd),
+            Err(bytes) => UniProbe::NeedMore(Some(bytes)),
         },
         Some(Ok(None)) | Some(Err(_)) => UniProbe::Closed,
         None => UniProbe::NeedMore(None),
@@ -797,10 +965,10 @@ async fn read_uni_command(recv: &mut quinn::RecvStream, prefix: Option<Bytes>) -
             let Some(chunk) = recv.read_chunk(MAX_UNI_FRAME_BYTES, true).await? else {
                 bail!("unexpected EOF on TUIC unidirectional stream");
             };
-            if let Ok((cmd, _)) = Command::decode_bytes(chunk.bytes.clone()) {
-                return Ok(cmd);
+            match try_decode_uni_bytes(chunk.bytes) {
+                Ok(cmd) => return Ok(cmd),
+                Err(bytes) => bytes,
             }
-            chunk.bytes
         }
     };
     let mut chained = AsyncReadExt::chain(
@@ -881,74 +1049,146 @@ pub fn fragment_packet(
     Ok(out)
 }
 
-#[derive(Default)]
-struct DefragBudgetState {
-    bytes: usize,
-    partials: usize,
-}
-
 /// Shared by every connection of one TUIC inbound (or a single outbound
-/// connection), bounding both total bytes and active partial packets.
+/// connection), bounding both total bytes and active partial packets lock-free.
 #[derive(Default)]
 struct DefragBudget {
-    state: Mutex<DefragBudgetState>,
+    bytes: AtomicUsize,
+    partials: AtomicUsize,
     dropped: AtomicU64,
 }
 
 impl DefragBudget {
-    fn lock(&self) -> std::sync::MutexGuard<'_, DefragBudgetState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
+    #[inline]
     fn note_drop(&self) {
         self.dropped.fetch_add(1, Relaxed);
     }
 
+    #[inline]
     fn take_dropped(&self) -> u64 {
         self.dropped.swap(0, Relaxed)
     }
 
     fn try_start(&self) -> bool {
-        let mut state = self.lock();
-        if state.partials >= MAX_DEFRAG_PARTIALS {
-            return false;
+        let mut cur = self.partials.load(Relaxed);
+        loop {
+            if cur >= MAX_DEFRAG_PARTIALS {
+                return false;
+            }
+            match self
+                .partials
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        state.partials += 1;
-        true
     }
 
-    fn try_grow(&self, bytes: usize) -> bool {
-        let mut state = self.lock();
-        if state.bytes.saturating_add(bytes) > MAX_DEFRAG_TOTAL_BYTES {
-            return false;
+    fn try_grow(&self, add: usize) -> bool {
+        if add == 0 {
+            return true;
         }
-        state.bytes += bytes;
-        true
+        let mut cur = self.bytes.load(Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(add) else {
+                return false;
+            };
+            if next > MAX_DEFRAG_TOTAL_BYTES {
+                return false;
+            }
+            match self
+                .bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    fn shrink(&self, bytes: usize) {
-        if bytes == 0 {
+    fn shrink(&self, sub: usize) {
+        if sub == 0 {
             return;
         }
-        let mut state = self.lock();
-        state.bytes = state.bytes.saturating_sub(bytes);
+        let mut cur = self.bytes.load(Relaxed);
+        loop {
+            let next = cur.saturating_sub(sub);
+            match self
+                .bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn release(&self, bytes: usize, partials: usize) {
-        if bytes == 0 && partials == 0 {
-            return;
+        if bytes != 0 {
+            self.shrink(bytes);
         }
-        let mut state = self.lock();
-        state.bytes = state.bytes.saturating_sub(bytes);
-        state.partials = state.partials.saturating_sub(partials);
+        if partials != 0 {
+            let mut cur = self.partials.load(Relaxed);
+            loop {
+                let next = cur.saturating_sub(partials);
+                match self
+                    .partials
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+const INLINE_FRAG_CAP: usize = 4;
+
+enum FragParts {
+    Inline([Option<Bytes>; INLINE_FRAG_CAP], u8),
+    Heap(Vec<Option<Bytes>>),
+}
+
+impl FragParts {
+    #[inline]
+    fn new(total: u8) -> Self {
+        if usize::from(total) <= INLINE_FRAG_CAP {
+            Self::Inline([None, None, None, None], total)
+        } else {
+            Self::Heap(vec![None; usize::from(total)])
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, total) => usize::from(*total),
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<Bytes>] {
+        match self {
+            Self::Inline(arr, total) => &arr[..usize::from(*total)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Option<Bytes>] {
+        match self {
+            Self::Inline(arr, total) => &mut arr[..usize::from(*total)],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
     }
 }
 
 struct PartialPacket {
     addr: Option<Address>,
-    parts: Vec<Option<Bytes>>,
+    parts: FragParts,
     received: usize,
     total_bytes: usize,
     created: Instant,
@@ -956,7 +1196,7 @@ struct PartialPacket {
 
 /// Reassembles fragmented TUIC v5 UDP packets keyed by `(assoc_id, pkt_id)`.
 pub struct UdpDefragmenter {
-    partials: HashMap<(u16, u16), PartialPacket>,
+    partials: quic::FastIntMap<(u16, u16), PartialPacket>,
     budget: Arc<DefragBudget>,
 }
 
@@ -973,20 +1213,12 @@ impl UdpDefragmenter {
 
     fn with_budget(budget: Arc<DefragBudget>) -> Self {
         Self {
-            partials: HashMap::new(),
+            partials: quic::FastIntMap::default(),
             budget,
         }
     }
 
-    fn remove_key(&mut self, key: &(u16, u16)) -> Option<PartialPacket> {
-        let removed = self.partials.remove(key)?;
-        self.budget.release(removed.total_bytes, 1);
-        Some(removed)
-    }
-
-    /// Evicts expired partial packets older than `DEFRAG_TTL`.
-    pub fn sweep(&mut self) {
-        let now = Instant::now();
+    fn sweep_at(&mut self, now: Instant) {
         let mut freed_bytes = 0usize;
         let mut freed_partials = 0usize;
         self.partials.retain(|_, p| {
@@ -999,6 +1231,24 @@ impl UdpDefragmenter {
             }
         });
         self.budget.release(freed_bytes, freed_partials);
+    }
+
+    /// Evicts expired partial packets older than `DEFRAG_TTL`.
+    pub fn sweep(&mut self) {
+        self.sweep_at(Instant::now());
+    }
+
+    fn finish_completed(completed: PartialPacket) -> Result<Option<(Address, Bytes)>> {
+        let final_addr = completed
+            .addr
+            .context("reassembled TUIC UDP packet missing address on fragment 0")?;
+        let mut merged = BytesMut::with_capacity(completed.total_bytes);
+        for part in completed.parts.as_slice() {
+            if let Some(chunk) = part {
+                merged.put_slice(chunk);
+            }
+        }
+        Ok(Some((final_addr, merged.freeze())))
     }
 
     /// Feeds one TUIC `Packet` fragment into the defragmenter.
@@ -1024,100 +1274,168 @@ impl UdpDefragmenter {
 
         let key = (assoc_id, pkt_id);
         let now = Instant::now();
-        if let Some(existing) = self.partials.get(&key)
-            && now.saturating_duration_since(existing.created) >= DEFRAG_TTL
-        {
-            self.remove_key(&key);
+        let frag_idx = usize::from(frag_id);
+        let total_usize = usize::from(frag_total);
+        let current_len = self.partials.len();
+
+        enum PushAction {
+            Done(Option<(Address, Bytes)>),
+            NeedNew(Address, Bytes),
+            NeedGrow(Bytes),
         }
 
-        if !self.partials.contains_key(&key) {
-            if self.partials.len() >= MAX_DEFRAG_PARTIALS {
-                self.sweep();
-                if self.partials.len() >= MAX_DEFRAG_PARTIALS {
-                    self.budget.note_drop();
-                    bail!("TUIC UDP defragmentation table full");
+        let action = match self.partials.entry(key) {
+            Entry::Occupied(mut occ) => {
+                if now.saturating_duration_since(occ.get().created) >= DEFRAG_TTL {
+                    let expired = occ.remove();
+                    self.budget.release(expired.total_bytes, 1);
+                    PushAction::NeedNew(addr, payload)
+                } else {
+                    if occ.get().parts.len() != total_usize {
+                        let bad = occ.remove();
+                        self.budget.release(bad.total_bytes, 1);
+                        self.budget.note_drop();
+                        bail!("mismatched frag_total for TUIC packet {pkt_id}");
+                    }
+                    let entry = occ.get_mut();
+                    if frag_id == 0 && addr != Address::None {
+                        entry.addr = Some(addr);
+                    }
+                    if entry.parts.as_slice()[frag_idx].is_none() {
+                        let add_bytes = payload.len();
+                        let new_total = entry.total_bytes.saturating_add(add_bytes);
+                        if new_total > MAX_DEFRAG_BYTES {
+                            let bad = occ.remove();
+                            self.budget.release(bad.total_bytes, 1);
+                            self.budget.note_drop();
+                            bail!("reassembled TUIC UDP packet exceeds {MAX_DEFRAG_BYTES} bytes");
+                        }
+                        if self.budget.try_grow(add_bytes) {
+                            entry.total_bytes = new_total;
+                            entry.received += 1;
+                            entry.parts.as_mut_slice()[frag_idx] = Some(payload);
+                            if occ.get().received == total_usize {
+                                let completed = occ.remove();
+                                self.budget.release(completed.total_bytes, 1);
+                                PushAction::Done(Self::finish_completed(completed)?)
+                            } else {
+                                PushAction::Done(None)
+                            }
+                        } else {
+                            PushAction::NeedGrow(payload)
+                        }
+                    } else {
+                        PushAction::Done(None)
+                    }
                 }
             }
-            if !self.budget.try_start() {
-                self.sweep();
-                if !self.budget.try_start() {
-                    self.budget.note_drop();
-                    bail!("TUIC UDP defragmentation budget exhausted");
-                }
-            }
-            self.partials.insert(
-                key,
-                PartialPacket {
-                    addr: None,
-                    parts: vec![None; usize::from(frag_total)],
-                    received: 0,
-                    total_bytes: 0,
-                    created: now,
-                },
-            );
-        }
-
-        if self.partials.get(&key).unwrap().parts.len() != usize::from(frag_total) {
-            self.remove_key(&key);
-            self.budget.note_drop();
-            bail!("mismatched frag_total for TUIC packet {pkt_id}");
-        }
-
-        let need_insert = {
-            let entry = self.partials.get_mut(&key).unwrap();
-            if frag_id == 0 && addr != Address::None {
-                entry.addr = Some(addr);
-            }
-            if entry.parts[usize::from(frag_id)].is_none() {
-                let new_total = entry.total_bytes.saturating_add(payload.len());
-                if new_total > MAX_DEFRAG_BYTES {
-                    self.remove_key(&key);
+            Entry::Vacant(vac) => {
+                let add_bytes = payload.len();
+                if add_bytes > MAX_DEFRAG_BYTES {
                     self.budget.note_drop();
                     bail!("reassembled TUIC UDP packet exceeds {MAX_DEFRAG_BYTES} bytes");
                 }
-                Some(new_total)
-            } else {
-                None
+                if current_len < MAX_DEFRAG_PARTIALS && self.budget.try_start() {
+                    if self.budget.try_grow(add_bytes) {
+                        let mut parts = FragParts::new(frag_total);
+                        parts.as_mut_slice()[frag_idx] = Some(payload);
+                        vac.insert(PartialPacket {
+                            addr: (frag_id == 0 && addr != Address::None).then_some(addr),
+                            parts,
+                            received: 1,
+                            total_bytes: add_bytes,
+                            created: now,
+                        });
+                        PushAction::Done(None)
+                    } else {
+                        self.budget.release(0, 1);
+                        PushAction::NeedNew(addr, payload)
+                    }
+                } else {
+                    PushAction::NeedNew(addr, payload)
+                }
             }
         };
 
-        if let Some(new_total) = need_insert {
-            let add_bytes = payload.len();
-            if !self.budget.try_grow(add_bytes) {
-                self.sweep();
+        match action {
+            PushAction::Done(result) => Ok(result),
+            PushAction::NeedGrow(payload) => {
+                let add_bytes = payload.len();
+                self.sweep_at(now);
                 if !self.budget.try_grow(add_bytes) {
                     self.budget.note_drop();
                     bail!("TUIC UDP defragmentation byte budget exhausted");
                 }
-            }
-            let Some(entry) = self.partials.get_mut(&key) else {
-                self.budget.shrink(add_bytes);
-                return Ok(None);
-            };
-            entry.total_bytes = new_total;
-            entry.received += 1;
-            entry.parts[usize::from(frag_id)] = Some(payload);
-        }
-
-        if self
-            .partials
-            .get(&key)
-            .is_some_and(|e| e.received == e.parts.len())
-        {
-            let completed = self.remove_key(&key).unwrap();
-            let final_addr = completed
-                .addr
-                .context("reassembled TUIC UDP packet missing address on fragment 0")?;
-            let mut merged = BytesMut::with_capacity(completed.total_bytes);
-            for part in completed.parts {
-                if let Some(chunk) = part {
-                    merged.put_slice(&chunk);
+                match self.partials.entry(key) {
+                    Entry::Occupied(mut occ) => {
+                        let entry = occ.get_mut();
+                        let new_total = entry.total_bytes.saturating_add(add_bytes);
+                        if new_total > MAX_DEFRAG_BYTES {
+                            self.budget.shrink(add_bytes);
+                            let bad = occ.remove();
+                            self.budget.release(bad.total_bytes, 1);
+                            self.budget.note_drop();
+                            bail!("reassembled TUIC UDP packet exceeds {MAX_DEFRAG_BYTES} bytes");
+                        }
+                        entry.total_bytes = new_total;
+                        entry.received += 1;
+                        entry.parts.as_mut_slice()[frag_idx] = Some(payload);
+                        if occ.get().received == total_usize {
+                            let completed = occ.remove();
+                            self.budget.release(completed.total_bytes, 1);
+                            return Self::finish_completed(completed);
+                        }
+                    }
+                    Entry::Vacant(_) => {
+                        self.budget.shrink(add_bytes);
+                    }
                 }
+                Ok(None)
             }
-            return Ok(Some((final_addr, merged.freeze())));
+            PushAction::NeedNew(addr, payload) => {
+                if self.partials.len() >= MAX_DEFRAG_PARTIALS {
+                    self.sweep_at(now);
+                    if self.partials.len() >= MAX_DEFRAG_PARTIALS {
+                        self.budget.note_drop();
+                        bail!("TUIC UDP defragmentation table full");
+                    }
+                }
+                if !self.budget.try_start() {
+                    self.sweep_at(now);
+                    if !self.budget.try_start() {
+                        self.budget.note_drop();
+                        bail!("TUIC UDP defragmentation budget exhausted");
+                    }
+                }
+                let add_bytes = payload.len();
+                if add_bytes > MAX_DEFRAG_BYTES {
+                    self.budget.release(0, 1);
+                    self.budget.note_drop();
+                    bail!("reassembled TUIC UDP packet exceeds {MAX_DEFRAG_BYTES} bytes");
+                }
+                if !self.budget.try_grow(add_bytes) {
+                    self.sweep_at(now);
+                    if !self.budget.try_grow(add_bytes) {
+                        self.budget.release(0, 1);
+                        self.budget.note_drop();
+                        bail!("TUIC UDP defragmentation byte budget exhausted");
+                    }
+                }
+                let mut parts = FragParts::new(frag_total);
+                parts.as_mut_slice()[frag_idx] = Some(payload);
+                self.partials.insert(
+                    key,
+                    PartialPacket {
+                        addr: (frag_id == 0 && addr != Address::None).then_some(addr),
+                        parts,
+                        received: 1,
+                        total_bytes: add_bytes,
+                        created: now,
+                    },
+                );
+                Ok(None)
+            }
         }
-
-        Ok(None)
     }
 
     /// Removes all pending fragments for a dissociated UDP association.
@@ -1264,11 +1582,12 @@ fn build_client_config(config: &TuicOutboundConfig) -> Result<quinn::ClientConfi
         tls_cfg.enable_early_data = config.zero_rtt_handshake;
         Arc::new(QuicClientConfig::try_from(tls_cfg)?)
     } else {
-        let alpn_first = alpn_list
-            .first()
-            .map(Vec::as_slice)
-            .unwrap_or(DEFAULT_ALPN.as_bytes());
-        quic::client_crypto(config.pinned_sha256.clone(), || Ok(Vec::new()), alpn_first)?
+        quic::client_crypto_with_options(
+            config.pinned_sha256.clone(),
+            || Ok(Vec::new()),
+            &alpn_list,
+            config.zero_rtt_handshake,
+        )?
     };
 
     let transport = build_transport_config(config.congestion_control, config.max_idle_time_secs)?;
@@ -1498,13 +1817,24 @@ async fn handle_inbound_connection(
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    let connection = timeout(CONNECT_TIMEOUT, incoming).await??;
+    let connecting = incoming.accept()?;
+    let (connection, zero_rtt_accepted) = if inbound.zero_rtt_handshake {
+        match connecting.into_0rtt() {
+            Ok((conn, accepted)) => (conn, Some(accepted)),
+            Err(connecting) => (timeout(CONNECT_TIMEOUT, connecting).await??, None),
+        }
+    } else {
+        (timeout(CONNECT_TIMEOUT, connecting).await??, None)
+    };
     let peer = canonical_address(connection.remote_address());
 
     // Wait for Authenticate command on a unidirectional stream within auth_timeout.
     let user = timeout(inbound.auth_timeout, async {
         let mut recv = connection.accept_uni().await?;
         let cmd = Command::read_from(&mut recv).await?;
+        if let Some(accepted) = zero_rtt_accepted {
+            let _ = accepted.await;
+        }
         match cmd {
             Command::Authenticate { uuid, token } => inbound
                 .authenticate_user(&connection, uuid, &token)
@@ -1529,8 +1859,8 @@ async fn handle_inbound_connection(
         session.user.user.level,
     );
 
-    let udp_sessions: Arc<Mutex<HashMap<u16, UdpSessionHandle>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let udp_sessions: Arc<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>> =
+        Arc::new(Mutex::new(quic::FastIntMap::default()));
     let defrag = Arc::new(Mutex::new(UdpDefragmenter::with_budget(
         session.inbound.defrag.clone(),
     )));
@@ -1587,6 +1917,7 @@ async fn handle_inbound_connection(
                 };
                 match try_read_uni_command(&mut recv) {
                     UniProbe::Ready(cmd) => {
+                        let now = tokio::time::Instant::now();
                         handle_inbound_uni_command(
                             cmd,
                             &connection,
@@ -1595,6 +1926,7 @@ async fn handle_inbound_connection(
                             &defrag,
                             &closed_rx,
                             Some(&mut last),
+                            now,
                         );
                     }
                     UniProbe::Closed => {}
@@ -1621,6 +1953,7 @@ async fn handle_inbound_connection(
                                 &defrag,
                                 &closed_rx,
                                 None,
+                                tokio::time::Instant::now(),
                             );
                         });
                     }
@@ -1638,12 +1971,13 @@ async fn handle_inbound_connection(
         let defrag = defrag.clone();
         let closed_rx = closed_rx.clone();
         async move {
+            const DGRAM_BURST: usize = 32;
             let mut last: Option<CachedUdpSession> = None;
             let mut sweep = tokio::time::interval(DEFRAG_SWEEP_INTERVAL);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             sweep.tick().await;
             loop {
-                let raw = tokio::select! {
+                let first_raw = tokio::select! {
                     raw = connection.read_datagram() => raw?,
                     _ = sweep.tick() => {
                         defrag.lock().unwrap().sweep();
@@ -1660,55 +1994,78 @@ async fn handle_inbound_connection(
                         continue;
                     }
                 };
-                let Ok((cmd, _)) = Command::decode_bytes(raw) else {
-                    continue;
-                };
-                match cmd {
-                    Command::Packet {
-                        assoc_id,
-                        pkt_id,
-                        frag_total,
-                        frag_id,
-                        addr,
-                        payload,
-                        ..
-                    } => {
-                        let ready = if frag_total == 1 && frag_id == 0 {
-                            Ok(Some((addr, payload)))
-                        } else {
-                            defrag
-                                .lock()
-                                .unwrap()
-                                .push(assoc_id, pkt_id, frag_total, frag_id, addr, payload)
-                        };
-                        if let Ok(Some((dst, data))) = ready {
-                            if let Some(cached) = &last
-                                && cached.assoc_id == assoc_id
-                            {
-                                if let Some(tx) = cached.tx.upgrade() {
-                                    if let Ok(target) = dst.to_target() {
-                                        cached.activity.touch();
-                                        let _ = tx.try_send(UdpPacket { target, data });
-                                    }
-                                    continue;
-                                }
-                                last = None;
-                            }
-                            if let Some(cached) = dispatch_inbound_udp(
-                                &connection,
-                                &session,
-                                &udp_sessions,
-                                &closed_rx,
+                let now = tokio::time::Instant::now();
+                let mut pending = Some(first_raw);
+                let mut burst = 0usize;
+                while let Some(raw) = pending.take() {
+                    if let Ok((cmd, _)) = Command::decode_bytes(raw) {
+                        match cmd {
+                            Command::Packet {
                                 assoc_id,
-                                dst,
-                                data,
-                            ) {
-                                last = Some(cached);
+                                pkt_id,
+                                frag_total,
+                                frag_id,
+                                addr,
+                                payload,
+                                ..
+                            } => {
+                                let ready = if frag_total == 1 && frag_id == 0 {
+                                    Ok(Some((addr, payload)))
+                                } else {
+                                    defrag
+                                        .lock()
+                                        .unwrap()
+                                        .push(assoc_id, pkt_id, frag_total, frag_id, addr, payload)
+                                };
+                                if let Ok(Some((dst, data))) = ready {
+                                    let cached_tx = last
+                                        .as_ref()
+                                        .filter(|c| c.assoc_id == assoc_id)
+                                        .and_then(|c| c.tx.upgrade());
+                                    if let Some(tx) = cached_tx {
+                                        let cached = last.as_ref().unwrap();
+                                        if let Ok(target) = dst.to_target() {
+                                            send_to_inbound_udp_session(
+                                                &cached.direct,
+                                                &tx,
+                                                &cached.activity,
+                                                now,
+                                                target,
+                                                data,
+                                            );
+                                        }
+                                    } else {
+                                        if last.as_ref().is_some_and(|c| c.assoc_id == assoc_id) {
+                                            last = None;
+                                        }
+                                        if let Some(cached) = dispatch_inbound_udp(
+                                            &connection,
+                                            &session,
+                                            &udp_sessions,
+                                            &closed_rx,
+                                            assoc_id,
+                                            dst,
+                                            data,
+                                            now,
+                                        ) {
+                                            last = Some(cached);
+                                        }
+                                    }
+                                }
                             }
+                            Command::Heartbeat => {}
+                            _ => {}
                         }
                     }
-                    Command::Heartbeat => {}
-                    _ => {}
+                    burst += 1;
+                    if burst >= DGRAM_BURST {
+                        break;
+                    }
+                    match std::pin::pin!(connection.read_datagram()).now_or_never() {
+                        Some(Ok(next)) => pending = Some(next),
+                        Some(Err(err)) => return Err(err.into()),
+                        None => break,
+                    }
                 }
             }
             #[allow(unreachable_code)]
@@ -1739,18 +2096,133 @@ async fn handle_inbound_connection(
     }
 }
 
+/// Wraps a `quinn::RecvStream` with any trailing payload bytes already pulled
+/// during the fast single-chunk `Command::Connect` header parse.
+struct PrefixedRecv {
+    prefix: Bytes,
+    recv: quinn::RecvStream,
+}
+
+impl AsyncRead for PrefixedRecv {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            if n > 0 {
+                buf.put_slice(&self.prefix[..n]);
+                self.prefix.advance(n);
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+enum ConnectParse {
+    Complete(Address, usize),
+    NeedMore,
+    Invalid(anyhow::Error),
+}
+
+fn parse_connect_prefix(data: &[u8]) -> ConnectParse {
+    if data.len() < 2 {
+        return ConnectParse::NeedMore;
+    }
+    if data[0] != VERSION {
+        return ConnectParse::Invalid(anyhow::anyhow!(
+            "unsupported TUIC version: 0x{:02x}",
+            data[0]
+        ));
+    }
+    if data[1] != CMD_CONNECT {
+        return ConnectParse::Invalid(anyhow::anyhow!(
+            "expected TUIC Connect command on bi-stream, got 0x{:02x}",
+            data[1]
+        ));
+    }
+    if data.len() < 3 {
+        return ConnectParse::NeedMore;
+    }
+    match data[2] {
+        ADDR_TYPE_NONE => ConnectParse::Complete(Address::None, 3),
+        ADDR_TYPE_DOMAIN => {
+            if data.len() < 4 {
+                return ConnectParse::NeedMore;
+            }
+            let len = usize::from(data[3]);
+            if len == 0 {
+                return ConnectParse::Invalid(anyhow::anyhow!("empty TUIC domain"));
+            }
+            let end = 4 + len + 2;
+            if data.len() < end {
+                return ConnectParse::NeedMore;
+            }
+            match std::str::from_utf8(&data[4..4 + len]) {
+                Ok(domain) => {
+                    let port = u16::from_be_bytes([data[4 + len], data[4 + len + 1]]);
+                    ConnectParse::Complete(Address::Domain(domain.to_owned(), port), end)
+                }
+                Err(err) => ConnectParse::Invalid(
+                    anyhow::Error::new(err).context("invalid UTF-8 in TUIC domain"),
+                ),
+            }
+        }
+        ADDR_TYPE_IPV4 => {
+            if data.len() < 9 {
+                return ConnectParse::NeedMore;
+            }
+            let ip = Ipv4Addr::new(data[3], data[4], data[5], data[6]);
+            let port = u16::from_be_bytes([data[7], data[8]]);
+            ConnectParse::Complete(Address::Socket(SocketAddr::new(IpAddr::V4(ip), port)), 9)
+        }
+        ADDR_TYPE_IPV6 => {
+            if data.len() < 21 {
+                return ConnectParse::NeedMore;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&data[3..19]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([data[19], data[20]]);
+            ConnectParse::Complete(Address::Socket(SocketAddr::new(IpAddr::V6(ip), port)), 21)
+        }
+        other => ConnectParse::Invalid(anyhow::anyhow!(
+            "unsupported TUIC address type: 0x{other:02x}"
+        )),
+    }
+}
+
 async fn handle_inbound_tcp(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     session: &InboundSession,
 ) -> Result<()> {
-    let target = timeout(CONNECT_TIMEOUT, async {
-        match Command::read_from(&mut recv).await? {
-            Command::Connect { addr } => addr.to_target(),
-            other => bail!("expected TUIC Connect command on bi-stream, got {other:?}"),
+    let (target, prefix) = timeout(CONNECT_TIMEOUT, async {
+        let Some(chunk) = recv.read_chunk(512, true).await? else {
+            bail!("unexpected EOF reading TUIC Connect header");
+        };
+        let mut first = chunk.bytes;
+        match parse_connect_prefix(&first) {
+            ConnectParse::Complete(addr, consumed) => {
+                let target = addr.to_target()?;
+                first.advance(consumed);
+                Ok((target, first))
+            }
+            ConnectParse::Invalid(err) => Err(err),
+            ConnectParse::NeedMore => {
+                let mut chained = AsyncReadExt::chain(std::io::Cursor::new(first), &mut recv);
+                match Command::read_from(&mut chained).await? {
+                    Command::Connect { addr } => Ok((addr.to_target()?, Bytes::new())),
+                    other => bail!("expected TUIC Connect command on bi-stream, got {other:?}"),
+                }
+            }
         }
     })
     .await??;
+
+    let mut recv = PrefixedRecv { prefix, recv };
 
     let sniffing = &session.inbound.sniffing;
     let origin = if sniffing.enabled {
@@ -1800,13 +2272,34 @@ async fn handle_inbound_tcp(
 #[derive(Clone)]
 struct UdpSessionHandle {
     tx: mpsc::Sender<UdpPacket>,
+    direct: Arc<udp::Direct>,
     activity: Arc<Activity>,
 }
 
 struct CachedUdpSession {
     assoc_id: u16,
     tx: mpsc::WeakSender<UdpPacket>,
+    direct: Arc<udp::Direct>,
     activity: Arc<Activity>,
+}
+
+#[inline]
+fn send_to_inbound_udp_session(
+    direct: &udp::Direct,
+    tx: &mpsc::Sender<UdpPacket>,
+    activity: &Activity,
+    now: tokio::time::Instant,
+    target: Target,
+    data: Bytes,
+) {
+    activity.touch_at(now);
+    if direct.try_send(&target, &data) {
+        return;
+    }
+    direct.queue();
+    if tx.try_send(UdpPacket { target, data }).is_err() {
+        direct.unqueue();
+    }
 }
 
 /// Direct `udp::Replies` sink for a TUIC v5 UDP association: encodes and sends
@@ -1851,23 +2344,56 @@ impl Replies {
             }
             return Ok(());
         }
-        let addr = Address::from_target(&pkt.target);
-        let Ok(fragments) = fragment_packet(self.assoc_id, pkt_id, addr, pkt.data, limit) else {
-            return Ok(());
-        };
-        for frag in fragments {
-            let Ok(encoded) = frag.encode() else {
-                continue;
-            };
-            match self.relay_mode {
-                UdpRelayMode::Native => {
-                    let _ = self.connection.send_datagram(encoded);
+        match self.relay_mode {
+            UdpRelayMode::Native => {
+                let _ = encode_fragmented_packets_for_target::<std::convert::Infallible>(
+                    self.assoc_id,
+                    pkt_id,
+                    &pkt.target,
+                    &pkt.data,
+                    limit,
+                    |encoded| {
+                        let _ = self.connection.send_datagram(encoded);
+                        Ok(())
+                    },
+                );
+            }
+            UdpRelayMode::Quic => {
+                let first_header_len = PACKET_FIXED_HEADER_LEN + target_tuic_addr_len(&pkt.target);
+                let Ok(plan) = plan_fragmentation(first_header_len, pkt.data.len(), limit) else {
+                    return Ok(());
+                };
+                let first_end = pkt.data.len().min(plan.first_cap);
+                if let Ok(encoded) = encode_fragment_for_target(
+                    self.assoc_id,
+                    pkt_id,
+                    plan.frag_total,
+                    0,
+                    Some(&pkt.target),
+                    &pkt.data[..first_end],
+                ) && let Ok(mut uni) = self.connection.open_uni().await
+                {
+                    let _ = uni.write_all(&encoded).await;
+                    let _ = uni.finish();
                 }
-                UdpRelayMode::Quic => {
-                    if let Ok(mut uni) = self.connection.open_uni().await {
+                let mut offset = first_end;
+                let mut frag_id = 1u8;
+                while offset < pkt.data.len() {
+                    let end = pkt.data.len().min(offset + plan.next_cap);
+                    if let Ok(encoded) = encode_fragment_for_target(
+                        self.assoc_id,
+                        pkt_id,
+                        plan.frag_total,
+                        frag_id,
+                        None,
+                        &pkt.data[offset..end],
+                    ) && let Ok(mut uni) = self.connection.open_uni().await
+                    {
                         let _ = uni.write_all(&encoded).await;
                         let _ = uni.finish();
                     }
+                    offset = end;
+                    frag_id += 1;
                 }
             }
         }
@@ -1875,14 +2401,16 @@ impl Replies {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_uni_command(
     cmd: Command,
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    udp_sessions: &Arc<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>>,
     defrag: &Arc<Mutex<UdpDefragmenter>>,
     closed_rx: &watch::Receiver<bool>,
     mut last: Option<&mut Option<CachedUdpSession>>,
+    now: tokio::time::Instant,
 ) {
     match cmd {
         Command::Packet {
@@ -1909,8 +2437,14 @@ fn handle_inbound_uni_command(
                 {
                     if let Some(tx) = cached.tx.upgrade() {
                         if let Ok(target) = dst.to_target() {
-                            cached.activity.touch();
-                            let _ = tx.try_send(UdpPacket { target, data });
+                            send_to_inbound_udp_session(
+                                &cached.direct,
+                                &tx,
+                                &cached.activity,
+                                now,
+                                target,
+                                data,
+                            );
                         }
                         return;
                     }
@@ -1924,6 +2458,7 @@ fn handle_inbound_uni_command(
                     assoc_id,
                     dst,
                     data,
+                    now,
                 );
                 if let (Some(last_slot), Some(cached)) = (last, cached) {
                     *last_slot = Some(cached);
@@ -1943,14 +2478,16 @@ fn handle_inbound_uni_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_inbound_udp(
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    udp_sessions: &Arc<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>>,
     closed_rx: &watch::Receiver<bool>,
     assoc_id: u16,
     addr: Address,
     data: Bytes,
+    now: tokio::time::Instant,
 ) -> Option<CachedUdpSession> {
     let target = addr.to_target().ok()?;
     let handle = {
@@ -1962,22 +2499,31 @@ fn dispatch_inbound_udp(
                 return None;
             }
             let (tx, rx) = mpsc::channel(64);
+            let direct = Arc::new(udp::Direct::default());
             let activity = Arc::new(Activity::new());
             let handle = UdpSessionHandle {
                 tx: tx.clone(),
+                direct: direct.clone(),
                 activity: activity.clone(),
             };
             map.insert(assoc_id, handle.clone());
             let conn = connection.clone();
             let sess = session.clone();
-            let map_weak: Weak<Mutex<HashMap<u16, UdpSessionHandle>>> =
+            let map_weak: Weak<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>> =
                 Arc::downgrade(udp_sessions);
             let closed = closed_rx.clone();
             let task_activity = activity.clone();
             tokio::spawn(async move {
-                let _ =
-                    run_inbound_udp_assoc(conn, sess, assoc_id, rx, task_activity.clone(), closed)
-                        .await;
+                let _ = run_inbound_udp_assoc(
+                    conn,
+                    sess,
+                    assoc_id,
+                    rx,
+                    direct,
+                    task_activity.clone(),
+                    closed,
+                )
+                .await;
                 if let Some(map_ref) = map_weak.upgrade() {
                     let mut map = map_ref.lock().unwrap();
                     if map
@@ -1991,11 +2537,18 @@ fn dispatch_inbound_udp(
             handle
         }
     };
-    handle.activity.touch();
-    let _ = handle.tx.try_send(UdpPacket { target, data });
+    send_to_inbound_udp_session(
+        &handle.direct,
+        &handle.tx,
+        &handle.activity,
+        now,
+        target,
+        data,
+    );
     Some(CachedUdpSession {
         assoc_id,
         tx: handle.tx.downgrade(),
+        direct: handle.direct,
         activity: handle.activity,
     })
 }
@@ -2005,6 +2558,7 @@ async fn run_inbound_udp_assoc(
     session: Arc<InboundSession>,
     assoc_id: u16,
     pkt_rx: mpsc::Receiver<UdpPacket>,
+    direct: Arc<udp::Direct>,
     activity: Arc<Activity>,
     mut closed: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -2026,7 +2580,7 @@ async fn run_inbound_udp_assoc(
     }));
 
     tokio::select! {
-        _ = crate::udp::relay_packets(pkt_rx, replies, &ctx) => {}
+        _ = crate::udp::relay_packets_with(pkt_rx, replies, &ctx, Some(&direct)) => {}
         _ = until_idle(&activity, idle) => {}
         _ = closed.wait_for(|&c| c) => {}
     }
@@ -2074,9 +2628,12 @@ struct OutboundConnection {
     endpoint: quic::RebindableEndpoint,
     generation: u64,
     udp_relay_mode: UdpRelayMode,
-    sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>>,
+    sessions: Arc<Mutex<quic::FastIntMap<u16, mpsc::Sender<UdpReply>>>>,
     defrag: Arc<Mutex<UdpDefragmenter>>,
     next_assoc: AtomicU16,
+    /// When `Some`, signals once the deferred 0-RTT `Authenticate` uni-stream has
+    /// been written so `UdpRelayMode::Quic` uni-streams never race ahead of auth.
+    auth_ready: Option<watch::Receiver<bool>>,
 }
 
 impl TuicOutbound {
@@ -2196,12 +2753,24 @@ impl TuicOutbound {
     /// Opens a proxied TCP stream to `target`.
     pub async fn tcp(&self, router: &Router, target: &Target) -> Result<TuicTcpStream> {
         let conn = self.connection(router).await?;
-        let (mut send, recv) = conn.quic.open_bi().await?;
         let header = Command::Connect {
             addr: Address::from_target(target),
         }
         .encode()?;
-        send.write_all(&header).await?;
+        let (mut send, recv) = conn.quic.open_bi().await?;
+        match send.write_all(&header).await {
+            Ok(()) => {}
+            Err(quinn::WriteError::ZeroRttRejected) => {
+                let (mut retry_send, retry_recv) = conn.quic.open_bi().await?;
+                retry_send.write_all(&header).await?;
+                return Ok(TuicTcpStream {
+                    send: retry_send,
+                    recv: retry_recv,
+                    _connection: conn,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        }
         Ok(TuicTcpStream {
             send,
             recv,
@@ -2228,7 +2797,7 @@ impl TuicOutbound {
 
 fn handle_outbound_uni_command(
     cmd: Command,
-    sessions_ref: &Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>,
+    sessions_ref: &Mutex<quic::FastIntMap<u16, mpsc::Sender<UdpReply>>>,
     defrag_ref: &Mutex<UdpDefragmenter>,
     mut last: Option<&mut Option<(u16, mpsc::WeakSender<UdpReply>)>>,
 ) {
@@ -2283,31 +2852,97 @@ async fn dial_outbound(
     let address = *addresses.first().context("no address for TUIC server")?;
     let mask = UdpMask::default();
 
-    let (quic, endpoint) = quic::connect_with_endpoint(
-        address,
-        config.server_name(),
-        client_cfg,
-        &mask,
-        config.mark,
-        &config.device,
-    )
-    .await?;
+    let (quic, endpoint, is_0rtt) = if config.zero_rtt_handshake {
+        quic::connect_0rtt_with_endpoint(
+            address,
+            config.server_name(),
+            client_cfg,
+            &mask,
+            config.mark,
+            &config.device,
+        )
+        .await?
+    } else {
+        let (quic, endpoint) = quic::connect_with_endpoint(
+            address,
+            config.server_name(),
+            client_cfg,
+            &mask,
+            config.mark,
+            &config.device,
+        )
+        .await?;
+        (quic, endpoint, false)
+    };
     let mut guard = CloseOnDrop(Some(quic.clone()));
 
     // Send TUIC v5 Authenticate command on a unidirectional stream.
-    let token = export_auth_token(&quic, config.uuid, &config.password)?;
-    let auth_bytes = Command::Authenticate {
-        uuid: config.uuid,
-        token,
-    }
-    .encode()?;
-    let mut auth_stream = quic.open_uni().await?;
-    auth_stream.write_all(&auth_bytes).await?;
-    auth_stream.finish()?;
-    guard.disarm();
+    // On a resumed 0-RTT connection, TLS 1.3 `exporter_master_secret` becomes
+    // available as soon as ServerFinished arrives; wait asynchronously in a
+    // background task so 0-RTT streams/datagrams can proceed immediately.
+    let auth_ready = match export_auth_token(&quic, config.uuid, &config.password) {
+        Ok(token) => {
+            let auth_bytes = Command::Authenticate {
+                uuid: config.uuid,
+                token,
+            }
+            .encode()?;
+            let mut auth_stream = quic.open_uni().await?;
+            auth_stream.write_all(&auth_bytes).await?;
+            auth_stream.finish()?;
+            guard.disarm();
+            None
+        }
+        Err(_) if is_0rtt => {
+            let (auth_tx, auth_rx) = watch::channel(false);
+            let auth_conn = quic.clone();
+            let uuid = config.uuid;
+            let password = config.password.clone();
+            guard.disarm();
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+                let mut delay = Duration::from_micros(250);
+                let token = loop {
+                    if let Ok(token) = export_auth_token(&auth_conn, uuid, &password) {
+                        break Some(token);
+                    }
+                    if auth_conn.close_reason().is_some() || tokio::time::Instant::now() >= deadline
+                    {
+                        break None;
+                    }
+                    tokio::select! {
+                        _ = auth_conn.closed() => break None,
+                        _ = tokio::time::sleep(delay) => {
+                            delay = (delay * 2).min(Duration::from_millis(5));
+                        }
+                    }
+                };
+                let Some(token) = token else {
+                    auth_conn.close(0u32.into(), b"auth handshake timeout");
+                    return;
+                };
+                let Ok(auth_bytes) = Command::Authenticate { uuid, token }.encode() else {
+                    auth_conn.close(0u32.into(), b"auth encode failed");
+                    return;
+                };
+                let Ok(mut auth_stream) = auth_conn.open_uni().await else {
+                    return;
+                };
+                if auth_stream.write_all(&auth_bytes).await.is_err()
+                    || auth_stream.finish().is_err()
+                {
+                    auth_conn.close(0u32.into(), b"auth write failed");
+                    return;
+                }
+                let _ = auth_tx.send(true);
+            });
+            Some(auth_rx)
+        }
+        Err(err) => return Err(err),
+    };
 
-    let sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let sessions: Arc<Mutex<quic::FastIntMap<u16, mpsc::Sender<UdpReply>>>> =
+        Arc::new(Mutex::new(quic::FastIntMap::default()));
 
     // Spawn heartbeat loop if configured.
     if config.heartbeat_secs > 0 {
@@ -2456,6 +3091,7 @@ async fn dial_outbound(
         sessions,
         defrag,
         next_assoc: AtomicU16::new(1),
+        auth_ready,
     }))
 }
 
@@ -2504,8 +3140,23 @@ pub struct TuicUdpSession {
 }
 
 impl TuicUdpSession {
+    async fn wait_quic_auth(&self) -> Result<()> {
+        if let Some(ref rx) = self.connection.auth_ready
+            && !*rx.borrow()
+        {
+            let mut rx = rx.clone();
+            rx.wait_for(|&ready| ready).await.map_err(|_| {
+                anyhow::anyhow!("TUIC 0-RTT authentication closed before completion")
+            })?;
+        }
+        Ok(())
+    }
+
     /// Sends a UDP packet to `target`.
     pub async fn send(&self, target: &Target, payload: Bytes) -> Result<()> {
+        if matches!(self.connection.udp_relay_mode, UdpRelayMode::Quic) {
+            self.wait_quic_auth().await?;
+        }
         let pkt_id = self.next_pkt_id.fetch_add(1, Relaxed);
         let limit = match self.connection.udp_relay_mode {
             UdpRelayMode::Native => self.connection.quic.max_datagram_size().unwrap_or(1200),
@@ -2526,18 +3177,51 @@ impl TuicUdpSession {
             }
             return Ok(());
         }
-        let addr = Address::from_target(target);
-        let fragments = fragment_packet(self.assoc_id, pkt_id, addr, payload, limit)?;
-        for frag in fragments {
-            let encoded = frag.encode()?;
-            match self.connection.udp_relay_mode {
-                UdpRelayMode::Native => {
-                    self.connection.quic.send_datagram(encoded)?;
-                }
-                UdpRelayMode::Quic => {
+        match self.connection.udp_relay_mode {
+            UdpRelayMode::Native => {
+                let res = encode_fragmented_packets_for_target(
+                    self.assoc_id,
+                    pkt_id,
+                    target,
+                    &payload,
+                    limit,
+                    |encoded| self.connection.quic.send_datagram(encoded),
+                )?;
+                res?;
+            }
+            UdpRelayMode::Quic => {
+                let first_header_len = PACKET_FIXED_HEADER_LEN + target_tuic_addr_len(target);
+                let plan = plan_fragmentation(first_header_len, payload.len(), limit)?;
+                let first_end = payload.len().min(plan.first_cap);
+                let encoded = encode_fragment_for_target(
+                    self.assoc_id,
+                    pkt_id,
+                    plan.frag_total,
+                    0,
+                    Some(target),
+                    &payload[..first_end],
+                )?;
+                let mut uni = self.connection.quic.open_uni().await?;
+                uni.write_all(&encoded).await?;
+                uni.finish()?;
+
+                let mut offset = first_end;
+                let mut frag_id = 1u8;
+                while offset < payload.len() {
+                    let end = payload.len().min(offset + plan.next_cap);
+                    let encoded = encode_fragment_for_target(
+                        self.assoc_id,
+                        pkt_id,
+                        plan.frag_total,
+                        frag_id,
+                        None,
+                        &payload[offset..end],
+                    )?;
                     let mut uni = self.connection.quic.open_uni().await?;
                     uni.write_all(&encoded).await?;
                     uni.finish()?;
+                    offset = end;
+                    frag_id += 1;
                 }
             }
         }
@@ -2556,6 +3240,7 @@ impl TuicUdpSession {
             .lock()
             .unwrap()
             .remove_assoc(self.assoc_id);
+        self.wait_quic_auth().await?;
         let encoded = Command::Dissociate {
             assoc_id: self.assoc_id,
         }
@@ -2769,5 +3454,429 @@ mod tests {
         assert!(out.zero_rtt_handshake);
         assert_eq!(out.alpn, vec!["h3"]);
         assert_eq!(out.server_name(), "tuic.example.com");
+    }
+
+    #[test]
+    fn streaming_fragmentation_matches_fragment_packet_and_inline_defrag() {
+        let target = Target {
+            host: Host::Name("udp.example.com".to_owned()),
+            port: 5353,
+        };
+        let addr = Address::from_target(&target);
+
+        for (payload_len, max_pkt) in [
+            (0usize, 1200usize),
+            (64, 1200),
+            (400, 200),  // 3 fragments (inline FragParts)
+            (700, 200),  // 4 fragments (inline FragParts boundary)
+            (1000, 200), // 6 fragments (heap FragParts)
+        ] {
+            let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+            let expected: Vec<Bytes> =
+                fragment_packet(12, 345, addr.clone(), Bytes::from(payload.clone()), max_pkt)
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| c.encode().unwrap())
+                    .collect();
+
+            let mut streamed = Vec::new();
+            encode_fragmented_packets_for_target::<std::convert::Infallible>(
+                12,
+                345,
+                &target,
+                &payload,
+                max_pkt,
+                |b| {
+                    streamed.push(b);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(streamed, expected, "payload_len={payload_len}");
+
+            let mut defrag = UdpDefragmenter::new();
+            let mut order: Vec<usize> = (0..streamed.len()).collect();
+            order.rotate_right(1);
+            let mut out = None;
+            for idx in order {
+                let (cmd, _) = Command::decode_bytes(streamed[idx].clone()).unwrap();
+                match cmd {
+                    Command::Packet {
+                        assoc_id,
+                        pkt_id,
+                        frag_total,
+                        frag_id,
+                        addr,
+                        payload,
+                        ..
+                    } => {
+                        if let Some(done) = defrag
+                            .push(assoc_id, pkt_id, frag_total, frag_id, addr, payload)
+                            .unwrap()
+                        {
+                            out = Some(done);
+                        }
+                    }
+                    other => panic!("unexpected cmd: {other:?}"),
+                }
+            }
+            let (got_addr, got_payload) = out.expect("reassembled");
+            assert_eq!(got_addr, addr);
+            assert_eq!(&got_payload[..], &payload[..]);
+            assert_eq!(defrag.budget.bytes.load(Relaxed), 0);
+            assert_eq!(defrag.budget.partials.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn defrag_budget_lock_free_enforcement_and_drop_cleanup() {
+        let budget = Arc::new(DefragBudget::default());
+        {
+            let mut defrag = UdpDefragmenter::with_budget(budget.clone());
+            // Fill up to MAX_DEFRAG_PARTIALS.
+            for pkt_id in 0..MAX_DEFRAG_PARTIALS as u16 {
+                let res = defrag
+                    .push(
+                        1,
+                        pkt_id,
+                        2,
+                        0,
+                        Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)),
+                        Bytes::from_static(b"ab"),
+                    )
+                    .unwrap();
+                assert!(res.is_none());
+            }
+            assert_eq!(budget.partials.load(Relaxed), MAX_DEFRAG_PARTIALS);
+            assert_eq!(budget.bytes.load(Relaxed), MAX_DEFRAG_PARTIALS * 2);
+
+            // One more partial must be rejected and counted as dropped.
+            assert!(
+                defrag
+                    .push(
+                        1,
+                        MAX_DEFRAG_PARTIALS as u16,
+                        2,
+                        0,
+                        Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)),
+                        Bytes::from_static(b"ab"),
+                    )
+                    .is_err()
+            );
+            assert_eq!(budget.take_dropped(), 1);
+
+            // Duplicate fragment on an existing entry must not double-count bytes.
+            assert!(
+                defrag
+                    .push(
+                        1,
+                        0,
+                        2,
+                        0,
+                        Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)),
+                        Bytes::from_static(b"ab"),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(budget.bytes.load(Relaxed), MAX_DEFRAG_PARTIALS * 2);
+
+            // Mismatched frag_total evicts entry and releases budget.
+            assert!(
+                defrag
+                    .push(1, 0, 3, 1, Address::None, Bytes::from_static(b"cd"))
+                    .is_err()
+            );
+            assert_eq!(budget.partials.load(Relaxed), MAX_DEFRAG_PARTIALS - 1);
+            assert_eq!(budget.bytes.load(Relaxed), (MAX_DEFRAG_PARTIALS - 1) * 2);
+            assert_eq!(budget.take_dropped(), 1);
+        }
+        // Dropping defrag releases all remaining partials & bytes.
+        assert_eq!(budget.partials.load(Relaxed), 0);
+        assert_eq!(budget.bytes.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn parse_connect_prefix_and_try_decode_uni_bytes() {
+        let addrs = [
+            Address::None,
+            Address::Domain("example.com".to_owned(), 443),
+            Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 80)),
+            Address::Socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443)),
+        ];
+        for addr in addrs {
+            let mut wire = BytesMut::new();
+            Command::Connect { addr: addr.clone() }
+                .encode_into(&mut wire)
+                .unwrap();
+            let header_len = wire.len();
+            wire.put_slice(b"GET / HTTP/1.1\r\n");
+
+            // Complete with trailing pipelined bytes.
+            match parse_connect_prefix(&wire) {
+                ConnectParse::Complete(parsed, consumed) => {
+                    assert_eq!(parsed, addr);
+                    assert_eq!(consumed, header_len);
+                    assert_eq!(&wire[consumed..], b"GET / HTTP/1.1\r\n");
+                }
+                _ => panic!("expected Complete for {addr:?}"),
+            }
+
+            // Every proper prefix must return NeedMore.
+            for cut in 0..header_len {
+                assert!(
+                    matches!(parse_connect_prefix(&wire[..cut]), ConnectParse::NeedMore),
+                    "expected NeedMore at cut {cut}/{header_len}"
+                );
+            }
+        }
+
+        // Invalid version, wrong command, bad address type, empty domain.
+        assert!(matches!(
+            parse_connect_prefix(&[0x04, CMD_CONNECT]),
+            ConnectParse::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_connect_prefix(&[VERSION, CMD_HEARTBEAT]),
+            ConnectParse::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_connect_prefix(&[VERSION, CMD_CONNECT, 0x77]),
+            ConnectParse::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_connect_prefix(&[VERSION, CMD_CONNECT, ADDR_TYPE_DOMAIN, 0]),
+            ConnectParse::Invalid(_)
+        ));
+
+        // try_decode_uni_bytes returns original bytes on truncation without copying.
+        let pkt = Command::Packet {
+            assoc_id: 3,
+            pkt_id: 9,
+            frag_total: 1,
+            frag_id: 0,
+            size: 5,
+            addr: Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)),
+            payload: Bytes::from_static(b"hello"),
+        };
+        let full = pkt.encode().unwrap();
+        let trunc = full.slice(..full.len() - 2);
+        let returned = try_decode_uni_bytes(trunc.clone()).unwrap_err();
+        assert_eq!(returned, trunc);
+        let decoded = try_decode_uni_bytes(full).unwrap();
+        assert_eq!(decoded, pkt);
+    }
+
+    #[test]
+    fn build_client_config_supports_pinned_multi_alpn_and_zero_rtt() {
+        let cfg = TuicOutboundConfig {
+            server: "127.0.0.1".to_owned(),
+            port: 443,
+            uuid: Uuid::new_v4(),
+            password: "pw".to_owned(),
+            sni: "tuic.test".to_owned(),
+            alpn: vec!["h3".to_owned(), "tuic".to_owned()],
+            congestion_control: CongestionControl::Bbr,
+            udp_relay_mode: UdpRelayMode::Native,
+            zero_rtt_handshake: true,
+            heartbeat_secs: 0,
+            max_idle_time_secs: 15,
+            allow_insecure: false,
+            pinned_sha256: vec![[0x11; 32]],
+            mark: 0,
+            device: String::new(),
+            strategy: crate::address::Strategy::default(),
+        };
+        assert!(build_client_config(&cfg).is_ok());
+
+        let mut insecure_cfg = cfg;
+        insecure_cfg.allow_insecure = true;
+        assert!(build_client_config(&insecure_cfg).is_ok());
+    }
+
+    async fn run_tuic_roundtrip_case(zero_rtt: bool, relay_mode: UdpRelayMode) {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_pem = generated.cert.pem();
+        let key_pem = generated.signing_key.serialize_pem();
+        let cert_digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, generated.cert.der());
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(cert_digest.as_ref());
+
+        let uuid = Uuid::new_v4();
+        let password = "tuic-test-password".to_owned();
+
+        let inbound = Arc::new(
+            TuicInbound::new(TuicInboundConfig {
+                tag: "tuic-in".to_owned(),
+                addresses: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+                users: vec![TuicUser {
+                    uuid,
+                    password: password.clone(),
+                    email: "user@test".to_owned(),
+                }],
+                certificates: vec![Certificate {
+                    certificate: Some(cert_pem.lines().map(str::to_owned).collect()),
+                    certificate_file: None,
+                    key: Some(key_pem.lines().map(str::to_owned).collect()),
+                    key_file: None,
+                    ocsp_stapling: 0,
+                    one_time_loading: true,
+                }],
+                reject_unknown_sni: false,
+                alpn: vec!["h3".to_owned(), "tuic".to_owned()],
+                congestion_control: CongestionControl::Bbr,
+                udp_relay_mode: relay_mode,
+                zero_rtt_handshake: zero_rtt,
+                auth_timeout_secs: 5,
+                max_idle_time_secs: 15,
+                udp_idle_secs: 15,
+                max_external_packet_size: 1500,
+                sockopt: crate::config::SocketOptions::default(),
+                sniffing: Sniffing::default(),
+            })
+            .unwrap(),
+        );
+
+        let endpoint = inbound
+            .bind_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .unwrap();
+        let listen_addr = endpoint.local_addr().unwrap();
+
+        // Local TCP echo server (reads a message and echoes it back).
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_echo_addr = tcp_listener.local_addr().unwrap();
+        let tcp_echo = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Local UDP echo server.
+        let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_sock.local_addr().unwrap();
+        let udp_echo = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+                let _ = udp_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let make_router = |allow: Vec<SocketAddr>| {
+            let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(
+                serde_json::json!([{"tag": "direct", "protocol": "freedom"}]),
+            )
+            .unwrap();
+            Router::new(
+                crate::routing::RoutingConfig::default(),
+                outbounds,
+                Some(allow),
+                None,
+            )
+            .unwrap()
+        };
+        let backend = Arc::new(Backend::Native(make_router(vec![
+            tcp_echo_addr,
+            udp_echo_addr,
+        ])));
+        let traffic = Arc::new(Traffic::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tasks = inbound.start_bound(&[endpoint], backend, traffic, shutdown_rx);
+
+        let outbound = TuicOutbound::new(TuicOutboundConfig {
+            server: "127.0.0.1".to_owned(),
+            port: listen_addr.port(),
+            uuid,
+            password,
+            sni: "localhost".to_owned(),
+            alpn: vec!["h3".to_owned(), "tuic".to_owned()],
+            congestion_control: CongestionControl::Bbr,
+            udp_relay_mode: relay_mode,
+            zero_rtt_handshake: zero_rtt,
+            heartbeat_secs: 0,
+            max_idle_time_secs: 15,
+            allow_insecure: false,
+            pinned_sha256: vec![pin],
+            mark: 0,
+            device: String::new(),
+            strategy: crate::address::Strategy::default(),
+        })
+        .unwrap();
+
+        let router = make_router(vec![listen_addr]);
+        let tcp_target = Target::socket(tcp_echo_addr);
+        let udp_target = Target::socket(udp_echo_addr);
+
+        // Two passes: on pass 2 (after reset_connections), zero_rtt=true exercises
+        // real TLS 1.3 session ticket resumption and `into_0rtt()`.
+        for pass in 0..2 {
+            if pass == 1 {
+                // Give the server a brief moment to deliver NewSessionTicket on pass 0.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                outbound.reset_connections();
+            }
+
+            // TCP roundtrip (also tests pipelined header+payload on handle_inbound_tcp).
+            let mut stream = outbound.tcp(&router, &tcp_target).await.unwrap();
+            let msg = format!("hello-tuic-pass-{pass}-zero-rtt-{zero_rtt}");
+            stream.write_all(msg.as_bytes()).await.unwrap();
+            let mut echoed = vec![0u8; msg.len()];
+            timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(echoed, msg.as_bytes());
+            drop(stream);
+
+            // UDP roundtrip: multiple packets to exercise udp::Direct bypass + fragmented packet.
+            let (udp_sess, mut udp_rx) = outbound.udp(&router).await.unwrap();
+            for seq in 0..4u8 {
+                let payload = Bytes::from(vec![0xA0 + seq; 128]);
+                udp_sess.send(&udp_target, payload.clone()).await.unwrap();
+                let (from, reply) = timeout(Duration::from_secs(5), udp_rx.recv())
+                    .await
+                    .unwrap()
+                    .expect("udp reply");
+                assert_eq!(from, Address::Socket(udp_echo_addr));
+                assert_eq!(reply, payload);
+            }
+            // Fragmented UDP packet (> max datagram / 1500).
+            let big = Bytes::from(vec![0x5Cu8; 2400]);
+            udp_sess.send(&udp_target, big.clone()).await.unwrap();
+            let (from, reply) = timeout(Duration::from_secs(5), udp_rx.recv())
+                .await
+                .unwrap()
+                .expect("fragmented udp reply");
+            assert_eq!(from, Address::Socket(udp_echo_addr));
+            assert_eq!(reply, big);
+            udp_sess.dissociate().await.unwrap();
+        }
+
+        let _ = shutdown_tx.send(true);
+        tcp_echo.abort();
+        udp_echo.abort();
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn tuic_roundtrip_1rtt_and_0rtt_native_and_quic() {
+        run_tuic_roundtrip_case(false, UdpRelayMode::Native).await;
+        run_tuic_roundtrip_case(true, UdpRelayMode::Native).await;
+        run_tuic_roundtrip_case(true, UdpRelayMode::Quic).await;
     }
 }

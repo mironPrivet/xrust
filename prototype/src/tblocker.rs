@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,30 @@ impl PaddedAtomicU16 {
     }
 }
 
+#[repr(align(128))]
+struct PaddedAtomicU64(AtomicU64);
+
+impl PaddedAtomicU64 {
+    const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    #[inline]
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    #[inline]
+    fn store(&self, value: u64, ordering: Ordering) {
+        self.0.store(value, ordering);
+    }
+
+    #[inline]
+    fn fetch_or(&self, mask: u64, ordering: Ordering) -> u64 {
+        self.0.fetch_or(mask, ordering)
+    }
+}
+
 #[inline]
 fn mix64(mut x: u64) -> u64 {
     x ^= x >> 33;
@@ -180,33 +204,106 @@ fn mix64(mut x: u64) -> u64 {
     x
 }
 
+/// Computes a 2-bit bloom mask inside a 64-bit word from independent high bits of `h`
+/// (the low 4 bits select the shard index).
 #[inline]
-fn ip_shard(ip: IpAddr) -> usize {
-    let h = match ip {
+fn bloom_mask_from_hash(h: u64) -> u64 {
+    let b1 = ((h >> 16) & 63) as u32;
+    let mut b2 = ((h >> 22) & 63) as u32;
+    if b2 == b1 {
+        b2 = (b2 + 1) & 63;
+    }
+    (1u64 << b1) | (1u64 << b2)
+}
+
+#[inline]
+fn ip_hash(ip: IpAddr) -> u64 {
+    match ip {
         IpAddr::V4(v4) => mix64(u32::from(v4) as u64),
         IpAddr::V6(v6) => {
             let bits = u128::from(v6);
             mix64((bits as u64) ^ ((bits >> 64) as u64))
         }
-    };
-    (h as usize) & (BAN_SHARDS - 1)
+    }
 }
 
 #[inline]
-fn email_shard(email: &str) -> usize {
+fn ip_shard_and_bloom(ip: IpAddr) -> (usize, u64) {
+    let h = ip_hash(ip);
+    ((h as usize) & (BAN_SHARDS - 1), bloom_mask_from_hash(h))
+}
+
+#[cfg(test)]
+#[inline]
+fn ip_shard(ip: IpAddr) -> usize {
+    (ip_hash(ip) as usize) & (BAN_SHARDS - 1)
+}
+
+#[inline]
+fn email_hash(email: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in email.as_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    (mix64(hash) as usize) & (BAN_SHARDS - 1)
+    mix64(hash)
 }
 
 #[inline]
-fn id_shard(id: Uuid) -> usize {
+fn email_shard_and_bloom(email: &str) -> (usize, u64) {
+    let h = email_hash(email);
+    ((h as usize) & (BAN_SHARDS - 1), bloom_mask_from_hash(h))
+}
+
+#[cfg(test)]
+#[inline]
+fn email_shard(email: &str) -> usize {
+    (email_hash(email) as usize) & (BAN_SHARDS - 1)
+}
+
+#[inline]
+fn id_hash(id: Uuid) -> u64 {
     let bits = id.as_u128();
-    let h = mix64((bits as u64) ^ ((bits >> 64) as u64));
-    (h as usize) & (BAN_SHARDS - 1)
+    mix64((bits as u64) ^ ((bits >> 64) as u64))
+}
+
+#[inline]
+fn id_shard_and_bloom(id: Uuid) -> (usize, u64) {
+    let h = id_hash(id);
+    ((h as usize) & (BAN_SHARDS - 1), bloom_mask_from_hash(h))
+}
+
+#[cfg(test)]
+#[inline]
+fn id_shard(id: Uuid) -> usize {
+    (id_hash(id) as usize) & (BAN_SHARDS - 1)
+}
+
+#[inline]
+fn recompute_ip_bloom(entries: &HashMap<IpAddr, Instant>) -> u64 {
+    let mut mask = 0u64;
+    for &ip in entries.keys() {
+        mask |= bloom_mask_from_hash(ip_hash(ip));
+    }
+    mask
+}
+
+#[inline]
+fn recompute_email_bloom(entries: &HashMap<String, Instant>) -> u64 {
+    let mut mask = 0u64;
+    for email in entries.keys() {
+        mask |= bloom_mask_from_hash(email_hash(email));
+    }
+    mask
+}
+
+#[inline]
+fn recompute_id_bloom(entries: &HashMap<Uuid, Instant>) -> u64 {
+    let mut mask = 0u64;
+    for &id in entries.keys() {
+        mask |= bloom_mask_from_hash(id_hash(id));
+    }
+    mask
 }
 
 struct ShardTable<K> {
@@ -224,30 +321,38 @@ impl<K> Default for ShardTable<K> {
 }
 
 impl<K> ShardTable<K> {
-    fn maybe_sweep(&mut self, now: Instant) {
+    /// Returns `true` if at least one expired entry was removed.
+    fn maybe_sweep(&mut self, now: Instant) -> bool {
         if self
             .last_sweep
             .is_some_and(|prev| now.saturating_duration_since(prev) < SWEEP_MIN_INTERVAL)
         {
-            return;
+            return false;
         }
-        self.sweep(now);
+        self.sweep(now)
     }
 
-    fn sweep(&mut self, now: Instant) {
+    /// Returns `true` if at least one expired entry was removed.
+    fn sweep(&mut self, now: Instant) -> bool {
+        let before = self.entries.len();
         self.entries.retain(|_, until| *until > now);
         self.last_sweep = Some(now);
+        self.entries.len() != before
     }
 }
 
 #[repr(align(128))]
 struct BanShard<K> {
+    /// Per-shard 64-bit 2-hash bloom filter on its own 128-byte cache line so
+    /// lock-free negative lookups never false-share with `RwLock` reader counts.
+    bloom: PaddedAtomicU64,
     lock: RwLock<ShardTable<K>>,
 }
 
 impl<K> Default for BanShard<K> {
     fn default() -> Self {
         Self {
+            bloom: PaddedAtomicU64::new(0),
             lock: RwLock::new(ShardTable::default()),
         }
     }
@@ -329,9 +434,16 @@ impl BanRegistry {
                 }
                 let mut guard = shard.write();
                 let was_nonempty = !guard.entries.is_empty();
-                guard.sweep(now);
-                if was_nonempty && guard.entries.is_empty() {
-                    self.ip_nonempty_mask.clear_bit(idx);
+                let removed = guard.sweep(now);
+                if guard.entries.is_empty() {
+                    shard.bloom.store(0, Ordering::Release);
+                    if was_nonempty {
+                        self.ip_nonempty_mask.clear_bit(idx);
+                    }
+                } else if removed {
+                    shard
+                        .bloom
+                        .store(recompute_ip_bloom(&guard.entries), Ordering::Release);
                 }
             }
         }
@@ -342,9 +454,16 @@ impl BanRegistry {
                 }
                 let mut guard = shard.write();
                 let was_nonempty = !guard.entries.is_empty();
-                guard.sweep(now);
-                if was_nonempty && guard.entries.is_empty() {
-                    self.email_nonempty_mask.clear_bit(idx);
+                let removed = guard.sweep(now);
+                if guard.entries.is_empty() {
+                    shard.bloom.store(0, Ordering::Release);
+                    if was_nonempty {
+                        self.email_nonempty_mask.clear_bit(idx);
+                    }
+                } else if removed {
+                    shard
+                        .bloom
+                        .store(recompute_email_bloom(&guard.entries), Ordering::Release);
                 }
             }
         }
@@ -355,9 +474,16 @@ impl BanRegistry {
                 }
                 let mut guard = shard.write();
                 let was_nonempty = !guard.entries.is_empty();
-                guard.sweep(now);
-                if was_nonempty && guard.entries.is_empty() {
-                    self.id_nonempty_mask.clear_bit(idx);
+                let removed = guard.sweep(now);
+                if guard.entries.is_empty() {
+                    shard.bloom.store(0, Ordering::Release);
+                    if was_nonempty {
+                        self.id_nonempty_mask.clear_bit(idx);
+                    }
+                } else if removed {
+                    shard
+                        .bloom
+                        .store(recompute_id_bloom(&guard.entries), Ordering::Release);
                 }
             }
         }
@@ -370,11 +496,15 @@ impl BanRegistry {
             return false;
         }
         let ip = ip.to_canonical();
-        let idx = ip_shard(ip);
+        let (idx, bloom_mask) = ip_shard_and_bloom(ip);
         if (mask & (1u16 << idx)) == 0 {
             return false;
         }
-        self.ip_shards[idx]
+        let shard = &self.ip_shards[idx];
+        if (shard.bloom.load(Ordering::Acquire) & bloom_mask) != bloom_mask {
+            return false;
+        }
+        shard
             .read()
             .entries
             .get(&ip)
@@ -386,30 +516,36 @@ impl BanRegistry {
         if !email.is_empty() {
             let mask = self.email_nonempty_mask.load(Ordering::Acquire);
             if mask != 0 {
-                let idx = email_shard(email);
-                if (mask & (1u16 << idx)) != 0
-                    && self.email_shards[idx]
-                        .read()
-                        .entries
-                        .get(email)
-                        .is_some_and(|until| *until > Instant::now())
-                {
-                    return true;
+                let (idx, bloom_mask) = email_shard_and_bloom(email);
+                if (mask & (1u16 << idx)) != 0 {
+                    let shard = &self.email_shards[idx];
+                    if (shard.bloom.load(Ordering::Acquire) & bloom_mask) == bloom_mask
+                        && shard
+                            .read()
+                            .entries
+                            .get(email)
+                            .is_some_and(|until| *until > Instant::now())
+                    {
+                        return true;
+                    }
                 }
             }
         }
         if !id.is_nil() {
             let mask = self.id_nonempty_mask.load(Ordering::Acquire);
             if mask != 0 {
-                let idx = id_shard(id);
-                if (mask & (1u16 << idx)) != 0
-                    && self.id_shards[idx]
-                        .read()
-                        .entries
-                        .get(&id)
-                        .is_some_and(|until| *until > Instant::now())
-                {
-                    return true;
+                let (idx, bloom_mask) = id_shard_and_bloom(id);
+                if (mask & (1u16 << idx)) != 0 {
+                    let shard = &self.id_shards[idx];
+                    if (shard.bloom.load(Ordering::Acquire) & bloom_mask) == bloom_mask
+                        && shard
+                            .read()
+                            .entries
+                            .get(&id)
+                            .is_some_and(|until| *until > Instant::now())
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -429,14 +565,19 @@ impl BanRegistry {
         let ip = ip.to_canonical();
         let now = Instant::now();
         let until = now.checked_add(duration).unwrap_or(now + MAX_BAN);
-        let idx = ip_shard(ip);
+        let (idx, bloom_mask) = ip_shard_and_bloom(ip);
         let mut shard = self.ip_shards[idx].write();
         let was_empty = shard.entries.is_empty();
-        shard.maybe_sweep(now);
+        let mut swept = shard.maybe_sweep(now);
         if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD && !shard.entries.contains_key(&ip) {
             // Full shard: expired entries go now, not at the next 5 s window.
-            shard.sweep(now);
+            swept |= shard.sweep(now);
             if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD {
+                if swept {
+                    self.ip_shards[idx]
+                        .bloom
+                        .store(recompute_ip_bloom(&shard.entries), Ordering::Release);
+                }
                 drop(shard);
                 crate::log::warn("app/tblocker", "ban table full, IP ban dropped");
                 return;
@@ -454,6 +595,17 @@ impl BanRegistry {
                     changed = true;
                 }
             }
+        }
+        // Publish bloom bits with Release before exposing a newly non-empty shard
+        // bitmask so lock-free readers never observe a false negative.
+        if swept {
+            self.ip_shards[idx]
+                .bloom
+                .store(recompute_ip_bloom(&shard.entries), Ordering::Release);
+        } else {
+            self.ip_shards[idx]
+                .bloom
+                .fetch_or(bloom_mask, Ordering::Release);
         }
         let is_empty = shard.entries.is_empty();
         if was_empty && !is_empty {
@@ -481,15 +633,16 @@ impl BanRegistry {
         let mut changed = false;
         let mut dropped = false;
         if !email.is_empty() {
-            let idx = email_shard(email);
+            let (idx, bloom_mask) = email_shard_and_bloom(email);
             let mut shard = self.email_shards[idx].write();
             let was_empty = shard.entries.is_empty();
-            shard.maybe_sweep(now);
+            let mut swept = shard.maybe_sweep(now);
             if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD
                 && !shard.entries.contains_key(email)
             {
-                shard.sweep(now);
+                swept |= shard.sweep(now);
             }
+            let mut email_dropped = false;
             if let Some(slot) = shard.entries.get_mut(email) {
                 if until > *slot {
                     *slot = until;
@@ -500,6 +653,16 @@ impl BanRegistry {
                 changed = true;
             } else {
                 dropped = true;
+                email_dropped = true;
+            }
+            if swept {
+                self.email_shards[idx]
+                    .bloom
+                    .store(recompute_email_bloom(&shard.entries), Ordering::Release);
+            } else if !email_dropped {
+                self.email_shards[idx]
+                    .bloom
+                    .fetch_or(bloom_mask, Ordering::Release);
             }
             let is_empty = shard.entries.is_empty();
             if was_empty && !is_empty {
@@ -509,14 +672,15 @@ impl BanRegistry {
             }
         }
         if !id.is_nil() {
-            let idx = id_shard(id);
+            let (idx, bloom_mask) = id_shard_and_bloom(id);
             let mut shard = self.id_shards[idx].write();
             let was_empty = shard.entries.is_empty();
-            shard.maybe_sweep(now);
+            let mut swept = shard.maybe_sweep(now);
             if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD && !shard.entries.contains_key(&id)
             {
-                shard.sweep(now);
+                swept |= shard.sweep(now);
             }
+            let mut id_dropped = false;
             if let Some(slot) = shard.entries.get_mut(&id) {
                 if until > *slot {
                     *slot = until;
@@ -527,6 +691,16 @@ impl BanRegistry {
                 changed = true;
             } else {
                 dropped = true;
+                id_dropped = true;
+            }
+            if swept {
+                self.id_shards[idx]
+                    .bloom
+                    .store(recompute_id_bloom(&shard.entries), Ordering::Release);
+            } else if !id_dropped {
+                self.id_shards[idx]
+                    .bloom
+                    .fetch_or(bloom_mask, Ordering::Release);
             }
             let is_empty = shard.entries.is_empty();
             if was_empty && !is_empty {
@@ -575,6 +749,7 @@ impl BanRegistry {
             let was_nonempty = !guard.entries.is_empty();
             guard.entries.clear();
             guard.last_sweep = None;
+            shard.bloom.store(0, Ordering::Release);
             if was_nonempty {
                 self.ip_nonempty_mask.clear_bit(idx);
             }
@@ -584,6 +759,7 @@ impl BanRegistry {
             let was_nonempty = !guard.entries.is_empty();
             guard.entries.clear();
             guard.last_sweep = None;
+            shard.bloom.store(0, Ordering::Release);
             if was_nonempty {
                 self.email_nonempty_mask.clear_bit(idx);
             }
@@ -593,6 +769,7 @@ impl BanRegistry {
             let was_nonempty = !guard.entries.is_empty();
             guard.entries.clear();
             guard.last_sweep = None;
+            shard.bloom.store(0, Ordering::Release);
             if was_nonempty {
                 self.id_nonempty_mask.clear_bit(idx);
             }
@@ -1078,5 +1255,78 @@ mod tests {
 
         reg.clear();
         assert_eq!(reg.ip_nonempty_mask.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn per_shard_bloom_filter_rejects_non_banned_and_survives_expiry_and_collisions() {
+        assert_eq!(std::mem::align_of::<PaddedAtomicU64>(), 128);
+        assert_eq!(std::mem::size_of::<PaddedAtomicU64>(), 128);
+
+        let reg = BanRegistry::new();
+
+        // Pick a target shard and find two IPs in that shard whose 2-bit bloom masks overlap
+        // (sharing at least one bit) so we directly exercise bit-collision soundness on expiry.
+        let ip_stay = IpAddr::from([198, 51, 100, 1]);
+        let (target_shard, stay_mask) = ip_shard_and_bloom(ip_stay);
+        assert_eq!(stay_mask.count_ones(), 2);
+
+        let ip_expire_colliding = (2u32..100_000)
+            .map(|n| IpAddr::from([(10 + (n >> 16)) as u8, (n >> 8) as u8, n as u8, 7]))
+            .find(|&ip| {
+                let (s, m) = ip_shard_and_bloom(ip);
+                s == target_shard && (m & stay_mask) != 0 && m != stay_mask
+            })
+            .expect("colliding IP in same shard");
+        let (_, expire_mask) = ip_shard_and_bloom(ip_expire_colliding);
+
+        // Ban both: bloom must equal the union of their masks.
+        reg.ban_ip(ip_stay, Duration::from_secs(60));
+        reg.ban_ip(ip_expire_colliding, Duration::from_millis(1));
+        assert_eq!(
+            reg.ip_shards[target_shard].bloom.load(Ordering::Acquire),
+            stay_mask | expire_mask
+        );
+        assert!(reg.is_ip_banned(ip_stay));
+        assert!(reg.is_ip_banned(ip_expire_colliding));
+
+        // Verify >95% of non-banned IPs in the same shard are rejected lock-free by the bloom filter.
+        let mut same_shard_checked = 0usize;
+        let mut bloom_rejected = 0usize;
+        let bloom_now = reg.ip_shards[target_shard].bloom.load(Ordering::Acquire);
+        for n in 1u32..50_000 {
+            let probe = IpAddr::from([203, 0, (n >> 8) as u8, n as u8]);
+            let (s, m) = ip_shard_and_bloom(probe);
+            if s == target_shard {
+                same_shard_checked += 1;
+                if (bloom_now & m) != m {
+                    bloom_rejected += 1;
+                }
+                assert!(!reg.is_ip_banned(probe));
+                if same_shard_checked >= 1000 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard_checked, 1000);
+        assert!(
+            bloom_rejected >= 950,
+            "expected >=95% lock-free bloom rejection, got {bloom_rejected}/{same_shard_checked}"
+        );
+
+        // Let the colliding IP expire and sweep: bloom must recompute to exact `stay_mask`,
+        // clearing the non-shared bit while preserving the shared bit (zero false negatives).
+        std::thread::sleep(Duration::from_millis(5));
+        reg.sweep_expired();
+        assert_eq!(
+            reg.ip_shards[target_shard].bloom.load(Ordering::Acquire),
+            stay_mask
+        );
+        assert!(reg.is_ip_banned(ip_stay));
+        assert!(!reg.is_ip_banned(ip_expire_colliding));
+
+        // Clear resets every shard's bloom filter to 0.
+        reg.clear();
+        assert_eq!(reg.ip_shards[target_shard].bloom.load(Ordering::Acquire), 0);
+        assert!(!reg.is_ip_banned(ip_stay));
     }
 }

@@ -204,7 +204,45 @@ pub enum Link {
 }
 
 /// The response, once its headers say the request was taken.
-pub type Answer = Boxed<Result<Download>>;
+/// Uses a concrete zero-allocation variant on the HTTP/2 hot path and falls
+/// back to a boxed future for HTTP/1.1 and HTTP/3 whose underlying response
+/// APIs return unnameable `impl Future` types.
+pub enum Answer {
+    H2 {
+        response: h2::client::ResponseFuture,
+        meta: Option<(Arc<Received>, Arc<Slot>, Arc<StreamGuard>)>,
+    },
+    Boxed(Boxed<Result<Download>>),
+}
+
+impl Future for Answer {
+    type Output = Result<Download>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::H2 { response, meta } => {
+                let response = match ready!(Pin::new(response).poll(cx)) {
+                    Ok(response) => response,
+                    Err(err) => {
+                        *meta = None;
+                        return Poll::Ready(Err(err.into()));
+                    }
+                };
+                let (received, slot, guard) = match meta.take() {
+                    Some(meta) => meta,
+                    None => return Poll::Ready(Err(anyhow!("Answer polled after completion"))),
+                };
+                if let Err(err) = accepted(response.status()) {
+                    return Poll::Ready(Err(err));
+                }
+                let mut body = response.into_body();
+                let window = crate::bdp::StreamWindow::open(body.flow_control(), &received);
+                Poll::Ready(Ok(Download::H2(body, received, slot, guard, window)))
+            }
+            Self::Boxed(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
 
 /// An HTTP/1.1 request body.
 pub enum Outgoing {
@@ -259,13 +297,17 @@ impl Upload {
         match self {
             Self::H2(stream, _) => {
                 while !data.is_empty() {
-                    stream.reserve_capacity(data.len());
-                    while stream.capacity() == 0 {
-                        std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                    let mut cap = stream.capacity();
+                    if cap < data.len() {
+                        stream.reserve_capacity(data.len());
+                        cap = stream.capacity();
+                    }
+                    while cap == 0 {
+                        cap = std::future::poll_fn(|cx| stream.poll_capacity(cx))
                             .await
                             .ok_or_else(broken)??;
                     }
-                    let size = stream.capacity().min(data.len());
+                    let size = cap.min(data.len());
                     stream.send_data(data.split_to(size), false)?;
                 }
                 Ok(())
@@ -503,6 +545,87 @@ pub(crate) async fn h2_open_direct(
     Ok((download, stream, slot))
 }
 
+pub(crate) type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+pub(crate) type H3SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+
+/// Direct HTTP/3 response reader for zero-duplex client XHTTP tunnels.
+pub(crate) struct H3Download {
+    state: H3DownloadState,
+}
+
+enum H3DownloadState {
+    Waiting(Boxed<Result<H3RecvStream>>),
+    Body(H3RecvStream),
+    Done,
+}
+
+impl H3Download {
+    pub(crate) fn new(mut recv: H3RecvStream) -> Self {
+        let fut = Box::pin(async move {
+            let response = recv.recv_response().await?;
+            accepted(response.status())?;
+            Ok(recv)
+        });
+        Self {
+            state: H3DownloadState::Waiting(fut),
+        }
+    }
+
+    pub(crate) fn poll_next_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        loop {
+            match &mut self.state {
+                H3DownloadState::Waiting(fut) => match ready!(fut.as_mut().poll(cx)) {
+                    Ok(recv) => self.state = H3DownloadState::Body(recv),
+                    Err(err) => {
+                        self.state = H3DownloadState::Done;
+                        return Poll::Ready(Err(io::Error::other(err)));
+                    }
+                },
+                H3DownloadState::Body(body) => match ready!(body.poll_recv_data(cx)) {
+                    Ok(Some(mut chunk)) => {
+                        if !chunk.has_remaining() {
+                            continue;
+                        }
+                        return Poll::Ready(Ok(Some(chunk.copy_to_bytes(chunk.remaining()))));
+                    }
+                    Ok(None) => {
+                        self.state = H3DownloadState::Done;
+                        return Poll::Ready(Ok(None));
+                    }
+                    Err(err) if err.is_h3_no_error() => {
+                        self.state = H3DownloadState::Done;
+                        return Poll::Ready(Ok(None));
+                    }
+                    Err(err) => {
+                        self.state = H3DownloadState::Done;
+                        return Poll::Ready(Err(io::Error::other(err)));
+                    }
+                },
+                H3DownloadState::Done => return Poll::Ready(Ok(None)),
+            }
+        }
+    }
+}
+
+pub(crate) async fn h3_open_direct(
+    sender: &h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    request: Request<()>,
+    end: bool,
+) -> Result<(H3Download, Option<H3SendStream>)> {
+    let stream = sender.clone().send_request(request).await?;
+    let (mut send, recv) = stream.split();
+    let upload = if end {
+        send.finish().await?;
+        None
+    } else {
+        Some(send)
+    };
+    Ok((H3Download::new(recv), upload))
+}
+
 async fn h2_open(
     connections: &Arc<Connections>,
     request: Request<()>,
@@ -520,13 +643,10 @@ async fn h2_open(
     let (response, stream) = sender.send_request(request, end)?;
     let guard = received.track_stream();
     let upload = Upload::H2(stream, slot.clone());
-    let answer = Box::pin(async move {
-        let response = response.await?;
-        accepted(response.status())?;
-        let mut body = response.into_body();
-        let window = crate::bdp::StreamWindow::open(body.flow_control(), &received);
-        Ok(Download::H2(body, received, slot, guard, window))
-    });
+    let answer = Answer::H2 {
+        response,
+        meta: Some((received, slot, guard)),
+    };
     Ok((answer, upload))
 }
 
@@ -575,12 +695,12 @@ impl Link {
                     .headers_mut()
                     .insert(CONNECTION, HeaderValue::from_static("close"));
                 let response = sender.send_request(request);
-                let answer = Box::pin(async move {
+                let answer = Answer::Boxed(Box::pin(async move {
                     let response = response.await?;
                     accepted(response.status())?;
                     drop(sender);
                     Ok(Download::H1(response.into_body()))
-                });
+                }));
                 Ok((answer, upload))
             }
             Self::H3 { sender, .. } => {
@@ -592,11 +712,11 @@ impl Link {
                     send.finish().await?;
                     None
                 };
-                let answer = Box::pin(async move {
+                let answer = Answer::Boxed(Box::pin(async move {
                     let response = receive.recv_response().await?;
                     accepted(response.status())?;
                     Ok(Download::H3(receive))
-                });
+                }));
                 Ok((answer, upload))
             }
         }
@@ -618,7 +738,7 @@ impl Link {
                 let body = Outgoing::Full((!data.is_empty()).then_some(data));
                 let request = origin_form(request, body)?;
                 let (dial, idle) = (dial.clone(), idle.clone());
-                Ok(Box::pin(h1_post(dial, idle, request)))
+                Ok(Answer::Boxed(Box::pin(h1_post(dial, idle, request))))
             }
             Self::H3 { .. } => {
                 let (answer, upload) = self.open(request, !data.is_empty()).await?;
@@ -766,5 +886,13 @@ mod tests {
         assert_eq!(sent.headers()["host"], "a.test:8443");
         assert_eq!(sent.headers().get_all("cookie").iter().count(), 1);
         assert_eq!(sent.headers()["cookie"], "a=1; b=2");
+    }
+
+    #[test]
+    fn answer_and_h3_download_are_send_and_unpin() {
+        fn assert_future<T: Future<Output = Result<Download>> + Send + Unpin>() {}
+        fn assert_send_unpin<T: Send + Unpin>() {}
+        assert_future::<Answer>();
+        assert_send_unpin::<H3Download>();
     }
 }

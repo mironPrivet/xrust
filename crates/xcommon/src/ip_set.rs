@@ -24,6 +24,7 @@ struct Intervals<A: Copy + Ord> {
 }
 
 impl<A: Copy + Ord> Intervals<A> {
+    #[cfg(test)]
     #[inline]
     fn contains(&self, addr: A) -> bool {
         // Index of the last interval whose start is <= addr.
@@ -66,34 +67,62 @@ impl<A: Copy + Ord> Intervals<A> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum V4Index {
+    /// `/8` first-octet bucket offset table (256 buckets, ~1 KiB) for
+    /// medium tables (`256 <= v4.len() < 1024`).
+    Slash8(Box<[u32; 257]>),
+    /// `/12` bucket offset table (4096 buckets, ~16 KiB, fits in L1d) for
+    /// large tables (`v4.len() >= 1024`).
+    Slash12(Box<[u32; 4097]>),
+}
+
 /// Immutable IPv4 + IPv6 range set. Build with [`IpRangeSetBuilder`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IpRangeSet {
     v4: Intervals<u32>,
-    /// Optional `/8` first-octet bucket offset table built when `v4.len() >= 256`.
+    /// Optional prefix bucket offset table built when `v4.len() >= 256` (`/8`)
+    /// or `v4.len() >= 1024` (`/12`).
     ///
-    /// `offsets[b]` is the smallest index `i` with `v4.starts[i] >= (b << 24)`
-    /// (for `b in 0..256`), and `offsets[256] == v4.len()`.
+    /// For prefix length `P` (`8` or `12`, `buckets = 1 << P`, `shift = 32 - P`),
+    /// `offsets[b]` is the smallest index `i` with `v4.starts[i] >= (b << shift)`,
+    /// and `offsets[buckets] == v4.len()`.
     ///
     /// Because intervals are sorted and disjoint, for any address `a` with
-    /// `b = (a >> 24) as usize`:
-    /// - every `i < offsets[b]` has `starts[i] < (b << 24) <= a`,
-    /// - every `i >= offsets[b + 1]` has `starts[i] >= ((b + 1) << 24) > a`.
+    /// `b = (a >> shift) as usize`:
+    /// - every `i < offsets[b]` has `starts[i] < (b << shift) <= a`,
+    /// - every `i >= offsets[b + 1]` has `starts[i] >= ((b + 1) << shift) > a`.
     ///
     /// Therefore `offsets[b] + starts[offsets[b]..offsets[b + 1]].partition_point(|&s| s <= a)`
     /// equals `starts.partition_point(|&s| s <= a)` identically, including when
-    /// an interval starting in an earlier `/8` crosses into bucket `b` (in which
-    /// case `partition_point` returns `0` and `idx - 1 = offsets[b] - 1` points
-    /// directly to the unique crossing interval).
-    v4_index: Option<Box<[u32; 257]>>,
+    /// an interval starting in an earlier bucket crosses into bucket `b`.
+    v4_index: Option<V4Index>,
     v6: Intervals<u128>,
+    /// Optional `/12` (`addr >> 116`) 4096-bucket offset table built when
+    /// `v6.len() >= 256`.
+    v6_index: Option<Box<[u32; 4097]>>,
 }
 
 const V4_INDEX_THRESHOLD: usize = 256;
+const V4_INDEX12_THRESHOLD: usize = 1024;
+const V6_INDEX_THRESHOLD: usize = 256;
 
-fn build_v4_index(starts: &[u32]) -> Option<Box<[u32; 257]>> {
+fn build_v4_index(starts: &[u32]) -> Option<V4Index> {
     if starts.len() < V4_INDEX_THRESHOLD {
         return None;
+    }
+    if starts.len() >= V4_INDEX12_THRESHOLD {
+        let mut offsets = Box::new([0u32; 4097]);
+        let mut idx = 0usize;
+        for (b, slot) in offsets.iter_mut().enumerate().take(4096) {
+            let prefix = (b as u32) << 20;
+            while idx < starts.len() && starts[idx] < prefix {
+                idx += 1;
+            }
+            *slot = idx as u32;
+        }
+        offsets[4096] = starts.len() as u32;
+        return Some(V4Index::Slash12(offsets));
     }
     let mut offsets = Box::new([0u32; 257]);
     let mut idx = 0usize;
@@ -105,6 +134,23 @@ fn build_v4_index(starts: &[u32]) -> Option<Box<[u32; 257]>> {
         *slot = idx as u32;
     }
     offsets[256] = starts.len() as u32;
+    Some(V4Index::Slash8(offsets))
+}
+
+fn build_v6_index(starts: &[u128]) -> Option<Box<[u32; 4097]>> {
+    if starts.len() < V6_INDEX_THRESHOLD {
+        return None;
+    }
+    let mut offsets = Box::new([0u32; 4097]);
+    let mut idx = 0usize;
+    for (b, slot) in offsets.iter_mut().enumerate().take(4096) {
+        let prefix = (b as u128) << 116;
+        while idx < starts.len() && starts[idx] < prefix {
+            idx += 1;
+        }
+        *slot = idx as u32;
+    }
+    offsets[4096] = starts.len() as u32;
     Some(offsets)
 }
 
@@ -120,13 +166,32 @@ impl IpRangeSet {
 
     #[inline]
     fn v4_partition_point(&self, addr: u32) -> usize {
-        if let Some(offsets) = self.v4_index.as_deref() {
-            let bucket = (addr >> 24) as usize;
+        match self.v4_index.as_ref() {
+            Some(V4Index::Slash12(offsets)) => {
+                let bucket = (addr >> 20) as usize;
+                let lo = offsets[bucket] as usize;
+                let hi = offsets[bucket + 1] as usize;
+                lo + self.v4.starts[lo..hi].partition_point(|&start| start <= addr)
+            }
+            Some(V4Index::Slash8(offsets)) => {
+                let bucket = (addr >> 24) as usize;
+                let lo = offsets[bucket] as usize;
+                let hi = offsets[bucket + 1] as usize;
+                lo + self.v4.starts[lo..hi].partition_point(|&start| start <= addr)
+            }
+            None => self.v4.starts.partition_point(|&start| start <= addr),
+        }
+    }
+
+    #[inline]
+    fn v6_partition_point(&self, addr: u128) -> usize {
+        if let Some(offsets) = self.v6_index.as_deref() {
+            let bucket = (addr >> 116) as usize;
             let lo = offsets[bucket] as usize;
             let hi = offsets[bucket + 1] as usize;
-            lo + self.v4.starts[lo..hi].partition_point(|&start| start <= addr)
+            lo + self.v6.starts[lo..hi].partition_point(|&start| start <= addr)
         } else {
-            self.v4.starts.partition_point(|&start| start <= addr)
+            self.v6.starts.partition_point(|&start| start <= addr)
         }
     }
 
@@ -147,7 +212,9 @@ impl IpRangeSet {
 
     #[inline]
     pub fn contains_v6(&self, addr: Ipv6Addr) -> bool {
-        self.v6.contains(u128::from(addr))
+        let a = u128::from(addr);
+        let idx = self.v6_partition_point(a);
+        idx > 0 && a <= self.v6.ends[idx - 1]
     }
 
     /// True iff every address of `net` is in the set.
@@ -160,7 +227,7 @@ impl IpRangeSet {
             }
             IpNet::V6(v6) => {
                 let (start, end) = v6_bounds(v6);
-                let idx = self.v6.starts.partition_point(|&s| s <= start);
+                let idx = self.v6_partition_point(start);
                 idx > 0 && end <= self.v6.ends[idx - 1]
             }
         }
@@ -183,11 +250,19 @@ impl IpRangeSet {
         (self.v4.len(), self.v6.len())
     }
 
-    /// Heap bytes held by the interval arrays and optional IPv4 `/8` index.
+    /// Heap bytes held by the interval arrays and optional prefix indices.
     pub fn heap_bytes(&self) -> usize {
+        let v4_idx_bytes = match self.v4_index {
+            Some(V4Index::Slash8(_)) => std::mem::size_of::<[u32; 257]>(),
+            Some(V4Index::Slash12(_)) => std::mem::size_of::<[u32; 4097]>(),
+            None => 0,
+        };
+        let v6_idx_bytes =
+            usize::from(self.v6_index.is_some()) * std::mem::size_of::<[u32; 4097]>();
         self.v4.len() * 2 * std::mem::size_of::<u32>()
             + self.v6.len() * 2 * std::mem::size_of::<u128>()
-            + usize::from(self.v4_index.is_some()) * std::mem::size_of::<[u32; 257]>()
+            + v4_idx_bytes
+            + v6_idx_bytes
     }
 }
 
@@ -276,7 +351,13 @@ impl IpRangeSetBuilder {
         let v4 = Intervals::from_unsorted(self.v4, |a| a.checked_add(1));
         let v4_index = build_v4_index(&v4.starts);
         let v6 = Intervals::from_unsorted(self.v6, |a| a.checked_add(1));
-        IpRangeSet { v4, v4_index, v6 }
+        let v6_index = build_v6_index(&v6.starts);
+        IpRangeSet {
+            v4,
+            v4_index,
+            v6,
+            v6_index,
+        }
     }
 }
 
@@ -688,5 +769,114 @@ mod tests {
                 "addr {addr:#010x}"
             );
         }
+    }
+
+    #[test]
+    fn v4_slash12_index_handles_cross_bucket_and_boundaries() {
+        let mut builder = IpRangeSetBuilder::new();
+        // Cross-/12 intervals including 0.0.0.0 and 255.255.255.255.
+        builder.add_v4_range(0, 0x0000_00ff);
+        builder.add_v4_range(0x0100_0000, 0x015f_ffff); // spans 6 /12 buckets
+        builder.add_v4_range(0x0a08_0000, 0x0a24_0000); // partial start & end across /12
+        builder.add_v4_range(0xffe0_0000, u32::MAX);
+
+        for i in 0..1100u32 {
+            let bucket = 0x200 + (i % 3000);
+            let sub = (i / 3000) * 16 + 1;
+            let start = (bucket << 20) | (sub << 8);
+            builder.add_v4_range(start, start + 15);
+        }
+
+        let set = builder.build();
+        assert!(set.interval_counts().0 >= V4_INDEX12_THRESHOLD);
+        assert!(matches!(set.v4_index, Some(V4Index::Slash12(_))));
+        assert_eq!(
+            set.heap_bytes(),
+            set.interval_counts().0 * 2 * std::mem::size_of::<u32>()
+                + std::mem::size_of::<[u32; 4097]>()
+        );
+
+        let check = |addr: u32| {
+            assert_eq!(
+                set.contains_v4(Ipv4Addr::from(addr)),
+                set.v4.contains(addr),
+                "v4 /12 mismatch at {addr:#010x}"
+            );
+        };
+        for b in 0..4096u32 {
+            let base = b << 20;
+            check(base);
+            check(base.saturating_sub(1));
+            check(base | 0x000f_ffff);
+        }
+        for i in 0..set.v4.len() {
+            let s = set.v4.starts[i];
+            let e = set.v4.ends[i];
+            check(s.saturating_sub(1));
+            check(s);
+            check(e);
+            check(e.saturating_add(1));
+        }
+        assert!(set.covers("1.16.0.0/12".parse().unwrap()));
+        assert!(!set.covers("10.0.0.0/12".parse().unwrap()));
+    }
+
+    #[test]
+    fn v6_slash12_index_handles_cross_bucket_and_boundaries() {
+        let mut builder = IpRangeSetBuilder::new();
+        builder.add_v6_range(0, 0x0000_00ff);
+        builder.add_v6_range(
+            0x2001_0000u128 << 96,
+            (0x2003_ffffu128 << 96) | ((1u128 << 96) - 1),
+        );
+        builder.add_v6_range(0x2400_8000u128 << 96, 0x2402_4000u128 << 96);
+        builder.add_v6_range(0xffe0_0000u128 << 96, u128::MAX);
+
+        for i in 0..300u128 {
+            let bucket = 0x260 + (i % 500);
+            let sub = (i / 500) * 4 + 1;
+            let start = (bucket << 116) | (sub << 64);
+            builder.add_v6_range(start, start + 0xffff);
+        }
+
+        let set = builder.build();
+        assert!(set.interval_counts().1 >= V6_INDEX_THRESHOLD);
+        assert!(set.v6_index.is_some());
+        assert_eq!(
+            set.heap_bytes(),
+            set.interval_counts().1 * 2 * std::mem::size_of::<u128>()
+                + std::mem::size_of::<[u32; 4097]>()
+        );
+
+        let check = |addr: u128| {
+            assert_eq!(
+                set.contains_v6(Ipv6Addr::from(addr)),
+                set.v6.contains(addr),
+                "v6 /12 mismatch at {addr:#034x}"
+            );
+        };
+        for b in [
+            0u128, 1, 0x200, 0x201, 0x240, 0x241, 0x260, 0x400, 0xffe, 0xfff,
+        ] {
+            let base = b << 116;
+            check(base);
+            check(base.saturating_sub(1));
+            check(base.saturating_add(1));
+            let top = base | ((1u128 << 116) - 1);
+            check(top);
+            check(top.saturating_sub(1));
+            check(top.saturating_add(1));
+        }
+        for i in 0..set.v6.len() {
+            let s = set.v6.starts[i];
+            let e = set.v6.ends[i];
+            check(s.saturating_sub(1));
+            check(s);
+            check(e);
+            check(e.saturating_add(1));
+        }
+        assert!(set.covers("2001::/16".parse().unwrap()));
+        assert!(!set.covers("2400::/12".parse().unwrap()));
+        assert!(set.covers("ffe0::/12".parse().unwrap()));
     }
 }

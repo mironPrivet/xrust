@@ -17,10 +17,10 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -70,16 +70,26 @@ pub const MAX_APP_DATA_CHUNK: usize = MAX_TLS_RECORD_PAYLOAD - HMAC_TAG_LEN;
 /// Maximum TLS record length accepted from the wire (16 KiB + 256 bytes AEAD/overhead slack).
 const MAX_WIRE_RECORD_LEN: usize = MAX_TLS_RECORD_PAYLOAD + 256;
 
-/// Read-ahead buffer capacity for `ShadowTlsStream` (holds multiple 16 KiB TLS records per read).
-const READ_AHEAD_CAPACITY: usize = 64 * 1024;
+/// Read-ahead buffer capacity for `ShadowTlsStream` (128 KiB fits 7+ full 16,389-byte
+/// ShadowTLS records without mid-record `memmove` on 64 KiB batches).
+const READ_AHEAD_CAPACITY: usize = 128 * 1024;
+
+/// Prefix length per ShadowTLS v3 ApplicationData record: 5B TLS header + 4B HMAC tag.
+const RECORD_PREFIX_LEN: usize = TLS_RECORD_HEADER_LEN + HMAC_TAG_LEN;
+
+/// Maximum records framed per vectored write batch (4 * 16,380 = 65,520 B plaintext).
+const MAX_WRITE_RECORDS: usize = 4;
+
+/// Maximum `IoSlice` entries per vectored write batch (up to 4 headers + 12 payload slices).
+const MAX_WRITE_IOV: usize = 16;
 
 /// Initial write buffer capacity for `ShadowTlsStream` (one max-sized TLS record).
 const WRITE_BUF_CAPACITY: usize = TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_PAYLOAD;
 
 /// Thread-local buffer pool bounds for `ShadowTlsStream` read/write buffers.
 const BUF_POOL_LIMIT: usize = 32;
-const MAX_POOLED_READ_CAP: usize = 128 * 1024;
-const MAX_POOLED_WRITE_CAP: usize = 64 * 1024;
+const MAX_POOLED_READ_CAP: usize = 256 * 1024;
+const MAX_POOLED_WRITE_CAP: usize = 128 * 1024;
 
 thread_local! {
     static READ_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
@@ -308,22 +318,74 @@ impl ShadowTlsOutboundConfig {
 // HMAC-SHA1 primitives (SessionID + per-record chaining)
 // ---------------------------------------------------------------------------
 
-/// Computes the 4-byte truncated `HMAC-SHA1` using a precomputed [`hmac::Key`].
-fn hmac_sha1_tag4_with_key(key: &hmac::Key, data: &[u8]) -> [u8; HMAC_TAG_LEN] {
-    let tag = hmac::sign(key, data);
-    let mut out = [0u8; HMAC_TAG_LEN];
-    out.copy_from_slice(&tag.as_ref()[..HMAC_TAG_LEN]);
-    out
+/// SHA-1 compression block size in bytes (RFC 2104).
+const SHA1_BLOCK_LEN: usize = 64;
+
+/// Precomputed HMAC-SHA1 key state storing `SHA1(K_padded ^ 0x36)` and
+/// `SHA1(K_padded ^ 0x5c)` so per-connection and per-record HMAC operations
+/// need only a lightweight stack clone of `sha1::Sha1` (zero heap / FFI overhead).
+#[derive(Clone)]
+pub struct ShadowTlsHmacKey {
+    inner_base: Sha1,
+    outer_base: Sha1,
+}
+
+impl std::fmt::Debug for ShadowTlsHmacKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsHmacKey").finish_non_exhaustive()
+    }
+}
+
+impl ShadowTlsHmacKey {
+    /// Precomputes the inner and outer padded SHA-1 states for `key`.
+    pub fn new(key: &[u8]) -> Self {
+        let mut key_block = [0u8; SHA1_BLOCK_LEN];
+        if key.len() > SHA1_BLOCK_LEN {
+            let digest = Sha1::digest(key);
+            key_block[..digest.len()].copy_from_slice(&digest);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad = [0x36u8; SHA1_BLOCK_LEN];
+        let mut opad = [0x5cu8; SHA1_BLOCK_LEN];
+        for i in 0..SHA1_BLOCK_LEN {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+
+        let mut inner_base = Sha1::new();
+        inner_base.update(ipad);
+        let mut outer_base = Sha1::new();
+        outer_base.update(opad);
+
+        Self {
+            inner_base,
+            outer_base,
+        }
+    }
+
+    /// Computes the 4-byte truncated `HMAC-SHA1` of `data` using this precomputed key.
+    #[inline]
+    pub fn tag4(&self, data: &[u8]) -> [u8; HMAC_TAG_LEN] {
+        let mut inner = self.inner_base.clone();
+        inner.update(data);
+        ShadowTlsHmac::finalize_tag(&inner, &self.outer_base)
+    }
+}
+
+/// Computes the 4-byte truncated `HMAC-SHA1` using a precomputed [`ShadowTlsHmacKey`].
+fn hmac_sha1_tag4_with_key(key: &ShadowTlsHmacKey, data: &[u8]) -> [u8; HMAC_TAG_LEN] {
+    key.tag4(data)
 }
 
 /// Computes the 4-byte truncated `HMAC-SHA1(password, data)`.
 pub fn hmac_sha1_tag4(password: &str, data: &[u8]) -> [u8; HMAC_TAG_LEN] {
-    let key = hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
-    hmac_sha1_tag4_with_key(&key, data)
+    ShadowTlsHmacKey::new(password.as_bytes()).tag4(data)
 }
 
-/// Builds a 32-byte ShadowTLS v3 ClientHello SessionID using a precomputed [`hmac::Key`].
-fn build_session_id_with_key(key: &hmac::Key, nonce: &[u8; 28]) -> [u8; SESSION_ID_LEN] {
+/// Builds a 32-byte ShadowTLS v3 ClientHello SessionID using a precomputed [`ShadowTlsHmacKey`].
+fn build_session_id_with_key(key: &ShadowTlsHmacKey, nonce: &[u8; 28]) -> [u8; SESSION_ID_LEN] {
     let tag = hmac_sha1_tag4_with_key(key, nonce);
     let mut session_id = [0u8; SESSION_ID_LEN];
     session_id[..28].copy_from_slice(nonce);
@@ -342,7 +404,7 @@ pub fn build_session_id_with_nonce(password: &str, nonce: &[u8; 28]) -> [u8; SES
 }
 
 /// Generates a fresh random 32-byte ShadowTLS v3 ClientHello SessionID using a precomputed key.
-fn generate_session_id_with_key(key: &hmac::Key) -> Result<[u8; SESSION_ID_LEN]> {
+fn generate_session_id_with_key(key: &ShadowTlsHmacKey) -> Result<[u8; SESSION_ID_LEN]> {
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 28];
     rng.fill(&mut nonce)
@@ -374,50 +436,71 @@ pub fn compute_server_random_session_tag(
     server_random: &[u8; SERVER_RANDOM_LEN],
     session_id: &[u8],
 ) -> [u8; HMAC_TAG_LEN] {
-    let key = hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
-    let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(server_random);
-    ctx.update(session_id);
-    let tag = ctx.sign();
-    let mut out = [0u8; HMAC_TAG_LEN];
-    out.copy_from_slice(&tag.as_ref()[..HMAC_TAG_LEN]);
-    out
+    let mut hmac = ShadowTlsHmac::new(password, server_random);
+    hmac.sign_and_advance(session_id)
 }
 
 /// Rolling HMAC-SHA1 state used to authenticate ShadowTLS v3 ApplicationData records.
 ///
-/// Initialized with `HMAC-SHA1(key = password)` fed with `server_random`.
+/// Initialized with `HMAC-SHA1(key = password)` fed with `server_random`, using
+/// a precomputed invariant `outer_base = SHA1(K_padded ^ 0x5c)` and rolling
+/// `inner = SHA1(K_padded ^ 0x36 || stream...)`.
+///
 /// For each record payload:
-/// 1. `ctx.update(payload)`
-/// 2. `tag = ctx.clone().sign()[0..4]`
-/// 3. `ctx.update(&tag)`
+/// 1. `inner.update(payload)`
+/// 2. `tag = SHA1(outer_base || inner.clone().finalize())[0..4]`
+/// 3. `inner.update(&tag)`
 #[derive(Clone)]
 pub struct ShadowTlsHmac {
-    ctx: hmac::Context,
+    inner: Sha1,
+    outer_base: Sha1,
 }
 
 impl ShadowTlsHmac {
     /// Creates a new rolling HMAC state seeded with `password` and `server_random`.
     pub fn new(password: &str, server_random: &[u8; SERVER_RANDOM_LEN]) -> Self {
-        let key = hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
+        let key = ShadowTlsHmacKey::new(password.as_bytes());
         Self::with_key(&key, server_random)
     }
 
-    /// Creates a new rolling HMAC state from a precomputed [`hmac::Key`] and `server_random`.
-    pub fn with_key(key: &hmac::Key, server_random: &[u8; SERVER_RANDOM_LEN]) -> Self {
-        let mut ctx = hmac::Context::with_key(key);
-        ctx.update(server_random);
-        Self { ctx }
+    /// Creates a new rolling HMAC state from a precomputed [`ShadowTlsHmacKey`] and `server_random`.
+    pub fn with_key(key: &ShadowTlsHmacKey, server_random: &[u8; SERVER_RANDOM_LEN]) -> Self {
+        let mut inner = key.inner_base.clone();
+        inner.update(server_random);
+        Self {
+            inner,
+            outer_base: key.outer_base.clone(),
+        }
+    }
+
+    #[inline]
+    fn finalize_tag(inner: &Sha1, outer_base: &Sha1) -> [u8; HMAC_TAG_LEN] {
+        let inner_digest = inner.clone().finalize();
+        let mut outer = outer_base.clone();
+        outer.update(inner_digest);
+        let digest = outer.finalize();
+        [digest[0], digest[1], digest[2], digest[3]]
+    }
+
+    /// Feeds `data` into the rolling inner SHA-1 state without finalizing a tag.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finalizes the 4-byte tag for all data fed since the previous tag and
+    /// advances the rolling state by feeding the tag back in.
+    #[inline]
+    fn finalize_and_advance(&mut self) -> [u8; HMAC_TAG_LEN] {
+        let tag = Self::finalize_tag(&self.inner, &self.outer_base);
+        self.inner.update(tag);
+        tag
     }
 
     /// Computes the 4-byte tag for `payload` and advances the rolling state.
     pub fn sign_and_advance(&mut self, payload: &[u8]) -> [u8; HMAC_TAG_LEN] {
-        self.ctx.update(payload);
-        let digest = self.ctx.clone().sign();
-        let mut tag = [0u8; HMAC_TAG_LEN];
-        tag.copy_from_slice(&digest.as_ref()[..HMAC_TAG_LEN]);
-        self.ctx.update(&tag);
-        tag
+        self.inner.update(payload);
+        self.finalize_and_advance()
     }
 
     /// Verifies `expected_tag` against `payload` in constant time.
@@ -427,13 +510,12 @@ impl ShadowTlsHmac {
         expected_tag: &[u8; HMAC_TAG_LEN],
         payload: &[u8],
     ) -> bool {
-        let mut candidate = self.ctx.clone();
+        let mut candidate = self.inner.clone();
         candidate.update(payload);
-        let digest = candidate.clone().sign();
-        let computed = &digest.as_ref()[..HMAC_TAG_LEN];
+        let computed = Self::finalize_tag(&candidate, &self.outer_base);
         if bool::from(computed.ct_eq(expected_tag)) {
             candidate.update(expected_tag);
-            self.ctx = candidate;
+            self.inner = candidate;
             true
         } else {
             false
@@ -441,7 +523,7 @@ impl ShadowTlsHmac {
     }
 
     /// Verifies `expected_tag` against `payload` in constant time, advancing
-    /// `self.ctx` in place (1 `hmac::Context` clone instead of 2).
+    /// `self.inner` in place without saving a rollback snapshot.
     ///
     /// Use on post-handshake data streams where HMAC mismatch is fatal and
     /// terminates the stream without needing state rollback.
@@ -450,11 +532,10 @@ impl ShadowTlsHmac {
         expected_tag: &[u8; HMAC_TAG_LEN],
         payload: &[u8],
     ) -> bool {
-        self.ctx.update(payload);
-        let digest = self.ctx.clone().sign();
-        let computed = &digest.as_ref()[..HMAC_TAG_LEN];
+        self.inner.update(payload);
+        let computed = Self::finalize_tag(&self.inner, &self.outer_base);
         if bool::from(computed.ct_eq(expected_tag)) {
-            self.ctx.update(expected_tag);
+            self.inner.update(expected_tag);
             true
         } else {
             false
@@ -806,28 +887,6 @@ pub fn frame_app_data_record(
     dst.put_u16(record_len);
     dst.put_slice(&tag);
     dst.put_slice(payload);
-    Ok(())
-}
-
-fn frame_app_data_record_vec(
-    hmac: &mut ShadowTlsHmac,
-    payload: &[u8],
-    dst: &mut Vec<u8>,
-) -> Result<()> {
-    ensure!(
-        payload.len() <= MAX_APP_DATA_CHUNK,
-        "ApplicationData payload {} exceeds max chunk {}",
-        payload.len(),
-        MAX_APP_DATA_CHUNK
-    );
-    let tag = hmac.sign_and_advance(payload);
-    let record_len = (HMAC_TAG_LEN + payload.len()) as u16;
-    dst.reserve(TLS_RECORD_HEADER_LEN + HMAC_TAG_LEN + payload.len());
-    dst.push(TLS_CONTENT_APPLICATION_DATA);
-    dst.extend_from_slice(&TLS_RECORD_VERSION);
-    dst.extend_from_slice(&record_len.to_be_bytes());
-    dst.extend_from_slice(&tag);
-    dst.extend_from_slice(payload);
     Ok(())
 }
 
@@ -1236,96 +1295,267 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin + Send> ShadowTlsStream<S> {
+    fn poll_drain_encoded(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.encoded_write_buf.0.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.encoded_write_buf.0[self.write_pos..])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write ShadowTLS record to underlying stream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_pos += n;
+                }
+            }
+        }
+        if self.write_pos > 0 {
+            self.encoded_write_buf.0.clear();
+            self.write_pos = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write_slices(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        // Flush any pending encoded tail bytes first to avoid unbounded buffering.
+        match self.poll_drain_encoded(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+
+        if bufs.iter().all(|s| s.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+
+        // Fast path: underlying stream supports vectored writes. Frame up to
+        // `MAX_WRITE_RECORDS` (4 records = 65,520 B plaintext / 65,556 B wire)
+        // using stack headers and zero payload memcpy via `poll_write_vectored`.
+        if self.inner.is_write_vectored() {
+            let mut headers = [[0u8; RECORD_PREFIX_LEN]; MAX_WRITE_RECORDS];
+            let mut parts: [&[u8]; MAX_WRITE_IOV] = [&[]; MAX_WRITE_IOV];
+            let mut hdr_slots = [0usize; MAX_WRITE_RECORDS];
+            let mut num_records = 0usize;
+            let mut num_parts = 0usize;
+            let mut total_plain = 0usize;
+            let mut total_wire = 0usize;
+
+            let saved_inner = self.write_hmac.inner.clone();
+
+            let mut buf_idx = 0usize;
+            let mut buf_off = 0usize;
+            while num_records < MAX_WRITE_RECORDS && num_parts + 2 <= MAX_WRITE_IOV {
+                while buf_idx < bufs.len() && buf_off >= bufs[buf_idx].len() {
+                    buf_idx += 1;
+                    buf_off = 0;
+                }
+                if buf_idx >= bufs.len() {
+                    break;
+                }
+
+                let hdr_slot = num_parts;
+                num_parts += 1;
+                let mut rec_plain = 0usize;
+
+                while rec_plain < MAX_APP_DATA_CHUNK
+                    && num_parts < MAX_WRITE_IOV
+                    && buf_idx < bufs.len()
+                {
+                    let cur = &bufs[buf_idx][buf_off..];
+                    if cur.is_empty() {
+                        buf_idx += 1;
+                        buf_off = 0;
+                        continue;
+                    }
+                    let take = cur.len().min(MAX_APP_DATA_CHUNK - rec_plain);
+                    let chunk = &cur[..take];
+                    self.write_hmac.update(chunk);
+                    parts[num_parts] = chunk;
+                    num_parts += 1;
+                    rec_plain += take;
+                    buf_off += take;
+                    if buf_off == bufs[buf_idx].len() {
+                        buf_idx += 1;
+                        buf_off = 0;
+                    }
+                }
+
+                let tag = self.write_hmac.finalize_and_advance();
+                let record_len = (HMAC_TAG_LEN + rec_plain) as u16;
+                let hdr = &mut headers[num_records];
+                hdr[0] = TLS_CONTENT_APPLICATION_DATA;
+                hdr[1] = TLS_RECORD_VERSION[0];
+                hdr[2] = TLS_RECORD_VERSION[1];
+                hdr[3..5].copy_from_slice(&record_len.to_be_bytes());
+                hdr[5..9].copy_from_slice(&tag);
+                hdr_slots[num_records] = hdr_slot;
+                num_records += 1;
+                total_plain += rec_plain;
+                total_wire += RECORD_PREFIX_LEN + rec_plain;
+            }
+
+            if num_records == 0 {
+                return Poll::Ready(Ok(0));
+            }
+
+            for r in 0..num_records {
+                parts[hdr_slots[r]] = &headers[r];
+            }
+            let mut slices = [io::IoSlice::new(&[]); MAX_WRITE_IOV];
+            for i in 0..num_parts {
+                slices[i] = io::IoSlice::new(parts[i]);
+            }
+
+            let mut cur = 0usize;
+            let mut written_total = 0usize;
+            while cur < num_parts {
+                match Pin::new(&mut self.inner).poll_write_vectored(cx, &slices[cur..num_parts]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write ShadowTLS record to underlying stream",
+                        )));
+                    }
+                    Poll::Ready(Ok(mut n)) => {
+                        written_total += n;
+                        while n > 0 && cur < num_parts {
+                            let len = parts[cur].len();
+                            if n >= len {
+                                n -= len;
+                                cur += 1;
+                            } else {
+                                parts[cur] = &parts[cur][n..];
+                                slices[cur] = io::IoSlice::new(parts[cur]);
+                                n = 0;
+                            }
+                        }
+                    }
+                    Poll::Pending => {
+                        if written_total == 0 {
+                            // Zero bytes hit the wire: restore rolling HMAC state so
+                            // `AsyncWrite::poll_write` stays 100% cancellation/retry safe.
+                            self.write_hmac.inner = saved_inner;
+                            return Poll::Pending;
+                        }
+                        // Partial wire write already committed: buffer the exact unwritten
+                        // suffix (headers + payloads) to drain before any new batch.
+                        let rem_wire = total_wire.saturating_sub(written_total);
+                        if self.encoded_write_buf.0.capacity() < rem_wire {
+                            self.encoded_write_buf.0 = take_write_buf(rem_wire);
+                        }
+                        for part in &parts[cur..num_parts] {
+                            self.encoded_write_buf.0.extend_from_slice(part);
+                        }
+                        return Poll::Ready(Ok(total_plain));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                }
+            }
+
+            return Poll::Ready(Ok(total_plain));
+        }
+
+        // Fallback for non-vectored underlying streams: coalesce up to 4 records into
+        // `encoded_write_buf` so `inner.poll_write` sends a single contiguous buffer.
+        let avail_plain: usize = bufs.iter().map(|s| s.len()).sum();
+        let target_plain = avail_plain.min(MAX_WRITE_RECORDS * MAX_APP_DATA_CHUNK);
+        let est_records = target_plain.div_ceil(MAX_APP_DATA_CHUNK);
+        let needed = target_plain + est_records * RECORD_PREFIX_LEN;
+        if self.encoded_write_buf.0.capacity() < needed {
+            self.encoded_write_buf.0 = take_write_buf(needed);
+        }
+
+        let mut total_plain = 0usize;
+        let mut buf_idx = 0usize;
+        let mut buf_off = 0usize;
+        for _ in 0..MAX_WRITE_RECORDS {
+            while buf_idx < bufs.len() && buf_off >= bufs[buf_idx].len() {
+                buf_idx += 1;
+                buf_off = 0;
+            }
+            if buf_idx >= bufs.len() {
+                break;
+            }
+            let hdr_pos = self.encoded_write_buf.0.len();
+            self.encoded_write_buf
+                .0
+                .extend_from_slice(&[0u8; RECORD_PREFIX_LEN]);
+            let mut rec_plain = 0usize;
+            while rec_plain < MAX_APP_DATA_CHUNK && buf_idx < bufs.len() {
+                let cur = &bufs[buf_idx][buf_off..];
+                if cur.is_empty() {
+                    buf_idx += 1;
+                    buf_off = 0;
+                    continue;
+                }
+                let take = cur.len().min(MAX_APP_DATA_CHUNK - rec_plain);
+                let chunk = &cur[..take];
+                self.write_hmac.update(chunk);
+                self.encoded_write_buf.0.extend_from_slice(chunk);
+                rec_plain += take;
+                buf_off += take;
+                if buf_off == bufs[buf_idx].len() {
+                    buf_idx += 1;
+                    buf_off = 0;
+                }
+            }
+            let tag = self.write_hmac.finalize_and_advance();
+            let record_len = (HMAC_TAG_LEN + rec_plain) as u16;
+            let hdr = &mut self.encoded_write_buf.0[hdr_pos..hdr_pos + RECORD_PREFIX_LEN];
+            hdr[0] = TLS_CONTENT_APPLICATION_DATA;
+            hdr[1] = TLS_RECORD_VERSION[0];
+            hdr[2] = TLS_RECORD_VERSION[1];
+            hdr[3..5].copy_from_slice(&record_len.to_be_bytes());
+            hdr[5..9].copy_from_slice(&tag);
+            total_plain += rec_plain;
+        }
+
+        // Best-effort immediate write of the coalesced buffer.
+        match self.poll_drain_encoded(cx) {
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(total_plain)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
 impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
+        self.get_mut()
+            .poll_write_slices(cx, &[io::IoSlice::new(buf)])
+    }
 
-        // Flush any pending encoded bytes first to avoid unbounded buffering.
-        while this.write_pos < this.encoded_write_buf.0.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.encoded_write_buf.0[this.write_pos..])
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write ShadowTLS record to underlying stream",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    this.write_pos += n;
-                }
-            }
-        }
-        if this.write_pos > 0 {
-            this.encoded_write_buf.0.clear();
-            this.write_pos = 0;
-        }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_slices(cx, bufs)
+    }
 
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        let chunk_len = buf.len().min(MAX_APP_DATA_CHUNK);
-        let chunk = &buf[..chunk_len];
-        let needed = TLS_RECORD_HEADER_LEN + HMAC_TAG_LEN + chunk_len;
-        if this.encoded_write_buf.0.capacity() < needed {
-            this.encoded_write_buf.0 = take_write_buf(needed);
-        }
-        frame_app_data_record_vec(&mut this.write_hmac, chunk, &mut this.encoded_write_buf.0)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-        // Best-effort immediate write of the newly framed record.
-        while this.write_pos < this.encoded_write_buf.0.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.encoded_write_buf.0[this.write_pos..])
-            {
-                Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write ShadowTLS record to underlying stream",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    this.write_pos += n;
-                }
-            }
-        }
-        if this.write_pos == this.encoded_write_buf.0.len() {
-            this.encoded_write_buf.0.clear();
-            this.write_pos = 0;
-        }
-
-        Poll::Ready(Ok(chunk_len))
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        while this.write_pos < this.encoded_write_buf.0.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.encoded_write_buf.0[this.write_pos..])
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to flush ShadowTLS record",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    this.write_pos += n;
-                }
-            }
+        match this.poll_drain_encoded(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
-        this.write_pos = 0;
         release_write_buf(&mut this.encoded_write_buf.0);
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -1360,7 +1590,7 @@ pub enum ShadowTlsAcceptResult<S> {
 #[derive(Clone, Debug)]
 pub struct ShadowTlsInbound {
     config: ShadowTlsInboundConfig,
-    user_keys: Vec<hmac::Key>,
+    user_keys: Vec<ShadowTlsHmacKey>,
 }
 
 impl ShadowTlsInbound {
@@ -1368,7 +1598,7 @@ impl ShadowTlsInbound {
         let user_keys = config
             .users
             .iter()
-            .map(|user| hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, user.password.as_bytes()))
+            .map(|user| ShadowTlsHmacKey::new(user.password.as_bytes()))
             .collect();
         Self { config, user_keys }
     }
@@ -1387,8 +1617,8 @@ impl ShadowTlsInbound {
         let expected_tag = &session_id[28..32];
         let mut matched: Option<usize> = None;
         for (idx, key) in self.user_keys.iter().enumerate() {
-            let tag = hmac::sign(key, nonce);
-            if bool::from(expected_tag.ct_eq(&tag.as_ref()[..HMAC_TAG_LEN])) && matched.is_none() {
+            let tag = key.tag4(nonce);
+            if bool::from(expected_tag.ct_eq(&tag)) && matched.is_none() {
                 matched = Some(idx);
             }
         }
@@ -1577,12 +1807,12 @@ impl ShadowTlsInbound {
 #[derive(Clone, Debug)]
 pub struct ShadowTlsOutbound {
     config: ShadowTlsOutboundConfig,
-    key: hmac::Key,
+    key: ShadowTlsHmacKey,
 }
 
 impl ShadowTlsOutbound {
     pub fn new(config: ShadowTlsOutboundConfig) -> Self {
-        let key = hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, config.password.as_bytes());
+        let key = ShadowTlsHmacKey::new(config.password.as_bytes());
         Self { config, key }
     }
 
@@ -2098,5 +2328,280 @@ mod tests {
         );
         let err2 = stream2.read(&mut buf).await.unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn rolling_hmac_sha1_matches_aws_lc_rs_for_all_key_lengths() {
+        use aws_lc_rs::hmac::{self as aws_hmac, HMAC_SHA1_FOR_LEGACY_USE_ONLY};
+
+        let server_random = [0x9Bu8; SERVER_RANDOM_LEN];
+        let passwords = [
+            "".to_owned(),
+            "short-pw".to_owned(),
+            "a".repeat(63),
+            "b".repeat(64),
+            "c".repeat(65),
+            "d".repeat(128),
+            "e".repeat(200),
+        ];
+        let payloads: [&[u8]; 5] = [
+            b"",
+            b"x",
+            b"shadowtls-rolling-hmac-test-payload",
+            &[0x5Au8; 1024],
+            &[0xA5u8; MAX_APP_DATA_CHUNK],
+        ];
+
+        for pw in &passwords {
+            let aws_key = aws_hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, pw.as_bytes());
+
+            // Check one-shot tag4 and server_random+session_id tag.
+            let sample = b"nonce-28-bytes-for-sessionid";
+            let aws_tag = aws_hmac::sign(&aws_key, sample);
+            assert_eq!(hmac_sha1_tag4(pw, sample), aws_tag.as_ref()[..HMAC_TAG_LEN]);
+
+            let mut aws_sr_ctx = aws_hmac::Context::with_key(&aws_key);
+            aws_sr_ctx.update(&server_random);
+            aws_sr_ctx.update(sample);
+            let aws_sr_tag = aws_sr_ctx.sign();
+            assert_eq!(
+                compute_server_random_session_tag(pw, &server_random, sample),
+                aws_sr_tag.as_ref()[..HMAC_TAG_LEN]
+            );
+
+            // Check rolling state across sign_and_advance, incremental update,
+            // verify_and_advance, and verify_and_advance_in_place.
+            let mut aws_ctx = aws_hmac::Context::with_key(&aws_key);
+            aws_ctx.update(&server_random);
+
+            let mut signer = ShadowTlsHmac::new(pw, &server_random);
+            let mut verifier_safe = ShadowTlsHmac::new(pw, &server_random);
+            let mut verifier_fast = ShadowTlsHmac::new(pw, &server_random);
+            let mut incremental = ShadowTlsHmac::new(pw, &server_random);
+
+            for payload in payloads {
+                aws_ctx.update(payload);
+                let expected_full = aws_ctx.clone().sign();
+                let mut expected_tag = [0u8; HMAC_TAG_LEN];
+                expected_tag.copy_from_slice(&expected_full.as_ref()[..HMAC_TAG_LEN]);
+                aws_ctx.update(&expected_tag);
+
+                let got_tag = signer.sign_and_advance(payload);
+                assert_eq!(got_tag, expected_tag, "mismatch for key len {}", pw.len());
+
+                // Incremental update split across two halves must produce identical tag.
+                let mid = payload.len() / 2;
+                incremental.update(&payload[..mid]);
+                incremental.update(&payload[mid..]);
+                let inc_tag = incremental.finalize_and_advance();
+                assert_eq!(inc_tag, expected_tag);
+
+                assert!(verifier_safe.verify_and_advance(&expected_tag, payload));
+                assert!(verifier_fast.verify_and_advance_in_place(&expected_tag, payload));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vectored_multi_record_write_partial_pending_and_non_vectored() {
+        use std::collections::VecDeque;
+
+        // 4 full 16,389-byte records (65,556 B) must fit in READ_AHEAD_CAPACITY without memmove.
+        assert!(
+            READ_AHEAD_CAPACITY
+                >= MAX_WRITE_RECORDS * (TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_PAYLOAD)
+        );
+
+        struct ScriptedWriter {
+            buf: Vec<u8>,
+            vectored: bool,
+            vectored_calls: usize,
+            /// Scripted behavior: `None` => Poll::Pending (re-wakes immediately),
+            /// `Some(max_bytes)` => accept up to `max_bytes`.
+            steps: VecDeque<Option<usize>>,
+        }
+
+        impl AsyncWrite for ScriptedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if let Some(step) = self.steps.pop_front() {
+                    match step {
+                        None => {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        Some(limit) => {
+                            let n = buf.len().min(limit);
+                            self.buf.extend_from_slice(&buf[..n]);
+                            return Poll::Ready(Ok(n));
+                        }
+                    }
+                }
+                self.buf.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls += 1;
+                let limit = if let Some(step) = self.steps.pop_front() {
+                    match step {
+                        None => {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        Some(limit) => limit,
+                    }
+                } else {
+                    usize::MAX
+                };
+                let mut written = 0usize;
+                for slice in bufs {
+                    if written >= limit {
+                        break;
+                    }
+                    let take = slice.len().min(limit - written);
+                    self.buf.extend_from_slice(&slice[..take]);
+                    written += take;
+                }
+                Poll::Ready(Ok(written))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                self.vectored
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let sr = [0x66u8; SERVER_RANDOM_LEN];
+        let payload: Vec<u8> = (0..(MAX_WRITE_RECORDS * MAX_APP_DATA_CHUNK))
+            .map(|i| (i % 251) as u8)
+            .collect();
+
+        // 1. Single vectored syscall for 4 full records (65,520 B plaintext = 65,556 B wire).
+        let writer = ScriptedWriter {
+            buf: Vec::new(),
+            vectored: true,
+            vectored_calls: 0,
+            steps: VecDeque::new(),
+        };
+        let mut s = ShadowTlsStream::new(
+            writer,
+            ShadowTlsHmac::new("pw-vec", &sr),
+            ShadowTlsHmac::new("pw-vec", &sr),
+            Vec::new(),
+        );
+        assert!(s.is_write_vectored());
+        let n = s.write(&payload).await.unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(s.get_ref().vectored_calls, 1);
+        let wire = s.into_inner().buf;
+        assert_eq!(
+            wire.len(),
+            MAX_WRITE_RECORDS * (RECORD_PREFIX_LEN + MAX_APP_DATA_CHUNK)
+        );
+
+        let mut reader = ShadowTlsStream::new(
+            io::Cursor::new(wire),
+            ShadowTlsHmac::new("pw-vec", &sr),
+            ShadowTlsHmac::new("pw-vec", &sr),
+            Vec::new(),
+        );
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).await.unwrap();
+        assert_eq!(decoded, payload);
+
+        // 2. Pending before any bytes written (HMAC rollback!) + partial writes across
+        //    header/payload boundaries + interleaved Pending + vectored caller slices.
+        let writer2 = ScriptedWriter {
+            buf: Vec::new(),
+            vectored: true,
+            vectored_calls: 0,
+            steps: VecDeque::from([
+                None,        // Pending on 0 bytes -> must roll back HMAC
+                Some(5),     // Partial inside 9B header of record 0
+                None,        // Pending after partial -> must buffer remaining tail
+                Some(7),     // Drain 7 bytes of buffered tail
+                None,        // Pending while draining tail
+                Some(17000), // Partial across record boundary
+            ]),
+        };
+        let mut s2 = ShadowTlsStream::new(
+            writer2,
+            ShadowTlsHmac::new("pw-partial", &sr),
+            ShadowTlsHmac::new("pw-partial", &sr),
+            Vec::new(),
+        );
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let s_a = &payload[pos..(pos + 111).min(payload.len())];
+            let s_b = &payload[(pos + s_a.len())..(pos + 25_000).min(payload.len())];
+            let bufs = [
+                io::IoSlice::new(&[]),
+                io::IoSlice::new(s_a),
+                io::IoSlice::new(s_b),
+            ];
+            let wrote = std::future::poll_fn(|cx| Pin::new(&mut s2).poll_write_vectored(cx, &bufs))
+                .await
+                .unwrap();
+            assert!(wrote > 0);
+            pos += wrote;
+        }
+        s2.flush().await.unwrap();
+        let wire2 = s2.into_inner().buf;
+
+        let mut reader2 = ShadowTlsStream::new(
+            io::Cursor::new(wire2),
+            ShadowTlsHmac::new("pw-partial", &sr),
+            ShadowTlsHmac::new("pw-partial", &sr),
+            Vec::new(),
+        );
+        let mut decoded2 = Vec::new();
+        reader2.read_to_end(&mut decoded2).await.unwrap();
+        assert_eq!(decoded2, payload);
+
+        // 3. Non-vectored underlying writer fallback (`!is_write_vectored()`).
+        let writer3 = ScriptedWriter {
+            buf: Vec::new(),
+            vectored: false,
+            vectored_calls: 0,
+            steps: VecDeque::from([Some(100), None, Some(20_000)]),
+        };
+        let mut s3 = ShadowTlsStream::new(
+            writer3,
+            ShadowTlsHmac::new("pw-nonvec", &sr),
+            ShadowTlsHmac::new("pw-nonvec", &sr),
+            Vec::new(),
+        );
+        s3.write_all(&payload).await.unwrap();
+        s3.flush().await.unwrap();
+        assert_eq!(s3.get_ref().vectored_calls, 0);
+        let wire3 = s3.into_inner().buf;
+
+        let mut reader3 = ShadowTlsStream::new(
+            io::Cursor::new(wire3),
+            ShadowTlsHmac::new("pw-nonvec", &sr),
+            ShadowTlsHmac::new("pw-nonvec", &sr),
+            Vec::new(),
+        );
+        let mut decoded3 = Vec::new();
+        reader3.read_to_end(&mut decoded3).await.unwrap();
+        assert_eq!(decoded3, payload);
     }
 }

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::hmac;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::FutureExt;
 use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -37,7 +37,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::backend::{Backend, Flow};
-use crate::quic::{self, Certificate, Certificates};
+use crate::quic::{self, Certificate, Certificates, FastIntMap};
 use crate::routing::{Host, Router, Target};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::{Traffic, User};
@@ -500,11 +500,13 @@ impl SQReq {
         }
     }
 
-    /// Encodes the request into a `Bytes` buffer.
+    /// Encodes the request into a `Bytes` buffer using the shared thread-local TX slab.
     pub fn encode(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::with_capacity(self.encoded_len());
-        self.encode_into(&mut buf)?;
-        Ok(buf.freeze())
+        let needed = self.encoded_len();
+        quic::with_tx_slab(needed, |buf| {
+            self.encode_into(buf)?;
+            Ok(buf.split().freeze())
+        })
     }
 
     /// Encodes the request into `buf`.
@@ -596,7 +598,7 @@ impl SQReq {
 
     /// Zero-copy decode of a request from a `Bytes` buffer (e.g. a QUIC datagram),
     /// slicing the UDP payload directly out of `data` instead of copying.
-    pub fn decode_bytes(data: Bytes) -> Result<(Self, usize)> {
+    pub fn decode_bytes(mut data: Bytes) -> Result<(Self, usize)> {
         ensure!(data.len() >= 2, "truncated ShadowQUIC request header");
         ensure!(
             data[0] == VERSION,
@@ -622,12 +624,13 @@ impl SQReq {
                     "truncated ShadowQUIC UdpDatagram payload: expected {payload_len} bytes, have {}",
                     data.len().saturating_sub(payload_start)
                 );
-                let payload = data.slice(payload_start..payload_end);
+                data.advance(payload_start);
+                data.truncate(payload_len);
                 Ok((
                     Self::UdpDatagram {
                         assoc_id,
                         target,
-                        payload,
+                        payload: data,
                     },
                     payload_end,
                 ))
@@ -672,7 +675,7 @@ impl SQReq {
     }
 }
 
-/// Encodes a `UdpDatagram` frame directly into one pre-sized `BytesMut`
+/// Encodes a `UdpDatagram` frame directly into the shared thread-local TX slab
 /// without cloning `Target` or wrapping `payload` in `SQReq`.
 fn encode_udp_datagram(assoc_id: u16, target: &Target, payload: &[u8]) -> Result<Bytes> {
     ensure!(
@@ -681,14 +684,58 @@ fn encode_udp_datagram(assoc_id: u16, target: &Target, payload: &[u8]) -> Result
         payload.len()
     );
     let len = u16::try_from(payload.len()).context("UDP payload exceeds u16::MAX")?;
-    let mut buf = BytesMut::with_capacity(4 + encoded_target_len(target) + 2 + payload.len());
-    buf.put_u8(VERSION);
-    buf.put_u8(CMD_UDP_DATAGRAM);
-    buf.put_u16(assoc_id);
-    encode_target(target, &mut buf)?;
-    buf.put_u16(len);
-    buf.put_slice(payload);
-    Ok(buf.freeze())
+    let needed = 4 + encoded_target_len(target) + 2 + payload.len();
+    quic::with_tx_slab(needed, |buf| {
+        buf.put_u8(VERSION);
+        buf.put_u8(CMD_UDP_DATAGRAM);
+        buf.put_u16(assoc_id);
+        encode_target(target, buf)?;
+        buf.put_u16(len);
+        buf.put_slice(payload);
+        Ok(buf.split().freeze())
+    })
+}
+
+/// Attempts zero-copy, zero-clone decoding of a complete `SQReq` from `data`.
+/// Returns `Err(data)` untouched when `data` is incomplete or invalid so the
+/// caller can fall back to the streaming reader without cloning `Bytes`.
+fn try_decode_uni_bytes(mut data: Bytes) -> std::result::Result<SQReq, Bytes> {
+    if data.len() < 2 || data[0] != VERSION {
+        return Err(data);
+    }
+    match data[1] {
+        CMD_UDP_DATAGRAM => {
+            if data.len() < 4 {
+                return Err(data);
+            }
+            let assoc_id = u16::from_be_bytes([data[2], data[3]]);
+            let Ok((target, tlen)) = decode_target_slice(&data[4..]) else {
+                return Err(data);
+            };
+            let len_offset = 4 + tlen;
+            if data.len() < len_offset + 2 {
+                return Err(data);
+            }
+            let payload_len =
+                usize::from(u16::from_be_bytes([data[len_offset], data[len_offset + 1]]));
+            let payload_start = len_offset + 2;
+            let payload_end = payload_start + payload_len;
+            if data.len() < payload_end {
+                return Err(data);
+            }
+            data.advance(payload_start);
+            data.truncate(payload_len);
+            Ok(SQReq::UdpDatagram {
+                assoc_id,
+                target,
+                payload: data,
+            })
+        }
+        _ => match SQReq::decode_slice(&data) {
+            Ok((req, _)) => Ok(req),
+            Err(_) => Err(data),
+        },
+    }
 }
 
 /// Result of a non-blocking single-poll probe on a QUIC unidirectional stream.
@@ -701,9 +748,9 @@ enum UniProbe<T> {
 /// Attempts a non-blocking single-poll read of a complete `SQReq` from `recv`.
 fn try_read_uni_req(recv: &mut quinn::RecvStream) -> UniProbe<SQReq> {
     match std::pin::pin!(recv.read_chunk(MAX_UNI_FRAME_BYTES, true)).now_or_never() {
-        Some(Ok(Some(chunk))) => match SQReq::decode_bytes(chunk.bytes.clone()) {
-            Ok((req, _)) => UniProbe::Ready(req),
-            Err(_) => UniProbe::NeedMore(Some(chunk.bytes)),
+        Some(Ok(Some(chunk))) => match try_decode_uni_bytes(chunk.bytes) {
+            Ok(req) => UniProbe::Ready(req),
+            Err(bytes) => UniProbe::NeedMore(Some(bytes)),
         },
         Some(Ok(None)) | Some(Err(_)) => UniProbe::Closed,
         None => UniProbe::NeedMore(None),
@@ -719,10 +766,10 @@ async fn read_uni_req(recv: &mut quinn::RecvStream, prefix: Option<Bytes>) -> Re
             let Some(chunk) = recv.read_chunk(MAX_UNI_FRAME_BYTES, true).await? else {
                 bail!("unexpected EOF on ShadowQUIC unidirectional stream");
             };
-            if let Ok((req, _)) = SQReq::decode_bytes(chunk.bytes.clone()) {
-                return Ok(req);
+            match try_decode_uni_bytes(chunk.bytes) {
+                Ok(req) => return Ok(req),
+                Err(bytes) => bytes,
             }
-            chunk.bytes
         }
     };
     let mut chained = AsyncReadExt::chain(
@@ -730,6 +777,77 @@ async fn read_uni_req(recv: &mut quinn::RecvStream, prefix: Option<Bytes>) -> Re
         BufReader::with_capacity(2048, recv),
     );
     SQReq::read_from(&mut chained).await
+}
+
+/// Synchronously parses a `ConnectTcp` header from a slice when all header bytes
+/// are present. Returns `Ok(None)` if more bytes are needed, or `Err` on invalid
+/// framing.
+fn parse_connect_tcp_prefix(data: &[u8]) -> Result<Option<(Target, usize)>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        data[0] == VERSION,
+        "unsupported ShadowQUIC version: 0x{:02x}",
+        data[0]
+    );
+    if data.len() < 2 {
+        return Ok(None);
+    }
+    match data[1] {
+        CMD_CONNECT_TCP => {}
+        CMD_ASSOC_UDP | CMD_UDP_DATAGRAM | CMD_KEEP_ALIVE => {
+            bail!(
+                "expected ShadowQUIC ConnectTcp on bi-stream, got command 0x{:02x}",
+                data[1]
+            );
+        }
+        other => bail!("unknown ShadowQUIC command: 0x{other:02x}"),
+    }
+    if data.len() < 3 {
+        return Ok(None);
+    }
+    let needed = match data[2] {
+        ATYP_IPV4 => 2 + 7,
+        ATYP_IPV6 => 2 + 19,
+        ATYP_DOMAIN => {
+            if data.len() < 4 {
+                return Ok(None);
+            }
+            let dlen = usize::from(data[3]);
+            ensure!(dlen > 0, "empty ShadowQUIC domain");
+            2 + 2 + dlen + 2
+        }
+        other => bail!("unsupported ShadowQUIC address type: 0x{other:02x}"),
+    };
+    if data.len() < needed {
+        return Ok(None);
+    }
+    let (target, tlen) = decode_target_slice(&data[2..])?;
+    Ok(Some((target, 2 + tlen)))
+}
+
+/// Lightweight `AsyncRead` wrapper that drains any leftover trailing bytes from
+/// the initial header chunk before reading from the underlying `quinn::RecvStream`.
+struct PrefixedRecv {
+    prefix: Bytes,
+    recv: quinn::RecvStream,
+}
+
+impl AsyncRead for PrefixedRecv {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix[..n]);
+            self.prefix.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -850,11 +968,12 @@ fn build_client_config(config: &ShadowQuicOutboundConfig) -> Result<quinn::Clien
         tls_cfg.enable_early_data = config.zero_rtt;
         Arc::new(QuicClientConfig::try_from(tls_cfg)?)
     } else {
-        let alpn_first = alpn_list
-            .first()
-            .map(Vec::as_slice)
-            .unwrap_or(DEFAULT_ALPN.as_bytes());
-        quic::client_crypto(config.pinned_sha256.clone(), || Ok(Vec::new()), alpn_first)?
+        quic::client_crypto_with_options(
+            config.pinned_sha256.clone(),
+            || Ok(Vec::new()),
+            &alpn_list,
+            config.zero_rtt,
+        )?
     };
 
     let transport = build_transport_config(config.congestion_control, config.max_idle_time_secs)?;
@@ -1158,8 +1277,8 @@ async fn handle_inbound_connection(
         session.user.user.level,
     );
 
-    let udp_sessions: Arc<Mutex<HashMap<u16, UdpSessionHandle>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let udp_sessions: Arc<Mutex<FastIntMap<u16, UdpSessionHandle>>> =
+        Arc::new(Mutex::new(FastIntMap::default()));
     let (closed_tx, closed_rx) = watch::channel(false);
 
     let bi_loop = {
@@ -1196,13 +1315,14 @@ async fn handle_inbound_connection(
         let udp_sessions = udp_sessions.clone();
         let closed_rx = closed_rx.clone();
         async move {
+            const UNI_BATCH_LIMIT: usize = 32;
             let mut uni_tasks = JoinSet::new();
             let mut last: Option<CachedUdpSession> = None;
             loop {
                 while uni_tasks.len() >= MAX_INFLIGHT_UNI {
                     let _ = uni_tasks.join_next().await;
                 }
-                let mut recv = if uni_tasks.is_empty() {
+                let first = if uni_tasks.is_empty() {
                     connection.accept_uni().await?
                 } else {
                     tokio::select! {
@@ -1210,39 +1330,56 @@ async fn handle_inbound_connection(
                         Some(_) = uni_tasks.join_next() => continue,
                     }
                 };
-                match try_read_uni_req(&mut recv) {
-                    UniProbe::Ready(req) => {
-                        handle_inbound_uni_req(
-                            req,
-                            &connection,
-                            &session,
-                            &udp_sessions,
-                            &closed_rx,
-                            Some(&mut last),
-                        );
-                    }
-                    UniProbe::Closed => {}
-                    UniProbe::NeedMore(prefix) => {
-                        let connection = connection.clone();
-                        let session = session.clone();
-                        let udp_sessions = udp_sessions.clone();
-                        let closed_rx = closed_rx.clone();
-                        uni_tasks.spawn(async move {
-                            let Ok(Ok(req)) =
-                                timeout(Duration::from_secs(5), read_uni_req(&mut recv, prefix))
-                                    .await
-                            else {
-                                return;
-                            };
+                let now = tokio::time::Instant::now();
+                let mut next = Some(first);
+                let mut count = 0usize;
+                while let Some(mut recv) = next.take() {
+                    match try_read_uni_req(&mut recv) {
+                        UniProbe::Ready(req) => {
                             handle_inbound_uni_req(
                                 req,
                                 &connection,
                                 &session,
                                 &udp_sessions,
                                 &closed_rx,
-                                None,
+                                Some(&mut last),
+                                now,
                             );
-                        });
+                        }
+                        UniProbe::Closed => {}
+                        UniProbe::NeedMore(prefix) => {
+                            let connection = connection.clone();
+                            let session = session.clone();
+                            let udp_sessions = udp_sessions.clone();
+                            let closed_rx = closed_rx.clone();
+                            uni_tasks.spawn(async move {
+                                let Ok(Ok(req)) = timeout(
+                                    Duration::from_secs(5),
+                                    read_uni_req(&mut recv, prefix),
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                handle_inbound_uni_req(
+                                    req,
+                                    &connection,
+                                    &session,
+                                    &udp_sessions,
+                                    &closed_rx,
+                                    None,
+                                    tokio::time::Instant::now(),
+                                );
+                            });
+                        }
+                    }
+                    count += 1;
+                    if count < UNI_BATCH_LIMIT && uni_tasks.len() < MAX_INFLIGHT_UNI {
+                        match std::pin::pin!(connection.accept_uni()).now_or_never() {
+                            Some(Ok(stream)) => next = Some(stream),
+                            Some(Err(err)) => return Err(err.into()),
+                            None => break,
+                        }
                     }
                 }
             }
@@ -1257,32 +1394,26 @@ async fn handle_inbound_connection(
         let udp_sessions = udp_sessions.clone();
         let closed_rx = closed_rx.clone();
         async move {
+            const DGRAM_BATCH_LIMIT: usize = 32;
             let mut last: Option<CachedUdpSession> = None;
             loop {
-                let raw = connection.read_datagram().await?;
-                let Ok((req, _)) = SQReq::decode_bytes(raw) else {
-                    continue;
-                };
-                match req {
-                    SQReq::UdpDatagram {
-                        assoc_id,
-                        target,
-                        payload,
-                    } => {
-                        if let Some(cached) = &last
-                            && cached.assoc_id == assoc_id
-                        {
-                            if let Some(tx) = cached.tx.upgrade() {
-                                cached.activity.touch();
-                                let _ = tx.try_send(UdpPacket {
-                                    target,
-                                    data: payload,
-                                });
-                                continue;
-                            }
-                            last = None;
-                        }
-                        if let Some(cached) = dispatch_inbound_udp(
+                let first = connection.read_datagram().await?;
+                let now = tokio::time::Instant::now();
+                let mut next = Some(first);
+                let mut count = 0usize;
+                while let Some(raw) = next.take() {
+                    if let Ok((
+                        SQReq::UdpDatagram {
+                            assoc_id,
+                            target,
+                            payload,
+                        },
+                        _,
+                    )) = SQReq::decode_bytes(raw)
+                        && let Some((target, payload)) = try_dispatch_cached_udp(
+                            &session, &mut last, assoc_id, target, payload, now,
+                        )
+                        && let Some(cached) = dispatch_inbound_udp(
                             &connection,
                             &session,
                             &udp_sessions,
@@ -1290,11 +1421,19 @@ async fn handle_inbound_connection(
                             assoc_id,
                             target,
                             payload,
-                        ) {
-                            last = Some(cached);
+                            now,
+                        )
+                    {
+                        last = Some(cached);
+                    }
+                    count += 1;
+                    if count < DGRAM_BATCH_LIMIT {
+                        match std::pin::pin!(connection.read_datagram()).now_or_never() {
+                            Some(Ok(raw)) => next = Some(raw),
+                            Some(Err(err)) => return Err(err.into()),
+                            None => break,
                         }
                     }
-                    SQReq::KeepAlive | SQReq::AssocUdp { .. } | SQReq::ConnectTcp { .. } => {}
                 }
             }
             #[allow(unreachable_code)]
@@ -1330,13 +1469,23 @@ async fn handle_inbound_tcp(
     mut recv: quinn::RecvStream,
     session: &InboundSession,
 ) -> Result<()> {
-    let target = timeout(CONNECT_TIMEOUT, async {
-        match SQReq::read_from(&mut recv).await? {
-            SQReq::ConnectTcp { target } => Ok(target),
+    let (target, prefix) = timeout(CONNECT_TIMEOUT, async {
+        let Some(mut chunk) = recv.read_chunk(512, true).await? else {
+            bail!("unexpected EOF reading ShadowQUIC ConnectTcp header");
+        };
+        if let Some((target, consumed)) = parse_connect_tcp_prefix(&chunk.bytes)? {
+            chunk.bytes.advance(consumed);
+            return Ok((target, chunk.bytes));
+        }
+        let mut chained = AsyncReadExt::chain(io::Cursor::new(chunk.bytes), &mut recv);
+        match SQReq::read_from(&mut chained).await? {
+            SQReq::ConnectTcp { target } => Ok((target, Bytes::new())),
             other => bail!("expected ShadowQUIC ConnectTcp on bi-stream, got {other:?}"),
         }
     })
     .await??;
+
+    let mut recv = PrefixedRecv { prefix, recv };
 
     let sniffing = &session.inbound.sniffing;
     let origin = if sniffing.enabled {
@@ -1387,12 +1536,50 @@ async fn handle_inbound_tcp(
 struct UdpSessionHandle {
     tx: mpsc::Sender<UdpPacket>,
     activity: Arc<Activity>,
+    direct: Arc<udp::Direct>,
 }
 
 struct CachedUdpSession {
     assoc_id: u16,
     tx: mpsc::WeakSender<UdpPacket>,
     activity: Arc<Activity>,
+    direct: Arc<udp::Direct>,
+}
+
+#[inline]
+fn try_dispatch_cached_udp(
+    session: &InboundSession,
+    last: &mut Option<CachedUdpSession>,
+    assoc_id: u16,
+    target: Target,
+    payload: Bytes,
+    now: tokio::time::Instant,
+) -> Option<(Target, Bytes)> {
+    if let Some(cached) = last.as_ref()
+        && cached.assoc_id == assoc_id
+    {
+        if let Some(tx) = cached.tx.upgrade() {
+            cached.activity.touch_at(now);
+            if !session.inbound.sniffing.udp_bittorrent(&payload)
+                && cached.direct.try_send(&target, &payload)
+            {
+                return None;
+            }
+            cached.direct.queue();
+            if tx
+                .try_send(UdpPacket {
+                    target,
+                    data: payload,
+                })
+                .is_err()
+            {
+                cached.direct.unqueue();
+            }
+            return None;
+        }
+        *last = None;
+    }
+    Some((target, payload))
 }
 
 /// Direct `udp::Replies` sink for a ShadowQUIC UDP association: encodes and
@@ -1435,9 +1622,10 @@ fn handle_inbound_uni_req(
     req: SQReq,
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    udp_sessions: &Arc<Mutex<FastIntMap<u16, UdpSessionHandle>>>,
     closed_rx: &watch::Receiver<bool>,
     mut last: Option<&mut Option<CachedUdpSession>>,
+    now: tokio::time::Instant,
 ) {
     match req {
         SQReq::UdpDatagram {
@@ -1445,20 +1633,14 @@ fn handle_inbound_uni_req(
             target,
             payload,
         } => {
-            if let Some(last_slot) = last.as_deref_mut()
-                && let Some(cached) = last_slot.as_ref()
-                && cached.assoc_id == assoc_id
-            {
-                if let Some(tx) = cached.tx.upgrade() {
-                    cached.activity.touch();
-                    let _ = tx.try_send(UdpPacket {
-                        target,
-                        data: payload,
-                    });
-                    return;
+            let (target, payload) = if let Some(last_slot) = last.as_deref_mut() {
+                match try_dispatch_cached_udp(session, last_slot, assoc_id, target, payload, now) {
+                    None => return,
+                    Some(rest) => rest,
                 }
-                *last_slot = None;
-            }
+            } else {
+                (target, payload)
+            };
             let cached = dispatch_inbound_udp(
                 connection,
                 session,
@@ -1467,6 +1649,7 @@ fn handle_inbound_uni_req(
                 assoc_id,
                 target,
                 payload,
+                now,
             );
             if let (Some(last_slot), Some(cached)) = (last, cached) {
                 *last_slot = Some(cached);
@@ -1482,7 +1665,7 @@ fn handle_inbound_uni_req(
 fn ensure_inbound_udp_assoc(
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    udp_sessions: &Arc<Mutex<FastIntMap<u16, UdpSessionHandle>>>,
     closed_rx: &watch::Receiver<bool>,
     assoc_id: u16,
 ) -> Option<UdpSessionHandle> {
@@ -1495,19 +1678,30 @@ fn ensure_inbound_udp_assoc(
     }
     let (tx, rx) = mpsc::channel(64);
     let activity = Arc::new(Activity::new());
+    let direct = Arc::new(udp::Direct::default());
     let handle = UdpSessionHandle {
         tx: tx.clone(),
         activity: activity.clone(),
+        direct: direct.clone(),
     };
     map.insert(assoc_id, handle.clone());
     let conn = connection.clone();
     let sess = session.clone();
-    let map_weak: Weak<Mutex<HashMap<u16, UdpSessionHandle>>> = Arc::downgrade(udp_sessions);
+    let map_weak: Weak<Mutex<FastIntMap<u16, UdpSessionHandle>>> = Arc::downgrade(udp_sessions);
     let closed = closed_rx.clone();
     let task_activity = activity.clone();
+    let task_direct = direct.clone();
     tokio::spawn(async move {
-        let _ =
-            run_inbound_udp_assoc(conn, sess, assoc_id, rx, task_activity.clone(), closed).await;
+        let _ = run_inbound_udp_assoc(
+            conn,
+            sess,
+            assoc_id,
+            rx,
+            task_activity.clone(),
+            task_direct,
+            closed,
+        )
+        .await;
         if let Some(map_ref) = map_weak.upgrade() {
             let mut map = map_ref.lock().unwrap();
             if map
@@ -1524,19 +1718,32 @@ fn ensure_inbound_udp_assoc(
 fn dispatch_inbound_udp(
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    udp_sessions: &Arc<Mutex<FastIntMap<u16, UdpSessionHandle>>>,
     closed_rx: &watch::Receiver<bool>,
     assoc_id: u16,
     target: Target,
     data: Bytes,
+    now: tokio::time::Instant,
 ) -> Option<CachedUdpSession> {
     let handle = ensure_inbound_udp_assoc(connection, session, udp_sessions, closed_rx, assoc_id)?;
-    handle.activity.touch();
-    let _ = handle.tx.try_send(UdpPacket { target, data });
+    handle.activity.touch_at(now);
+    if !session.inbound.sniffing.udp_bittorrent(&data) && handle.direct.try_send(&target, &data) {
+        return Some(CachedUdpSession {
+            assoc_id,
+            tx: handle.tx.downgrade(),
+            activity: handle.activity,
+            direct: handle.direct,
+        });
+    }
+    handle.direct.queue();
+    if handle.tx.try_send(UdpPacket { target, data }).is_err() {
+        handle.direct.unqueue();
+    }
     Some(CachedUdpSession {
         assoc_id,
         tx: handle.tx.downgrade(),
         activity: handle.activity,
+        direct: handle.direct,
     })
 }
 
@@ -1546,6 +1753,7 @@ async fn run_inbound_udp_assoc(
     assoc_id: u16,
     pkt_rx: mpsc::Receiver<UdpPacket>,
     activity: Arc<Activity>,
+    direct: Arc<udp::Direct>,
     mut closed: watch::Receiver<bool>,
 ) -> Result<()> {
     let ctx = ContextInfo {
@@ -1565,7 +1773,7 @@ async fn run_inbound_udp_assoc(
     }));
 
     tokio::select! {
-        _ = crate::udp::relay_packets(pkt_rx, replies, &ctx) => {}
+        _ = crate::udp::relay_packets_with(pkt_rx, replies, &ctx, Some(&direct)) => {}
         _ = until_idle(&activity, idle) => {}
         _ = closed.wait_for(|&c| c) => {}
     }
@@ -1613,7 +1821,7 @@ struct OutboundConnection {
     endpoint: quic::RebindableEndpoint,
     generation: u64,
     over_stream: bool,
-    sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>>,
+    sessions: Arc<Mutex<FastIntMap<u16, mpsc::Sender<UdpReply>>>>,
     next_assoc: AtomicU16,
 }
 
@@ -1781,7 +1989,7 @@ impl ShadowQuicOutbound {
 
 fn handle_outbound_uni_req(
     req: SQReq,
-    sessions_ref: &Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>,
+    sessions_ref: &Mutex<FastIntMap<u16, mpsc::Sender<UdpReply>>>,
     mut last: Option<&mut Option<(u16, mpsc::WeakSender<UdpReply>)>>,
 ) {
     let SQReq::UdpDatagram {
@@ -1824,13 +2032,53 @@ async fn dial_outbound(
     let mask = UdpMask::default();
     let sni = config.sni();
 
-    let (quic, endpoint) =
-        quic::connect_with_endpoint(address, sni, client_cfg, &mask, config.mark, &config.device)
-            .await?;
+    let (quic, endpoint, used_0rtt) = if config.zero_rtt {
+        quic::connect_0rtt_with_endpoint(
+            address,
+            sni,
+            client_cfg,
+            &mask,
+            config.mark,
+            &config.device,
+        )
+        .await?
+    } else {
+        let (quic, endpoint) = quic::connect_with_endpoint(
+            address,
+            sni,
+            client_cfg,
+            &mask,
+            config.mark,
+            &config.device,
+        )
+        .await?;
+        (quic, endpoint, false)
+    };
     let mut guard = CloseOnDrop(Some(quic.clone()));
 
     // Send JLS-style session authentication frame on a unidirectional stream.
-    let token = export_session_token(&quic, &config.username, &config.password, sni)?;
+    // On a 0-RTT resumed connection, TLS 1.3 `export_keying_material` becomes
+    // available once the server's handshake flight arrives; wait briefly while
+    // aborting immediately if the connection closes.
+    let token = match export_session_token(&quic, &config.username, &config.password, sni) {
+        Ok(token) => token,
+        Err(_) if used_0rtt => {
+            let mut backoff = Duration::from_millis(1);
+            loop {
+                tokio::select! {
+                    err = quic.closed() => return Err(err.into()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                if let Ok(token) =
+                    export_session_token(&quic, &config.username, &config.password, sni)
+                {
+                    break token;
+                }
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+        }
+        Err(err) => return Err(err),
+    };
     let auth_bytes = SQAuth {
         username: config.username.clone(),
         token,
@@ -1841,8 +2089,8 @@ async fn dial_outbound(
     auth_stream.finish()?;
     guard.disarm();
 
-    let sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let sessions: Arc<Mutex<FastIntMap<u16, mpsc::Sender<UdpReply>>>> =
+        Arc::new(Mutex::new(FastIntMap::default()));
 
     // Spawn keep-alive loop if configured.
     if config.keep_alive_secs > 0 {
@@ -2175,5 +2423,347 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(user.email, "");
+    }
+
+    #[test]
+    fn parse_connect_tcp_prefix_handles_complete_trailing_partial_and_invalid() {
+        let targets = vec![
+            Target::socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443)),
+            Target::socket(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                8443,
+            )),
+            Target {
+                host: Host::Name("api.example.com".to_owned()),
+                port: 8080,
+            },
+        ];
+
+        for target in targets {
+            let header = SQReq::ConnectTcp {
+                target: target.clone(),
+            }
+            .encode()
+            .unwrap();
+            // Exact header
+            let (parsed, consumed) = parse_connect_tcp_prefix(&header).unwrap().unwrap();
+            assert_eq!(parsed, target);
+            assert_eq!(consumed, header.len());
+
+            // Header + piggybacked payload
+            let mut with_tail = header.to_vec();
+            with_tail.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+            let (parsed, consumed) = parse_connect_tcp_prefix(&with_tail).unwrap().unwrap();
+            assert_eq!(parsed, target);
+            assert_eq!(consumed, header.len());
+            assert_eq!(&with_tail[consumed..], b"GET / HTTP/1.1\r\n\r\n");
+
+            // Every strict prefix asks for more bytes
+            for cut in 0..header.len() {
+                assert!(
+                    parse_connect_tcp_prefix(&header[..cut]).unwrap().is_none(),
+                    "expected Ok(None) for prefix length {cut}"
+                );
+            }
+        }
+
+        // Invalid frames fail fast instead of waiting for more bytes
+        assert!(parse_connect_tcp_prefix(&[0x99]).is_err());
+        assert!(parse_connect_tcp_prefix(&[VERSION, CMD_KEEP_ALIVE]).is_err());
+        assert!(parse_connect_tcp_prefix(&[VERSION, CMD_ASSOC_UDP, 0, 1]).is_err());
+        assert!(parse_connect_tcp_prefix(&[VERSION, 0xFE]).is_err());
+        assert!(parse_connect_tcp_prefix(&[VERSION, CMD_CONNECT_TCP, 0x09]).is_err());
+        assert!(parse_connect_tcp_prefix(&[VERSION, CMD_CONNECT_TCP, ATYP_DOMAIN, 0]).is_err());
+        assert!(
+            parse_connect_tcp_prefix(&[VERSION, CMD_CONNECT_TCP, ATYP_IPV4, 1, 1, 1, 1, 0, 0])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn try_decode_uni_bytes_zero_copy_and_no_clone_on_incomplete() {
+        let target = Target::socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353));
+        let encoded = encode_udp_datagram(9, &target, b"hello-uni").unwrap();
+
+        // Complete datagram (with extra trailing bytes truncated cleanly)
+        let mut padded = BytesMut::from(encoded.as_ref());
+        padded.put_slice(b"trailing");
+        let req = try_decode_uni_bytes(padded.freeze()).unwrap();
+        assert_eq!(
+            req,
+            SQReq::UdpDatagram {
+                assoc_id: 9,
+                target: target.clone(),
+                payload: Bytes::from_static(b"hello-uni"),
+            }
+        );
+
+        // Truncated buffer returns the exact same Bytes allocation untouched
+        let truncated = encoded.slice(..encoded.len() - 2);
+        let ptr_before = truncated.as_ptr();
+        let returned = try_decode_uni_bytes(truncated).unwrap_err();
+        assert_eq!(returned.as_ptr(), ptr_before);
+        assert_eq!(returned.len(), encoded.len() - 2);
+
+        // Control frames decode directly too
+        let assoc = SQReq::AssocUdp { assoc_id: 55 }.encode().unwrap();
+        assert_eq!(
+            try_decode_uni_bytes(assoc).unwrap(),
+            SQReq::AssocUdp { assoc_id: 55 }
+        );
+    }
+
+    #[test]
+    fn tx_slab_encode_udp_datagram_and_req_roundtrip() {
+        let target = Target {
+            host: Host::Name("slab.example.test".to_owned()),
+            port: 9999,
+        };
+        let mut frames = Vec::with_capacity(64);
+        for i in 0u16..64 {
+            let payload = vec![(i as u8).wrapping_mul(31); (i as usize) * 37 + 1];
+            let encoded = encode_udp_datagram(i, &target, &payload).unwrap();
+            frames.push((i, payload, encoded));
+        }
+        for (i, payload, encoded) in frames {
+            let (decoded, consumed) = SQReq::decode_bytes(encoded.clone()).unwrap();
+            assert_eq!(consumed, encoded.len());
+            assert_eq!(
+                decoded,
+                SQReq::UdpDatagram {
+                    assoc_id: i,
+                    target: target.clone(),
+                    payload: Bytes::from(payload),
+                }
+            );
+        }
+    }
+
+    async fn run_loopback_e2e(zero_rtt: bool, over_stream: bool) {
+        let generated = rcgen::generate_simple_self_signed(vec!["sq.test".to_owned()]).unwrap();
+        let leaf_digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, generated.cert.der());
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(leaf_digest.as_ref());
+
+        let inbound = Arc::new(
+            ShadowQuicInbound::new(ShadowQuicInboundConfig {
+                tag: "sq-in".to_owned(),
+                addresses: vec!["127.0.0.1:0".parse().unwrap()],
+                users: vec![ShadowQuicUser {
+                    username: "alice".to_owned(),
+                    password: "secret".to_owned(),
+                    email: "alice@test".to_owned(),
+                }],
+                certificates: vec![Certificate {
+                    certificate: Some(vec![generated.cert.pem()]),
+                    certificate_file: None,
+                    key: Some(vec![generated.signing_key.serialize_pem()]),
+                    key_file: None,
+                    ocsp_stapling: 0,
+                    one_time_loading: true,
+                }],
+                server_name: "sq.test".to_owned(),
+                reject_unknown_sni: false,
+                alpn: vec!["h3".to_owned(), "sq".to_owned()],
+                congestion_control: CongestionControl::Bbr,
+                zero_rtt,
+                over_stream,
+                fallback: None,
+                auth_timeout_secs: 3,
+                max_idle_time_secs: 15,
+                udp_idle_secs: 15,
+                max_datagram_size: 1350,
+                sockopt: Default::default(),
+                sniffing: Sniffing::default(),
+            })
+            .unwrap(),
+        );
+
+        let endpoint = inbound
+            .bind_endpoint("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let listen_addr = endpoint.local_addr().unwrap();
+
+        // Local TCP echo server
+        let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_echo_addr = tcp_echo.local_addr().unwrap();
+        let tcp_echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Local UDP echo server
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let make_router = |allow: Vec<SocketAddr>| {
+            let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(
+                serde_json::json!([{"tag": "direct", "protocol": "freedom"}]),
+            )
+            .unwrap();
+            Router::new(
+                crate::routing::RoutingConfig::default(),
+                outbounds,
+                Some(allow),
+                None,
+            )
+            .unwrap()
+        };
+        let router = make_router(vec![listen_addr]);
+        let backend = Arc::new(Backend::Native(make_router(vec![
+            tcp_echo_addr,
+            udp_echo_addr,
+        ])));
+        let traffic = Arc::new(Traffic::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let inbound_handles = inbound.start_bound(&[endpoint], backend, traffic, shutdown_rx);
+
+        let outbound = ShadowQuicOutbound::new(ShadowQuicOutboundConfig {
+            server: "127.0.0.1".to_owned(),
+            port: listen_addr.port(),
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            server_name: "sq.test".to_owned(),
+            alpn: vec!["h3".to_owned(), "sq".to_owned()],
+            congestion_control: CongestionControl::Bbr,
+            zero_rtt,
+            over_stream,
+            keep_alive_secs: 0,
+            max_idle_time_secs: 15,
+            allow_insecure: false,
+            pinned_sha256: vec![pin],
+            mark: 0,
+            device: String::new(),
+            strategy: Default::default(),
+        })
+        .unwrap();
+
+        let tcp_target = Target::socket(tcp_echo_addr);
+        let udp_target = Target::socket(udp_echo_addr);
+
+        // 1. Standard TCP echo
+        let mut stream = outbound.tcp(&router, &tcp_target).await.unwrap();
+        stream.write_all(b"ping-tcp-1").await.unwrap();
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping-tcp-1");
+        drop(stream);
+
+        // 2. Single-chunk piggybacked ConnectTcp header + payload AND split ConnectTcp header
+        {
+            let conn = outbound.connection(&router).await.unwrap();
+            // Piggybacked in one write
+            let (mut send, mut recv) = conn.quic.open_bi().await.unwrap();
+            let mut combined = SQReq::ConnectTcp {
+                target: tcp_target.clone(),
+            }
+            .encode()
+            .unwrap()
+            .to_vec();
+            combined.extend_from_slice(b"piggybacked-payload-42");
+            send.write_all(&combined).await.unwrap();
+            let mut got = [0u8; 22];
+            recv.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"piggybacked-payload-42");
+
+            // Split ConnectTcp header across 2 writes
+            let (mut send2, mut recv2) = conn.quic.open_bi().await.unwrap();
+            let header = SQReq::ConnectTcp {
+                target: tcp_target.clone(),
+            }
+            .encode()
+            .unwrap();
+            send2.write_all(&header[..3]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            send2.write_all(&header[3..]).await.unwrap();
+            send2.write_all(b"split-header-ok").await.unwrap();
+            let mut got2 = [0u8; 15];
+            recv2.read_exact(&mut got2).await.unwrap();
+            assert_eq!(&got2, b"split-header-ok");
+        }
+
+        // 3. UDP burst echo (exercises Direct route publish + bypass, FastIntMap, batched touch_at)
+        {
+            let (udp_sess, mut udp_rx) = outbound.udp(&router).await.unwrap();
+            // First packet establishes route & publishes Direct shortcut
+            udp_sess
+                .send(&udp_target, Bytes::from_static(b"udp-warmup"))
+                .await
+                .unwrap();
+            let (src, first) = timeout(Duration::from_secs(3), udp_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(src, udp_target);
+            assert_eq!(&first[..], b"udp-warmup");
+
+            // Burst of 16 packets hits the published Direct shortcut & batched touch_at
+            for i in 0u8..16 {
+                let msg = format!("burst-{i:02}");
+                udp_sess.send(&udp_target, Bytes::from(msg)).await.unwrap();
+            }
+            let mut received = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let (src, data) = timeout(Duration::from_secs(3), udp_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(src, udp_target);
+                received.push(String::from_utf8(data.to_vec()).unwrap());
+            }
+            received.sort();
+            let expected: Vec<String> = (0u8..16).map(|i| format!("burst-{i:02}")).collect();
+            assert_eq!(received, expected);
+        }
+
+        // 4. For zero_rtt: reset connection and redial to exercise warm 0-RTT resumption
+        if zero_rtt {
+            outbound.reset_connections();
+            let mut stream = outbound.tcp(&router, &tcp_target).await.unwrap();
+            stream.write_all(b"after-0rtt-redial").await.unwrap();
+            let mut reply = [0u8; 17];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"after-0rtt-redial");
+        }
+
+        let _ = shutdown_tx.send(true);
+        for h in inbound_handles {
+            let _ = h.await;
+        }
+        tcp_echo_task.abort();
+        udp_echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_shadowquic_zero_rtt_false_datagram() {
+        run_loopback_e2e(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn end_to_end_shadowquic_zero_rtt_true_datagram() {
+        run_loopback_e2e(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn end_to_end_shadowquic_zero_rtt_true_over_stream() {
+        run_loopback_e2e(true, true).await;
     }
 }

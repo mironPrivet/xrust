@@ -679,11 +679,12 @@ impl ServerCertVerifier for Pins {
     }
 }
 
-/// TLS for a QUIC client; without `pins` the given roots decide.
-pub fn client_crypto(
+/// TLS for a QUIC client with configurable ALPN list and 0-RTT early data.
+pub(crate) fn client_crypto_with_options(
     pins: Vec<[u8; 32]>,
     roots: impl FnOnce() -> Result<Vec<CertificateDer<'static>>>,
-    alpn: &[u8],
+    alpns: &[Vec<u8>],
+    enable_early_data: bool,
 ) -> Result<Arc<QuicClientConfig>> {
     let provider = provider();
     let algorithms = provider.signature_verification_algorithms;
@@ -699,8 +700,18 @@ pub fn client_crypto(
             .with_custom_certificate_verifier(Arc::new(Pins { pins, algorithms }))
             .with_no_client_auth()
     };
-    config.alpn_protocols = vec![alpn.to_vec()];
+    config.alpn_protocols = alpns.to_vec();
+    config.enable_early_data = enable_early_data;
     Ok(Arc::new(QuicClientConfig::try_from(config)?))
+}
+
+/// TLS for a QUIC client; without `pins` the given roots decide.
+pub fn client_crypto(
+    pins: Vec<[u8; 32]>,
+    roots: impl FnOnce() -> Result<Vec<CertificateDer<'static>>>,
+    alpn: &[u8],
+) -> Result<Arc<QuicClientConfig>> {
+    client_crypto_with_options(pins, roots, &[alpn.to_vec()], false)
 }
 
 /// A UDP socket with room for bursts; an unspecified address takes both families.
@@ -731,6 +742,38 @@ pub fn socket_with_v6only(mut address: SocketAddr, v6only: bool) -> Result<std::
     // The kernel caps these at net.core.{r,w}mem_max.
     let _ = socket.set_recv_buffer_size(8 << 20);
     let _ = socket.set_send_buffer_size(8 << 20);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const SOCKET_BUF_BYTES: usize = 8 << 20;
+        let fd = socket.as_raw_fd();
+        let size: libc::c_int = SOCKET_BUF_BYTES as libc::c_int;
+        let optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if socket.recv_buffer_size().unwrap_or(0) < SOCKET_BUF_BYTES {
+            // Best-effort override of rmem_max when CAP_NET_ADMIN is available.
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUFFORCE,
+                    (&size as *const libc::c_int).cast::<libc::c_void>(),
+                    optlen,
+                )
+            };
+        }
+        if socket.send_buffer_size().unwrap_or(0) < SOCKET_BUF_BYTES {
+            // Best-effort override of wmem_max when CAP_NET_ADMIN is available.
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUFFORCE,
+                    (&size as *const libc::c_int).cast::<libc::c_void>(),
+                    optlen,
+                )
+            };
+        }
+    }
     // quinn-udp manages per-message UDP GSO/GRO using the path MTU; do not pin
     // socket-level UDP_SEGMENT here (which breaks PMTU discovery > 1200 B).
     socket.bind(&address.into())?;
@@ -795,16 +838,12 @@ impl RebindableEndpoint {
     }
 }
 
-/// A connection from a socket of its own, returning both the connection and a
-/// handle capable of rebinding the underlying UDP socket on network changes.
-pub async fn connect_with_endpoint(
+fn build_client_endpoint(
     address: SocketAddr,
-    name: &str,
-    config: quinn::ClientConfig,
     mask: &UdpMask,
     mark: u32,
     device: &str,
-) -> Result<(quinn::Connection, RebindableEndpoint)> {
+) -> Result<(quinn::Endpoint, RebindableEndpoint)> {
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -823,15 +862,52 @@ pub async fn connect_with_endpoint(
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
-    let connection = endpoint.connect_with(config, address, name)?.await?;
     let handle = RebindableEndpoint {
-        endpoint,
+        endpoint: endpoint.clone(),
         remote: address,
         mask: mask.clone(),
         mark,
         device: bound_device,
     };
+    Ok((endpoint, handle))
+}
+
+/// A connection from a socket of its own, returning both the connection and a
+/// handle capable of rebinding the underlying UDP socket on network changes.
+pub async fn connect_with_endpoint(
+    address: SocketAddr,
+    name: &str,
+    config: quinn::ClientConfig,
+    mask: &UdpMask,
+    mark: u32,
+    device: &str,
+) -> Result<(quinn::Connection, RebindableEndpoint)> {
+    let (endpoint, handle) = build_client_endpoint(address, mask, mark, device)?;
+    let connection = endpoint.connect_with(config, address, name)?.await?;
     Ok((connection, handle))
+}
+
+/// Like [`connect_with_endpoint`], but attempts QUIC 0-RTT early data first.
+/// The returned `bool` is `true` when the connection was returned in 0-RTT mode
+/// and `false` when it fell back to a full 1-RTT handshake.
+#[allow(dead_code)]
+pub(crate) async fn connect_0rtt_with_endpoint(
+    address: SocketAddr,
+    name: &str,
+    config: quinn::ClientConfig,
+    mask: &UdpMask,
+    mark: u32,
+    device: &str,
+) -> Result<(quinn::Connection, RebindableEndpoint, bool)> {
+    let (endpoint, handle) = build_client_endpoint(address, mask, mark, device)?;
+    let connecting = endpoint.connect_with(config, address, name)?;
+    match connecting.into_0rtt() {
+        Ok((conn, _zero_rtt_accepted)) => Ok((conn, handle, true)),
+        Err(connecting) => {
+            let conn = connecting.await?;
+            Ok((conn, handle, false))
+        }
+    }
 }
 
 /// A connection from a socket of its own, as Xray dials; `mark` as in `sockopt`.
@@ -849,12 +925,163 @@ pub async fn connect(
     Ok(connection)
 }
 
+#[allow(dead_code)]
+pub(crate) const TX_SLAB_CAP: usize = 256 * 1024;
+thread_local! {
+    static TX_SLAB: std::cell::RefCell<bytes::BytesMut> =
+        std::cell::RefCell::new(bytes::BytesMut::with_capacity(TX_SLAB_CAP));
+}
+
+/// Encodes a packet into a shared thread-local 256 KiB `BytesMut` slab
+/// to amortize heap allocations across ~150-200 packets.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn with_tx_slab<R>(needed: usize, f: impl FnOnce(&mut bytes::BytesMut) -> R) -> R {
+    TX_SLAB.with(|cell| {
+        let mut slab = cell.borrow_mut();
+        slab.clear();
+        if slab.capacity() < needed {
+            *slab = bytes::BytesMut::with_capacity(needed.max(TX_SLAB_CAP));
+        }
+        f(&mut slab)
+    })
+}
+
+const FAST_HASH_K: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Fast multiplicative hasher for integer keys (`u16`, `u32`, `u64`, `(u16, u16)`)
+/// and short byte keys (such as `Target`) in internal QUIC session maps.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct FastIntHasher(u64);
+
+#[allow(dead_code)]
+pub(crate) type FastIntBuild = std::hash::BuildHasherDefault<FastIntHasher>;
+
+#[allow(dead_code)]
+pub(crate) type FastIntMap<K, V> = std::collections::HashMap<K, V, FastIntBuild>;
+
+impl FastIntHasher {
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl std::hash::Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            self.mix(word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            tail[7] = rem.len() as u8;
+            self.mix(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+/// Decodes a QUIC RFC 9000 variable-length integer from `buf`, returning
+/// `(value, bytes_consumed)` or `None` if `buf` is empty or truncated.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn decode_varint_slice(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    match first >> 6 {
+        0 => Some((u64::from(first), 1)),
+        1 => {
+            let bytes: [u8; 2] = buf.get(..2)?.try_into().ok()?;
+            Some((u64::from(u16::from_be_bytes(bytes) & 0x3fff), 2))
+        }
+        2 => {
+            let bytes: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+            Some((u64::from(u32::from_be_bytes(bytes) & 0x3fff_ffff), 4))
+        }
+        _ => {
+            let bytes: [u8; 8] = buf.get(..8)?.try_into().ok()?;
+            Some((u64::from_be_bytes(bytes) & 0x3fff_ffff_ffff_ffff, 8))
+        }
+    }
+}
+
+/// Returns the encoded byte length (1, 2, 4, or 8) of a QUIC RFC 9000 varint.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn varint_len(value: u64) -> usize {
+    if value < (1 << 6) {
+        1
+    } else if value < (1 << 14) {
+        2
+    } else if value < (1 << 30) {
+        4
+    } else {
+        8
+    }
+}
+
+/// Appends a QUIC RFC 9000 variable-length integer to `out` without loops.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn put_varint(out: &mut bytes::BytesMut, value: u64) {
+    use bytes::BufMut;
+    if value < (1 << 6) {
+        out.put_u8(value as u8);
+    } else if value < (1 << 14) {
+        out.put_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value < (1 << 30) {
+        out.put_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        debug_assert!(value < (1 << 62), "QUIC varint exceeds 62-bit maximum");
+        out.put_slice(&((value & 0x3fff_ffff_ffff_ffff) | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
 /// Loss is judged over this many one-second slots.
 const SLOTS: usize = 5;
 /// Fewer packets than this say nothing about the loss rate.
 const MIN_SAMPLES: u64 = 50;
-/// What is lost is made up for only down to this share delivered.
-const MIN_ACK_RATE: f64 = 0.8;
+/// Fixed-point scale for delivery ratio (`1.0 == ACK_RATE_SCALE`).
+const ACK_RATE_SCALE: u64 = 1_000_000;
+/// What is lost is made up for only down to this share delivered (`0.8`).
+const MIN_ACK_RATE_FP: u64 = 800_000;
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+const NANOS_PER_ACK_UNIT: u64 = NANOS_PER_SEC / ACK_RATE_SCALE;
+const _: () = assert!(NANOS_PER_SEC % ACK_RATE_SCALE == 0);
 
 /// Hysteria's Brutal, as Xray has it: sends at the agreed rate, raised by what
 /// has recently been lost, with two bandwidth-delay products allowed in flight.
@@ -867,13 +1094,21 @@ struct BrutalConfig {
 
 impl ControllerFactory for BrutalConfig {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        let mtu_u64 = u64::from(mtu);
         Box::new(Brutal {
             rate: self.rate.clone(),
             bbr: Arc::new(BbrConfig(self.profile)).build(now, mtu),
             compensate: self.compensate,
             rtt: Duration::ZERO,
-            mtu: u64::from(mtu),
+            mtu: mtu_u64,
             losses: Losses::new(now),
+            cached_rate: 0,
+            cached_rtt: Duration::ZERO,
+            cached_ack_rate_fp: ACK_RATE_SCALE,
+            cached_mtu: mtu_u64,
+            cached_window: 0,
+            cached_pacing_window: 0,
+            cached_active: false,
         })
     }
 }
@@ -883,8 +1118,8 @@ impl ControllerFactory for BrutalConfig {
 struct Losses {
     start: Instant,
     slots: [(u64, u64, u64); SLOTS],
-    /// The share delivered, within `MIN_ACK_RATE..=1`.
-    ack_rate: f64,
+    /// The share delivered in fixed-point, within `MIN_ACK_RATE_FP..=ACK_RATE_SCALE`.
+    ack_rate_fp: u64,
 }
 
 impl Losses {
@@ -892,8 +1127,13 @@ impl Losses {
         Self {
             start,
             slots: [(u64::MAX, 0, 0); SLOTS],
-            ack_rate: 1.0,
+            ack_rate_fp: ACK_RATE_SCALE,
         }
+    }
+
+    #[cfg(test)]
+    fn ack_rate(&self) -> f64 {
+        self.ack_rate_fp as f64 / ACK_RATE_SCALE as f64
     }
 
     fn add(&mut self, now: Instant, acked: u64, lost: u64) {
@@ -904,17 +1144,23 @@ impl Losses {
         }
         slot.1 += acked;
         slot.2 += lost;
-        let (mut acked, mut lost) = (0, 0);
+        let (mut acked, mut lost) = (0u64, 0u64);
         for &(then, good, bad) in &self.slots {
             if then != u64::MAX && then + SLOTS as u64 >= second {
                 acked += good;
                 lost += bad;
             }
         }
-        self.ack_rate = if acked + lost < MIN_SAMPLES {
-            1.0
+        let total = acked.saturating_add(lost);
+        self.ack_rate_fp = if total < MIN_SAMPLES {
+            ACK_RATE_SCALE
         } else {
-            (acked as f64 / (acked + lost) as f64).max(MIN_ACK_RATE)
+            let scaled = if let Some(num) = acked.checked_mul(ACK_RATE_SCALE) {
+                num / total
+            } else {
+                ((u128::from(acked) * u128::from(ACK_RATE_SCALE)) / u128::from(total)) as u64
+            };
+            scaled.clamp(MIN_ACK_RATE_FP, ACK_RATE_SCALE)
         };
     }
 }
@@ -929,57 +1175,96 @@ struct Brutal {
     rtt: Duration,
     mtu: u64,
     losses: Losses,
+    cached_rate: u64,
+    cached_rtt: Duration,
+    cached_ack_rate_fp: u64,
+    cached_mtu: u64,
+    cached_window: u64,
+    cached_pacing_window: u64,
+    cached_active: bool,
 }
 
 impl Brutal {
-    /// Returns true when Brutal's own rate target is active and `self.bbr` is unused.
+    /// Bytes sent in one round trip at the compensated rate using integer math.
     #[inline]
-    fn is_brutal_active(&self) -> bool {
-        self.rate.load(Relaxed) != 0 && !self.rtt.is_zero()
+    fn per_round_trip_bytes(rate: u64, rtt: Duration, ack_rate_fp: u64) -> u64 {
+        let rtt_nanos = rtt.as_nanos();
+        // rate * (rtt_nanos / 1e9) * (ACK_RATE_SCALE / ack_rate_fp)
+        // == (rate * rtt_nanos) / (ack_rate_fp * (1e9 / ACK_RATE_SCALE))
+        let denom = ack_rate_fp.max(MIN_ACK_RATE_FP) * NANOS_PER_ACK_UNIT;
+        if let Ok(rtt_ns) = u64::try_from(rtt_nanos)
+            && let Some(prod) = rate.checked_mul(rtt_ns)
+        {
+            prod / denom
+        } else if let Some(prod) = u128::from(rate).checked_mul(rtt_nanos) {
+            u64::try_from(prod / u128::from(denom)).unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        }
     }
 
-    /// Bytes sent in one round trip at the compensated rate, if Brutal is on.
-    fn per_round_trip(&self) -> Option<u64> {
+    #[inline]
+    fn refresh_cache(&mut self) {
         let rate = self.rate.load(Relaxed);
-        (rate != 0 && !self.rtt.is_zero()).then(|| {
-            let delivered = if self.compensate {
-                self.losses.ack_rate
-            } else {
-                1.0
-            };
-            (rate as f64 * self.rtt.as_secs_f64() / delivered) as u64
-        })
+        let ack_rate_fp = if self.compensate {
+            self.losses.ack_rate_fp
+        } else {
+            ACK_RATE_SCALE
+        };
+        if rate == self.cached_rate
+            && self.rtt == self.cached_rtt
+            && ack_rate_fp == self.cached_ack_rate_fp
+            && self.mtu == self.cached_mtu
+        {
+            return;
+        }
+        self.cached_rate = rate;
+        self.cached_rtt = self.rtt;
+        self.cached_ack_rate_fp = ack_rate_fp;
+        self.cached_mtu = self.mtu;
+        if rate == 0 || self.rtt.is_zero() {
+            self.cached_active = false;
+            return;
+        }
+        let bytes = Self::per_round_trip_bytes(rate, self.rtt, ack_rate_fp);
+        // Go's cwnd floor is one datagram; two keep quinn able to send.
+        self.cached_window = bytes.saturating_mul(2).max(self.mtu.saturating_mul(2));
+        // quinn paces at 5/4 of this per round trip.
+        self.cached_pacing_window = (bytes / 5 * 4).max(self.mtu);
+        self.cached_active = true;
     }
 }
 
 impl Controller for Brutal {
     fn on_sent(&mut self, now: Instant, bytes: u64, last: u64) {
-        if !self.is_brutal_active() {
+        self.refresh_cache();
+        if !self.cached_active {
             self.bbr.on_sent(now, bytes, last);
         }
     }
 
     fn on_packet_sent(&mut self, now: Instant, number: u64, bytes: u64, in_flight_before: u64) {
-        if !self.is_brutal_active() {
+        if !self.cached_active {
             self.bbr
                 .on_packet_sent(now, number, bytes, in_flight_before);
         }
     }
 
     fn on_packet_acked(&mut self, number: u64, bytes: u64) {
-        if !self.is_brutal_active() {
+        if !self.cached_active {
             self.bbr.on_packet_acked(number, bytes);
         }
     }
 
     fn on_packet_lost(&mut self, number: u64, bytes: u64) {
-        if !self.is_brutal_active() {
+        if !self.cached_active {
             self.bbr.on_packet_lost(number, bytes);
         }
     }
 
     fn on_event_end(&mut self, now: Instant, in_flight: u64, rtt: &quinn_proto::RttEstimator) {
-        if !self.is_brutal_active() {
+        self.refresh_cache();
+        if !self.cached_active {
             self.bbr.on_event_end(now, in_flight, rtt);
         }
     }
@@ -993,8 +1278,11 @@ impl Controller for Brutal {
         rtt: &quinn_proto::RttEstimator,
     ) {
         self.rtt = rtt.get();
-        self.losses.add(now, 1, 0);
-        if !self.is_brutal_active() {
+        if self.compensate {
+            self.losses.add(now, 1, 0);
+        }
+        self.refresh_cache();
+        if !self.cached_active {
             self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
         }
     }
@@ -1006,36 +1294,42 @@ impl Controller for Brutal {
         app_limited: bool,
         largest: Option<u64>,
     ) {
-        if !self.is_brutal_active() {
+        if !self.cached_active {
             self.bbr.on_end_acks(now, in_flight, app_limited, largest);
         }
     }
 
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
-        self.losses.add(now, 0, lost.div_ceil(self.mtu.max(1)));
-        if !self.is_brutal_active() {
+        if self.compensate {
+            self.losses.add(now, 0, lost.div_ceil(self.mtu.max(1)));
+        }
+        self.refresh_cache();
+        if !self.cached_active {
             self.bbr.on_congestion_event(now, sent, persistent, lost);
         }
     }
 
     fn on_mtu_update(&mut self, mtu: u16) {
         self.mtu = u64::from(mtu);
+        self.refresh_cache();
         self.bbr.on_mtu_update(mtu);
     }
 
+    #[inline]
     fn window(&self) -> u64 {
-        match self.per_round_trip() {
-            // Go's cwnd floor is one datagram; two keep quinn able to send.
-            Some(bytes) => bytes.saturating_mul(2).max(2 * self.mtu),
-            None => self.bbr.window(),
+        if self.cached_active {
+            self.cached_window
+        } else {
+            self.bbr.window()
         }
     }
 
+    #[inline]
     fn pacing_window(&self) -> u64 {
-        match self.per_round_trip() {
-            // quinn paces at 5/4 of this per round trip.
-            Some(bytes) => (bytes / 5 * 4).max(self.mtu),
-            None => self.bbr.pacing_window(),
+        if self.cached_active {
+            self.cached_pacing_window
+        } else {
+            self.bbr.pacing_window()
         }
     }
 
@@ -1051,6 +1345,13 @@ impl Controller for Brutal {
             rtt: self.rtt,
             mtu: self.mtu,
             losses: self.losses.clone(),
+            cached_rate: self.cached_rate,
+            cached_rtt: self.cached_rtt,
+            cached_ack_rate_fp: self.cached_ack_rate_fp,
+            cached_mtu: self.cached_mtu,
+            cached_window: self.cached_window,
+            cached_pacing_window: self.cached_pacing_window,
+            cached_active: self.cached_active,
         })
     }
 
@@ -1105,30 +1406,181 @@ mod tests {
         let start = Instant::now();
         let mut losses = Losses::new(start);
         losses.add(start, 10, 30);
-        assert_eq!(losses.ack_rate, 1.0, "too few packets to judge");
+        assert_eq!(
+            losses.ack_rate_fp, ACK_RATE_SCALE,
+            "too few packets to judge"
+        );
+        assert_eq!(losses.ack_rate(), 1.0);
         losses.add(start, 80, 0);
-        assert_eq!(losses.ack_rate, 0.8, "90 of 120 is capped");
+        assert_eq!(losses.ack_rate_fp, MIN_ACK_RATE_FP, "90 of 120 is capped");
+        assert_eq!(losses.ack_rate(), 0.8);
         let later = start + Duration::from_secs(10);
         losses.add(later, 95, 5);
-        assert_eq!(losses.ack_rate, 0.95, "old slots are forgotten");
+        assert_eq!(losses.ack_rate_fp, 950_000, "old slots are forgotten");
+        assert_eq!(losses.ack_rate(), 0.95);
     }
 
     #[test]
     fn brutal_floor_does_not_exceed_configured_rate() {
+        let now = Instant::now();
         let mut brutal = Brutal {
             rate: Arc::new(AtomicU64::new(125_000)),
-            bbr: Arc::new(BbrConfig(Profile::Standard)).build(Instant::now(), 1200),
+            bbr: Arc::new(BbrConfig(Profile::Standard)).build(now, 1200),
             compensate: false,
             rtt: Duration::from_millis(50),
             mtu: 1200,
-            losses: Losses::new(Instant::now()),
+            losses: Losses::new(now),
+            cached_rate: 0,
+            cached_rtt: Duration::ZERO,
+            cached_ack_rate_fp: ACK_RATE_SCALE,
+            cached_mtu: 1200,
+            cached_window: 0,
+            cached_pacing_window: 0,
+            cached_active: false,
         };
+        brutal.refresh_cache();
         // 125 kB/s * 50 ms = 6250 B per round trip: paced at 5/4 of 5000.
         assert_eq!(brutal.pacing_window(), 5000);
         assert_eq!(brutal.window(), 12_500);
         brutal.rate.store(u64::MAX / 8, Relaxed);
         brutal.rtt = Duration::from_secs(60);
+        brutal.refresh_cache();
         assert_eq!(brutal.window(), u64::MAX, "no overflow");
+    }
+
+    #[test]
+    fn brutal_fixed_point_compensation_matches_f64_and_handles_overflow() {
+        let now = Instant::now();
+        let cases: &[(u64, Duration, u64, u64)] = &[
+            (125_000, Duration::from_millis(50), 95, 5),
+            (12_500_000, Duration::from_millis(33), 90, 10),
+            (125_000_000, Duration::from_micros(12_345), 80, 20),
+            (1_250_000_000, Duration::from_millis(200), 50, 50), // clamped at 0.8
+            (10_000_000_000, Duration::from_millis(150), 99, 1),
+            (500_000_000_000, Duration::from_secs(2), 85, 15), // u128 fallback path
+        ];
+        for &(rate, rtt, acked, lost) in cases {
+            let mut losses = Losses::new(now);
+            losses.add(now, acked, lost);
+            let mut brutal = Brutal {
+                rate: Arc::new(AtomicU64::new(rate)),
+                bbr: Arc::new(BbrConfig(Profile::Standard)).build(now, 1200),
+                compensate: true,
+                rtt,
+                mtu: 1200,
+                losses: losses.clone(),
+                cached_rate: 0,
+                cached_rtt: Duration::ZERO,
+                cached_ack_rate_fp: ACK_RATE_SCALE,
+                cached_mtu: 1200,
+                cached_window: 0,
+                cached_pacing_window: 0,
+                cached_active: false,
+            };
+            brutal.refresh_cache();
+
+            let expected_fp_bytes = Brutal::per_round_trip_bytes(rate, rtt, losses.ack_rate_fp);
+            let old_f64_bytes = (rate as f64 * rtt.as_secs_f64() / losses.ack_rate()) as u64;
+            assert!(
+                expected_fp_bytes.abs_diff(old_f64_bytes) <= 1,
+                "rate={rate} rtt={rtt:?} ack_rate_fp={}: fp={expected_fp_bytes} vs f64={old_f64_bytes}",
+                losses.ack_rate_fp
+            );
+            assert_eq!(
+                brutal.window(),
+                expected_fp_bytes.saturating_mul(2).max(2400)
+            );
+            assert_eq!(
+                brutal.pacing_window(),
+                (expected_fp_bytes / 5 * 4).max(1200)
+            );
+        }
+
+        // Overflow edge cases: u128 product overflow and u64 quotient saturation.
+        assert_eq!(
+            Brutal::per_round_trip_bytes(u64::MAX, Duration::MAX, MIN_ACK_RATE_FP),
+            u64::MAX
+        );
+        assert_eq!(
+            Brutal::per_round_trip_bytes(u64::MAX / 4, Duration::from_secs(10), MIN_ACK_RATE_FP),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn varint_slice_roundtrip_boundaries_and_truncation() {
+        let boundaries: &[(u64, usize)] = &[
+            (0, 1),
+            (1, 1),
+            (63, 1),
+            (64, 2),
+            (16_383, 2),
+            (16_384, 4),
+            (1_073_741_823, 4),
+            (1_073_741_824, 8),
+            ((1u64 << 62) - 1, 8),
+        ];
+        for &(value, expected_len) in boundaries {
+            assert_eq!(varint_len(value), expected_len, "varint_len({value})");
+            let mut buf = bytes::BytesMut::new();
+            put_varint(&mut buf, value);
+            assert_eq!(buf.len(), expected_len, "encoded len for {value}");
+            assert_eq!(decode_varint_slice(&buf), Some((value, expected_len)));
+
+            // Truncated prefixes must return None.
+            for trunc in 0..expected_len {
+                assert_eq!(
+                    decode_varint_slice(&buf[..trunc]),
+                    None,
+                    "truncated {trunc}/{expected_len} for {value}"
+                );
+            }
+        }
+        assert_eq!(decode_varint_slice(&[]), None);
+    }
+
+    #[test]
+    fn tx_slab_clears_stale_bytes_and_grows_when_needed() {
+        let first = with_tx_slab(64, |slab| {
+            slab.extend_from_slice(b"stale-error-bytes");
+            // Simulate early error return without splitting.
+            Err::<(), ()>(())
+        });
+        assert!(first.is_err());
+
+        let second = with_tx_slab(16, |slab| {
+            assert!(slab.is_empty(), "slab must be cleared before callback");
+            slab.extend_from_slice(b"clean");
+            slab.split().freeze()
+        });
+        assert_eq!(&second[..], b"clean");
+
+        let huge = with_tx_slab(TX_SLAB_CAP + 4096, |slab| {
+            assert!(slab.capacity() >= TX_SLAB_CAP + 4096);
+            slab.len()
+        });
+        assert_eq!(huge, 0);
+    }
+
+    #[test]
+    fn fast_int_hasher_handles_ints_tuples_and_bytes() {
+        let mut map: FastIntMap<(u16, u16), u32> = FastIntMap::default();
+        for i in 0..200u16 {
+            map.insert((i, i.wrapping_mul(3)), u32::from(i));
+        }
+        for i in 0..200u16 {
+            assert_eq!(map.get(&(i, i.wrapping_mul(3))), Some(&u32::from(i)));
+        }
+
+        let mut str_map: FastIntMap<&'static str, usize> = FastIntMap::default();
+        for (idx, key) in ["", "a", "ab", "abcdefgh", "abcdefghi", "example.com:443"]
+            .iter()
+            .enumerate()
+        {
+            str_map.insert(key, idx);
+        }
+        assert_eq!(str_map.get("example.com:443"), Some(&5));
+        assert_eq!(str_map.get(""), Some(&0));
     }
 
     #[test]

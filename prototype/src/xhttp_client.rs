@@ -11,17 +11,34 @@ use anyhow::{Context as _, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use h2::SendStream;
-use http::header::{COOKIE, HeaderName, HeaderValue, REFERER, USER_AGENT};
+use http::header::{CONTENT_TYPE, COOKIE, HeaderName, HeaderValue, REFERER, USER_AGENT};
+use http::uri::{Authority, PathAndQuery, Scheme, Uri};
 use http::{Method, Request};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::time::Instant;
+use tokio_util::sync::ReusableBoxFuture;
 
 use crate::transport::Lease;
 use crate::xhttp_config::{Config, Place};
-use crate::xhttp_link::{self, Answer, H1_IN_FLIGHT, H2Download, Link, Slot, Upload};
+use crate::xhttp_link::{
+    self, Answer, H1_IN_FLIGHT, H2Download, H3Download, H3SendStream, Link, Slot, Upload,
+};
 
 const BRIDGE: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
+/// Ping-pong slab reservation for outgoing upload buffers (`>= 2 * CHUNK`),
+/// letting `BytesMut::reserve` reclaim the slab in-place once the previous
+/// chunk has been flushed by `h2`/`h3`.
+const OUTGOING_SLAB: usize = 2 * CHUNK;
+static GRPC_CONTENT_TYPE: [(HeaderName, HeaderValue); 1] =
+    [(CONTENT_TYPE, HeaderValue::from_static("application/grpc"))];
+
+#[inline]
+fn ensure_outgoing_slab(outgoing: &mut BytesMut, needed: usize) {
+    if outgoing.capacity() < needed {
+        outgoing.reserve(OUTGOING_SLAB.max(needed));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -49,20 +66,19 @@ pub struct Target<'a> {
     pub agent: &'a str,
 }
 
-fn append_path(path: &mut String, value: &str) {
-    if !path.ends_with('/') {
-        path.push('/');
+fn append_path_bytes(path: &mut BytesMut, value: &str) {
+    if path.last() != Some(&b'/') {
+        path.put_u8(b'/');
     }
-    path.push_str(value);
+    path.extend_from_slice(value.as_bytes());
 }
 
-fn append_query(query: &mut String, key: &str, value: &str) {
-    if !query.is_empty() {
-        query.push('&');
-    }
-    query.push_str(key);
-    query.push('=');
-    query.push_str(value);
+fn append_query_bytes(pq: &mut BytesMut, has_query: &mut bool, key: &str, value: &str) {
+    pq.put_u8(if *has_query { b'&' } else { b'?' });
+    *has_query = true;
+    pq.extend_from_slice(key.as_bytes());
+    pq.put_u8(b'=');
+    pq.extend_from_slice(value.as_bytes());
 }
 
 /// Stack-formatted decimal u64 to avoid per-POST `String` allocations.
@@ -91,9 +107,14 @@ impl SeqBuf {
     }
 }
 
-/// Precomputed invariant URL prefix and pre-parsed static headers for XHTTP
-/// requests, avoiding repeated formatting and header parsing on every POST.
+/// Precomputed URI parts (`Scheme`, `Authority`, static `PathAndQuery`) and
+/// pre-parsed static headers for XHTTP requests, avoiding repeated URI/header
+/// parsing and allocations on every POST.
 struct RequestTemplate {
+    scheme: Scheme,
+    authority: Authority,
+    base_path: String,
+    static_pq: PathAndQuery,
     base_url: String,
     /// Prebuilt `"{base_url}?x_padding=" + "X".repeat(max_pad)` buffer and its
     /// prefix length for default `!padding_obfs && !tokenish` Referer headers.
@@ -107,6 +128,18 @@ struct RequestTemplate {
 impl RequestTemplate {
     fn new(target: &Target<'_>) -> Result<Self> {
         let config = target.config;
+        let scheme: Scheme = target.scheme.parse()?;
+        let authority: Authority = target.authority.parse()?;
+        let base_path = config.path.clone();
+        let static_pq: PathAndQuery = if config.query.is_empty() {
+            config.path.parse()?
+        } else {
+            let mut pq = BytesMut::with_capacity(config.path.len() + 1 + config.query.len());
+            pq.extend_from_slice(config.path.as_bytes());
+            pq.put_u8(b'?');
+            pq.extend_from_slice(config.query.as_bytes());
+            PathAndQuery::from_maybe_shared(pq.freeze())?
+        };
         let base_url = format!("{}://{}{}", target.scheme, target.authority, config.path);
         let default_referer = if !config.padding_obfs && !config.tokenish {
             let prefix_len = base_url.len() + "?x_padding=".len();
@@ -155,6 +188,10 @@ impl RequestTemplate {
             None
         };
         Ok(Self {
+            scheme,
+            authority,
+            base_path,
+            static_pq,
             base_url,
             default_referer,
             static_headers,
@@ -170,17 +207,14 @@ impl RequestTemplate {
         method: &Method,
         session: &str,
         seq: Option<u64>,
-        extra: Vec<(String, String)>,
+        extra: &[(HeaderName, HeaderValue)],
     ) -> Result<Request<()>> {
         let seq_buf = seq.map(SeqBuf::new);
         let seq_str = seq_buf.as_ref().map(SeqBuf::as_str);
-
-        let mut url =
-            String::with_capacity(self.base_url.len() + session.len() + config.query.len() + 32);
-        url.push_str(&self.base_url);
-        let mut query = config.query.clone();
+        let session_opt = Some(session).filter(|id| !id.is_empty());
 
         let mut pad_header: Option<(HeaderName, HeaderValue)> = None;
+        let mut pad_query: Option<String> = None;
         let mut cookies: Vec<HeaderValue> = Vec::new();
         let pad_len = config.padding.random();
         if !config.padding_obfs && !config.tokenish {
@@ -223,12 +257,14 @@ impl RequestTemplate {
                             .expect("pre-parsed padding header");
                         pad_header = Some((name, HeaderValue::from_str(&padding)?));
                     }
-                    Place::Query => append_query(&mut query, &config.padding_key, &padding),
+                    Place::Query => pad_query = Some(padding),
                     Place::Cookie => {
-                        cookies.push(HeaderValue::from_str(&format!(
-                            "{}={padding}",
-                            config.padding_key
-                        ))?);
+                        let mut cookie =
+                            BytesMut::with_capacity(config.padding_key.len() + 1 + padding.len());
+                        cookie.extend_from_slice(config.padding_key.as_bytes());
+                        cookie.put_u8(b'=');
+                        cookie.extend_from_slice(padding.as_bytes());
+                        cookies.push(HeaderValue::from_maybe_shared(cookie.freeze())?);
                     }
                     _ => {
                         let name = self
@@ -250,18 +286,20 @@ impl RequestTemplate {
         }
 
         let mut meta_headers: [Option<(HeaderName, HeaderValue)>; 2] = [None, None];
+        let mut path_parts: [Option<&str>; 2] = [None, None];
+        let mut query_parts: [Option<(&str, &str)>; 2] = [None, None];
         let metadata = [
             (
                 0usize,
                 config.session_place,
-                &config.session_key,
+                config.session_key.as_str(),
                 &self.session_header_name,
-                Some(session).filter(|id| !id.is_empty()),
+                session_opt,
             ),
             (
                 1usize,
                 config.seq_place,
-                &config.seq_key,
+                config.seq_key.as_str(),
                 &self.seq_header_name,
                 seq_str,
             ),
@@ -269,7 +307,7 @@ impl RequestTemplate {
         for (idx, place, key, header_name, value) in metadata {
             let Some(value) = value else { continue };
             match place {
-                Place::Query => append_query(&mut query, key, value),
+                Place::Query => query_parts[idx] = Some((key, value)),
                 Place::Header => {
                     let name = header_name.clone().expect("pre-parsed metadata header");
                     meta_headers[idx] = Some((name, HeaderValue::from_str(value)?));
@@ -281,28 +319,62 @@ impl RequestTemplate {
                     cookie.extend_from_slice(value.as_bytes());
                     cookies.push(HeaderValue::from_maybe_shared(cookie.freeze())?);
                 }
-                _ => append_path(&mut url, value),
+                _ => path_parts[idx] = Some(value),
             }
         }
 
-        if !query.is_empty() {
-            url.push('?');
-            url.push_str(&query);
-        }
+        let has_dynamic_pq = path_parts.iter().any(Option::is_some)
+            || pad_query.is_some()
+            || query_parts.iter().any(Option::is_some);
+        let path_and_query = if !has_dynamic_pq {
+            self.static_pq.clone()
+        } else {
+            let mut cap = self.base_path.len() + config.query.len() + 2;
+            for seg in path_parts.into_iter().flatten() {
+                cap += 1 + seg.len();
+            }
+            if let Some(pad) = &pad_query {
+                cap += 2 + config.padding_key.len() + pad.len();
+            }
+            for (k, v) in query_parts.into_iter().flatten() {
+                cap += 2 + k.len() + v.len();
+            }
+            let mut pq = BytesMut::with_capacity(cap);
+            pq.extend_from_slice(self.base_path.as_bytes());
+            for seg in path_parts.into_iter().flatten() {
+                append_path_bytes(&mut pq, seg);
+            }
+            let mut has_query = false;
+            if !config.query.is_empty() {
+                pq.put_u8(b'?');
+                pq.extend_from_slice(config.query.as_bytes());
+                has_query = true;
+            }
+            if let Some(pad) = &pad_query {
+                append_query_bytes(&mut pq, &mut has_query, &config.padding_key, pad);
+            }
+            for (k, v) in query_parts.into_iter().flatten() {
+                append_query_bytes(&mut pq, &mut has_query, k, v);
+            }
+            PathAndQuery::from_maybe_shared(pq.freeze())?
+        };
 
-        let mut request = Request::builder()
-            .method(method.clone())
-            .uri(url)
-            .body(())?;
+        let mut uri_parts = http::uri::Parts::default();
+        uri_parts.scheme = Some(self.scheme.clone());
+        uri_parts.authority = Some(self.authority.clone());
+        uri_parts.path_and_query = Some(path_and_query);
+        let uri = Uri::from_parts(uri_parts)?;
+
+        let mut request = Request::new(());
+        *request.method_mut() = method.clone();
+        *request.uri_mut() = uri;
         let headers_map = request.headers_mut();
+        headers_map.reserve(self.static_headers.len() + extra.len() + 3 + cookies.len());
         for (name, value) in &self.static_headers {
             headers_map.append(name.clone(), value.clone());
         }
         for (name, value) in extra {
-            headers_map.append(
-                HeaderName::from_bytes(name.as_bytes())?,
-                HeaderValue::from_str(&value)?,
-            );
+            headers_map.append(name.clone(), value.clone());
         }
         if let Some((name, value)) = pad_header {
             headers_map.append(name, value);
@@ -324,7 +396,7 @@ impl Target<'_> {
         method: &Method,
         session: &str,
         seq: Option<u64>,
-        extra: Vec<(String, String)>,
+        extra: &[(HeaderName, HeaderValue)],
     ) -> Result<Request<()>> {
         RequestTemplate::new(self)?.build_request(self.config, method, session, seq, extra)
     }
@@ -339,11 +411,11 @@ impl Target<'_> {
         pick_session_id(table, length)
     }
 
-    fn grpc_header(&self) -> Vec<(String, String)> {
+    fn grpc_header(&self) -> &'static [(HeaderName, HeaderValue)] {
         if self.config.grpc_header {
-            vec![("content-type".into(), "application/grpc".into())]
+            &GRPC_CONTENT_TYPE
         } else {
-            Vec::new()
+            &[]
         }
     }
 }
@@ -381,12 +453,11 @@ async fn drain(answer: Answer) -> Result<()> {
 async fn relay(answer: Answer, mut upload: Upload, bridge: DuplexStream) -> Result<()> {
     let (mut input, mut output) = tokio::io::split(bridge);
     let transmit = async {
-        let mut frames = BytesMut::with_capacity(CHUNK);
+        let mut frames = BytesMut::with_capacity(OUTGOING_SLAB);
         loop {
-            if frames.capacity() < CHUNK {
-                frames.reserve(CHUNK);
-            }
-            let size = input.read_buf(&mut frames).await?;
+            ensure_outgoing_slab(&mut frames, CHUNK);
+            let mut room = (&mut frames).limit(CHUNK);
+            let size = input.read_buf(&mut room).await?;
             if size == 0 {
                 return upload.finish().await;
             }
@@ -552,10 +623,14 @@ impl AsyncWrite for H2Stream {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let requested = buffer.len().min(CHUNK);
-        this.upload.reserve_capacity(requested);
-        while this.upload.capacity() == 0 {
+        let mut cap = this.upload.capacity();
+        if cap < requested {
+            this.upload.reserve_capacity(requested);
+            cap = this.upload.capacity();
+        }
+        while cap == 0 {
             match this.upload.poll_capacity(cx) {
-                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Ok(n))) => cap = n,
                 Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
                 Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 Poll::Pending => {
@@ -566,7 +641,8 @@ impl AsyncWrite for H2Stream {
                 }
             }
         }
-        let length = this.upload.capacity().min(requested);
+        let length = cap.min(requested);
+        ensure_outgoing_slab(&mut this.outgoing, length);
         this.outgoing.extend_from_slice(&buffer[..length]);
         this.upload
             .send_data(this.outgoing.split().freeze(), false)
@@ -590,12 +666,252 @@ impl Drop for H2Stream {
     }
 }
 
-/// Client XHTTP tunnel stream: direct zero-copy over HTTP/2 for `stream-one`
-/// and `stream-up`, or duplex-bridged for `packet-up` / HTTP/1.1 / HTTP/3.
+enum H3SendState {
+    Idle(H3SendStream),
+    Sending,
+    Finishing,
+    Closed,
+}
+
+async fn drive_h3_send(
+    mut send: H3SendStream,
+    data: Option<Bytes>,
+) -> (H3SendStream, Result<(), h3::error::StreamError>) {
+    let res = match data {
+        Some(buf) => send.send_data(buf).await,
+        None => send.finish().await,
+    };
+    (send, res)
+}
+
+/// Direct HTTP/3 `AsyncRead + AsyncWrite` wrapper for client XHTTP
+/// `stream-one` and `stream-up` tunnels (zero duplex / extra relay task).
+pub(crate) struct H3Stream {
+    download: H3Download,
+    /// In `stream-up`, the upload POST's response is drained for keepalive
+    /// padding and checked for server refusals.
+    up_response: Option<H3Download>,
+    pending: Bytes,
+    outgoing: BytesMut,
+    send_state: H3SendState,
+    send_fut: ReusableBoxFuture<'static, (H3SendStream, Result<(), h3::error::StreamError>)>,
+    ended: Option<io::Result<()>>,
+    #[expect(dead_code, reason = "held while the tunnel lives")]
+    leases: (Option<Lease>, Option<Lease>),
+}
+
+impl H3Stream {
+    fn new(
+        download: H3Download,
+        upload: H3SendStream,
+        up_response: Option<H3Download>,
+        leases: (Option<Lease>, Option<Lease>),
+    ) -> Self {
+        Self {
+            download,
+            up_response,
+            pending: Bytes::new(),
+            outgoing: BytesMut::new(),
+            send_state: H3SendState::Idle(upload),
+            send_fut: ReusableBoxFuture::new(std::future::pending()),
+            ended: None,
+            leases,
+        }
+    }
+
+    fn poll_up_response(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let Some(resp) = &mut self.up_response else {
+            return Ok(());
+        };
+        loop {
+            match resp.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(_chunk))) => {}
+                Poll::Ready(Ok(None)) => {
+                    self.up_response = None;
+                    return Ok(());
+                }
+                Poll::Ready(Err(err)) => {
+                    self.up_response = None;
+                    return Err(err);
+                }
+                Poll::Pending => return Ok(()),
+            }
+        }
+    }
+}
+
+impl AsyncRead for H3Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Err(err) = self.poll_up_response(cx) {
+            return Poll::Ready(Err(err));
+        }
+        if self.pending.is_empty() {
+            if let Some(ended) = &mut self.ended {
+                return Poll::Ready(std::mem::replace(ended, Ok(())));
+            }
+            match ready!(self.download.poll_next_chunk(cx)) {
+                Ok(Some(chunk)) => self.pending = chunk,
+                Ok(None) => return Poll::Ready(Ok(())),
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        loop {
+            let length = self.pending.len().min(buffer.remaining());
+            buffer.put_slice(&self.pending[..length]);
+            self.pending.advance(length);
+            if buffer.remaining() == 0 {
+                break;
+            }
+            match self.download.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => self.pending = chunk,
+                Poll::Ready(Ok(None)) => {
+                    self.ended = Some(Ok(()));
+                    break;
+                }
+                Poll::Ready(Err(err)) => {
+                    self.ended = Some(Err(err));
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H3Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        match &this.send_state {
+            H3SendState::Sending => match this.send_fut.poll(cx) {
+                Poll::Ready((send, Ok(()))) => this.send_state = H3SendState::Idle(send),
+                Poll::Ready((_, Err(err))) => {
+                    this.send_state = H3SendState::Closed;
+                    return Poll::Ready(Err(io::Error::other(err)));
+                }
+                Poll::Pending => {
+                    if this.outgoing.capacity() != 0 {
+                        this.outgoing = BytesMut::new();
+                    }
+                    return Poll::Pending;
+                }
+            },
+            H3SendState::Finishing | H3SendState::Closed => {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            H3SendState::Idle(_) => {}
+        }
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let length = buffer.len().min(CHUNK);
+        ensure_outgoing_slab(&mut this.outgoing, length);
+        this.outgoing.extend_from_slice(&buffer[..length]);
+        let data = this.outgoing.split().freeze();
+        let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
+            H3SendState::Idle(send) => send,
+            _ => unreachable!(),
+        };
+        this.send_fut.set(drive_h3_send(send, Some(data)));
+        match this.send_fut.poll(cx) {
+            Poll::Ready((send, Ok(()))) => {
+                this.send_state = H3SendState::Idle(send);
+                Poll::Ready(Ok(length))
+            }
+            Poll::Ready((_, Err(err))) => {
+                this.send_state = H3SendState::Closed;
+                Poll::Ready(Err(io::Error::other(err)))
+            }
+            Poll::Pending => {
+                this.send_state = H3SendState::Sending;
+                Poll::Ready(Ok(length))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        match &this.send_state {
+            H3SendState::Sending => {
+                let (send, res) = ready!(this.send_fut.poll(cx));
+                match res {
+                    Ok(()) => {
+                        this.send_state = H3SendState::Idle(send);
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(err) => {
+                        this.send_state = H3SendState::Closed;
+                        Poll::Ready(Err(io::Error::other(err)))
+                    }
+                }
+            }
+            H3SendState::Finishing => {
+                let (_send, res) = ready!(this.send_fut.poll(cx));
+                this.send_state = H3SendState::Closed;
+                match res {
+                    Ok(()) => Poll::Ready(Ok(())),
+                    Err(err) => Poll::Ready(Err(io::Error::other(err))),
+                }
+            }
+            H3SendState::Idle(_) | H3SendState::Closed => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match &this.send_state {
+                H3SendState::Sending => {
+                    let (send, res) = ready!(this.send_fut.poll(cx));
+                    match res {
+                        Ok(()) => this.send_state = H3SendState::Idle(send),
+                        Err(err) => {
+                            this.send_state = H3SendState::Closed;
+                            return Poll::Ready(Err(io::Error::other(err)));
+                        }
+                    }
+                }
+                H3SendState::Idle(_) => {
+                    let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
+                        H3SendState::Idle(send) => send,
+                        _ => unreachable!(),
+                    };
+                    this.send_fut.set(drive_h3_send(send, None));
+                    this.send_state = H3SendState::Finishing;
+                }
+                H3SendState::Finishing => {
+                    let (_send, res) = ready!(this.send_fut.poll(cx));
+                    this.send_state = H3SendState::Closed;
+                    return match res {
+                        Ok(()) => Poll::Ready(Ok(())),
+                        Err(err) => Poll::Ready(Err(io::Error::other(err))),
+                    };
+                }
+                H3SendState::Closed => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+/// Client XHTTP tunnel stream: direct zero-copy over HTTP/2 and HTTP/3 for
+/// `stream-one` and `stream-up`, or duplex-bridged for `packet-up` / HTTP/1.1 /
+/// mixed split transports.
 pub struct ClientStream(ClientStreamInner);
 
 enum ClientStreamInner {
     Direct(Box<H2Stream>),
+    DirectH3(Box<H3Stream>),
     Bridged(DuplexStream),
 }
 
@@ -607,6 +923,7 @@ impl AsyncRead for ClientStream {
     ) -> Poll<io::Result<()>> {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
+            ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
@@ -620,6 +937,7 @@ impl AsyncWrite for ClientStream {
     ) -> Poll<io::Result<usize>> {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
+            ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
@@ -627,6 +945,7 @@ impl AsyncWrite for ClientStream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_flush(cx),
+            ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_flush(cx),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
@@ -634,6 +953,7 @@ impl AsyncWrite for ClientStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
+            ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
@@ -678,6 +998,13 @@ pub async fn tunnel(
                     H2Stream::new(download, upload, slot, None, (lease, None)),
                 ))));
             }
+            if let Link::H3 { sender, .. } = &link {
+                let (download, upload) = xhttp_link::h3_open_direct(sender, request, false).await?;
+                let upload = upload.context("no request body")?;
+                return Ok(ClientStream(ClientStreamInner::DirectH3(Box::new(
+                    H3Stream::new(download, upload, None, (lease, None)),
+                ))));
+            }
             let (local, remote) = tokio::io::duplex(BRIDGE);
             let (answer, upload) = link.open(request, true).await?;
             let upload = upload.context("no request body")?;
@@ -689,7 +1016,7 @@ pub async fn tunnel(
         }
         Mode::StreamUp => {
             let session = target.session_id();
-            let down = down_target.request(&Method::GET, &session, None, Vec::new())?;
+            let down = down_target.request(&Method::GET, &session, None, &[])?;
             let up = target.request(&method, &session, None, target.grpc_header())?;
             if let (Link::H2(up_conns), Link::H2(down_conns)) = (&link, &down_link) {
                 let (download, _down_send, _down_slot) =
@@ -707,6 +1034,27 @@ pub async fn tunnel(
                         Some(up_response),
                         (lease, down_lease),
                     ),
+                ))));
+            }
+            if let (
+                Link::H3 {
+                    sender: up_sender, ..
+                },
+                Link::H3 {
+                    sender: down_sender,
+                    ..
+                },
+            ) = (&link, &down_link)
+            {
+                let (download, _) = xhttp_link::h3_open_direct(down_sender, down, true).await?;
+                if let Some(lease) = &lease {
+                    lease.requested();
+                }
+                let (up_response, upload) =
+                    xhttp_link::h3_open_direct(up_sender, up, false).await?;
+                let upload = upload.context("no request body")?;
+                return Ok(ClientStream(ClientStreamInner::DirectH3(Box::new(
+                    H3Stream::new(download, upload, Some(up_response), (lease, down_lease)),
                 ))));
             }
             let (local, remote) = tokio::io::duplex(BRIDGE);
@@ -734,7 +1082,7 @@ pub async fn tunnel(
             let session = target.session_id();
             let template = RequestTemplate::new(target)?;
             let (local, remote) = tokio::io::duplex(BRIDGE);
-            let down = down_target.request(&Method::GET, &session, None, Vec::new())?;
+            let down = down_target.request(&Method::GET, &session, None, &[])?;
             let (download, _) = down_link.open(down, false).await?;
             let packets = Packets {
                 config: Arc::new(target.config.clone()),
@@ -910,32 +1258,45 @@ impl Packets {
     async fn post(&self, seq: u64, data: Bytes) -> Result<Answer> {
         use base64::Engine;
         let config = &self.config;
-        let mut headers = Vec::new();
+        let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
         let in_body = matches!(config.data_place, Place::Auto | Place::Body);
         if !in_body {
             let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&data);
             let mut rest = text.as_str();
-            for index in 0.. {
+            for index in 0u64.. {
                 if rest.is_empty() {
                     break;
                 }
                 let (chunk, tail) = rest.split_at(config.chunk_size().min(rest.len()));
                 rest = tail;
                 match config.data_place {
-                    Place::Header => {
-                        headers.push((format!("{}-{index}", config.data_key), chunk.to_owned()))
-                    }
-                    Place::Cookie => headers.push((
-                        "cookie".into(),
-                        format!("{}_{index}={chunk}", config.data_key),
+                    Place::Header => headers.push((
+                        HeaderName::from_bytes(format!("{}-{index}", config.data_key).as_bytes())?,
+                        HeaderValue::from_str(chunk)?,
                     )),
+                    Place::Cookie => {
+                        let idx = SeqBuf::new(index);
+                        let mut val = BytesMut::with_capacity(
+                            config.data_key.len() + 2 + idx.as_str().len() + chunk.len(),
+                        );
+                        val.extend_from_slice(config.data_key.as_bytes());
+                        val.put_u8(b'_');
+                        val.extend_from_slice(idx.as_str().as_bytes());
+                        val.put_u8(b'=');
+                        val.extend_from_slice(chunk.as_bytes());
+                        headers.push((COOKIE, HeaderValue::from_maybe_shared(val.freeze())?));
+                    }
                     _ => bail!("unsupported uplink data placement"),
                 }
             }
         }
-        let request =
-            self.template
-                .build_request(config, &self.method, &self.session, Some(seq), headers)?;
+        let request = self.template.build_request(
+            config,
+            &self.method,
+            &self.session,
+            Some(seq),
+            &headers,
+        )?;
         let body = if in_body { data } else { Bytes::new() };
         self.link.post(request, body).await
     }
@@ -994,9 +1355,7 @@ mod tests {
                 authority: "a.test",
                 agent: "t",
             };
-            let request = target
-                .request(&Method::POST, "abc", Some(7), Vec::new())
-                .unwrap();
+            let request = target.request(&Method::POST, "abc", Some(7), &[]).unwrap();
             let (parts, ()) = request.into_parts();
             assert!(
                 config.padding_valid(&parts.uri, &parts.headers),
@@ -1027,7 +1386,7 @@ mod tests {
         let template = RequestTemplate::new(&target).unwrap();
         for seq in 0..32u64 {
             let req = template
-                .build_request(&config, &Method::POST, "sid", Some(seq), Vec::new())
+                .build_request(&config, &Method::POST, "sid", Some(seq), &[])
                 .unwrap();
             let referer = req.headers()[REFERER].to_str().unwrap();
             let pad = referer
@@ -1036,6 +1395,16 @@ mod tests {
             assert!((100..=200).contains(&pad.len()), "{referer}");
             assert!(pad.bytes().all(|b| b == b'X'));
             assert!(config.padding_valid(req.uri(), req.headers()));
+            assert_eq!(req.uri().scheme_str(), Some("https"));
+            assert_eq!(req.uri().authority().map(|a| a.as_str()), Some("a.test"));
+            assert_eq!(req.uri().path(), format!("/p/sid/{seq}"));
         }
+    }
+
+    #[test]
+    fn h3_stream_and_client_stream_are_send_and_unpin() {
+        fn assert_stream<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>() {}
+        assert_stream::<H3Stream>();
+        assert_stream::<ClientStream>();
     }
 }

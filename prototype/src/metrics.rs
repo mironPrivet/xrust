@@ -56,12 +56,11 @@ impl InboundCounters {
 pub struct ActiveConnGuard {
     inbound: Arc<InboundCounters>,
     registry: Arc<MetricsRegistry>,
-    shard: u8,
 }
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        let shard = self.shard as usize;
+        let shard = current_shard() & (BYTE_SHARDS - 1);
         self.inbound.shards[shard]
             .active
             .fetch_sub(1, Ordering::Relaxed);
@@ -202,7 +201,6 @@ impl MetricsRegistry {
         ActiveConnGuard {
             inbound: counters.clone(),
             registry: self.clone(),
-            shard: shard as u8,
         }
     }
 

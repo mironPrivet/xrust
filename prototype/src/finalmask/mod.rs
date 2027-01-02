@@ -11,7 +11,7 @@
 mod crypto;
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -331,10 +331,13 @@ impl Fragment {
         inner: S,
         is_server: bool,
     ) -> MaskedTcpStream<S> {
+        let session = self.masks.session(is_server);
+        let has_codecs = session.has_codecs();
         MaskedTcpStream {
             inner,
             pipeline: self.clone(),
-            session: self.masks.session(is_server),
+            session,
+            has_codecs,
             write_count: 0,
             queue: VecDeque::new(),
             sleep: None,
@@ -388,6 +391,8 @@ pub struct MaskedTcpStream<S> {
     pipeline: Arc<Fragment>,
     /// Preambles and codecs of the non-`fragment` masks.
     session: TcpSession,
+    /// Cached `session.has_codecs()` (immutable for the lifetime of the stream).
+    has_codecs: bool,
     write_count: usize,
     /// Queued `(chunk, offset, delay_after)` segments waiting to be flushed to `inner`.
     queue: VecDeque<(Vec<u8>, usize, Duration)>,
@@ -493,6 +498,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MaskedTcpStream<S> {
             && !this.needs_handshake(false)
             && !this.session.transforms_reads()
         {
+            // Free the 16 KiB handshake/preamble scratch buffer once steady-state
+            // passthrough begins.
+            if this.read_scratch.capacity() > 0 {
+                this.read_scratch = Vec::new();
+            }
+            if this.read_decoded.capacity() > 0 {
+                this.read_decoded = Vec::new();
+                this.read_pos = 0;
+            }
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
@@ -731,7 +745,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         this.write_count += 1;
         let count = this.write_count;
 
-        let has_codecs = this.session.has_codecs();
+        let has_codecs = this.has_codecs;
         if has_codecs {
             this.write_buf.clear();
             this.write_pos = 0;
@@ -803,6 +817,86 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
                 Poll::Pending
             }
         }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.apply_addrs();
+        if let Some(len) = this.pending_write_len {
+            ready!(this.poll_drain(cx))?;
+            this.pending_write_len = None;
+            return Poll::Ready(Ok(len));
+        }
+        let total_len: usize = bufs.iter().map(|b| b.len()).sum();
+        if total_len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        if this.needs_handshake(true) {
+            ready!(this.poll_handshake(cx, true))?;
+        }
+        ready!(this.poll_drain(cx))?;
+        this.start();
+        let next_count = this.write_count + 1;
+        let frag_applies = this
+            .pipeline
+            .fragments
+            .iter()
+            .any(|f| f.applies_to_write(next_count));
+
+        // Direct vectored passthrough when no codecs, no active fragment rule,
+        // and no queued preamble/handshake bytes remain.
+        if !this.has_codecs && !frag_applies && this.queue.is_empty() {
+            let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+            if matches!(written, Poll::Ready(Ok(_))) {
+                this.write_count = next_count;
+            }
+            return written;
+        }
+
+        // Single non-empty slice: reuse `poll_write` directly without coalescing.
+        let mut non_empty = bufs.iter().filter(|s| !s.is_empty());
+        if let (Some(only), None) = (non_empty.next(), non_empty.next()) {
+            return Pin::new(this).poll_write(cx, only);
+        }
+
+        // Codec-only multi-slice write: encode each slice directly into
+        // `write_buf` without an extra staging allocation.
+        if this.has_codecs && !frag_applies {
+            this.write_count = next_count;
+            this.write_buf.clear();
+            this.write_pos = 0;
+            for slice in bufs {
+                if !slice.is_empty() {
+                    if let Err(e) = this.session.encode_into(slice, &mut this.write_buf) {
+                        this.write_buf.clear();
+                        return Poll::Ready(Err(e.into()));
+                    }
+                }
+            }
+            return match this.poll_drain(cx)? {
+                Poll::Ready(()) => Poll::Ready(Ok(total_len)),
+                Poll::Pending => {
+                    this.pending_write_len = Some(total_len);
+                    Poll::Pending
+                }
+            };
+        }
+
+        // Fragmented or queued-preamble multi-slice write: coalesce once so
+        // `frag.records` / `split_raw` sees the full write payload.
+        let mut combined = Vec::with_capacity(total_len);
+        for slice in bufs {
+            combined.extend_from_slice(slice);
+        }
+        Pin::new(this).poll_write(cx, &combined)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1199,6 +1293,91 @@ mod tests {
             0,
             "pass-through reads must not allocate read_scratch"
         );
+    }
+
+    #[tokio::test]
+    async fn read_scratch_freed_and_write_vectored_works_in_passthrough_and_codec() {
+        // 1. Handshake mask allocates read_scratch during handshake, then frees
+        //    it once passthrough starts; write_vectored passes through cleanly.
+        let mask: FinalMask = serde_json::from_value(serde_json::json!({
+            "tcp": [{"type": "header-custom", "settings": {
+                "clients": [[{"type": "str", "packet": "HI"}]],
+                "servers": [[{"type": "str", "packet": "OK"}]]
+            }}]
+        }))
+        .unwrap();
+        let pipeline = Arc::new(mask.compile().unwrap().unwrap());
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = pipeline.wrap(a, false);
+        let mut server = pipeline.wrap(b, true);
+        let s_task = tokio::spawn(async move {
+            let mut got = [0u8; 11];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello world");
+            server.write_all(b"done").await.unwrap();
+            server.flush().await.unwrap();
+        });
+        let slices = [IoSlice::new(b"hello "), IoSlice::new(b"world")];
+        let mut off = 0;
+        while off < 11 {
+            let rem_a = &b"hello "[off.min(6)..];
+            let rem_b = if off > 6 {
+                &b"world"[off - 6..]
+            } else {
+                &b"world"[..]
+            };
+            let bufs = [IoSlice::new(rem_a), IoSlice::new(rem_b)];
+            let _ = &slices;
+            let n = std::future::poll_fn(|cx| Pin::new(&mut client).poll_write_vectored(cx, &bufs))
+                .await
+                .unwrap();
+            off += n;
+        }
+        client.flush().await.unwrap();
+        let mut back = [0u8; 4];
+        client.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"done");
+        // One more read poll after handshake completes enters passthrough and
+        // releases `read_scratch`.
+        s_task.await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(client.read(&mut eof).await.unwrap(), 0);
+        assert_eq!(client.read_scratch.capacity(), 0);
+
+        // 2. Codec mask (`xmc`) with vectored write round-trips cleanly.
+        let xmc_mask: FinalMask = serde_json::from_value(serde_json::json!({
+            "tcp": [{
+                "type": "xmc",
+                "settings": {
+                    "hostname": "mc.example.com",
+                    "password": "pw",
+                    "profiles": [{
+                        "username": "Steve_01",
+                        "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                        "texturesValue": "dg==",
+                        "texturesSignature": "cw=="
+                    }]
+                }
+            }]
+        }))
+        .unwrap();
+        let xmc_pipe = Arc::new(xmc_mask.compile().unwrap().unwrap());
+        let (c_io, s_io) = tokio::io::duplex(16384);
+        let mut c = xmc_pipe.wrap(c_io, false);
+        let mut s = xmc_pipe.wrap(s_io, true);
+        let bufs = [
+            IoSlice::new(b"part1-"),
+            IoSlice::new(b"part2-"),
+            IoSlice::new(b"part3"),
+        ];
+        let n = std::future::poll_fn(|cx| Pin::new(&mut c).poll_write_vectored(cx, &bufs))
+            .await
+            .unwrap();
+        assert_eq!(n, 17);
+        c.flush().await.unwrap();
+        let mut got = [0u8; 17];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"part1-part2-part3");
     }
 }
 

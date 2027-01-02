@@ -13,7 +13,6 @@
 //! - `MieruInbound` and `MieruOutbound` entrypoints
 
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
@@ -26,11 +25,12 @@ use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::hkdf::{HKDF_SHA256, Prk, Salt};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::PollSender;
 
 use crate::routing::{Host, Target, validate_domain};
 
@@ -77,11 +77,17 @@ const WRITER_CHANNEL_CAP: usize = 256;
 /// Channel capacity for newly accepted inbound streams.
 const ACCEPT_CHANNEL_CAP: usize = 128;
 
-/// Target batch buffer capacity for the session writer task.
+/// Target batch size for the session writer task.
 const WRITER_BATCH_CAP: usize = 64 * 1024;
 
-/// Buffered reader & reusable body slab capacity for the session reader task.
-const READER_BUF_CAP: usize = 64 * 1024;
+/// Maximum pre-sealed chunks coalesced into one `poll_write_vectored` call.
+const WRITER_BATCH_IOV: usize = 32;
+
+/// Per-stream ping-pong slab size for pre-sealed outbound segments.
+const WRITE_SLAB_CAP: usize = 64 * 1024;
+
+/// Streaming read buffer capacity for the session reader task.
+const READER_BUF_CAP: usize = 128 * 1024;
 
 /// Maximum consecutive data segments coalesced into a single ACK while more
 /// segments are already buffered in memory (well below the 64-segment window).
@@ -506,8 +512,15 @@ impl SegmentCipher {
         meta.padding_len = padding_len;
         let meta_plain = meta.encode();
 
-        let mut meta_nonce_bytes = [0u8; NONCE_LEN];
-        fill_random(&mut meta_nonce_bytes)?;
+        let body_plain_len = segment.payload.len() + padding_len as usize;
+        // Coalesce both 12B nonces into a single 24B CSPRNG call when a body is present.
+        let mut nonces = [0u8; NONCE_LEN * 2];
+        if body_plain_len > 0 {
+            fill_random(&mut nonces)?;
+        } else {
+            fill_random(&mut nonces[..NONCE_LEN])?;
+        }
+        let meta_nonce_bytes: [u8; NONCE_LEN] = nonces[..NONCE_LEN].try_into().unwrap();
         let meta_nonce = Nonce::assume_unique_for_key(meta_nonce_bytes);
 
         // Seal metadata completely on the stack (zero heap allocation).
@@ -523,7 +536,6 @@ impl SegmentCipher {
             .map_err(|_| anyhow::anyhow!("failed to seal Mieru metadata"))?;
         meta_sealed[METADATA_PLAIN_LEN..].copy_from_slice(meta_tag.as_ref());
 
-        let body_plain_len = segment.payload.len() + padding_len as usize;
         let total_len = METADATA_WIRE_LEN
             + if body_plain_len > 0 {
                 NONCE_LEN + body_plain_len + TAG_LEN
@@ -535,8 +547,7 @@ impl SegmentCipher {
         out.extend_from_slice(&meta_sealed);
 
         if body_plain_len > 0 {
-            let mut body_nonce_bytes = [0u8; NONCE_LEN];
-            fill_random(&mut body_nonce_bytes)?;
+            let body_nonce_bytes: [u8; NONCE_LEN] = nonces[NONCE_LEN..].try_into().unwrap();
             let body_nonce = Nonce::assume_unique_for_key(body_nonce_bytes);
 
             out.extend_from_slice(&body_nonce_bytes);
@@ -561,6 +572,101 @@ impl SegmentCipher {
         }
 
         Ok(())
+    }
+
+    /// Seals a segment directly into a `BytesMut` slab (single copy + in-place AEAD,
+    /// coalesced 24-byte CSPRNG call for metadata + body nonces).
+    fn seal_parts_into_bytes_mut(
+        &self,
+        mut meta: SegmentMetadata,
+        payload: &[u8],
+        padding_len: u16,
+        rng: &mut FastPrng,
+        out: &mut BytesMut,
+    ) -> Result<()> {
+        ensure!(
+            payload.len() <= u16::MAX as usize,
+            "segment payload exceeds u16::MAX"
+        );
+        meta.payload_len = payload.len() as u16;
+        meta.padding_len = padding_len;
+        let meta_plain = meta.encode();
+
+        let body_plain_len = payload.len() + padding_len as usize;
+        let mut nonces = [0u8; NONCE_LEN * 2];
+        if body_plain_len > 0 {
+            fill_random(&mut nonces)?;
+        } else {
+            fill_random(&mut nonces[..NONCE_LEN])?;
+        }
+        let meta_nonce_bytes: [u8; NONCE_LEN] = nonces[..NONCE_LEN].try_into().unwrap();
+        let meta_nonce = Nonce::assume_unique_for_key(meta_nonce_bytes);
+
+        let mut meta_sealed = [0u8; METADATA_PLAIN_LEN + TAG_LEN];
+        meta_sealed[..METADATA_PLAIN_LEN].copy_from_slice(&meta_plain);
+        let meta_tag = self
+            .key
+            .seal_in_place_separate_tag(
+                meta_nonce,
+                Aad::empty(),
+                &mut meta_sealed[..METADATA_PLAIN_LEN],
+            )
+            .map_err(|_| anyhow::anyhow!("failed to seal Mieru metadata"))?;
+        meta_sealed[METADATA_PLAIN_LEN..].copy_from_slice(meta_tag.as_ref());
+
+        out.put_slice(&meta_nonce_bytes);
+        out.put_slice(&meta_sealed);
+
+        if body_plain_len > 0 {
+            let body_nonce_bytes: [u8; NONCE_LEN] = nonces[NONCE_LEN..].try_into().unwrap();
+            let body_nonce = Nonce::assume_unique_for_key(body_nonce_bytes);
+
+            out.put_slice(&body_nonce_bytes);
+            let body_start = out.len();
+            out.put_slice(payload);
+            if padding_len > 0 {
+                let pad_start = out.len();
+                out.resize(pad_start + padding_len as usize, 0u8);
+                rng.fill_bytes(&mut out[pad_start..]);
+            }
+
+            let body_tag = self
+                .key
+                .seal_in_place_separate_tag(
+                    body_nonce,
+                    Aad::from(&meta_plain),
+                    &mut out[body_start..body_start + body_plain_len],
+                )
+                .map_err(|_| anyhow::anyhow!("failed to seal Mieru payload"))?;
+            out.put_slice(body_tag.as_ref());
+        }
+
+        Ok(())
+    }
+
+    /// Seals a control/ACK segment into an owned `Bytes` buffer.
+    fn seal_segment_bytes(
+        &self,
+        segment: &Segment,
+        padding_len: u16,
+        rng: &mut FastPrng,
+    ) -> Result<Bytes> {
+        let body_plain_len = segment.payload.len() + padding_len as usize;
+        let total_len = METADATA_WIRE_LEN
+            + if body_plain_len > 0 {
+                NONCE_LEN + body_plain_len + TAG_LEN
+            } else {
+                0
+            };
+        let mut buf = BytesMut::with_capacity(total_len);
+        self.seal_parts_into_bytes_mut(
+            segment.metadata.clone(),
+            &segment.payload,
+            padding_len,
+            rng,
+            &mut buf,
+        )?;
+        Ok(buf.freeze())
     }
 
     /// Decrypts a fixed 60-byte encrypted metadata block using a borrowed stack
@@ -683,14 +789,75 @@ impl SegmentCipher {
         Ok(())
     }
 
-    /// Reads and decrypts a segment from an `AsyncRead` stream, decrypting the body
-    /// in-place inside a reusable `BytesMut` slab for zero extra payload copies.
-    async fn read_segment_with_buf<R: AsyncRead + Unpin>(
+    /// Reads and decrypts the next segment from a streaming 128 KiB `BytesMut`
+    /// read buffer, decrypting the body in-place without extra heap alloc/copy.
+    async fn read_next_segment<R: AsyncRead + Unpin>(
         &self,
         reader: &mut R,
-        body_pool: &mut BytesMut,
-        slab_min: usize,
+        read_buf: &mut BytesMut,
     ) -> Result<Segment> {
+        while read_buf.len() < METADATA_WIRE_LEN {
+            let needed = METADATA_WIRE_LEN - read_buf.len();
+            if read_buf.capacity() - read_buf.len() < needed.max(4096) {
+                read_buf.reserve(needed.max(READER_BUF_CAP));
+            }
+            let n = reader
+                .read_buf(read_buf)
+                .await
+                .context("read Mieru encrypted metadata")?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "early eof reading Mieru encrypted metadata",
+                )
+                .into());
+            }
+        }
+
+        let mut wire_meta = [0u8; METADATA_WIRE_LEN];
+        wire_meta.copy_from_slice(&read_buf[..METADATA_WIRE_LEN]);
+        read_buf.advance(METADATA_WIRE_LEN);
+        let (metadata, meta_plain) = self.open_metadata(&wire_meta)?;
+
+        let body_plain_len = metadata.payload_len as usize + metadata.padding_len as usize;
+        if body_plain_len == 0 {
+            return Ok(Segment {
+                metadata,
+                payload: Bytes::new(),
+            });
+        }
+
+        let body_wire_len = NONCE_LEN + body_plain_len + TAG_LEN;
+        while read_buf.len() < body_wire_len {
+            let needed = body_wire_len - read_buf.len();
+            if read_buf.capacity() - read_buf.len() < needed.max(4096) {
+                read_buf.reserve(needed.max(READER_BUF_CAP));
+            }
+            let n = reader
+                .read_buf(read_buf)
+                .await
+                .context("read Mieru encrypted body")?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "early eof reading Mieru encrypted body",
+                )
+                .into());
+            }
+        }
+
+        let mut body_nonce = [0u8; NONCE_LEN];
+        body_nonce.copy_from_slice(&read_buf[..NONCE_LEN]);
+        read_buf.advance(NONCE_LEN);
+        let ct_and_tag = read_buf.split_to(body_plain_len + TAG_LEN);
+        let payload = self.open_body_in_place(&metadata, &meta_plain, body_nonce, ct_and_tag)?;
+
+        Ok(Segment { metadata, payload })
+    }
+
+    /// Reads and decrypts a segment from an `AsyncRead` stream without over-reading
+    /// past the segment boundary.
+    pub async fn read_segment<R: AsyncRead + Unpin>(&self, reader: &mut R) -> Result<Segment> {
         let mut wire_meta = [0u8; METADATA_WIRE_LEN];
         reader
             .read_exact(&mut wire_meta)
@@ -707,14 +874,11 @@ impl SegmentCipher {
                 .await
                 .context("read Mieru body nonce")?;
             let ct_len = body_plain_len + TAG_LEN;
-            body_pool.clear();
-            if body_pool.capacity() < ct_len {
-                body_pool.reserve(ct_len.max(slab_min));
-            }
+            let mut ct_and_tag = BytesMut::with_capacity(ct_len);
             let mut limited = (&mut *reader).take(ct_len as u64);
             while limited.limit() > 0 {
                 let n = limited
-                    .read_buf(body_pool)
+                    .read_buf(&mut ct_and_tag)
                     .await
                     .context("read Mieru encrypted body")?;
                 if n == 0 {
@@ -725,17 +889,78 @@ impl SegmentCipher {
                     .into());
                 }
             }
-            let ct_and_tag = body_pool.split_to(ct_len);
             self.open_body_in_place(&metadata, &meta_plain, body_nonce, ct_and_tag)?
         };
         Ok(Segment { metadata, payload })
     }
+}
 
-    /// Reads and decrypts a segment from an `AsyncRead` stream.
-    pub async fn read_segment<R: AsyncRead + Unpin>(&self, reader: &mut R) -> Result<Segment> {
-        let mut buf = BytesMut::new();
-        self.read_segment_with_buf(reader, &mut buf, 0).await
+/// Writes a batch of pre-sealed `Bytes` segments using `poll_write_vectored`
+/// when supported by `writer`, falling back to a single coalesced `write_all`
+/// otherwise.
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    chunks: &[Bytes],
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
+    if chunks.is_empty() {
+        return Ok(());
     }
+    if chunks.len() == 1 {
+        return writer.write_all(&chunks[0]).await;
+    }
+    if !writer.is_write_vectored() {
+        scratch.clear();
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        scratch.reserve(total);
+        for c in chunks {
+            scratch.extend_from_slice(c);
+        }
+        return writer.write_all(scratch).await;
+    }
+
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < chunks.len() {
+        let mut slices = [io::IoSlice::new(&[]); WRITER_BATCH_IOV];
+        let mut count = 0usize;
+        let mut i = idx;
+        let mut o = off;
+        while i < chunks.len() && count < slices.len() {
+            let part = &chunks[i][o..];
+            if !part.is_empty() {
+                slices[count] = io::IoSlice::new(part);
+                count += 1;
+            }
+            i += 1;
+            o = 0;
+        }
+        if count == 0 {
+            break;
+        }
+        let mut n = std::future::poll_fn(|cx| {
+            Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..count])
+        })
+        .await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write Mieru batch",
+            ));
+        }
+        while n > 0 && idx < chunks.len() {
+            let rem = chunks[idx].len() - off;
+            if n >= rem {
+                n -= rem;
+                idx += 1;
+                off = 0;
+            } else {
+                off += n;
+                n = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fast per-session SplitMix64 PRNG seeded once from the pooled CSPRNG, used for
@@ -897,9 +1122,10 @@ struct SessionState {
 /// A multiplexed Mieru session over an encrypted transport.
 pub struct MieruSession {
     role: SessionRole,
+    cipher: SegmentCipher,
     next_stream_id: AtomicU32,
     tx_seq: AtomicU32,
-    writer_tx: mpsc::Sender<Segment>,
+    writer_tx: mpsc::Sender<Bytes>,
     state: Arc<Mutex<SessionState>>,
     accept_rx: tokio::sync::Mutex<mpsc::Receiver<(Target, MieruStream)>>,
     closed: Arc<AtomicBool>,
@@ -910,8 +1136,8 @@ impl MieruSession {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (reader, mut writer) = tokio::io::split(io);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<Segment>(WRITER_CHANNEL_CAP);
+        let (mut reader, mut writer) = tokio::io::split(io);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Bytes>(WRITER_CHANNEL_CAP);
         let (accept_tx, accept_rx) = mpsc::channel::<(Target, MieruStream)>(ACCEPT_CHANNEL_CAP);
         let state = Arc::new(Mutex::new(SessionState {
             streams: HashMap::new(),
@@ -919,36 +1145,28 @@ impl MieruSession {
         }));
         let closed = Arc::new(AtomicBool::new(false));
 
-        // Writer task: seals all drained segments into one reusable batch buffer
-        // and issues a single write_all per drain.
-        let write_cipher = cipher.clone();
+        // Writer task: drains pre-sealed `Bytes` segments and writes them via
+        // `poll_write_vectored` with zero second copy.
         let write_closed = Arc::clone(&closed);
         tokio::spawn(async move {
-            let mut rng = FastPrng::from_system_random();
-            let mut batch = Vec::with_capacity(WRITER_BATCH_CAP);
+            let mut batch: Vec<Bytes> = Vec::with_capacity(WRITER_BATCH_IOV);
+            let mut fallback_scratch = Vec::new();
             while let Some(first_seg) = writer_rx.recv().await {
                 batch.clear();
-                let mut seg = first_seg;
-                let mut seal_failed = false;
-                loop {
-                    let pad = rng.padding_len(64);
-                    if write_cipher
-                        .seal_segment_into(&seg, pad, &mut rng, &mut batch)
-                        .is_err()
-                    {
-                        seal_failed = true;
-                        break;
-                    }
-                    if batch.len() >= WRITER_BATCH_CAP {
-                        break;
-                    }
+                let mut batch_bytes = first_seg.len();
+                batch.push(first_seg);
+                while batch_bytes < WRITER_BATCH_CAP && batch.len() < WRITER_BATCH_IOV {
                     match writer_rx.try_recv() {
-                        Ok(next_seg) => seg = next_seg,
+                        Ok(next_seg) => {
+                            batch_bytes += next_seg.len();
+                            batch.push(next_seg);
+                        }
                         Err(_) => break,
                     }
                 }
-                if seal_failed
-                    || writer.write_all(&batch).await.is_err()
+                if write_all_vectored(&mut writer, &batch, &mut fallback_scratch)
+                    .await
+                    .is_err()
                     || writer.flush().await.is_err()
                 {
                     break;
@@ -958,37 +1176,49 @@ impl MieruSession {
             let _ = writer.shutdown().await;
         });
 
-        // Reader task: buffers reads, decrypts bodies in-place inside a reusable
-        // BytesMut slab, caches the last stream sender, and coalesces ACKs.
+        // Reader task: single 128 KiB `BytesMut` streaming reader that decrypts
+        // bodies in-place without extra heap alloc/copy, caches the last stream
+        // sender, and coalesces ACKs.
         // Holds a WeakSender so dropping MieruSession (and all MieruStreams)
         // closes writer_rx, allowing the writer task to shut down cleanly.
+        let read_cipher = cipher.clone();
         let read_state = Arc::clone(&state);
         let read_writer_tx = writer_tx.downgrade();
         let read_closed = Arc::clone(&closed);
         tokio::spawn(async move {
-            let mut reader = BufReader::with_capacity(READER_BUF_CAP, reader);
-            let mut body_pool = BytesMut::with_capacity(READER_BUF_CAP);
+            let mut read_buf = BytesMut::with_capacity(READER_BUF_CAP);
+            let mut ctrl_rng = FastPrng::from_system_random();
             let mut last_stream: Option<(u32, mpsc::Sender<Bytes>)> = None;
             let mut pending_ack: Option<(u32, u32, u32)> = None; // (sid, unack_seq, count)
 
             let flush_ack = |pending: &mut Option<(u32, u32, u32)>,
-                             weak_tx: &mpsc::WeakSender<Segment>| {
+                             weak_tx: &mpsc::WeakSender<Bytes>,
+                             cipher: &SegmentCipher,
+                             rng: &mut FastPrng| {
                 if let Some((ack_sid, unack_seq, _)) = pending.take() {
                     if let Some(strong_tx) = weak_tx.upgrade() {
                         let mut ack = Segment::new(role.ack_protocol(), ack_sid, 0, Bytes::new());
                         ack.metadata.unack_seq = unack_seq;
-                        let _ = strong_tx.try_send(ack);
+                        let pad = rng.padding_len(64);
+                        if let Ok(wire) = cipher.seal_segment_bytes(&ack, pad, rng) {
+                            let _ = strong_tx.try_send(wire);
+                        }
                     }
                 }
             };
 
             loop {
                 // Never block on the underlying reader while holding an unsent ACK.
-                if reader.buffer().len() < METADATA_WIRE_LEN {
-                    flush_ack(&mut pending_ack, &read_writer_tx);
+                if read_buf.len() < METADATA_WIRE_LEN {
+                    flush_ack(
+                        &mut pending_ack,
+                        &read_writer_tx,
+                        &read_cipher,
+                        &mut ctrl_rng,
+                    );
                 }
-                let seg = match cipher
-                    .read_segment_with_buf(&mut reader, &mut body_pool, READER_BUF_CAP)
+                let seg = match read_cipher
+                    .read_next_segment(&mut reader, &mut read_buf)
                     .await
                 {
                     Ok(s) => s,
@@ -1010,7 +1240,12 @@ impl MieruSession {
                                 0,
                                 Bytes::new(),
                             );
-                            let _ = strong_tx.send(resp).await;
+                            let pad = ctrl_rng.padding_len(64);
+                            if let Ok(wire) =
+                                read_cipher.seal_segment_bytes(&resp, pad, &mut ctrl_rng)
+                            {
+                                let _ = strong_tx.send(wire).await;
+                            }
                             continue;
                         };
                         let (stream_tx, stream_rx) = mpsc::channel(STREAM_CHANNEL_CAP);
@@ -1027,12 +1262,19 @@ impl MieruSession {
                             0,
                             Bytes::new(),
                         );
-                        if strong_tx.send(resp).await.is_err() {
+                        let pad = ctrl_rng.padding_len(64);
+                        let Ok(resp_wire) =
+                            read_cipher.seal_segment_bytes(&resp, pad, &mut ctrl_rng)
+                        else {
+                            break;
+                        };
+                        if strong_tx.send(resp_wire).await.is_err() {
                             break;
                         }
                         let stream = MieruStream::new(
                             sid,
                             role,
+                            read_cipher.clone(),
                             stream_rx,
                             strong_tx,
                             Arc::clone(&read_state),
@@ -1086,11 +1328,21 @@ impl MieruSession {
                                 let next_count = count + 1;
                                 pending_ack = Some((sid, unack_seq, next_count));
                                 if next_count >= ACK_COALESCE_INTERVAL {
-                                    flush_ack(&mut pending_ack, &read_writer_tx);
+                                    flush_ack(
+                                        &mut pending_ack,
+                                        &read_writer_tx,
+                                        &read_cipher,
+                                        &mut ctrl_rng,
+                                    );
                                 }
                             }
                             Some(_) => {
-                                flush_ack(&mut pending_ack, &read_writer_tx);
+                                flush_ack(
+                                    &mut pending_ack,
+                                    &read_writer_tx,
+                                    &read_cipher,
+                                    &mut ctrl_rng,
+                                );
                                 pending_ack = Some((sid, unack_seq, 1));
                             }
                             None => {
@@ -1100,7 +1352,12 @@ impl MieruSession {
                     }
                     SegmentProtocol::CloseSessionRequest => {
                         if pending_ack.is_some_and(|(ack_sid, _, _)| ack_sid == sid) {
-                            flush_ack(&mut pending_ack, &read_writer_tx);
+                            flush_ack(
+                                &mut pending_ack,
+                                &read_writer_tx,
+                                &read_cipher,
+                                &mut ctrl_rng,
+                            );
                         }
                         if last_stream.as_ref().is_some_and(|(id, _)| *id == sid) {
                             last_stream = None;
@@ -1119,7 +1376,12 @@ impl MieruSession {
                                 0,
                                 Bytes::new(),
                             );
-                            let _ = strong_tx.try_send(resp);
+                            let pad = ctrl_rng.padding_len(64);
+                            if let Ok(wire) =
+                                read_cipher.seal_segment_bytes(&resp, pad, &mut ctrl_rng)
+                            {
+                                let _ = strong_tx.try_send(wire);
+                            }
                         }
                     }
                     SegmentProtocol::CloseSessionResponse => {
@@ -1142,6 +1404,7 @@ impl MieruSession {
 
         Self {
             role,
+            cipher,
             next_stream_id: AtomicU32::new(1),
             tx_seq: AtomicU32::new(1),
             writer_tx,
@@ -1204,7 +1467,10 @@ impl MieruSession {
             seq,
             encoded_target,
         );
-        if self.writer_tx.send(req).await.is_err() {
+        let mut rng = FastPrng::from_system_random();
+        let pad = rng.padding_len(64);
+        let req_wire = self.cipher.seal_segment_bytes(&req, pad, &mut rng)?;
+        if self.writer_tx.send(req_wire).await.is_err() {
             bail!("Mieru session writer closed");
         }
 
@@ -1216,6 +1482,7 @@ impl MieruSession {
         Ok(MieruStream::new(
             sid,
             self.role,
+            self.cipher.clone(),
             stream_rx,
             self.writer_tx.clone(),
             Arc::clone(&self.state),
@@ -1228,87 +1495,17 @@ impl MieruSession {
     }
 }
 
-type ReserveFuture<T> = Pin<
-    Box<
-        dyn Future<Output = Result<mpsc::OwnedPermit<T>, mpsc::error::SendError<()>>>
-            + Send
-            + 'static,
-    >,
->;
-
-enum WritePermit<'a, T> {
-    Borrowed(mpsc::Permit<'a, T>),
-    Owned(mpsc::OwnedPermit<T>),
-}
-
-impl<T> WritePermit<'_, T> {
-    #[inline]
-    fn send(self, value: T) {
-        match self {
-            Self::Borrowed(permit) => permit.send(value),
-            Self::Owned(permit) => {
-                let _ = permit.send(value);
-            }
-        }
-    }
-}
-
-/// Async backpressure-aware channel writer with zero-allocation fast path
-/// (`try_reserve`) and waker-registered `reserve_owned` slow path.
-struct ChannelWriter<T> {
-    tx: mpsc::Sender<T>,
-    reserve: Option<ReserveFuture<T>>,
-}
-
-impl<T: Send + 'static> ChannelWriter<T> {
-    fn new(tx: mpsc::Sender<T>) -> Self {
-        Self { tx, reserve: None }
-    }
-
-    fn poll_reserve(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<WritePermit<'_, T>, ()>> {
-        if let Some(mut fut) = self.reserve.take() {
-            return match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    self.reserve = Some(fut);
-                    Poll::Pending
-                }
-                Poll::Ready(Ok(permit)) => Poll::Ready(Ok(WritePermit::Owned(permit))),
-                Poll::Ready(Err(_)) => Poll::Ready(Err(())),
-            };
-        }
-        match self.tx.try_reserve() {
-            Ok(permit) => Poll::Ready(Ok(WritePermit::Borrowed(permit))),
-            Err(mpsc::error::TrySendError::Closed(())) => Poll::Ready(Err(())),
-            Err(mpsc::error::TrySendError::Full(())) => {
-                let mut fut: ReserveFuture<T> = Box::pin(self.tx.clone().reserve_owned());
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        self.reserve = Some(fut);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(permit)) => Poll::Ready(Ok(WritePermit::Owned(permit))),
-                    Poll::Ready(Err(_)) => Poll::Ready(Err(())),
-                }
-            }
-        }
-    }
-
-    fn clear_reserve(&mut self) {
-        self.reserve = None;
-    }
-
-    fn try_send(&self, value: T) -> Result<(), mpsc::error::TrySendError<T>> {
-        self.tx.try_send(value)
-    }
-}
-
 /// A single multiplexed bidirectional stream inside a `MieruSession`.
 pub struct MieruStream {
     session_id: u32,
     role: SessionRole,
+    cipher: SegmentCipher,
+    rng: FastPrng,
     rx: mpsc::Receiver<Bytes>,
     read_buf: Bytes,
-    writer_tx: ChannelWriter<Segment>,
+    writer_tx: PollSender<Bytes>,
+    write_slab: BytesMut,
+    spare_slab: BytesMut,
     state: Arc<Mutex<SessionState>>,
     tx_seq: u32,
     shutdown_sent: bool,
@@ -1318,16 +1515,21 @@ impl MieruStream {
     fn new(
         session_id: u32,
         role: SessionRole,
+        cipher: SegmentCipher,
         rx: mpsc::Receiver<Bytes>,
-        writer_tx: mpsc::Sender<Segment>,
+        writer_tx: mpsc::Sender<Bytes>,
         state: Arc<Mutex<SessionState>>,
     ) -> Self {
         Self {
             session_id,
             role,
+            cipher,
+            rng: FastPrng::from_system_random(),
             rx,
             read_buf: Bytes::new(),
-            writer_tx: ChannelWriter::new(writer_tx),
+            writer_tx: PollSender::new(writer_tx),
+            write_slab: BytesMut::new(),
+            spare_slab: BytesMut::new(),
             state,
             tx_seq: 1,
             shutdown_sent: false,
@@ -1337,20 +1539,50 @@ impl MieruStream {
     pub fn session_id(&self) -> u32 {
         self.session_id
     }
+
+    fn seal_into_slab(&mut self, meta: SegmentMetadata, payload: &[u8]) -> Result<Bytes> {
+        let pad = self.rng.padding_len(64);
+        let body_plain_len = payload.len() + pad as usize;
+        let total_len = METADATA_WIRE_LEN
+            + if body_plain_len > 0 {
+                NONCE_LEN + body_plain_len + TAG_LEN
+            } else {
+                0
+            };
+        if self.write_slab.capacity() < total_len {
+            std::mem::swap(&mut self.write_slab, &mut self.spare_slab);
+            if self.write_slab.capacity() < total_len {
+                self.write_slab.reserve(WRITE_SLAB_CAP.max(total_len));
+            }
+        }
+        self.cipher.seal_parts_into_bytes_mut(
+            meta,
+            payload,
+            pad,
+            &mut self.rng,
+            &mut self.write_slab,
+        )?;
+        Ok(self.write_slab.split().freeze())
+    }
 }
 
 impl Drop for MieruStream {
     fn drop(&mut self) {
-        self.writer_tx.clear_reserve();
+        self.writer_tx.abort_send();
         if !self.shutdown_sent {
             self.shutdown_sent = true;
-            let close = Segment::new(
-                SegmentProtocol::CloseSessionRequest,
-                self.session_id,
-                self.tx_seq,
-                Bytes::new(),
-            );
-            let _ = self.writer_tx.try_send(close);
+            if let Some(tx) = self.writer_tx.get_ref().cloned() {
+                let close = Segment::new(
+                    SegmentProtocol::CloseSessionRequest,
+                    self.session_id,
+                    self.tx_seq,
+                    Bytes::new(),
+                );
+                let pad = self.rng.padding_len(64);
+                if let Ok(wire) = self.cipher.seal_segment_bytes(&close, pad, &mut self.rng) {
+                    let _ = tx.try_send(wire);
+                }
+            }
         }
         if let Ok(mut st) = self.state.lock() {
             st.streams.remove(&self.session_id);
@@ -1368,18 +1600,51 @@ impl AsyncRead for MieruStream {
             return Poll::Ready(Ok(()));
         }
 
-        if self.read_buf.is_empty() {
-            match self.rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(chunk)) => {
-                    self.read_buf = chunk;
+        if !self.read_buf.is_empty() {
+            let to_copy = self.read_buf.len().min(buf.remaining());
+            buf.put_slice(&self.read_buf.split_to(to_copy));
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        } else {
+            loop {
+                match self.rx.poll_recv(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => return Poll::Ready(Ok(())),
+                    Poll::Ready(Some(mut chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let to_copy = chunk.len().min(buf.remaining());
+                        buf.put_slice(&chunk.split_to(to_copy));
+                        if !chunk.is_empty() {
+                            self.read_buf = chunk;
+                            return Poll::Ready(Ok(()));
+                        }
+                        break;
+                    }
                 }
             }
         }
 
-        let to_copy = self.read_buf.len().min(buf.remaining());
-        buf.put_slice(&self.read_buf.split_to(to_copy));
+        // Drain any additional immediately-ready segments while `buf` still has space.
+        while buf.remaining() > 0 {
+            match self.rx.try_recv() {
+                Ok(mut chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let to_copy = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk.split_to(to_copy));
+                    if !chunk.is_empty() {
+                        self.read_buf = chunk;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
         Poll::Ready(Ok(()))
     }
 }
@@ -1400,27 +1665,48 @@ impl AsyncWrite for MieruStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let permit = match this.writer_tx.poll_reserve(cx) {
+        match this.writer_tx.poll_reserve(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Ok(permit)) => permit,
-            Poll::Ready(Err(())) => {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) => {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "Mieru session closed",
                 )));
             }
-        };
+        }
+
         let chunk_len = buf.len().min(MAX_SEGMENT_PAYLOAD);
-        let payload = Bytes::copy_from_slice(&buf[..chunk_len]);
         let seq = this.tx_seq;
         this.tx_seq = this.tx_seq.wrapping_add(1);
-        let seg = Segment::new(this.role.data_protocol(), this.session_id, seq, payload);
-        permit.send(seg);
+        let meta = SegmentMetadata {
+            protocol: this.role.data_protocol(),
+            session_id: this.session_id,
+            seq,
+            unack_seq: 0,
+            window_size: 64,
+            payload_len: chunk_len as u16,
+            padding_len: 0,
+            flags: 0,
+        };
+        let wire = match this.seal_into_slab(meta, &buf[..chunk_len]) {
+            Ok(w) => w,
+            Err(e) => {
+                this.writer_tx.abort_send();
+                return Poll::Ready(Err(io::Error::other(e.to_string())));
+            }
+        };
+        if this.writer_tx.send_item(wire).is_err() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Mieru session closed",
+            )));
+        }
         Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().writer_tx.clear_reserve();
+        self.get_mut().writer_tx.abort_send();
         Poll::Ready(Ok(()))
     }
 
@@ -1431,18 +1717,26 @@ impl AsyncWrite for MieruStream {
         }
         match this.writer_tx.poll_reserve(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(permit)) => {
+            Poll::Ready(Ok(())) => {
                 this.shutdown_sent = true;
-                let close = Segment::new(
-                    SegmentProtocol::CloseSessionRequest,
-                    this.session_id,
-                    this.tx_seq,
-                    Bytes::new(),
-                );
-                permit.send(close);
+                let meta = SegmentMetadata {
+                    protocol: SegmentProtocol::CloseSessionRequest,
+                    session_id: this.session_id,
+                    seq: this.tx_seq,
+                    unack_seq: 0,
+                    window_size: 64,
+                    payload_len: 0,
+                    padding_len: 0,
+                    flags: 0,
+                };
+                if let Ok(wire) = this.seal_into_slab(meta, &[]) {
+                    let _ = this.writer_tx.send_item(wire);
+                } else {
+                    this.writer_tx.abort_send();
+                }
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(())) => {
+            Poll::Ready(Err(_)) => {
                 this.shutdown_sent = true;
                 Poll::Ready(Ok(()))
             }
@@ -2052,5 +2346,39 @@ mod tests {
             "salt and initial hello segment should coalesce into a single write"
         );
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_poll_read_drains_multiple_ready_segments_in_single_read() {
+        let cipher = SegmentCipher::new(&[0x77u8; 32]).unwrap();
+        let (rx_tx, rx) = mpsc::channel(64);
+        let (writer_tx, _writer_rx) = mpsc::channel(16);
+        let state = Arc::new(Mutex::new(SessionState {
+            streams: HashMap::new(),
+            pending_opens: HashMap::new(),
+        }));
+        let mut stream = MieruStream::new(1, SessionRole::Client, cipher, rx, writer_tx, state);
+
+        // Enqueue 8 MTU-sized segments plus an empty chunk; a single 64 KiB read
+        // must drain all of them in one call.
+        let mut expected = Vec::new();
+        for i in 0u8..8 {
+            let chunk = vec![i.wrapping_add(1); DEFAULT_MTU as usize];
+            expected.extend_from_slice(&chunk);
+            rx_tx.send(Bytes::from(chunk)).await.unwrap();
+            if i == 3 {
+                rx_tx.send(Bytes::new()).await.unwrap();
+            }
+        }
+        drop(rx_tx);
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(&buf[..n], expected.as_slice());
+
+        // Next read observes clean EOF.
+        let eof = stream.read(&mut buf).await.unwrap();
+        assert_eq!(eof, 0);
     }
 }

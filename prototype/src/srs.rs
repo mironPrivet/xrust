@@ -465,14 +465,19 @@ impl DefaultRule {
         if trimmed.is_empty() {
             return false;
         }
-        let lower_owned;
-        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            lower_owned = trimmed.to_ascii_lowercase();
-            lower_owned.as_str()
-        } else {
-            trimmed
-        };
-        self.matches_domain_normalized(domain)
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.matches_domain_normalized(trimmed);
+        }
+        if trimmed.len() <= 256 {
+            let mut stack = [0u8; 256];
+            let lower = &mut stack[..trimmed.len()];
+            lower.copy_from_slice(trimmed.as_bytes());
+            lower.make_ascii_lowercase();
+            // ASCII case folding preserves UTF-8 validity.
+            return self.matches_domain_normalized(std::str::from_utf8(lower).unwrap());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.matches_domain_normalized(&lower)
     }
 
     #[inline]
@@ -522,8 +527,8 @@ fn match_port(port: u16, singles: &[u16], ranges: &[(u16, u16)]) -> bool {
 // Sing-box SuccinctSet (LOUDS trie for domain + domain_suffix)
 // ============================================================================
 
-const SELECT_SAMPLE_SHIFT: u32 = 8;
-const SELECT_SAMPLE: u32 = 1 << SELECT_SAMPLE_SHIFT; // 256
+const SELECT_SAMPLE_SHIFT: u32 = 6;
+const SELECT_SAMPLE: u32 = 1 << SELECT_SAMPLE_SHIFT; // 64
 
 /// Sing-box `common/domain.SuccinctSet` (LOUDS bitmap trie).
 ///
@@ -535,7 +540,7 @@ struct SuccinctDomainSet {
     labels: Box<[u8]>,
     /// Precomputed cumulative 1-bit counts per 64-bit word of `label_bitmap`.
     ones_prefix: Box<[u32]>,
-    /// Sampled word index for every 256th 1-bit in `label_bitmap`, plus sentinel.
+    /// Sampled word index for every 64th 1-bit in `label_bitmap`, plus sentinel.
     select_table: Box<[u32]>,
     /// True when every node's outgoing edge bytes in `labels` are strictly sorted.
     labels_sorted: bool,
@@ -544,7 +549,7 @@ struct SuccinctDomainSet {
 impl SuccinctDomainSet {
     fn new(leaves: Vec<u64>, label_bitmap: Vec<u64>, labels: Vec<u8>) -> Self {
         let mut ones_prefix = Vec::with_capacity(label_bitmap.len() + 1);
-        let mut select_table = Vec::with_capacity(label_bitmap.len() / 8 + 2);
+        let mut select_table = Vec::with_capacity(label_bitmap.len() / 2 + 2);
         let mut acc = 0u32;
         ones_prefix.push(0);
         for (w, &word) in label_bitmap.iter().enumerate() {
@@ -604,44 +609,73 @@ impl SuccinctDomainSet {
         word < words.len() && ((words[word] >> bit) & 1) != 0
     }
 
-    /// Selects the `rem`-th (0-indexed) set bit in `word` in O(1) via popcount halves.
+    /// Branchless SWAR broadword `select64`: returns the bit index (`0..64`)
+    /// of the `rem`-th (0-indexed) set bit in `word`.
+    #[cfg_attr(
+        all(target_arch = "x86_64", target_feature = "bmi2", not(test)),
+        allow(dead_code)
+    )]
     #[inline]
-    fn select_in_word(mut word: u64, mut rem: u32) -> usize {
-        let mut pos = 0usize;
-        let lo32 = (word as u32).count_ones();
-        if rem >= lo32 {
-            rem -= lo32;
-            word >>= 32;
-            pos += 32;
+    fn select_in_word_swar(word: u64, rem: u32) -> usize {
+        debug_assert!(rem < word.count_ones());
+        // Parallel popcount in each byte lane (values in 0..=8).
+        let s1 = word - ((word >> 1) & 0x5555_5555_5555_5555);
+        let s2 = (s1 & 0x3333_3333_3333_3333) + ((s1 >> 2) & 0x3333_3333_3333_3333);
+        let s3 = (s2 + (s2 >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+        // Cumulative byte popcounts in bytes 0..8 (max 64 <= 0x7F, no lane carry).
+        let byte_sums = s3.wrapping_mul(0x0101_0101_0101_0101);
+        // Find the first byte whose cumulative popcount >= rem + 1 (1..=64).
+        let rank_rep = u64::from(rem + 1).wrapping_mul(0x0101_0101_0101_0101);
+        let ge = ((byte_sums | 0x8080_8080_8080_8080) - rank_rep) & 0x8080_8080_8080_8080;
+        let byte_shift = (ge.trailing_zeros() & !7) as usize;
+        let prev = (((byte_sums << 8) >> byte_shift) & 0xFF) as u32;
+        let mut r = rem - prev;
+        let mut b = ((word >> byte_shift) & 0xFF) as u32;
+        let mut bit = 0usize;
+        let lo4 = (b & 0x0F).count_ones();
+        let hi4 = u32::from(r >= lo4);
+        r -= hi4 * lo4;
+        b >>= hi4 * 4;
+        bit += (hi4 as usize) * 4;
+        let lo2 = (b & 0x03).count_ones();
+        let hi2 = u32::from(r >= lo2);
+        r -= hi2 * lo2;
+        b >>= hi2 * 2;
+        bit += (hi2 as usize) * 2;
+        bit += usize::from(r >= (b & 1));
+        byte_shift + bit
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn select_in_word_bmi2(word: u64, rem: u32) -> usize {
+        unsafe { std::arch::x86_64::_pdep_u64(1u64 << rem, word) }.trailing_zeros() as usize
+    }
+
+    /// Selects the `rem`-th (0-indexed) set bit in `word` in O(1) using BMI2
+    /// `PDEP`+`TZCNT` on capable `x86_64` CPUs or branchless broadword SWAR elsewhere.
+    #[inline]
+    fn select_in_word(word: u64, rem: u32) -> usize {
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        {
+            debug_assert!(rem < word.count_ones());
+            // SAFETY: `bmi2` is guaranteed at compile time.
+            unsafe { std::arch::x86_64::_pdep_u64(1u64 << rem, word) }.trailing_zeros() as usize
         }
-        let lo16 = (word as u16).count_ones();
-        if rem >= lo16 {
-            rem -= lo16;
-            word >>= 16;
-            pos += 16;
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+        {
+            debug_assert!(rem < word.count_ones());
+            if std::arch::is_x86_feature_detected!("bmi2") {
+                // SAFETY: `bmi2` was verified at runtime above.
+                unsafe { Self::select_in_word_bmi2(word, rem) }
+            } else {
+                Self::select_in_word_swar(word, rem)
+            }
         }
-        let lo8 = (word as u8).count_ones();
-        if rem >= lo8 {
-            rem -= lo8;
-            word >>= 8;
-            pos += 8;
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::select_in_word_swar(word, rem)
         }
-        let lo4 = (word & 0x0F).count_ones();
-        if rem >= lo4 {
-            rem -= lo4;
-            word >>= 4;
-            pos += 4;
-        }
-        let lo2 = (word & 0x03).count_ones();
-        if rem >= lo2 {
-            rem -= lo2;
-            word >>= 2;
-            pos += 2;
-        }
-        if rem >= (word & 1) as u32 {
-            pos += 1;
-        }
-        pos
     }
 
     /// Returns the bit index of the `k`-th 1-bit (0-indexed) in `label_bitmap`.
@@ -1402,8 +1436,8 @@ pub enum UpdateStatus {
 
 static NEXT_RULE_SET_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-const TLS_RULE_SET_SLOTS: usize = 64;
-const TLS_RULE_SET_MASK: usize = TLS_RULE_SET_SLOTS - 1;
+const TLS_RULE_SET_SETS: usize = 64;
+const TLS_RULE_SET_MASK: usize = TLS_RULE_SET_SETS - 1;
 
 struct CachedRuleSet {
     entry_id: u64,
@@ -1411,8 +1445,10 @@ struct CachedRuleSet {
     rule_set: Arc<RuleSet>,
 }
 
+type TlsRuleSetCache = Box<[[Option<CachedRuleSet>; 2]; TLS_RULE_SET_SETS]>;
+
 thread_local! {
-    static TLS_RULE_SET_CACHE: RefCell<Option<Box<[Option<CachedRuleSet>; TLS_RULE_SET_SLOTS]>>> =
+    static TLS_RULE_SET_CACHE: RefCell<Option<TlsRuleSetCache>> =
         const { RefCell::new(None) };
 }
 
@@ -1459,37 +1495,50 @@ impl RuleSetEntry {
         (Arc::clone(&*guard), generation)
     }
 
-    /// Evaluates `query` via a generation-guarded thread-local cache, avoiding
-    /// per-connection `RwLock::read()` and `Arc` refcount contention.
+    /// Evaluates `query` via a generation-guarded 2-way set-associative thread-local
+    /// cache, avoiding per-connection `RwLock::read()`, `Arc` refcount contention,
+    /// and mod-64 direct-mapped conflict thrashing.
     #[inline]
     pub(crate) fn matches(&self, query: &SrsQuery<'_>) -> bool {
         let generation = self.generation.load(Ordering::Acquire);
-        let slot_idx = (self.id as usize) & TLS_RULE_SET_MASK;
+        let set_idx = (self.id as usize) & TLS_RULE_SET_MASK;
         TLS_RULE_SET_CACHE.with(|cell| {
             let Ok(mut cache_opt) = cell.try_borrow_mut() else {
                 let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
                 return guard.matches(query);
             };
-            let slots =
-                cache_opt.get_or_insert_with(|| Box::new([const { None }; TLS_RULE_SET_SLOTS]));
-            let slot = &mut slots[slot_idx];
-            let hit = matches!(
-                slot,
-                Some(entry) if entry.entry_id == self.id && entry.generation == generation
-            );
-            if !hit {
-                let (rule_set, fresh_generation) = self.load_with_generation();
-                *slot = Some(CachedRuleSet {
-                    entry_id: self.id,
-                    generation: fresh_generation,
-                    rule_set,
-                });
+            let sets = cache_opt
+                .get_or_insert_with(|| Box::new([const { [None, None] }; TLS_RULE_SET_SETS]));
+            let ways = &mut sets[set_idx];
+            if let Some(entry) = ways[0].as_mut()
+                && entry.entry_id == self.id
+            {
+                if entry.generation != generation {
+                    let (rule_set, fresh_generation) = self.load_with_generation();
+                    entry.generation = fresh_generation;
+                    entry.rule_set = rule_set;
+                }
+                return entry.rule_set.matches(query);
             }
-            if let Some(entry) = slot.as_ref() {
-                entry.rule_set.matches(query)
-            } else {
-                false
+            if let Some(entry) = ways[1].as_mut()
+                && entry.entry_id == self.id
+            {
+                if entry.generation != generation {
+                    let (rule_set, fresh_generation) = self.load_with_generation();
+                    entry.generation = fresh_generation;
+                    entry.rule_set = rule_set;
+                }
+                ways.swap(0, 1);
+                return ways[0].as_ref().unwrap().rule_set.matches(query);
             }
+            let (rule_set, fresh_generation) = self.load_with_generation();
+            ways.swap(0, 1);
+            ways[0] = Some(CachedRuleSet {
+                entry_id: self.id,
+                generation: fresh_generation,
+                rule_set,
+            });
+            ways[0].as_ref().unwrap().rule_set.matches(query)
         })
     }
 }
@@ -3121,5 +3170,118 @@ mod tests {
         handle.abort();
         let _ = handle.await;
         let _ = server.await;
+    }
+
+    #[test]
+    fn select_in_word_swar_and_dispatch_are_bit_exact() {
+        let ref_select = |word: u64, mut rem: u32| -> usize {
+            for bit in 0..64 {
+                if (word >> bit) & 1 != 0 {
+                    if rem == 0 {
+                        return bit;
+                    }
+                    rem -= 1;
+                }
+            }
+            unreachable!()
+        };
+
+        let mut patterns = vec![
+            u64::MAX,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x8000_0000_0000_0001,
+            0x0101_0101_0101_0101,
+            0x8080_8080_8080_8080,
+            0xFF00_0000_0000_00FF,
+        ];
+        for bit in 0..64 {
+            patterns.push(1u64 << bit);
+        }
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..256 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x != 0 {
+                patterns.push(x);
+            }
+        }
+
+        for word in patterns {
+            for rem in 0..word.count_ones() {
+                let expected = ref_select(word, rem);
+                assert_eq!(
+                    SuccinctDomainSet::select_in_word_swar(word, rem),
+                    expected,
+                    "swar mismatch for word={word:#018x}, rem={rem}"
+                );
+                assert_eq!(
+                    SuccinctDomainSet::select_in_word(word, rem),
+                    expected,
+                    "dispatch mismatch for word={word:#018x}, rem={rem}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_rule_matches_domain_stack_and_heap_case_folding() {
+        let long_host = format!("{}.example.com", "a".repeat(260));
+        let json = format!(
+            r#"{{"version":2,"rules":[{{"domain":["mixed.example.com","{long_host}"]}}]}}"#
+        );
+        let rs = RuleSet::from_source_json(json.as_bytes()).unwrap();
+        assert!(rs.matches_domain("mixed.example.com"));
+        assert!(rs.matches_domain("MIXED.Example.COM."));
+        assert!(rs.matches_domain(&long_host.to_ascii_uppercase()));
+        assert!(!rs.matches_domain("OTHER.Example.COM"));
+    }
+
+    #[test]
+    fn rule_set_entry_two_way_tls_cache_handles_mod64_collisions() {
+        let mgr = RuleSetManager::new();
+        // Create 65 entries so entry 0 and entry 64 collide on the same mod-64 set.
+        for i in 0..65 {
+            let json = format!(r#"{{"version":2,"rules":[{{"domain":["h{i}.test"]}}]}}"#);
+            let rs = Arc::new(RuleSet::from_source_json(json.as_bytes()).unwrap());
+            mgr.insert(format!("set-{i}"), rs);
+        }
+        let e0 = mgr.entry("set-0").unwrap();
+        let e64 = mgr.entry("set-64").unwrap();
+        assert_eq!(
+            (e0.id as usize) & TLS_RULE_SET_MASK,
+            (e64.id as usize) & TLS_RULE_SET_MASK
+        );
+
+        for _ in 0..4 {
+            assert!(e0.matches(&SrsQuery {
+                domain: Some("h0.test"),
+                ..SrsQuery::default()
+            }));
+            assert!(e64.matches(&SrsQuery {
+                domain: Some("h64.test"),
+                ..SrsQuery::default()
+            }));
+        }
+
+        // Swap set-64 and verify invalidation even when promoted between way 0 and way 1.
+        let updated = Arc::new(
+            RuleSet::from_source_json(br#"{"version":2,"rules":[{"domain":["h64-new.test"]}]}"#)
+                .unwrap(),
+        );
+        mgr.insert("set-64", updated);
+        assert!(!e64.matches(&SrsQuery {
+            domain: Some("h64.test"),
+            ..SrsQuery::default()
+        }));
+        assert!(e64.matches(&SrsQuery {
+            domain: Some("h64-new.test"),
+            ..SrsQuery::default()
+        }));
+        assert!(e0.matches(&SrsQuery {
+            domain: Some("h0.test"),
+            ..SrsQuery::default()
+        }));
     }
 }

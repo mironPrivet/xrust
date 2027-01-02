@@ -513,6 +513,54 @@ impl Session {
         Ok(())
     }
 
+    /// Encrypts an IP packet already stored at
+    /// `buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len]` in place into a
+    /// WireGuard Type 4 message at `buf[0..total_len]`, returning `total_len`.
+    /// Does not truncate `buf`, so recycled TX buffers keep their initialized high-water
+    /// length and avoid repeated zero-fills.
+    pub fn seal_in_place(
+        &mut self,
+        buf: &mut Vec<u8>,
+        ip_len: usize,
+        reserved: [u8; 3],
+        mtu: usize,
+        now: Instant,
+    ) -> Result<usize> {
+        ensure!(!self.is_expired(now), "WireGuard session expired");
+        let payload_end = TRANSPORT_HEADER_LEN + ip_len;
+        ensure!(
+            buf.len() >= payload_end,
+            "in-place TX buffer shorter than WireGuard header + IP payload"
+        );
+        let counter = self.send_counter;
+        self.send_counter += 1;
+
+        let padded_len = padded_size(ip_len, mtu);
+        let padded_end = TRANSPORT_HEADER_LEN + padded_len;
+        let total_len = padded_end + AEAD_TAG_LEN;
+        if buf.len() < total_len {
+            buf.resize(total_len, 0);
+        }
+        // Zero only the 0..15 WireGuard alignment padding bytes.
+        buf[payload_end..padded_end].fill(0);
+
+        buf[0] = MSG_TRANSPORT_DATA;
+        buf[1..4].copy_from_slice(&reserved);
+        buf[4..8].copy_from_slice(&self.remote_index.to_le_bytes());
+        buf[8..16].copy_from_slice(&counter.to_le_bytes());
+
+        let tag = self
+            .send_key
+            .seal_in_place_separate_tag(
+                make_nonce(counter),
+                Aad::empty(),
+                &mut buf[TRANSPORT_HEADER_LEN..padded_end],
+            )
+            .map_err(|_| anyhow::anyhow!("transport AEAD seal failed"))?;
+        buf[padded_end..total_len].copy_from_slice(tag.as_ref());
+        Ok(total_len)
+    }
+
     /// Encrypts an IP packet (or empty keepalive) into a WireGuard Type 4 message.
     /// `reserved` is written into wire bytes 1..4.
     /// `mtu` caps the padded size like wireguard-go `calculatePaddingSize` (0 = no cap).
@@ -983,6 +1031,27 @@ impl PeerCrypto {
         Ok(())
     }
 
+    /// Encrypts an IP packet already located at
+    /// `buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len]` in place using
+    /// the current session, returning the total WireGuard Type 4 wire length.
+    pub fn seal_transport_in_place(
+        &mut self,
+        buf: &mut Vec<u8>,
+        ip_len: usize,
+        now: Instant,
+    ) -> Result<usize> {
+        let session = self
+            .current
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no active WireGuard session"))?;
+        let total_len = session.seal_in_place(buf, ip_len, self.reserved, self.mtu, now)?;
+        self.last_tx = Some(now);
+        if ip_len > 0 {
+            self.last_data = Some(now);
+        }
+        Ok(total_len)
+    }
+
     /// Encrypts an IP packet (or empty keepalive) using the current session.
     pub fn seal_transport(&mut self, ip_packet: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
@@ -1282,5 +1351,51 @@ mod tests {
         assert!(!ar.check_and_update(REJECT_AFTER_MESSAGES));
         assert!(!ar.would_accept(u64::MAX));
         assert!(!ar.check_and_update(u64::MAX));
+    }
+
+    #[test]
+    fn seal_transport_in_place_roundtrips_with_padding_and_dirty_tail() {
+        let (c_priv, c_pub) = generate_keypair().unwrap();
+        let (s_priv, s_pub) = generate_keypair().unwrap();
+        let psk = [0x22u8; 32];
+        let reserved = [1, 2, 3];
+
+        let mut client = PeerCrypto::new(c_priv, s_pub, psk, reserved, None).unwrap();
+        let mut server = PeerCrypto::new(s_priv, c_pub, psk, reserved, None).unwrap();
+        client.set_mtu(1420);
+        server.set_mtu(1420);
+
+        let (init, _) = client.initiate_handshake().unwrap();
+        let parsed = parse_handshake_initiation(&s_priv, &s_pub, &init).unwrap();
+        let (resp, _) = server.accept_initiation(parsed).unwrap();
+        let (_, ka) = client.consume_handshake_response(&resp).unwrap();
+        assert_eq!(server.open_transport(&ka).unwrap(), None);
+
+        let now = Instant::now();
+        // Reuse a single pre-filled dirty buffer across multiple IP packet sizes
+        // (empty keepalive, odd IPv4 length, full MTU) to prove padding bytes are
+        // zeroed and buffer length is preserved without shrinking.
+        let mut buf = vec![0xeeu8; TRANSPORT_HEADER_LEN + 1420 + 32];
+        for ip_len in [0usize, 20, 41, 1001, 1420] {
+            if ip_len >= 20 {
+                buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len].fill(0x5a);
+                buf[TRANSPORT_HEADER_LEN] = 0x45;
+                buf[TRANSPORT_HEADER_LEN + 2..TRANSPORT_HEADER_LEN + 4]
+                    .copy_from_slice(&(ip_len as u16).to_be_bytes());
+            }
+            let expected = buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len].to_vec();
+            let wire_len = client
+                .seal_transport_in_place(&mut buf, ip_len, now)
+                .unwrap();
+            assert_eq!(&buf[1..4], &reserved);
+            assert!(buf.len() >= TRANSPORT_HEADER_LEN + 1420 + 32);
+            let mut copy = buf[..wire_len].to_vec();
+            let plain = server.open_transport_in_place(&mut copy, now).unwrap();
+            if ip_len == 0 {
+                assert!(plain.is_none());
+            } else {
+                assert_eq!(plain.unwrap(), expected.as_slice());
+            }
+        }
     }
 }
