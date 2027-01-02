@@ -2322,7 +2322,7 @@ ${PATCH_MARKER_START}
         for (const k of Object.keys(gb)) {
             if (!VALID_GLOBAL_BAN_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
         }
-        if (typeof gb.url !== 'string' || !/^https?:\/\/\S+$/.test(gb.url.trim())) {
+        if (typeof gb.url !== 'string' || !/^https?:\\/\\/\\S+$/.test(gb.url.trim())) {
             return prefix + '.url must be a valid http:// or https:// URL';
         }
         if (gb.token !== undefined && typeof gb.token !== 'string') return prefix + '.token must be a string';
@@ -2346,7 +2346,7 @@ ${PATCH_MARKER_START}
         for (const k of Object.keys(sr)) {
             if (!VALID_SPEED_REDIS_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
         }
-        if (typeof sr.url !== 'string' || !/^rediss?:\/\/\S+$/.test(sr.url.trim())) {
+        if (typeof sr.url !== 'string' || !/^rediss?:\\/\\/\\S+$/.test(sr.url.trim())) {
             return prefix + '.url must be a valid redis:// or rediss:// URL';
         }
         if (sr.nodeId !== undefined && typeof sr.nodeId !== 'string') return prefix + '.nodeId must be a string';
