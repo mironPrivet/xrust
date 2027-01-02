@@ -1843,8 +1843,8 @@ fn check_mtu_pmtu(lang: Lang, report: &mut DoctorReport) {
                 if name == "lo" {
                     continue;
                 }
-                let operstate = std::fs::read_to_string(entry.path().join("operstate"))
-                    .unwrap_or_default();
+                let operstate =
+                    std::fs::read_to_string(entry.path().join("operstate")).unwrap_or_default();
                 let state = operstate.trim();
                 if state == "down" {
                     continue;
@@ -1858,8 +1858,8 @@ fn check_mtu_pmtu(lang: Lang, report: &mut DoctorReport) {
             }
         }
         ifaces.sort_by(|a, b| a.0.cmp(&b.0));
-        let ip_no_pmtu_disc = read_proc_sys("/proc/sys/net/ipv4/ip_no_pmtu_disc")
-            .and_then(|s| s.parse::<u64>().ok());
+        let ip_no_pmtu_disc =
+            read_proc_sys("/proc/sys/net/ipv4/ip_no_pmtu_disc").and_then(|s| s.parse::<u64>().ok());
         evaluate_mtu_pmtu(&ifaces, ip_no_pmtu_disc, lang, report);
     }
 }
@@ -3053,11 +3053,19 @@ mod tests {
     fn evaluate_ktls_reports_available_and_unavailable() {
         let mut r_ok = DoctorReport::new();
         evaluate_ktls(true, false, Lang::En, &mut r_ok);
-        assert!(r_ok.findings.iter().any(|f| f.code == "system.ktls_available"));
+        assert!(
+            r_ok.findings
+                .iter()
+                .any(|f| f.code == "system.ktls_available")
+        );
 
         let mut r_no = DoctorReport::new();
         evaluate_ktls(false, false, Lang::En, &mut r_no);
-        assert!(r_no.findings.iter().any(|f| f.code == "system.ktls_unavailable"));
+        assert!(
+            r_no.findings
+                .iter()
+                .any(|f| f.code == "system.ktls_unavailable")
+        );
     }
 
     #[test]
@@ -3067,16 +3075,30 @@ mod tests {
 
         let mut r_ok = DoctorReport::new();
         evaluate_io_uring(Some("6.6.12"), Some(0), Lang::En, &mut r_ok);
-        assert!(r_ok.findings.iter().any(|f| f.code == "system.io_uring_available"));
+        assert!(
+            r_ok.findings
+                .iter()
+                .any(|f| f.code == "system.io_uring_available")
+        );
 
         let mut r_dis = DoctorReport::new();
         evaluate_io_uring(Some("6.6.12"), Some(2), Lang::En, &mut r_dis);
-        assert!(r_dis.findings.iter().any(|f| f.code == "system.io_uring_disabled"));
+        assert!(
+            r_dis
+                .findings
+                .iter()
+                .any(|f| f.code == "system.io_uring_disabled")
+        );
         assert_eq!(r_dis.warnings, 1);
 
         let mut r_old = DoctorReport::new();
         evaluate_io_uring(Some("5.4.0"), Some(0), Lang::En, &mut r_old);
-        assert!(r_old.findings.iter().any(|f| f.code == "system.io_uring_old_kernel"));
+        assert!(
+            r_old
+                .findings
+                .iter()
+                .any(|f| f.code == "system.io_uring_old_kernel")
+        );
         assert_eq!(r_old.warnings, 1);
     }
 
@@ -3086,7 +3108,12 @@ mod tests {
         let ifaces = vec![("eth0".to_owned(), 1500), ("ppp0".to_owned(), 1380)];
         evaluate_mtu_pmtu(&ifaces, Some(1), Lang::En, &mut r_warn);
         assert!(r_warn.findings.iter().any(|f| f.code == "system.mtu_low"));
-        assert!(r_warn.findings.iter().any(|f| f.code == "system.pmtu_disc_disabled"));
+        assert!(
+            r_warn
+                .findings
+                .iter()
+                .any(|f| f.code == "system.pmtu_disc_disabled")
+        );
         assert_eq!(r_warn.warnings, 2);
 
         let mut r_ok = DoctorReport::new();

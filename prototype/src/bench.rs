@@ -212,7 +212,11 @@ pub fn current_rss_mib() -> f64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(rss_pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(rss_pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
                 return (rss_pages * page_size) as f64 / (1024.0 * 1024.0);
             }
@@ -589,7 +593,8 @@ async fn bench_ss2022_loopback(total_bytes: usize, concurrency: usize) -> Result
                     &mut scratch,
                 )
                 .await?;
-                let got = read_ss2022_chunk(&mut stream, &dec_key, &mut dec_nonce, &mut recv).await?;
+                let got =
+                    read_ss2022_chunk(&mut stream, &dec_key, &mut dec_nonce, &mut recv).await?;
                 ensure!(got == len, "ss2022 echo length mismatch: {got} != {len}");
                 latencies_us.push(c0.elapsed().as_micros() as u64);
                 transferred += len;

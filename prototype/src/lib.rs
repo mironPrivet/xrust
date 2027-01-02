@@ -2805,9 +2805,9 @@ async fn connect_reality_target(
             crate::go_router::connect_abstract(name).await?,
         )),
         #[cfg(not(target_os = "linux"))]
-        RealityTarget::AbstractUnix(name) => bail!(
-            "abstract Unix REALITY target '@{name}' is only supported on Linux"
-        ),
+        RealityTarget::AbstractUnix(name) => {
+            bail!("abstract Unix REALITY target '@{name}' is only supported on Linux")
+        }
     }
 }
 

@@ -390,7 +390,11 @@ impl MetricsRegistry {
         }
         out.push_str("# HELP xrust_probe_defense_active_bans Current number of active probe defense IP bans.\n");
         out.push_str("# TYPE xrust_probe_defense_active_bans gauge\n");
-        let _ = writeln!(out, "xrust_probe_defense_active_bans {}", probe_snap.active_bans);
+        let _ = writeln!(
+            out,
+            "xrust_probe_defense_active_bans {}",
+            probe_snap.active_bans
+        );
 
         out.push_str("# HELP xrust_process_resident_memory_bytes Resident memory size in bytes.\n");
         out.push_str("# TYPE xrust_process_resident_memory_bytes gauge\n");

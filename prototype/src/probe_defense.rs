@@ -154,7 +154,8 @@ pub struct ProbeDefense {
     bans_total: [PaddedAtomicU64; 4],
 }
 
-static GLOBAL: LazyLock<ProbeDefense> = LazyLock::new(|| ProbeDefense::new(ProbeDefenseConfig::default()));
+static GLOBAL: LazyLock<ProbeDefense> =
+    LazyLock::new(|| ProbeDefense::new(ProbeDefenseConfig::default()));
 
 /// Returns the process-wide [`ProbeDefense`] instance.
 pub fn global() -> &'static ProbeDefense {
@@ -246,7 +247,11 @@ impl ProbeDefense {
         if !self.enabled.load(Ordering::Acquire) {
             return FailureOutcome::Disabled;
         }
-        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if !cfg.enabled {
             return FailureOutcome::Disabled;
         }
@@ -425,9 +430,11 @@ async fn post_webhook_best_effort(url: &str, body: &str) -> anyhow::Result<()> {
     } else {
         format!("{host_port}:80")
     };
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(&addr))
-            .await??;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await??;
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

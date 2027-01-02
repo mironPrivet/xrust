@@ -1404,8 +1404,7 @@ impl Rule {
         if (mask & FIELD_LOCAL_OS != 0) && !self.local_os_matched {
             return false;
         }
-        if (mask & FIELD_ATTRS != 0)
-            && !query.attrs.is_some_and(|attrs| self.attrs.matches(attrs))
+        if (mask & FIELD_ATTRS != 0) && !query.attrs.is_some_and(|attrs| self.attrs.matches(attrs))
         {
             return false;
         }
