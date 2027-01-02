@@ -4,18 +4,24 @@
 # Править исходники, а не install.sh. Описание схемы: README.md рядом.
 #
 #   sh install.sh                      найти ноду, задать вопросы, установить
+#   sh install.sh --no-auto-update     установить ядро XRUST один раз, без автообновления
+#   sh install.sh --enable-auto-update включить автообновление на уже установленной ноде
+#   sh install.sh --disable-auto-update отключить автообновление (оставить установленное ядро)
 #   sh install.sh --find               только показать найденные установки remnanode
 #   sh install.sh --dry-run            показать план и будущий override, ничего не менять
 #   sh install.sh --status             состояние ядер и последние строки журнала применения
 #   sh install.sh --uninstall          снять схему (override возвращается к исходному)
 # Параметры: --dir ПУТЬ  --compose ФАЙЛ[,ФАЙЛ...]  --restart no|now|ЧЧ:ММ  --yes  --repo ВЛАДЕЛЕЦ/РЕПО
-#            --pin-tag ТЕГ  --pin-sha256 ХЕШ  --check-every СЕК  --no-schedule  --recreate (с --uninstall)  --purge (с --uninstall)
+#            --pin-tag ТЕГ  --pin-sha256 ХЕШ  --check-every СЕК  --no-schedule
+#            --no-auto-update | --disable-auto-update | --enable-auto-update
+#            --recreate (с --uninstall)  --purge (с --uninstall)
 # --compose нужен, если compose-файл называется нестандартно (stack.yml) или нода собрана из нескольких файлов.
 #            Для уже запущенной ноды набор файлов берётся из меток контейнера сам.
 
 set -u
-XR_VERSION=1
-REPO=mironPrivet/xrust
+XR_VERSION=2
+REPO=xrustnet/xrust
+REPO_SET=0
 DIR=
 COMPOSE=
 CAND_FILE=
@@ -29,6 +35,8 @@ EVERY=21600
 NOSCHED=0
 RECREATE=0
 PURGE=0
+AUTO_UPDATE=1
+AUTO_UPDATE_SET=0
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'ВНИМАНИЕ: %s\n' "$*" >&2; }
@@ -44,19 +52,69 @@ while [ $# -gt 0 ]; do
         --find) ACTION=find ;;
         --status) ACTION=status ;;
         --uninstall) ACTION=uninstall ;;
-        --repo) REPO=${2:-}; shift ;;
+        --repo) REPO=${2:-}; REPO_SET=1; shift ;;
         --pin-tag) PIN=${2:-}; shift ;;
         --pin-sha256) PIN_SHA=${2:-}; shift ;;
         --check-every) EVERY=${2:-}; shift ;;
         --no-schedule) NOSCHED=1 ;;
+        --no-auto-update|--disable-auto-update) AUTO_UPDATE=0; AUTO_UPDATE_SET=1 ;;
+        --auto-update|--enable-auto-update) AUTO_UPDATE=1; AUTO_UPDATE_SET=1 ;;
         --recreate) RECREATE=1 ;;
         --purge) PURGE=1 ;;
-        -h|--help) sed -n 2,14p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,19p "$0"; exit 0 ;;
         *) die "неизвестный параметр: $1 (см. --help)" ;;
     esac
     shift
 done
 
+valid_repo() {
+    case "$1" in
+        *..*|*/*/*|*[!A-Za-z0-9_./-]*) return 1 ;;
+        */*)
+            _o=${1%%/*}; _n=${1#*/}
+            [ -n "$_o" ] && [ -n "$_n" ] ;;
+        *) return 1 ;;
+    esac
+}
+valid_tag() {
+    case "$1" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+valid_safe_path() {
+    case "$1" in *[\;\|\&\$\`\(\)\<\>\"\'\ \\]*) return 1 ;; esac
+    case "$1" in *'
+'*) return 1 ;; esac
+    return 0
+}
+migrate_repo() {
+    if [ "$REPO" = "mironPrivet/xrust" ]; then
+        warn "репозиторий mironPrivet/xrust устарел; автоматически переключаю на xrustnet/xrust"
+        REPO=xrustnet/xrust
+    fi
+}
+
+migrate_repo
+valid_repo "$REPO" || die "--repo: ожидается ВЛАДЕЛЕЦ/РЕПО из [A-Za-z0-9_.-], получено: '$REPO'"
+if [ -n "$PIN" ]; then
+    valid_tag "$PIN" || die "--pin-tag: некорректный тег '$PIN'"
+fi
+case "$EVERY" in
+    ''|*[!0-9]*) die "--check-every: ожидается целое число секунд (60..604800), получено: '$EVERY'" ;;
+esac
+[ "$EVERY" -ge 60 ] && [ "$EVERY" -le 604800 ] || die "--check-every: допустимый диапазон 60..604800 секунд, получено: '$EVERY'"
+if [ -n "$DIR" ]; then
+    valid_safe_path "$DIR" || die "--dir: недопустимые символы в пути '$DIR'"
+fi
+if [ -n "$COMPOSE" ]; then
+    valid_safe_path "$COMPOSE" || die "--compose: недопустимые символы в '$COMPOSE'"
+fi
+if [ -n "$RESTART" ]; then
+    case "$RESTART" in
+        no|manual|now) ;;
+        *) printf '%s' "$RESTART" | grep -Eq '^([01]?[0-9]|2[0-3]):[0-5][0-9]$' \
+            || die "--restart: ожидается no, manual, now или ЧЧ:ММ (24 часа), получено: '$RESTART'" ;;
+    esac
+fi
 if [ -n "$PIN_SHA" ]; then
     PIN_SHA=$(printf '%s' "$PIN_SHA" | tr 'A-F' 'a-f')
     case "$PIN_SHA" in *[!0-9a-f]*|'') die "--pin-sha256: нужен sha256 из 64 hex-символов" ;; esac
@@ -169,7 +227,9 @@ for k, v in carry.items():
     if k == 'environment' and mask:
         v = {kk: '***' for kk in v}
     out.append('    %s: %s' % (k, j(v)))
-out += ['    depends_on:', '      %s:' % updater, '        condition: service_healthy']
+auto_update = os.environ.get('XD_AUTO_UPDATE', '1') == '1'
+dep_cond = 'service_healthy' if auto_update else 'service_completed_successfully'
+out += ['    depends_on:', '      %s:' % updater, '        condition: %s' % dep_cond]
 for n, c in dep_other.items():
     out.append('      %s: %s' % (n, j(c)))
 # The node gets only the data it needs, with executables/checksums read-only.
@@ -185,19 +245,24 @@ out += ['    volumes:',
 for x in vol_other:
     out.append('      - %s' % j(x))
 env = {'XRUST_REPO': os.environ['XD_REPO'], 'XRUST_CHECK_EVERY': os.environ['XD_EVERY']}
+if not auto_update:
+    env['XRUST_ONCE'] = '1'
 if os.environ.get('XD_PIN'):
     env['XRUST_PIN_TAG'] = os.environ['XD_PIN']
 if os.environ.get('XD_PIN_SHA'):
     env['XRUST_PIN_SHA256'] = os.environ['XD_PIN_SHA']
-out += ['', '  %s:' % updater, '    image: %s' % j(img), '    restart: always', '    network_mode: host',
+out += ['', '  %s:' % updater, '    image: %s' % j(img),
+        '    restart: %s' % ('always' if auto_update else '"no"'), '    network_mode: host',
         '    entrypoint: ["/bin/sh", "/xrust-updater.sh"]', '    command: []',
         '    environment: %s' % j(env),
         '    volumes:',
         '      - ./xrust-auto/xrust-updater.sh:/xrust-updater.sh:ro',
-        '      - ./xrust-auto/data:/opt/xrust-auto',
-        '    healthcheck:',
-        '      test: ["CMD", "test", "-f", "/opt/xrust-auto/state/ready"]',
-        '      interval: 5s', '      timeout: 3s', '      retries: 60', '      start_period: 5s', '']
+        '      - ./xrust-auto/data:/opt/xrust-auto']
+if auto_update:
+    out += ['    healthcheck:',
+            '      test: ["CMD", "test", "-f", "/opt/xrust-auto/state/ready"]',
+            '      interval: 5s', '      timeout: 3s', '      retries: 60', '      start_period: 5s']
+out.append('')
 print('\n'.join(out))
 PYEOF
 
@@ -294,10 +359,20 @@ POL=$X/policy.conf
 
 # ---------------------------------------------------------------- состояние установки
 installed=0; [ -f "$POL" ] && installed=1
+REPO_P=; AUTO_UPDATE_P=
 if [ "$installed" = 1 ]; then
     # shellcheck disable=SC1090
     . "$POL"
     SERVICE_P=${SERVICE:-}; COMPOSE_ARGS_P=${COMPOSE_ARGS:-}; OURS_P=${OURS_FILE:-}; BASEFILES_P=${BASEFILES:-}
+    REPO_P=${REPO_CONF:-}; AUTO_UPDATE_P=${AUTO_UPDATE_CONF:-}
+    if [ "$REPO_SET" = 0 ] && [ -n "$REPO_P" ]; then
+        REPO=$REPO_P
+        migrate_repo
+        valid_repo "$REPO" || REPO=xrustnet/xrust
+    fi
+    if [ "$AUTO_UPDATE_SET" = 0 ] && [ -n "$AUTO_UPDATE_P" ]; then
+        case "$AUTO_UPDATE_P" in 0|1) AUTO_UPDATE=$AUTO_UPDATE_P ;; esac
+    fi
 fi
 
 label_of() { docker inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null; }
@@ -387,6 +462,12 @@ if [ "$ACTION" = status ]; then
     S=$X/data/state
     H=$X/host
     say "Каталог: $DIR  (сервис $SERVICE)"
+    say "Репозиторий: ${REPO}"
+    if [ "${AUTO_UPDATE}" = 1 ]; then
+        say "Автообновление: включено (проверка каждые ${EVERY}с)"
+    else
+        say "Автообновление: отключено (только установка; включить: sh install.sh --enable-auto-update --dir $DIR)"
+    fi
     say "Режим применения: ${MODE:-?}${AT:+ в $AT}"
     for f in pending good prev running last-failure; do
         v=-
@@ -477,9 +558,26 @@ if docker image inspect "$image" >/dev/null 2>&1; then
     say "Образ проверен (архитектура $arch, нужные утилиты есть, rw-core -> xray)"
 fi
 
-# ---------------------------------------------------------------- вопросы про перезапуск
+# ---------------------------------------------------------------- вопросы про автообновление и перезапуск
+if [ "$AUTO_UPDATE_SET" = 0 ] && [ "$YES" != 1 ] && [ -n "$TTY" ]; then
+    if [ "$AUTO_UPDATE" = 1 ]; then _au_def=y; _au_hint="[Y/n]"; else _au_def=n; _au_hint="[y/N]"; fi
+    ask "Включить автоматическое обновление ядра XRUST? $_au_hint" "$_au_def"
+    case "$REPLY" in
+        y|Y|д|Д|yes|да) AUTO_UPDATE=1 ;;
+        *) AUTO_UPDATE=0 ;;
+    esac
+fi
+
 MODE=manual; AT=
-if [ -n "$RESTART" ]; then
+if [ "$AUTO_UPDATE" = 0 ]; then
+    if [ -n "$RESTART" ]; then
+        case "$RESTART" in
+            no|manual) MODE=manual ;;
+            now) MODE=now ;;
+            *) warn "--no-auto-update: расписание --restart $RESTART отключено, использую manual"; MODE=manual ;;
+        esac
+    fi
+elif [ -n "$RESTART" ]; then
     case "$RESTART" in
         no|manual) MODE=manual ;;
         now) MODE=now ;;
@@ -515,7 +613,7 @@ if [ "$NOSCHED" = 1 ] && [ "$MODE" != manual ]; then
 fi
 
 # ---------------------------------------------------------------- генерация override
-export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN" XD_PIN_SHA="$PIN_SHA"
+export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN" XD_PIN_SHA="$PIN_SHA" XD_AUTO_UPDATE="$AUTO_UPDATE"
 XD_MASK=0 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.yml" || die "не удалось сформировать override"
 { head -n 1 "$TMP/override.yml" | grep -q 'xrust-auto:managed'; } || die "внутренняя ошибка генерации"
 XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "$OLD" > "$TMP/override.masked.yml" 2>/dev/null
@@ -523,10 +621,16 @@ XD_MASK=1 python3 "$TMP/helper.py" gen "$DIR" "$BASECSV" "$SERVICE" "$UPDATER" "
 say ""
 say "План:"
 say "  каталог:      $DIR"
+say "  репозиторий:  $REPO"
+if [ "$AUTO_UPDATE" = 1 ]; then
+    say "  автообновл.:  включено (проверка каждые ${EVERY}с)"
+else
+    say "  автообновл.:  отключено (однократная установка ядра; включить позже: --enable-auto-update)"
+fi
 say "  $MODE_NOTE"
 say "  файлы:        $X/{xray-wrapper.sh,xrust-updater.sh,xrust-apply.sh,policy.conf,data/}"
 case "$MODE" in
-    now)    say "  перезапуск:   автоматически сразу после установки и теста ядра (проверка раз в минуту)" ;;
+    now)    say "  перезапуск:   автоматически сразу после установки и теста ядра$([ "$AUTO_UPDATE" = 1 ] && printf ' (проверка раз в минуту)')" ;;
     time)   say "  перезапуск:   автоматически ежедневно в $AT (время сервера), если в очереди есть проверенное ядро" ;;
     manual) say "  перезапуск:   вручную (скрипт ничего не перезапускает сам)" ;;
 esac
@@ -569,6 +673,8 @@ cat > "$X/xray-wrapper.sh" <<'XRUST_PAYLOAD_WRAPPER'
 # и запуск. Успешное испытание pending повышает его в good; снятие pending
 # выполняется под state-lock и только если там всё ещё именно этот id, чтобы
 # не потерять уже опубликованный более новый кандидат.
+
+set -u
 
 D=${XRUST_DIR:-/opt/xrust-auto}
 PROBE_API=${XRUST_PROBE_API:-30}
@@ -846,9 +952,33 @@ cat > "$X/xrust-updater.sh" <<'XRUST_PAYLOAD_UPDATER'
 # digest and the .sha256 hash from the same GitHub release are cross-checks,
 # never trust anchors by themselves.
 
+set -u
+
 D=${XRUST_DIR:-/opt/xrust-auto}
-REPO=${XRUST_REPO:-mironPrivet/xrust}
+REPO=${XRUST_REPO:-xrustnet/xrust}
+if [ "$REPO" = "mironPrivet/xrust" ]; then
+    echo "[xrust-updater] $(date -u +%FT%TZ) миграция устаревшего репозитория mironPrivet/xrust -> xrustnet/xrust"
+    REPO=xrustnet/xrust
+fi
+case "$REPO" in
+    *..*|*/*/*|*[!A-Za-z0-9_./-]*)
+        echo "[xrust-updater] $(date -u +%FT%TZ) некорректный XRUST_REPO: $REPO" >&2
+        exit 1 ;;
+    */*)
+        _owner=${REPO%%/*}; _name=${REPO#*/}
+        if [ -z "$_owner" ] || [ -z "$_name" ]; then
+            echo "[xrust-updater] $(date -u +%FT%TZ) некорректный XRUST_REPO: $REPO" >&2
+            exit 1
+        fi ;;
+    *)
+        echo "[xrust-updater] $(date -u +%FT%TZ) некорректный XRUST_REPO: $REPO" >&2
+        exit 1 ;;
+esac
 EVERY=${XRUST_CHECK_EVERY:-21600}
+case "$EVERY" in
+    ''|*[!0-9]*) EVERY=21600 ;;
+    *) [ "$EVERY" -ge 60 ] && [ "$EVERY" -le 604800 ] || EVERY=21600 ;;
+esac
 KEEP=${XRUST_KEEP:-3}
 MAXSIZE=${XRUST_MAX_BYTES:-134217728}
 S=$D/state
@@ -934,12 +1064,35 @@ FIRST=1
 
 mkdir -p "$D/bin" "$D/bad" "$D/stock" "$D/trusted" "$S" "$D/tmp" || exit 1
 
-fetch() { # $1 url $2 файл|- ; авторизация для wget
-    if [ -n "${XRUST_GH_TOKEN:-}" ] && case "$1" in "$API"/*) true ;; *) false ;; esac; then
-        timeout 120 wget -q -T 20 -t 2 --header="Authorization: Bearer $XRUST_GH_TOKEN" \
-            --header="Accept: application/vnd.github+json" -O "$2" "$1"
+fetch() { # $1 url $2 файл|-
+    _url=$1 _out=$2 _is_api=0 _max=300
+    case "$_url" in "$API"/*) _is_api=1; _max=120 ;; esac
+    if command -v curl >/dev/null 2>&1; then
+        set -- -fsSL --connect-timeout 20 --max-time "$_max"
+        case "$_url" in https://*) set -- --proto '=https' --tlsv1.2 "$@" ;; esac
+        if [ "$_is_api" = 1 ]; then
+            set -- "$@" -H "Accept: application/vnd.github+json"
+            if [ -n "${XRUST_GH_TOKEN:-}" ]; then
+                set -- "$@" -H "Authorization: Bearer $XRUST_GH_TOKEN"
+            fi
+        fi
+        if [ "$_out" = "-" ]; then
+            curl "$@" "$_url"
+        else
+            curl "$@" -o "$_out" "$_url"
+        fi
     else
-        timeout 300 wget -q -T 20 -t 2 --header="Accept: application/vnd.github+json" -O "$2" "$1"
+        if [ "$_is_api" = 1 ]; then
+            if [ -n "${XRUST_GH_TOKEN:-}" ]; then
+                timeout "$_max" wget -q -T 20 -t 2 --header="Authorization: Bearer $XRUST_GH_TOKEN" \
+                    --header="Accept: application/vnd.github+json" -O "$_out" "$_url"
+            else
+                timeout "$_max" wget -q -T 20 -t 2 --header="Accept: application/vnd.github+json" \
+                    -O "$_out" "$_url"
+            fi
+        else
+            timeout "$_max" wget -q -T 20 -t 2 -O "$_out" "$_url"
+        fi
     fi
 }
 
@@ -954,8 +1107,18 @@ sync_stock() {
     fi
 }
 
-json_field() { # $1 имя поля, stdin: JSON релиза строкой; вывод: значение
-    tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
+json_field() { # $1 имя поля, stdin: JSON релиза строкой; вывод: первое значение
+    tr -d '\n' | awk -v k="\"$1\"" '{
+        pos = index($0, k)
+        if (pos == 0) exit 1
+        rest = substr($0, pos + length(k))
+        if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+            val = substr(rest, RSTART, RLENGTH)
+            sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
+            sub(/"$/, "", val)
+            print val
+        }
+    }'
 }
 
 # The only accepted checksum for an id is the one updater wrote into trusted/.
@@ -1180,7 +1343,18 @@ update_once() {
 restart_node() {
     [ "$FIRST" = 1 ] && { log "первый проход: нода сама подхватит, если контейнер запущен/перезапущен"; return; }
     [ -n "${XRUST_RESTART_URL:-}" ] || { log "RESTART_URL не задан (перезапуск делает таймер/оператор)"; return; }
-    if timeout 30 wget -q -T 20 -O /dev/null --method=POST \
+    if command -v curl >/dev/null 2>&1; then
+        set -- -fsS --connect-timeout 20 --max-time 30 -X POST \
+            -H "Authorization: Bearer ${XRUST_RESTART_TOKEN:-}" \
+            -H "Content-Type: application/json" \
+            --data '{"forceRestart":false}'
+        case "$XRUST_RESTART_URL" in https://*) set -- --proto '=https' --tlsv1.2 "$@" ;; esac
+        if curl "$@" -o /dev/null "$XRUST_RESTART_URL"; then
+            log "сигнал на перезапуск через панель отправлен"
+        else
+            log "сигнал перезапуска не ушёл, применю позже по таймеру"
+        fi
+    elif timeout 30 wget -q -T 20 -O /dev/null --method=POST \
         --header="Authorization: Bearer ${XRUST_RESTART_TOKEN:-}" --header="Content-Type: application/json" \
         --body-data='{"forceRestart":false}' "$XRUST_RESTART_URL"; then
         log "сигнал на перезапуск через панель отправлен"
@@ -1240,18 +1414,29 @@ case "${1:-}" in
     selftest) selftest "${2:-}"; exit $? ;;
 esac
 
+SLEEP_PID=
+trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null; exit 0' TERM INT
+
 rm -f "$S/ready"
 sync_stock
-update_once
+last_rc=0
+update_once || last_rc=$?
 prune
 FIRST=0
 wr "$S/ready" "$(date -u +%FT%TZ)" || { log "не удалось записать state/ready"; exit 1; }
 [ "${XRUST_ONCE:-0}" = 1 ] && exit 0
 
 while :; do
-    sleep "$EVERY" &
-    wait $!
-    update_once
+    wait_sec=$EVERY
+    if [ "$last_rc" != 0 ] && [ "$wait_sec" -gt 300 ]; then
+        wait_sec=300
+    fi
+    sleep "$wait_sec" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" || :
+    SLEEP_PID=
+    last_rc=0
+    update_once || last_rc=$?
     prune
     sync_stock
 done
@@ -1273,9 +1458,15 @@ cat > "$X/xrust-apply.sh" <<'XRUST_PAYLOAD_APPLY'
 # после реального изменения контейнера (id/start time), иначе выполняется
 # docker restart. applied пишется только после подтверждённого перезапуска.
 
+set -u
+
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 # shellcheck disable=SC1091
 . "$DIR/policy.conf" || { echo "нет $DIR/policy.conf" >&2; exit 1; }
+[ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR" ] || { echo "некорректный PROJECT_DIR в policy.conf" >&2; exit 1; }
+[ -n "${SERVICE:-}" ] || { echo "не задан SERVICE в policy.conf" >&2; exit 1; }
+[ -n "${UPDATER_SERVICE:-}" ] || { echo "не задан UPDATER_SERVICE в policy.conf" >&2; exit 1; }
+COMPOSE_ARGS=${COMPOSE_ARGS:-}
 S=$DIR/data/state
 HOST=$DIR/host
 WAIT=${XRUST_APPLY_WAIT:-240}
@@ -1336,7 +1527,10 @@ pending=$(read_state_id "$S/pending" || :)
 applied=$(read_state_id "$HOST/applied" || :)
 recreate=0
 [ -f "$HOST/recreate" ] && [ ! -L "$HOST/recreate" ] && recreate=1
-if [ "$FORCE" = 0 ] && [ -n "$pending" ] && [ "$applied" = "$pending" ]; then pending=; fi
+if [ "$FORCE" = 0 ] && [ -n "$pending" ] && [ "$applied" = "$pending" ]; then
+    log "кандидат $pending уже применялся (host/applied), пропускаю повторный перезапуск (для принудительного повтора: --force)"
+    pending=
+fi
 good=$(read_state_id "$S/good" || :)
 # Nothing queued: a fresh install may still need one recreate to attach the
 # wrapper. A stale recreate is reconciled with a real restart below.
@@ -1437,7 +1631,7 @@ XRUST_PAYLOAD_APPLY
 write_payloads
 chmod 755 "$X/xray-wrapper.sh" "$X/xrust-updater.sh" "$X/xrust-apply.sh"
 
-cat > "$POL" <<EOF
+(umask 022; cat > "$POL.tmp.$$" <<EOF
 # создан install.sh (версия $XR_VERSION), читается xrust-apply.sh
 PROJECT_DIR=$DIR
 COMPOSE_ARGS="$COMPOSE_ARGS"
@@ -1445,9 +1639,12 @@ SERVICE=$SERVICE
 UPDATER_SERVICE=$UPDATER
 OURS_FILE=$OURS_FILE
 BASEFILES="$BASELIST"
+REPO_CONF=$REPO
+AUTO_UPDATE_CONF=$AUTO_UPDATE
 MODE=$MODE
 AT=$AT
 EOF
+) && mv -f "$POL.tmp.$$" "$POL" || { rm -f "$POL.tmp.$$"; die "не записать $POL"; }
 
 cp "$TMP/override.yml" "$OURS_FILE.new" || die "не записать $OURS_FILE.new"
 if [ -f "$OURS_FILE" ]; then chmod --reference="$OURS_FILE" "$OURS_FILE.new" 2>/dev/null; else chmod 644 "$OURS_FILE.new"; fi
@@ -1484,14 +1681,24 @@ fi
 # updater: только он, нода не трогается
 say "Запускаю $UPDATER (скачивание и проверка ядра)..."
 dc up -d "$UPDATER" >"$TMP/up.log" 2>&1 || { cat "$TMP/up.log" >&2; die "не удалось запустить $UPDATER"; }
-ucid=$(dc ps -q "$UPDATER" | head -n 1)
+ucid=$(dc ps -a -q "$UPDATER" | head -n 1)
 t=0
-while [ "$t" -lt 240 ]; do
-    [ "$(docker inspect -f '{{.State.Health.Status}}' "$ucid" 2>/dev/null)" = healthy ] && break
-    sleep 3; t=$((t + 3))
-done
-if [ "$(docker inspect -f '{{.State.Health.Status}}' "$ucid" 2>/dev/null)" != healthy ]; then
-    warn "$UPDATER не стал healthy за 240 с: docker logs $ucid"
+if [ "$AUTO_UPDATE" = 1 ]; then
+    while [ "$t" -lt 240 ]; do
+        [ "$(docker inspect -f '{{.State.Health.Status}}' "$ucid" 2>/dev/null)" = healthy ] && break
+        sleep 3; t=$((t + 3))
+    done
+    if [ "$(docker inspect -f '{{.State.Health.Status}}' "$ucid" 2>/dev/null)" != healthy ]; then
+        warn "$UPDATER не стал healthy за 240 с: docker logs $ucid"
+    fi
+else
+    while [ "$t" -lt 240 ]; do
+        [ "$(docker inspect -f '{{.State.Status}}' "$ucid" 2>/dev/null)" = exited ] && break
+        sleep 3; t=$((t + 3))
+    done
+    if [ "$(docker inspect -f '{{.State.Status}}' "$ucid" 2>/dev/null)" != exited ]; then
+        warn "$UPDATER не завершился за 240 с: docker logs $ucid"
+    fi
 fi
 docker logs "$ucid" 2>&1 | sed 's/^/  updater: /' | tail -n 5
 S=$X/data/state
@@ -1501,16 +1708,21 @@ if [ -f "$S/pending" ] && [ ! -L "$S/pending" ]; then
 fi
 case "$pend" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) pend= ;; esac
 if [ -n "$pend" ]; then
-    out=$(docker exec "$ucid" sh /xrust-updater.sh selftest "$pend" 2>&1); rc=$?
+    if [ "$AUTO_UPDATE" = 1 ]; then
+        out=$(docker exec "$ucid" sh /xrust-updater.sh selftest "$pend" 2>&1); rc=$?
+    else
+        out=$(dc run --rm --no-deps "$UPDATER" selftest "$pend" 2>&1); rc=$?
+    fi
     say "Тест ядра $pend: $out (код $rc)"
     [ "$rc" = 1 ] && warn "ядро не принято, нода применять его не будет"
 else
-    say "Ядро в очередь пока не попало (GitHub недоступен или нет релиза): updater повторит проверку, см. логи."
+    say "Ядро в очередь пока не попало (GitHub недоступен или нет релиза): $([ "$AUTO_UPDATE" = 1 ] && echo 'updater повторит проверку' || echo 'повторите установку позже'), см. логи."
 fi
 
 # ---------------------------------------------------------------- расписание
 schedule() {
     unschedule
+    [ "$AUTO_UPDATE" = 1 ] || return 0
     [ "$MODE" = manual ] && return 0
     [ "$(id -u)" = 0 ] || { warn "для таймера нужен root: расписание не поставлено, запускайте $X/xrust-apply.sh вручную"; return 0; }
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

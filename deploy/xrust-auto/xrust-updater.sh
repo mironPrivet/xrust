@@ -27,9 +27,33 @@
 # digest and the .sha256 hash from the same GitHub release are cross-checks,
 # never trust anchors by themselves.
 
+set -u
+
 D=${XRUST_DIR:-/opt/xrust-auto}
-REPO=${XRUST_REPO:-mironPrivet/xrust}
+REPO=${XRUST_REPO:-xrustnet/xrust}
+if [ "$REPO" = "mironPrivet/xrust" ]; then
+    echo "[xrust-updater] $(date -u +%FT%TZ) миграция устаревшего репозитория mironPrivet/xrust -> xrustnet/xrust"
+    REPO=xrustnet/xrust
+fi
+case "$REPO" in
+    *..*|*/*/*|*[!A-Za-z0-9_./-]*)
+        echo "[xrust-updater] $(date -u +%FT%TZ) некорректный XRUST_REPO: $REPO" >&2
+        exit 1 ;;
+    */*)
+        _owner=${REPO%%/*}; _name=${REPO#*/}
+        if [ -z "$_owner" ] || [ -z "$_name" ]; then
+            echo "[xrust-updater] $(date -u +%FT%TZ) некорректный XRUST_REPO: $REPO" >&2
+            exit 1
+        fi ;;
+    *)
+        echo "[xrust-updater] $(date -u +%FT%TZ) некорректный XRUST_REPO: $REPO" >&2
+        exit 1 ;;
+esac
 EVERY=${XRUST_CHECK_EVERY:-21600}
+case "$EVERY" in
+    ''|*[!0-9]*) EVERY=21600 ;;
+    *) [ "$EVERY" -ge 60 ] && [ "$EVERY" -le 604800 ] || EVERY=21600 ;;
+esac
 KEEP=${XRUST_KEEP:-3}
 MAXSIZE=${XRUST_MAX_BYTES:-134217728}
 S=$D/state
@@ -115,12 +139,35 @@ FIRST=1
 
 mkdir -p "$D/bin" "$D/bad" "$D/stock" "$D/trusted" "$S" "$D/tmp" || exit 1
 
-fetch() { # $1 url $2 файл|- ; авторизация для wget
-    if [ -n "${XRUST_GH_TOKEN:-}" ] && case "$1" in "$API"/*) true ;; *) false ;; esac; then
-        timeout 120 wget -q -T 20 -t 2 --header="Authorization: Bearer $XRUST_GH_TOKEN" \
-            --header="Accept: application/vnd.github+json" -O "$2" "$1"
+fetch() { # $1 url $2 файл|-
+    _url=$1 _out=$2 _is_api=0 _max=300
+    case "$_url" in "$API"/*) _is_api=1; _max=120 ;; esac
+    if command -v curl >/dev/null 2>&1; then
+        set -- -fsSL --connect-timeout 20 --max-time "$_max"
+        case "$_url" in https://*) set -- --proto '=https' --tlsv1.2 "$@" ;; esac
+        if [ "$_is_api" = 1 ]; then
+            set -- "$@" -H "Accept: application/vnd.github+json"
+            if [ -n "${XRUST_GH_TOKEN:-}" ]; then
+                set -- "$@" -H "Authorization: Bearer $XRUST_GH_TOKEN"
+            fi
+        fi
+        if [ "$_out" = "-" ]; then
+            curl "$@" "$_url"
+        else
+            curl "$@" -o "$_out" "$_url"
+        fi
     else
-        timeout 300 wget -q -T 20 -t 2 --header="Accept: application/vnd.github+json" -O "$2" "$1"
+        if [ "$_is_api" = 1 ]; then
+            if [ -n "${XRUST_GH_TOKEN:-}" ]; then
+                timeout "$_max" wget -q -T 20 -t 2 --header="Authorization: Bearer $XRUST_GH_TOKEN" \
+                    --header="Accept: application/vnd.github+json" -O "$_out" "$_url"
+            else
+                timeout "$_max" wget -q -T 20 -t 2 --header="Accept: application/vnd.github+json" \
+                    -O "$_out" "$_url"
+            fi
+        else
+            timeout "$_max" wget -q -T 20 -t 2 -O "$_out" "$_url"
+        fi
     fi
 }
 
@@ -135,8 +182,18 @@ sync_stock() {
     fi
 }
 
-json_field() { # $1 имя поля, stdin: JSON релиза строкой; вывод: значение
-    tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
+json_field() { # $1 имя поля, stdin: JSON релиза строкой; вывод: первое значение
+    tr -d '\n' | awk -v k="\"$1\"" '{
+        pos = index($0, k)
+        if (pos == 0) exit 1
+        rest = substr($0, pos + length(k))
+        if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+            val = substr(rest, RSTART, RLENGTH)
+            sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
+            sub(/"$/, "", val)
+            print val
+        }
+    }'
 }
 
 # The only accepted checksum for an id is the one updater wrote into trusted/.
@@ -361,7 +418,18 @@ update_once() {
 restart_node() {
     [ "$FIRST" = 1 ] && { log "первый проход: нода сама подхватит, если контейнер запущен/перезапущен"; return; }
     [ -n "${XRUST_RESTART_URL:-}" ] || { log "RESTART_URL не задан (перезапуск делает таймер/оператор)"; return; }
-    if timeout 30 wget -q -T 20 -O /dev/null --method=POST \
+    if command -v curl >/dev/null 2>&1; then
+        set -- -fsS --connect-timeout 20 --max-time 30 -X POST \
+            -H "Authorization: Bearer ${XRUST_RESTART_TOKEN:-}" \
+            -H "Content-Type: application/json" \
+            --data '{"forceRestart":false}'
+        case "$XRUST_RESTART_URL" in https://*) set -- --proto '=https' --tlsv1.2 "$@" ;; esac
+        if curl "$@" -o /dev/null "$XRUST_RESTART_URL"; then
+            log "сигнал на перезапуск через панель отправлен"
+        else
+            log "сигнал перезапуска не ушёл, применю позже по таймеру"
+        fi
+    elif timeout 30 wget -q -T 20 -O /dev/null --method=POST \
         --header="Authorization: Bearer ${XRUST_RESTART_TOKEN:-}" --header="Content-Type: application/json" \
         --body-data='{"forceRestart":false}' "$XRUST_RESTART_URL"; then
         log "сигнал на перезапуск через панель отправлен"
@@ -421,18 +489,29 @@ case "${1:-}" in
     selftest) selftest "${2:-}"; exit $? ;;
 esac
 
+SLEEP_PID=
+trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null; exit 0' TERM INT
+
 rm -f "$S/ready"
 sync_stock
-update_once
+last_rc=0
+update_once || last_rc=$?
 prune
 FIRST=0
 wr "$S/ready" "$(date -u +%FT%TZ)" || { log "не удалось записать state/ready"; exit 1; }
 [ "${XRUST_ONCE:-0}" = 1 ] && exit 0
 
 while :; do
-    sleep "$EVERY" &
-    wait $!
-    update_once
+    wait_sec=$EVERY
+    if [ "$last_rc" != 0 ] && [ "$wait_sec" -gt 300 ]; then
+        wait_sec=300
+    fi
+    sleep "$wait_sec" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" || :
+    SLEEP_PID=
+    last_rc=0
+    update_once || last_rc=$?
     prune
     sync_stock
 done

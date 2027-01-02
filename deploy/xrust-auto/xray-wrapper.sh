@@ -11,6 +11,8 @@
 # выполняется под state-lock и только если там всё ещё именно этот id, чтобы
 # не потерять уже опубликованный более новый кандидат.
 
+set -u
+
 D=${XRUST_DIR:-/opt/xrust-auto}
 PROBE_API=${XRUST_PROBE_API:-30}
 PROBE_OK=${XRUST_PROBE_OK:-60}

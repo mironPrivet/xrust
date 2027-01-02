@@ -14,9 +14,15 @@
 # после реального изменения контейнера (id/start time), иначе выполняется
 # docker restart. applied пишется только после подтверждённого перезапуска.
 
+set -u
+
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 # shellcheck disable=SC1091
 . "$DIR/policy.conf" || { echo "нет $DIR/policy.conf" >&2; exit 1; }
+[ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR" ] || { echo "некорректный PROJECT_DIR в policy.conf" >&2; exit 1; }
+[ -n "${SERVICE:-}" ] || { echo "не задан SERVICE в policy.conf" >&2; exit 1; }
+[ -n "${UPDATER_SERVICE:-}" ] || { echo "не задан UPDATER_SERVICE в policy.conf" >&2; exit 1; }
+COMPOSE_ARGS=${COMPOSE_ARGS:-}
 S=$DIR/data/state
 HOST=$DIR/host
 WAIT=${XRUST_APPLY_WAIT:-240}
@@ -77,7 +83,10 @@ pending=$(read_state_id "$S/pending" || :)
 applied=$(read_state_id "$HOST/applied" || :)
 recreate=0
 [ -f "$HOST/recreate" ] && [ ! -L "$HOST/recreate" ] && recreate=1
-if [ "$FORCE" = 0 ] && [ -n "$pending" ] && [ "$applied" = "$pending" ]; then pending=; fi
+if [ "$FORCE" = 0 ] && [ -n "$pending" ] && [ "$applied" = "$pending" ]; then
+    log "кандидат $pending уже применялся (host/applied), пропускаю повторный перезапуск (для принудительного повтора: --force)"
+    pending=
+fi
 good=$(read_state_id "$S/good" || :)
 # Nothing queued: a fresh install may still need one recreate to attach the
 # wrapper. A stale recreate is reconciled with a real restart below.
