@@ -3,7 +3,7 @@
 # patch-remnawave-xrust.sh
 #
 # Interactive & CLI patcher for Remnawave Panel (v3.x / docs.rw) that adds
-# XRUST v45 core support to the Monaco config editor and WASM validator:
+# XRUST v49 core support to the Monaco config editor and WASM validator:
 #   1. Built-in tblocker in routing.rules[]:
 #        - action ("blockTraffic", "banIP", "banUser" — string or array)
 #        - ipBanDuration  (e.g. "30m", "1h30m", "1d12h"; units s/m/h/d)
@@ -29,16 +29,17 @@
 #        - tunFd, address, autoRoute, packetInfo, udpTimeout, maxTcpSessions, maxUdpSessions
 #        - protocol: "mixed"
 #   8. Extra transport / routing / DNS / SMUX / API / protocol extensions:
-#        - sockopt.trustedProxyProtocolSources (CIDR array), tlsSettings.echServerKeys
+#        - sockopt.trustedProxyProtocolSources (CIDR array), sockopt.customSockopt, sockopt.ktls
+#        - tlsSettings.echServerKeys, tlsSettings.acme (built-in ACME), tlsSettings.ktls
 #        - finalmask.tcp (filter, realm, header/http, header/dns, noise, proxy-protocol) & finalmask.udp (filter, udphop)
 #        - observatory.probeURL alias, legacy reverse: { bridges, portals }, VLESS user/client reverse: { tag }
 #        - dns.enableParallelQuery (boolean)
 #        - smux on inbounds (brutal-opts, h2muxMaxReadFrameSize) & mux/smux + sendThrough on any outbound
 #        - freedom outbound settings.firewall[] (with reply: { type, customResponseData })
-#        - new inbound/outbound protocols: anytls, tuic, tuic5, shadowtls, naive, mieru, shadowquic
+#        - new inbound/outbound protocols: anytls, tuic, tuic5, shadowtls, naive, mieru, shadowquic, masque
 #        - api: type/mode/protocol ("xray"|"clash"|"rest"|"both"), clash ({ listen, secret, externalUi, corsAllowOrigins })
-#        - routing: ruleSet/ruleSets, processName, packageName, uid
-#        - top-level: autoRedirect/auto_redirect, ioUring/io_uring, autoRoute/auto_route, proxyGroups, proxyProviders
+#        - routing: ruleSet/rule_set/ruleSets, processName/process_name, packageName/package_name, uid, localOS, attrs
+#        - top-level: language/lang, probeDefense/probe_defense, autoRedirect/auto_redirect, ioUring/io_uring (incl. send_zc/sendZc), autoRoute/auto_route, proxyGroups, proxyProviders
 #   9. Core name in the node list, node card and node details:
 #        - versions.xray "26.11.10-xrust.v42" from /api/ responses is shown as
 #          "xrust 26.11.10 (v42)" (XHR/fetch wrapper, fail-open); plain Xray
@@ -183,8 +184,8 @@ t() {
     key="$1"
     if [ "$LANG_CODE" = "ru" ]; then
         case "$key" in
-            banner_title)      printf 'XRUST v45 — Патчер панели Remnawave' ;;
-            banner_sub)        printf 'Поддержка всех расширений XRUST v45 в редакторе и WASM-валидаторе' ;;
+            banner_title)      printf 'XRUST v49 — Патчер панели Remnawave' ;;
+            banner_sub)        printf 'Поддержка всех расширений XRUST v49 в редакторе и WASM-валидаторе' ;;
             select_dir_title)  printf 'Выберите директорию с Remnawave Panel (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ — выбор, Enter — подтвердить)' ;;
             manual_dir_opt)    printf 'Ввести путь вручную...' ;;
@@ -219,8 +220,8 @@ t() {
         esac
     else
         case "$key" in
-            banner_title)      printf 'XRUST v45 — Remnawave Panel Patcher' ;;
-            banner_sub)        printf 'Adds full XRUST v45 support to Monaco editor & WASM validator' ;;
+            banner_title)      printf 'XRUST v49 — Remnawave Panel Patcher' ;;
+            banner_sub)        printf 'Adds full XRUST v49 support to Monaco editor & WASM validator' ;;
             select_dir_title)  printf 'Select Remnawave Panel directory (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ to move, Enter to confirm)' ;;
             manual_dir_opt)    printf 'Enter path manually...' ;;
@@ -530,10 +531,10 @@ if (!mode || !assetsDir) {
     process.exit(1);
 }
 
-const PATCH_MARKER_START = '// === XRUST_PATCH_START v45 ===';
-const PATCH_MARKER_END   = '// === XRUST_PATCH_END v45 ===';
+const PATCH_MARKER_START = '// === XRUST_PATCH_START v49 ===';
+const PATCH_MARKER_END   = '// === XRUST_PATCH_END v49 ===';
 const SCHEMA_MARKER_KEY  = 'x-xrust-patched';
-const SCHEMA_MARKER_VAL  = 'v45';
+const SCHEMA_MARKER_VAL  = 'v49';
 
 const SCHEMA_FILES = ['xray.schema.json', 'xray.schema.cn.json'];
 const WASM_EXEC_FILE = 'wasm_exec.js';
@@ -1058,7 +1059,108 @@ const XRUST_VLESS_REVERSE_SCHEMA = {
     },
 };
 
-const XRUST_NEW_PROTOCOLS = ['anytls', 'tuic', 'tuic5', 'shadowtls', 'naive', 'mieru', 'shadowquic'];
+const XRUST_NEW_PROTOCOLS = ['anytls', 'tuic', 'tuic5', 'shadowtls', 'naive', 'mieru', 'shadowquic', 'masque'];
+
+const XRUST_LANGUAGE_SCHEMA = {
+    title: 'Core Diagnostic Language (XRUST)',
+    type: 'string',
+    description: 'XRUST diagnostic/log localization language (e.g. "en", "ru", "zh").',
+    examples: ['en', 'ru', 'zh'],
+};
+
+const XRUST_PROBE_DEFENSE_SCHEMA = {
+    title: 'Active Probing Defense (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'XRUST sliding-window active probing defense (IP ban & tarpit).',
+    properties: {
+        enabled: { type: 'boolean', default: true, description: 'Enable active probing defense (default: true).' },
+        maxFailures: { type: 'integer', minimum: 0, default: 10, description: 'Failures within windowSecs before IP ban (default: 10).' },
+        windowSecs: { type: 'integer', minimum: 0, default: 60, description: 'Sliding window duration in seconds (default: 60).' },
+        banSecs: { type: 'integer', minimum: 0, default: 300, description: 'Temporary IP ban duration in seconds (default: 300).' },
+        tarpitMs: { type: 'integer', minimum: 0, default: 0, description: 'Optional tarpit delay in milliseconds (default: 0).' },
+        maxEntries: { type: 'integer', minimum: 0, default: 65536, description: 'Maximum tracked IP entries (default: 65536).' },
+        webhookUrl: { type: 'string', description: 'Optional webhook URL notified on IP ban.' },
+    },
+};
+
+const XRUST_IO_URING_SCHEMA = {
+    title: 'Linux io_uring Relay Settings (XRUST)',
+    description: 'XRUST Linux io_uring zero-copy / registered-buffer TCP relay settings.',
+    anyOf: [
+        { type: 'boolean' },
+        {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                enabled: { type: 'boolean', default: false, description: 'Enable io_uring relay.' },
+                ring_entries: { type: 'integer', minimum: 2, maximum: 4096, default: 64, description: 'SQ/CQ ring entries (power of two, 2..4096).' },
+                sqpoll: { type: 'boolean', default: false, description: 'Enable IORING_SETUP_SQPOLL kernel polling.' },
+                buf_size: { type: 'integer', minimum: 4096, maximum: 1048576, default: 65536, description: 'Per-buffer size in bytes (4096..1048576).' },
+                registered_buffers: { type: 'integer', minimum: 0, maximum: 64, default: 1, description: 'Number of fixed registered buffers (0..64).' },
+                send_zc: { type: 'boolean', default: true, description: 'Enable IORING_OP_SEND_ZC zero-copy send on Linux 6.0+ (default: true).' },
+                sendZc: { type: 'boolean', default: true, description: 'Alias for send_zc.' },
+            },
+        },
+    ],
+};
+
+const XRUST_TLS_ACME_SCHEMA = {
+    title: 'Built-in ACME Certificate Management (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'XRUST built-in ACME automatic TLS certificate issuance and renewal.',
+    properties: {
+        enabled: { type: 'boolean', default: false },
+        provider: { type: 'string', description: 'ACME provider (e.g. "letsencrypt", "zerossl", "custom").' },
+        directoryUrl: { type: 'string', description: 'Custom ACME directory URL.' },
+        email: { type: 'string', description: 'ACME account contact email.' },
+        renewBeforeDays: { type: 'integer', minimum: 0, description: 'Days before expiry to renew certificate.' },
+        challenge: { type: 'string', description: 'ACME challenge type (e.g. "http-01", "dns-01", "tls-alpn-01").' },
+        dnsProvider: { type: 'string', description: 'DNS-01 provider name.' },
+        apiToken: { type: 'string' },
+        apiKey: { type: 'string' },
+        apiEmail: { type: 'string' },
+        webhookUrl: { type: 'string' },
+        eabKid: { type: 'string', description: 'External Account Binding (EAB) Key ID.' },
+        eabHmacKey: { type: 'string', description: 'External Account Binding (EAB) HMAC key.' },
+        domains: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        certDir: { type: 'string', description: 'Directory for storing ACME certificates.' },
+        certbotExtraArgs: { type: 'array', items: { type: 'string' } },
+    },
+};
+
+const XRUST_CUSTOM_SOCKOPT_SCHEMA = {
+    title: 'Custom Socket Options (XRUST / Xray)',
+    type: 'array',
+    description: 'Custom low-level setsockopt() entries.',
+    items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+            system: { type: 'string', description: 'Target OS (e.g. "linux", "darwin", "windows").' },
+            network: { type: 'string', description: 'Network type (e.g. "tcp", "udp").' },
+            level: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+            opt: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+            value: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+            type: { type: 'string', enum: ['int', 'str'], description: 'Option value type ("int" or "str").' },
+        },
+    },
+};
+
+const XRUST_KTLS_SCHEMA = {
+    title: 'Kernel TLS Offload (XRUST)',
+    type: 'boolean',
+    default: false,
+    description: 'Enable Linux kernel TLS (kTLS) offload when supported by kernel and cipher suite.',
+};
+
+const XRUST_RULE_ATTRS_SCHEMA = {
+    title: 'HTTP/Protocol Attributes Matcher (XRUST / Xray)',
+    type: 'object',
+    additionalProperties: { type: 'string' },
+    description: 'Match sniffed HTTP/protocol attributes (e.g. { ":method": "GET" }).',
+};
 
 const XRUST_API_MODE_SCHEMA = {
     type: 'string',
@@ -1075,10 +1177,22 @@ const XRUST_API_CLASH_SCHEMA = {
         listen: { type: 'string', description: 'Listen address (e.g. "127.0.0.1:9090").' },
         secret: { type: 'string', description: 'Optional Bearer secret token.' },
         externalUi: { type: 'string', description: 'Optional path to external UI static assets.' },
+        external_ui: { type: 'string', description: 'Alias for externalUi.' },
+        'external-ui': { type: 'string', description: 'Alias for externalUi.' },
         corsAllowOrigins: {
             type: 'array',
             items: { type: 'string' },
             description: 'Allowed CORS origins.',
+        },
+        cors_allow_origins: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Alias for corsAllowOrigins.',
+        },
+        access_control_allow_origin: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Alias for corsAllowOrigins.',
         },
     },
 };
@@ -1176,9 +1290,24 @@ function patchXraySchema(schema) {
             if (!rootDef.properties.reverse) {
                 rootDef.properties.reverse = XRUST_REVERSE_SCHEMA;
             }
-            for (const topKey of ['autoRedirect', 'auto_redirect', 'ioUring', 'io_uring', 'autoRoute', 'auto_route']) {
+            for (const topKey of ['autoRedirect', 'auto_redirect', 'autoRoute', 'auto_route']) {
                 if (!rootDef.properties[topKey]) {
                     rootDef.properties[topKey] = XRUST_BOOL_OR_OBJ_SCHEMA;
+                }
+            }
+            for (const topKey of ['ioUring', 'io_uring']) {
+                if (!rootDef.properties[topKey]) {
+                    rootDef.properties[topKey] = XRUST_IO_URING_SCHEMA;
+                }
+            }
+            for (const topKey of ['probeDefense', 'probe_defense']) {
+                if (!rootDef.properties[topKey]) {
+                    rootDef.properties[topKey] = XRUST_PROBE_DEFENSE_SCHEMA;
+                }
+            }
+            for (const topKey of ['language', 'lang']) {
+                if (!rootDef.properties[topKey]) {
+                    rootDef.properties[topKey] = XRUST_LANGUAGE_SCHEMA;
                 }
             }
             if (!rootDef.properties.proxyGroups) {
@@ -1210,13 +1339,12 @@ function patchXraySchema(schema) {
         }
     }
 
-    // 1c. RoutingObject: add `ruleSet` / `ruleSets`
+    // 1c. RoutingObject: add `ruleSet` / `rule_set` / `ruleSets`
     if (defs.RoutingObject && defs.RoutingObject.properties) {
-        if (!defs.RoutingObject.properties.ruleSet) {
-            defs.RoutingObject.properties.ruleSet = XRUST_RULE_SET_DEF_SCHEMA;
-        }
-        if (!defs.RoutingObject.properties.ruleSets) {
-            defs.RoutingObject.properties.ruleSets = XRUST_RULE_SET_DEF_SCHEMA;
+        for (const rsKey of ['ruleSet', 'rule_set', 'ruleSets']) {
+            if (!defs.RoutingObject.properties[rsKey]) {
+                defs.RoutingObject.properties[rsKey] = XRUST_RULE_SET_DEF_SCHEMA;
+            }
         }
     }
 
@@ -1246,17 +1374,13 @@ function patchXraySchema(schema) {
             routingBranch.properties.userBanDuration = XRUST_USER_BAN_DURATION_SCHEMA;
             routingBranch.properties.banScope = XRUST_BAN_SCOPE_SCHEMA;
             routingBranch.properties.globalBan = XRUST_GLOBAL_BAN_SCHEMA;
-            if (!routingBranch.properties.ruleSet) {
-                routingBranch.properties.ruleSet = XRUST_STRING_OR_ARRAY_SCHEMA;
+            for (const listKey of ['ruleSet', 'rule_set', 'ruleSets', 'processName', 'process_name', 'packageName', 'package_name', 'localOS']) {
+                if (!routingBranch.properties[listKey]) {
+                    routingBranch.properties[listKey] = XRUST_STRING_OR_ARRAY_SCHEMA;
+                }
             }
-            if (!routingBranch.properties.ruleSets) {
-                routingBranch.properties.ruleSets = XRUST_STRING_OR_ARRAY_SCHEMA;
-            }
-            if (!routingBranch.properties.processName) {
-                routingBranch.properties.processName = XRUST_STRING_OR_ARRAY_SCHEMA;
-            }
-            if (!routingBranch.properties.packageName) {
-                routingBranch.properties.packageName = XRUST_STRING_OR_ARRAY_SCHEMA;
+            if (!routingBranch.properties.attrs) {
+                routingBranch.properties.attrs = XRUST_RULE_ATTRS_SCHEMA;
             }
             if (!routingBranch.properties.uid) {
                 routingBranch.properties.uid = XRUST_UID_MATCH_SCHEMA;
@@ -1320,21 +1444,27 @@ function patchXraySchema(schema) {
         }
     }
 
-    // 4b. TLSObject / tlsSettings: add `echServerKeys`
-    const addEchServerKeys = (node) => {
+    // 4b. TLSObject / tlsSettings: add `echServerKeys`, `acme`, `ktls`
+    const addXrustTlsFields = (node) => {
         if (!node || typeof node !== 'object') return;
         if (node.properties && typeof node.properties === 'object') {
             if (!node.properties.echServerKeys) {
                 node.properties.echServerKeys = XRUST_ECH_SERVER_KEYS_SCHEMA;
+            }
+            if (!node.properties.acme) {
+                node.properties.acme = XRUST_TLS_ACME_SCHEMA;
+            }
+            if (!node.properties.ktls) {
+                node.properties.ktls = XRUST_KTLS_SCHEMA;
             }
         }
         for (const key of ['anyOf', 'oneOf', 'allOf']) {
             if (Array.isArray(node[key])) {
                 for (const branch of node[key]) {
                     if (branch && typeof branch.$ref === 'string' && branch.$ref.startsWith('#/definitions/')) {
-                        addEchServerKeys(defs[branch.$ref.slice('#/definitions/'.length)]);
+                        addXrustTlsFields(defs[branch.$ref.slice('#/definitions/'.length)]);
                     } else {
-                        addEchServerKeys(branch);
+                        addXrustTlsFields(branch);
                     }
                 }
             }
@@ -1342,14 +1472,14 @@ function patchXraySchema(schema) {
     };
     for (const [defName, defVal] of Object.entries(defs)) {
         if (/^tls/i.test(defName)) {
-            addEchServerKeys(defVal);
+            addXrustTlsFields(defVal);
         }
         if (defVal && defVal.properties && defVal.properties.tlsSettings) {
             const ts = defVal.properties.tlsSettings;
             if (typeof ts.$ref === 'string' && ts.$ref.startsWith('#/definitions/')) {
-                addEchServerKeys(defs[ts.$ref.slice('#/definitions/'.length)]);
+                addXrustTlsFields(defs[ts.$ref.slice('#/definitions/'.length)]);
             } else {
-                addEchServerKeys(ts);
+                addXrustTlsFields(ts);
             }
         }
     }
@@ -1484,10 +1614,16 @@ function patchXraySchema(schema) {
         }
     }
 
-    // 8. SockoptObject: add `trustedProxyProtocolSources`
+    // 8. SockoptObject: add `trustedProxyProtocolSources`, `customSockopt`, `ktls`
     if (defs.SockoptObject && defs.SockoptObject.properties) {
         if (!defs.SockoptObject.properties.trustedProxyProtocolSources) {
             defs.SockoptObject.properties.trustedProxyProtocolSources = XRUST_TRUSTED_PP_SOURCES_SCHEMA;
+        }
+        if (!defs.SockoptObject.properties.customSockopt) {
+            defs.SockoptObject.properties.customSockopt = XRUST_CUSTOM_SOCKOPT_SCHEMA;
+        }
+        if (!defs.SockoptObject.properties.ktls) {
+            defs.SockoptObject.properties.ktls = XRUST_KTLS_SCHEMA;
         }
     }
 
@@ -1797,9 +1933,21 @@ ${PATCH_MARKER_START}
     const VALID_SMUX_PROTOCOLS = new Set(['', 'smux', 'h2mux']);
     const VALID_HALF_CLOSE_MODES = new Set(['', 'off', 'auto', 'require']);
     const VALID_FIREWALL_REPLY_TYPES = new Set(['', 'none', 'http', 'custom']);
-    const XRUST_ONLY_PROTOCOLS = new Set(['anytls', 'tuic', 'tuic5', 'shadowtls', 'naive', 'mieru', 'shadowquic']);
+    const XRUST_ONLY_PROTOCOLS = new Set(['anytls', 'tuic', 'tuic5', 'shadowtls', 'naive', 'mieru', 'shadowquic', 'masque']);
     const VALID_API_MODES = new Set(['xray', 'clash', 'rest', 'both']);
-    const VALID_API_CLASH_KEYS = new Set(['listen', 'secret', 'externalUi', 'corsAllowOrigins']);
+    const VALID_API_CLASH_KEYS = new Set([
+        'listen', 'secret', 'externalUi', 'external_ui', 'external-ui',
+        'corsAllowOrigins', 'cors_allow_origins', 'access_control_allow_origin',
+    ]);
+    const VALID_PROBE_DEFENSE_KEYS = new Set([
+        'enabled', 'maxFailures', 'windowSecs', 'banSecs', 'tarpitMs', 'maxEntries', 'webhookUrl',
+    ]);
+    const VALID_ACME_KEYS = new Set([
+        'enabled', 'provider', 'directoryUrl', 'email', 'renewBeforeDays', 'challenge',
+        'dnsProvider', 'apiToken', 'apiKey', 'apiEmail', 'webhookUrl', 'eabKid', 'eabHmacKey',
+        'domains', 'certDir', 'certbotExtraArgs',
+    ]);
+    const VALID_CUSTOM_SOCKOPT_KEYS = new Set(['system', 'network', 'level', 'opt', 'value', 'type']);
 
     function isPlainObject(v) {
         return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -2212,6 +2360,64 @@ ${PATCH_MARKER_START}
         return null;
     }
 
+    function validateProbeDefense(pd, prefix) {
+        if (pd === undefined || pd === null) return null;
+        if (!isPlainObject(pd)) return prefix + ' must be an object';
+        for (const k of Object.keys(pd)) {
+            if (!VALID_PROBE_DEFENSE_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
+        }
+        if (pd.enabled !== undefined && typeof pd.enabled !== 'boolean') {
+            return prefix + '.enabled must be a boolean';
+        }
+        for (const intKey of ['maxFailures', 'windowSecs', 'banSecs', 'tarpitMs', 'maxEntries']) {
+            if (pd[intKey] !== undefined && !isNonNegInt(pd[intKey])) {
+                return prefix + '.' + intKey + ' must be a non-negative integer';
+            }
+        }
+        if (pd.webhookUrl !== undefined && pd.webhookUrl !== null && typeof pd.webhookUrl !== 'string') {
+            return prefix + '.webhookUrl must be a string';
+        }
+        return null;
+    }
+
+    function validateTlsAcme(acme, prefix) {
+        if (acme === undefined || acme === null) return null;
+        if (!isPlainObject(acme)) return prefix + ' must be an object';
+        for (const k of Object.keys(acme)) {
+            if (!VALID_ACME_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
+        }
+        if (acme.enabled !== undefined && typeof acme.enabled !== 'boolean') {
+            return prefix + '.enabled must be a boolean';
+        }
+        if (acme.renewBeforeDays !== undefined && !isNonNegInt(acme.renewBeforeDays)) {
+            return prefix + '.renewBeforeDays must be a non-negative integer';
+        }
+        if (acme.domains !== undefined && acme.domains !== null) {
+            const p = parseStringList(acme.domains, prefix + '.domains');
+            if (!p.ok) return p.error;
+        }
+        if (acme.certbotExtraArgs !== undefined && acme.certbotExtraArgs !== null) {
+            if (!Array.isArray(acme.certbotExtraArgs) || acme.certbotExtraArgs.some((x) => typeof x !== 'string')) {
+                return prefix + '.certbotExtraArgs must be an array of strings';
+            }
+        }
+        return null;
+    }
+
+    function validateCustomSockopt(list, prefix) {
+        if (list === undefined || list === null) return null;
+        if (!Array.isArray(list)) return prefix + ' must be an array';
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i];
+            const itemPrefix = prefix + '[' + i + ']';
+            if (!isPlainObject(item)) return itemPrefix + ' must be an object';
+            for (const k of Object.keys(item)) {
+                if (!VALID_CUSTOM_SOCKOPT_KEYS.has(k)) return 'unknown field "' + itemPrefix + '.' + k + '"';
+            }
+        }
+        return null;
+    }
+
     function validateAndSanitizeXrust(cfg) {
         if (!isPlainObject(cfg)) return null;
 
@@ -2228,6 +2434,21 @@ ${PATCH_MARKER_START}
         if (revErr) return 'xrust: ' + revErr;
         if (cfg.reverse !== undefined) delete cfg.reverse;
 
+        for (const langKey of ['language', 'lang']) {
+            if (cfg[langKey] !== undefined && cfg[langKey] !== null) {
+                if (typeof cfg[langKey] !== 'string') {
+                    return 'xrust: ' + langKey + ' must be a string';
+                }
+                delete cfg[langKey];
+            }
+        }
+        for (const pdKey of ['probeDefense', 'probe_defense']) {
+            if (cfg[pdKey] !== undefined && cfg[pdKey] !== null) {
+                const pdErr = validateProbeDefense(cfg[pdKey], 'xrust: ' + pdKey);
+                if (pdErr) return pdErr;
+                delete cfg[pdKey];
+            }
+        }
         for (const topKey of ['autoRedirect', 'auto_redirect', 'ioUring', 'io_uring', 'autoRoute', 'auto_route']) {
             if (cfg[topKey] !== undefined && cfg[topKey] !== null) {
                 if (typeof cfg[topKey] !== 'boolean' && !isPlainObject(cfg[topKey])) {
@@ -2273,18 +2494,20 @@ ${PATCH_MARKER_START}
                         return 'xrust: unknown field "api.clash.' + k + '"';
                     }
                 }
-                for (const sk of ['listen', 'secret', 'externalUi']) {
+                for (const sk of ['listen', 'secret', 'externalUi', 'external_ui', 'external-ui']) {
                     if (cfg.api.clash[sk] !== undefined && typeof cfg.api.clash[sk] !== 'string') {
                         return 'xrust: api.clash.' + sk + ' must be a string';
                     }
                 }
-                if (cfg.api.clash.corsAllowOrigins !== undefined) {
-                    if (!Array.isArray(cfg.api.clash.corsAllowOrigins)) {
-                        return 'xrust: api.clash.corsAllowOrigins must be an array of strings';
-                    }
-                    for (let i = 0; i < cfg.api.clash.corsAllowOrigins.length; i++) {
-                        if (typeof cfg.api.clash.corsAllowOrigins[i] !== 'string') {
-                            return 'xrust: api.clash.corsAllowOrigins[' + i + '] must be a string';
+                for (const ak of ['corsAllowOrigins', 'cors_allow_origins', 'access_control_allow_origin']) {
+                    if (cfg.api.clash[ak] !== undefined) {
+                        if (!Array.isArray(cfg.api.clash[ak])) {
+                            return 'xrust: api.clash.' + ak + ' must be an array of strings';
+                        }
+                        for (let i = 0; i < cfg.api.clash[ak].length; i++) {
+                            if (typeof cfg.api.clash[ak][i] !== 'string') {
+                                return 'xrust: api.clash.' + ak + '[' + i + '] must be a string';
+                            }
                         }
                     }
                 }
@@ -2339,9 +2562,9 @@ ${PATCH_MARKER_START}
             }
         }
 
-        // 3. routing.ruleSet / routing.ruleSets & routing.rules[] extensions
+        // 3. routing.ruleSet / routing.rule_set / routing.ruleSets & routing.rules[] extensions
         if (isPlainObject(cfg.routing)) {
-            for (const rsKey of ['ruleSet', 'ruleSets']) {
+            for (const rsKey of ['ruleSet', 'rule_set', 'ruleSets']) {
                 if (cfg.routing[rsKey] !== undefined && cfg.routing[rsKey] !== null) {
                     if (!Array.isArray(cfg.routing[rsKey])) {
                         return 'xrust: routing.' + rsKey + ' must be an array';
@@ -2367,12 +2590,23 @@ ${PATCH_MARKER_START}
                 if (!isPlainObject(rule)) continue;
                 const prefix = 'xrust: routing.rules[' + i + ']';
 
-                for (const listField of ['ruleSet', 'ruleSets', 'processName', 'packageName']) {
+                for (const listField of ['ruleSet', 'rule_set', 'ruleSets', 'processName', 'process_name', 'packageName', 'package_name', 'localOS']) {
                     if (rule[listField] !== undefined && rule[listField] !== null) {
                         const p = parseStringList(rule[listField], prefix + '.' + listField);
                         if (!p.ok) return p.error;
                         delete rule[listField];
                     }
+                }
+                if (rule.attrs !== undefined && rule.attrs !== null) {
+                    if (!isPlainObject(rule.attrs)) {
+                        return prefix + '.attrs must be an object';
+                    }
+                    for (const [ak, av] of Object.entries(rule.attrs)) {
+                        if (typeof av !== 'string') {
+                            return prefix + '.attrs.' + ak + ' must be a string';
+                        }
+                    }
+                    delete rule.attrs;
                 }
                 if (rule.uid !== undefined && rule.uid !== null) {
                     const isValidUidItem = (v) => isNonNegInt(v) || typeof v === 'string';
@@ -2455,22 +2689,48 @@ ${PATCH_MARKER_START}
                 }
                 delete stream.realitySettings.requireMlkem;
             }
-            if (isPlainObject(stream.tlsSettings) && stream.tlsSettings.echServerKeys !== undefined && stream.tlsSettings.echServerKeys !== null) {
-                const echParsed = parseStringList(stream.tlsSettings.echServerKeys, 'xrust: ' + pathPrefix + '.tlsSettings.echServerKeys');
-                if (!echParsed.ok) return echParsed.error;
-                delete stream.tlsSettings.echServerKeys;
-            }
-            if (isPlainObject(stream.sockopt) && stream.sockopt.trustedProxyProtocolSources !== undefined) {
-                const srcs = stream.sockopt.trustedProxyProtocolSources;
-                if (!Array.isArray(srcs)) {
-                    return 'xrust: ' + pathPrefix + '.sockopt.trustedProxyProtocolSources must be an array';
+            if (isPlainObject(stream.tlsSettings)) {
+                if (stream.tlsSettings.echServerKeys !== undefined && stream.tlsSettings.echServerKeys !== null) {
+                    const echParsed = parseStringList(stream.tlsSettings.echServerKeys, 'xrust: ' + pathPrefix + '.tlsSettings.echServerKeys');
+                    if (!echParsed.ok) return echParsed.error;
+                    delete stream.tlsSettings.echServerKeys;
                 }
-                for (let k = 0; k < srcs.length; k++) {
-                    if (!isValidIpOrCidr(srcs[k], true)) {
-                        return 'xrust: ' + pathPrefix + '.sockopt.trustedProxyProtocolSources[' + k + '] invalid CIDR: ' + JSON.stringify(srcs[k]);
+                if (stream.tlsSettings.acme !== undefined && stream.tlsSettings.acme !== null) {
+                    const acmeErr = validateTlsAcme(stream.tlsSettings.acme, 'xrust: ' + pathPrefix + '.tlsSettings.acme');
+                    if (acmeErr) return acmeErr;
+                    delete stream.tlsSettings.acme;
+                }
+                if (stream.tlsSettings.ktls !== undefined && stream.tlsSettings.ktls !== null) {
+                    if (typeof stream.tlsSettings.ktls !== 'boolean') {
+                        return 'xrust: ' + pathPrefix + '.tlsSettings.ktls must be a boolean';
                     }
+                    delete stream.tlsSettings.ktls;
                 }
-                delete stream.sockopt.trustedProxyProtocolSources;
+            }
+            if (isPlainObject(stream.sockopt)) {
+                if (stream.sockopt.trustedProxyProtocolSources !== undefined) {
+                    const srcs = stream.sockopt.trustedProxyProtocolSources;
+                    if (!Array.isArray(srcs)) {
+                        return 'xrust: ' + pathPrefix + '.sockopt.trustedProxyProtocolSources must be an array';
+                    }
+                    for (let k = 0; k < srcs.length; k++) {
+                        if (!isValidIpOrCidr(srcs[k], true)) {
+                            return 'xrust: ' + pathPrefix + '.sockopt.trustedProxyProtocolSources[' + k + '] invalid CIDR: ' + JSON.stringify(srcs[k]);
+                        }
+                    }
+                    delete stream.sockopt.trustedProxyProtocolSources;
+                }
+                if (stream.sockopt.customSockopt !== undefined && stream.sockopt.customSockopt !== null) {
+                    const csErr = validateCustomSockopt(stream.sockopt.customSockopt, 'xrust: ' + pathPrefix + '.sockopt.customSockopt');
+                    if (csErr) return csErr;
+                    delete stream.sockopt.customSockopt;
+                }
+                if (stream.sockopt.ktls !== undefined && stream.sockopt.ktls !== null) {
+                    if (typeof stream.sockopt.ktls !== 'boolean') {
+                        return 'xrust: ' + pathPrefix + '.sockopt.ktls must be a boolean';
+                    }
+                    delete stream.sockopt.ktls;
+                }
             }
             if (isPlainObject(stream.finalmask)) {
                 if (Array.isArray(stream.finalmask.tcp)) {
@@ -2972,7 +3232,7 @@ install_override_in_dir() {
 
     cat > "$override_file" <<EOF
 ${override_marker}
-# Automatically patches fresh Remnawave Panel assets for XRUST v45 on every
+# Automatically patches fresh Remnawave Panel assets for XRUST v49 on every
 # container start and after every 'docker compose pull && docker compose up -d'.
 # Fail-open: if a future Remnawave update breaks patching, stock assets are restored automatically.
 # Rollback: rm -f docker-compose.override.yml && docker compose up -d
@@ -3139,10 +3399,10 @@ case "$MODE" in
         ;;
 
     entrypoint)
-        info "Auto-patching Remnawave Panel assets for XRUST v45 ($ASSETS_IN_CONTAINER)..."
+        info "Auto-patching Remnawave Panel assets for XRUST v49 ($ASSETS_IN_CONTAINER)..."
         if [ -d "$ASSETS_IN_CONTAINER" ]; then
             if run_patcher_local apply "$ASSETS_IN_CONTAINER"; then
-                ok "XRUST v45 panel patch applied."
+                ok "XRUST v49 panel patch applied."
             else
                 warn "XRUST patch failed (possible breaking change in Remnawave). Restoring stock assets and continuing..."
                 run_patcher_local restore "$ASSETS_IN_CONTAINER" >/dev/null 2>&1 || true
@@ -3160,7 +3420,7 @@ case "$MODE" in
         [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
         info "Patching local assets directory: $LOCAL_DIR"
         run_patcher_local apply "$LOCAL_DIR"
-        ok "Done! Local assets patched for XRUST v45."
+        ok "Done! Local assets patched for XRUST v49."
         ;;
 
     status)
@@ -3168,7 +3428,7 @@ case "$MODE" in
             [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
             info "Checking patch status in local directory '$LOCAL_DIR':"
             if run_patcher_local status "$LOCAL_DIR"; then
-                ok "Local assets are patched for XRUST v45."
+                ok "Local assets are patched for XRUST v49."
             else
                 warn "Local assets are NOT fully patched."
                 exit 2
@@ -3177,7 +3437,7 @@ case "$MODE" in
             detect_container
             info "Checking patch status in container '$CONTAINER' ($ASSETS_IN_CONTAINER):"
             if run_patcher_in_container status; then
-                ok "Panel is patched for XRUST v45."
+                ok "Panel is patched for XRUST v49."
             else
                 warn "Panel is NOT fully patched."
                 exit 2
