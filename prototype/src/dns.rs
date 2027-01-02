@@ -26,6 +26,9 @@ use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 const CACHE_LIMIT: usize = 4096;
 const CACHE_SHARDS: usize = 16;
 
+type AllowTagged<'a> = &'a (dyn Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync);
+type AllowAddr<'a> = &'a (dyn Fn(SocketAddr) -> Option<crate::address::Options> + Sync);
+
 #[inline]
 fn fast_shard_index(name: &str) -> usize {
     // FNV-1a 64-bit hash: avoids running SipHash twice per cache/singleflight access.
@@ -1001,7 +1004,7 @@ impl TlsUpstream {
 
     fn take_pooled(
         &self,
-        allow_tcp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
+        allow_tcp: AllowAddr<'_>,
     ) -> Option<(
         SocketAddr,
         crate::address::Options,
@@ -1784,11 +1787,12 @@ impl Resolver {
         &self,
         name: &str,
         ipv4_only: bool,
-        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
-        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync,
+        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync,
     ) -> Result<Vec<IpAddr>> {
-        self.lookup_with(name, ipv4_only, false, allow_udp, allow_tcp)
+        self.lookup_shared_inner(name, ipv4_only, false, &allow_udp, &allow_tcp)
             .await
+            .map(|ips| ips.to_vec())
     }
 
     /// Like [`Self::lookup`]; `fake` enables the `fakedns` server (answers to clients
@@ -1798,10 +1802,10 @@ impl Resolver {
         name: &str,
         ipv4_only: bool,
         fake: bool,
-        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
-        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync,
+        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync,
     ) -> Result<Vec<IpAddr>> {
-        self.lookup_shared(name, ipv4_only, fake, allow_udp, allow_tcp)
+        self.lookup_shared_inner(name, ipv4_only, fake, &allow_udp, &allow_tcp)
             .await
             .map(|ips| ips.to_vec())
     }
@@ -1812,8 +1816,20 @@ impl Resolver {
         name: &str,
         ipv4_only: bool,
         fake: bool,
-        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
-        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync,
+        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options> + Sync,
+    ) -> Result<Arc<[IpAddr]>> {
+        self.lookup_shared_inner(name, ipv4_only, fake, &allow_udp, &allow_tcp)
+            .await
+    }
+
+    async fn lookup_shared_inner(
+        &self,
+        name: &str,
+        ipv4_only: bool,
+        fake: bool,
+        allow_udp: AllowTagged<'_>,
+        allow_tcp: AllowTagged<'_>,
     ) -> Result<Arc<[IpAddr]>> {
         let mut name = normalized_name(name);
         ensure!(!name.is_empty(), "empty domain name");
@@ -1930,8 +1946,8 @@ impl Resolver {
                 fake,
                 cache,
                 stale_ips.as_ref(),
-                &allow_udp,
-                &allow_tcp,
+                allow_udp,
+                allow_tcp,
             ))
             .await;
         }
@@ -1969,8 +1985,8 @@ impl Resolver {
                             fake,
                             cache,
                             stale_ips.as_ref(),
-                            &allow_udp,
-                            &allow_tcp,
+                            allow_udp,
+                            allow_tcp,
                         ))
                         .await;
                     }
@@ -1984,8 +2000,8 @@ impl Resolver {
                         fake,
                         cache,
                         stale_ips.as_ref(),
-                        &allow_udp,
-                        &allow_tcp,
+                        allow_udp,
+                        allow_tcp,
                     ))
                     .await;
                     match result {
@@ -2039,8 +2055,8 @@ impl Resolver {
         fake: bool,
         cache: Option<&AnswerCache>,
         stale_ips: Option<&Arc<[IpAddr]>>,
-        allow_udp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
-        allow_tcp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_udp: AllowTagged<'_>,
+        allow_tcp: AllowTagged<'_>,
     ) -> Result<Arc<[IpAddr]>> {
         let priority = |server: &&Server| {
             server.domains.matches_normalized(name)
@@ -2149,8 +2165,8 @@ impl Resolver {
         v4: bool,
         v6: bool,
         fake: bool,
-        allow_udp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
-        allow_tcp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_udp: AllowTagged<'_>,
+        allow_tcp: AllowTagged<'_>,
     ) -> Result<Option<(Vec<IpAddr>, u32)>> {
         let (sv4, sv6) = match server.query_strategy {
             Some(Strategy::UseIP) => (v4, v6),
@@ -2166,8 +2182,8 @@ impl Resolver {
         } else {
             &server.tag
         };
-        let allow_udp = |address| allow_udp(tag, address);
-        let allow_tcp = |address| allow_tcp(tag, address);
+        let allow_udp: AllowAddr<'_> = &|address| allow_udp(tag, address);
+        let allow_tcp: AllowAddr<'_> = &|address| allow_tcp(tag, address);
         let (mut ips, ttl) = match &server.address {
             ServerAddress::FakeDns => {
                 if !fake {
@@ -2236,8 +2252,8 @@ impl Resolver {
                         timeout: server.timeout,
                         client_subnet: server.client_subnet,
                     },
-                    &allow_udp,
-                    &allow_tcp,
+                    allow_udp,
+                    allow_tcp,
                 )
                 .await;
                 // A failed A/AAAA branch must not poison the cache with a partial answer.
@@ -2556,8 +2572,8 @@ async fn resolve_records(
     transport: QueryTransport<'_>,
     query: &Name,
     options: QueryOptions,
-    allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
-    allow_tcp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_udp: AllowAddr<'_>,
+    allow_tcp: AllowAddr<'_>,
 ) -> (Vec<IpAddr>, u32, bool) {
     let find = |enabled, kind| {
         let transport = transport.clone();
@@ -2603,8 +2619,8 @@ async fn resolve(
     query_name: &Name,
     kind: RecordType,
     client_subnet: Option<ClientSubnet>,
-    allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
-    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_udp: AllowAddr<'_>,
+    allow_tcp: AllowAddr<'_>,
 ) -> Result<(Vec<IpAddr>, u32)> {
     let mut ttl = u32::MAX;
     let mut cname: Option<Name> = None;
@@ -2614,8 +2630,8 @@ async fn resolve(
             transport.clone(),
             Query::query(current.clone(), kind),
             client_subnet,
-            &allow_udp,
-            &allow_tcp,
+            allow_udp,
+            allow_tcp,
         )
         .await?;
         let mut found_alias = false;
@@ -2847,7 +2863,7 @@ async fn doq_exchange(
     config: &quinn::ClientConfig,
     bytes: &[u8],
     query: &Query,
-    allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_udp: AllowAddr<'_>,
 ) -> Result<Message> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
     let (candidate, stale) = {
@@ -3122,7 +3138,7 @@ async fn doh3_exchange(
     id: u16,
     bytes: bytes::Bytes,
     query: &Query,
-    allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_udp: AllowAddr<'_>,
 ) -> Result<Message> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
     let (candidate, stale) = {
@@ -3279,8 +3295,8 @@ async fn exchange(
     transport: QueryTransport<'_>,
     query: Query,
     client_subnet: Option<ClientSubnet>,
-    allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
-    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_udp: AllowAddr<'_>,
+    allow_tcp: AllowAddr<'_>,
 ) -> Result<Message> {
     let id = if matches!(transport, QueryTransport::Quic(..)) {
         // RFC 9250 §4.2.1: queries sent over DoQ MUST set the DNS Message ID to 0.
@@ -3333,7 +3349,7 @@ async fn exchange(
             }
         }
         QueryTransport::Tls(upstream, tls) => {
-            if let Some((peer, options, mut stream)) = upstream.take_pooled(&allow_tcp)
+            if let Some((peer, options, mut stream)) = upstream.take_pooled(allow_tcp)
                 && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
                 && let Ok(reply) = checked_reply(&raw, id, &query)
             {
@@ -3515,10 +3531,10 @@ async fn exchange(
             }
         }
         QueryTransport::Quic(upstream, config) => {
-            doq_exchange(upstream, config, &bytes, &query, &allow_udp).await?
+            doq_exchange(upstream, config, &bytes, &query, allow_udp).await?
         }
         QueryTransport::H3(upstream, config) => {
-            doh3_exchange(upstream, config, id, bytes, &query, &allow_udp).await?
+            doh3_exchange(upstream, config, id, bytes, &query, allow_udp).await?
         }
     };
     ensure!(
@@ -3592,7 +3608,7 @@ async fn udp_exchange(
     bytes: &[u8],
     id: u16,
     query: &Query,
-    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_tcp: AllowAddr<'_>,
 ) -> Result<Message> {
     udp_exchange_with_pool(None, address, options, bytes, id, query, allow_tcp).await
 }
@@ -3604,7 +3620,7 @@ async fn udp_exchange_with_pool(
     bytes: &[u8],
     id: u16,
     query: &Query,
-    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_tcp: AllowAddr<'_>,
 ) -> Result<Message> {
     let (mut socket, mut uses) = match upstream.and_then(|u| u.take_pooled(options)) {
         Some(pooled) => pooled,
@@ -6069,7 +6085,7 @@ mod audit_fix_tests {
         let query = Query::query(Name::from_ascii("spoof.test.")?, RecordType::A);
         let reply = timeout(
             Duration::from_secs(3),
-            udp_exchange(address, &Default::default(), &bytes, 7, &query, |_| None),
+            udp_exchange(address, &Default::default(), &bytes, 7, &query, &|_| None),
         )
         .await??;
         assert_eq!(reply.metadata.id, 7);

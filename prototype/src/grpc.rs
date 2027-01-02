@@ -232,14 +232,13 @@ fn server_builder_with_window(window: u32) -> h2::server::Builder {
     builder
 }
 
-pub async fn serve<S, F, R>(
-    stream: S,
+pub async fn serve<F, R>(
+    stream: Box<dyn crate::backend::Tunnel>,
     settings: &Settings,
     trusted: &[String],
     handle: F,
 ) -> Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Fn(Stream, Option<IpAddr>) -> R,
     R: Future<Output = Result<()>> + Send + 'static,
 {
@@ -253,15 +252,14 @@ where
     .await
 }
 
-async fn serve_with_keepalive<S, F, R>(
-    stream: S,
+async fn serve_with_keepalive<F, R>(
+    stream: Box<dyn crate::backend::Tunnel>,
     settings: &Settings,
     trusted: &[String],
     keepalive: Option<bdp::Keepalive>,
     handle: F,
 ) -> Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Fn(Stream, Option<IpAddr>) -> R,
     R: Future<Output = Result<()>> + Send + 'static,
 {
@@ -1399,15 +1397,20 @@ mod tests {
                 service_name: "svc".into(),
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], |mut tunnel, _| async move {
-                let mut got = [0u8; 10];
-                tunnel.read_exact(&mut got).await?;
-                assert_eq!(&got, b"helloearth");
-                let reply = vec![42u8; HUNK_DATA + 123];
-                tunnel.write_all(&reply).await?;
-                tunnel.shutdown().await?;
-                Ok(())
-            })
+            serve(
+                Box::new(server_io),
+                &settings,
+                &[],
+                |mut tunnel, _| async move {
+                    let mut got = [0u8; 10];
+                    tunnel.read_exact(&mut got).await?;
+                    assert_eq!(&got, b"helloearth");
+                    let reply = vec![42u8; HUNK_DATA + 123];
+                    tunnel.write_all(&reply).await?;
+                    tunnel.shutdown().await?;
+                    Ok(())
+                },
+            )
             .await
         });
 
@@ -1463,10 +1466,15 @@ mod tests {
                 service_name: "s".into(),
                 ..Settings::default()
             };
-            serve(server, &settings, &[], |mut tunnel, _| async move {
-                tokio::io::copy(&mut tunnel, &mut tokio::io::sink()).await?;
-                Ok(())
-            })
+            serve(
+                Box::new(server),
+                &settings,
+                &[],
+                |mut tunnel, _| async move {
+                    tokio::io::copy(&mut tunnel, &mut tokio::io::sink()).await?;
+                    Ok(())
+                },
+            )
             .await
         });
         peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -1820,27 +1828,32 @@ mod tests {
                 multi_mode: true,
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], |mut tunnel, _| async move {
-                assert!(tunnel.is_write_vectored());
-                let mut head = [0u8; 9];
-                tunnel.read_exact(&mut head).await?;
-                assert_eq!(&head, b"alphabeta");
-                let mut big = vec![0u8; HUNK_DATA * 2 + 500];
-                tunnel.read_exact(&mut big).await?;
-                assert!(big.iter().all(|&b| b == 0x5a));
+            serve(
+                Box::new(server_io),
+                &settings,
+                &[],
+                |mut tunnel, _| async move {
+                    assert!(tunnel.is_write_vectored());
+                    let mut head = [0u8; 9];
+                    tunnel.read_exact(&mut head).await?;
+                    assert_eq!(&head, b"alphabeta");
+                    let mut big = vec![0u8; HUNK_DATA * 2 + 500];
+                    tunnel.read_exact(&mut big).await?;
+                    assert!(big.iter().all(|&b| b == 0x5a));
 
-                let slices = [
-                    io::IoSlice::new(b"reply-"),
-                    io::IoSlice::new(b""),
-                    io::IoSlice::new(b"multi"),
-                ];
-                let n = tunnel.write_vectored(&slices).await?;
-                assert_eq!(n, 11);
-                let reply_big = vec![0x3c; HUNK_DATA * 2 + 321];
-                tunnel.write_all(&reply_big).await?;
-                tunnel.shutdown().await?;
-                Ok(())
-            })
+                    let slices = [
+                        io::IoSlice::new(b"reply-"),
+                        io::IoSlice::new(b""),
+                        io::IoSlice::new(b"multi"),
+                    ];
+                    let n = tunnel.write_vectored(&slices).await?;
+                    assert_eq!(n, 11);
+                    let reply_big = vec![0x3c; HUNK_DATA * 2 + 321];
+                    tunnel.write_all(&reply_big).await?;
+                    tunnel.shutdown().await?;
+                    Ok(())
+                },
+            )
             .await
         });
 
@@ -1891,7 +1904,7 @@ mod tests {
                 multi_mode: true,
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], move |mut tunnel, _| {
+            serve(Box::new(server_io), &settings, &[], move |mut tunnel, _| {
                 let payload = payload.clone();
                 async move {
                     tunnel.write_all(&payload).await?;
@@ -1978,18 +1991,23 @@ mod tests {
                 multi_mode: false,
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], |mut tunnel, _| async move {
-                assert!(tunnel.is_write_vectored());
-                let slices = [
-                    io::IoSlice::new(b"hdr-"),
-                    io::IoSlice::new(b""),
-                    io::IoSlice::new(b"payload-body"),
-                ];
-                let n = tunnel.write_vectored(&slices).await?;
-                assert_eq!(n, 16);
-                tunnel.shutdown().await?;
-                Ok(())
-            })
+            serve(
+                Box::new(server_io),
+                &settings,
+                &[],
+                |mut tunnel, _| async move {
+                    assert!(tunnel.is_write_vectored());
+                    let slices = [
+                        io::IoSlice::new(b"hdr-"),
+                        io::IoSlice::new(b""),
+                        io::IoSlice::new(b"payload-body"),
+                    ];
+                    let n = tunnel.write_vectored(&slices).await?;
+                    assert_eq!(n, 16);
+                    tunnel.shutdown().await?;
+                    Ok(())
+                },
+            )
             .await
         });
 
@@ -2032,11 +2050,16 @@ mod tests {
                 authority: "custom.auth.test".into(),
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], |mut tunnel, _| async move {
-                tunnel.write_all(b"ok-auth").await?;
-                tunnel.shutdown().await?;
-                Ok(())
-            })
+            serve(
+                Box::new(server_io),
+                &settings,
+                &[],
+                |mut tunnel, _| async move {
+                    tunnel.write_all(b"ok-auth").await?;
+                    tunnel.shutdown().await?;
+                    Ok(())
+                },
+            )
             .await
         });
 
@@ -2089,11 +2112,16 @@ mod tests {
                 authority: "pinned.test:8443".into(),
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], |mut tunnel, _| async move {
-                tunnel.write_all(b"port-ok").await?;
-                tunnel.shutdown().await?;
-                Ok(())
-            })
+            serve(
+                Box::new(server_io),
+                &settings,
+                &[],
+                |mut tunnel, _| async move {
+                    tunnel.write_all(b"port-ok").await?;
+                    tunnel.shutdown().await?;
+                    Ok(())
+                },
+            )
             .await
         });
         let (sender, arrived) = crate::transport::connect_grpc(client_io, None, None)
@@ -2145,9 +2173,13 @@ mod tests {
                 service_name: "svc".into(),
                 ..Settings::default()
             };
-            serve_with_keepalive(server_io, &settings, &[], keepalive, |_, _| async {
-                Ok(())
-            })
+            serve_with_keepalive(
+                Box::new(server_io),
+                &settings,
+                &[],
+                keepalive,
+                |_, _| async { Ok(()) },
+            )
             .await
         });
 
@@ -2215,7 +2247,7 @@ mod tests {
                 initial_windows_size: 196_608,
                 ..Settings::default()
             };
-            serve(server_io, &settings, &[], |_, _| async { Ok(()) }).await
+            serve(Box::new(server_io), &settings, &[], |_, _| async { Ok(()) }).await
         });
         peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
             .await

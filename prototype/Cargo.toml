@@ -7,6 +7,15 @@ publish = false
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+# Default enables the Go differential-test C ABI and mobile embedder FFI so
+# `cargo test` and `cargo build --lib` work unchanged. Standalone binary builds
+# pass `--no-default-features --bin xrust` so `#[unsafe(no_mangle)]` FFI roots
+# can be dead-code-eliminated by LTO.
+default = ["abi", "embed-ffi"]
+abi = []
+embed-ffi = []
+
 # This compatibility prototype is built independently from the production
 # workspace; its patched REALITY/rustls graph intentionally differs.
 [workspace]
@@ -49,13 +58,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Shadowsocks subkeys: HKDF-SHA1 on the compression function (see shadowsocks.rs).
 sha1 = { version = "0.10", features = ["compress"] }
-smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "fs"] }
 tokio-util = "0.7"
-tokio-stream = { version = "0.1", features = ["net"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tonic = "0.14"
 tonic-prost = "0.14"
@@ -64,8 +73,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x509-parser = { version = "0.18", default-features = false }
 # Shared verbatim with crust (sync: ../crates/xcommon/sync.py --check).
 xcommon = { path = "../crates/xcommon" }
-serde_ignored = "0.1.14"
-serde_path_to_error = "0.1.20"
 
 # musl's allocator gives pages back on every large free and serialises threads
 # doing it: WebSocket upload ran 2-3x slower. For 64 KiB-page aarch64 hosts,
@@ -84,6 +91,87 @@ lto = "off"
 codegen-units = 1
 lto = "fat"
 strip = "symbols"
+
+# Dedicated standalone CLI binary profile: removes DWARF unwind tables and
+# landing pads (`panic = "abort"`) while keeping `[profile.release]` on
+# `panic = "unwind"` for `cargo test` and `cdylib` (`catch_unwind`).
+[profile.release-bin]
+inherits = "release"
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+panic = "abort"
+
+# Optimize cold control-plane, parsing, and config crates for size while keeping
+# xrust and hot data-plane crates (aws-lc-rs, blake3, rustls, quinn, h2, tokio,
+# xcommon) at opt-level = 3.
+[profile.release-bin.package.aho-corasick]
+opt-level = "z"
+[profile.release-bin.package.asn1-rs]
+opt-level = "z"
+[profile.release-bin.package.axum]
+opt-level = "z"
+[profile.release-bin.package.axum-core]
+opt-level = "z"
+[profile.release-bin.package.der-parser]
+opt-level = "z"
+[profile.release-bin.package.deranged]
+opt-level = "z"
+[profile.release-bin.package.hickory-proto]
+opt-level = "z"
+[profile.release-bin.package.httpdate]
+opt-level = "z"
+[profile.release-bin.package.hyper]
+opt-level = "z"
+[profile.release-bin.package.hyper-util]
+opt-level = "z"
+[profile.release-bin.package.icu_normalizer]
+opt-level = "z"
+[profile.release-bin.package.icu_properties]
+opt-level = "z"
+[profile.release-bin.package.idna]
+opt-level = "z"
+[profile.release-bin.package.matchit]
+opt-level = "z"
+[profile.release-bin.package.nom]
+opt-level = "z"
+[profile.release-bin.package.num-bigint]
+opt-level = "z"
+[profile.release-bin.package.pem]
+opt-level = "z"
+[profile.release-bin.package.prost]
+opt-level = "z"
+[profile.release-bin.package.rcgen]
+opt-level = "z"
+[profile.release-bin.package.regex]
+opt-level = "z"
+[profile.release-bin.package.regex-automata]
+opt-level = "z"
+[profile.release-bin.package.regex-syntax]
+opt-level = "z"
+[profile.release-bin.package.serde_json]
+opt-level = "z"
+[profile.release-bin.package.smoltcp]
+opt-level = "z"
+[profile.release-bin.package.time]
+opt-level = "z"
+[profile.release-bin.package.tokio-tungstenite]
+opt-level = "z"
+[profile.release-bin.package.tonic]
+opt-level = "z"
+[profile.release-bin.package.tonic-prost]
+opt-level = "z"
+[profile.release-bin.package.tower]
+opt-level = "z"
+[profile.release-bin.package.tungstenite]
+opt-level = "z"
+[profile.release-bin.package.url]
+opt-level = "z"
+[profile.release-bin.package.uuid]
+opt-level = "z"
+[profile.release-bin.package.x509-parser]
+opt-level = "z"
 
 # Two small changes, each marked PATCHED in the source; see ../vendor/README.md.
 [patch.crates-io]

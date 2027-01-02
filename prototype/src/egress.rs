@@ -3498,7 +3498,8 @@ impl VlessProxy {
             Transport::HttpUpgrade { settings, host } => {
                 let io = self.secured(router).await?;
                 let stream =
-                    crate::httpupgrade::connect(io, settings, host, transport::BROWSER).await?;
+                    crate::httpupgrade::connect_boxed(io, settings, host, transport::BROWSER)
+                        .await?;
                 VlessStream::Wrapped(Box::new(stream))
             }
             Transport::Grpc {
