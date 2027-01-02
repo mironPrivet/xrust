@@ -82,9 +82,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
 pub const COPY_BUFFER: usize = 32 * 1024;
 /// Bounded per-worker-thread cache of reusable copy buffers
 /// to eliminate hot-path `malloc`/`free` churn while keeping idle flows at 0 B.
-const COPY_POOL_LIMIT: usize = 8;
-const LARGE_COPY_POOL_LIMIT: usize = 4;
+const COPY_POOL_LIMIT: usize = 3;
+const LARGE_COPY_POOL_LIMIT: usize = 2;
 const LARGE_COPY_MAX: usize = 64 * 1024;
+const SCRATCH_BUF_MAX_CAP: usize = 96 * 1024;
 /// Size of a buffer from [`take_buffer`].
 pub const RELAY_BUFFER_LEN: usize = 64 * 1024;
 
@@ -93,7 +94,7 @@ thread_local! {
     static LARGE_COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
     /// Initialised buffers of [`RELAY_BUFFER_LEN`], kept so as not to zero them per read.
     static PLAIN_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    /// Empty scratch buffers with capacity `RELAY_BUFFER_LEN..=2 * RELAY_BUFFER_LEN`,
+    /// Empty scratch buffers with capacity `RELAY_BUFFER_LEN..=SCRATCH_BUF_MAX_CAP`,
     /// reused without zero-filling on idle pauses.
     static SCRATCH_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
@@ -177,7 +178,7 @@ pub fn take_scratch_buf() -> Vec<u8> {
 /// Returns a scratch buffer from [`take_scratch_buf`] to its pool without zeroing it.
 pub fn give_scratch_buf(mut buffer: Vec<u8>) {
     let cap = buffer.capacity();
-    if (RELAY_BUFFER_LEN..=RELAY_BUFFER_LEN * 2).contains(&cap) {
+    if (RELAY_BUFFER_LEN..=SCRATCH_BUF_MAX_CAP).contains(&cap) {
         buffer.clear();
         let _ = SCRATCH_BUF_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();

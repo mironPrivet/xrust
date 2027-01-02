@@ -304,9 +304,8 @@ async fn session(
             pending.extend_from_slice(stream.buffer());
             let socket = stream.into_inner();
             if inbound.sniffing.enabled {
-                let stream = Prefixed::new(pending, socket);
-                crate::relay_sniffed_tcp(
-                    stream,
+                crate::relay_sniffed_tcp_with_pending(
+                    socket,
                     backend,
                     &target,
                     &inbound.sniffing,
@@ -315,6 +314,7 @@ async fn session(
                     None,
                     None,
                     None,
+                    pending,
                 )
                 .await
             } else {
@@ -596,21 +596,19 @@ where
     let slash = if path.starts_with('?') { "/" } else { "" };
     let mut head = format!("{method} {slash}{path} {version}\r\n").into_bytes();
     // Hop-by-hop headers (RFC 9110 7.6.1) plus every token named by `Connection:`.
-    let mut hop: Vec<Vec<u8>> = [
-        "proxy-authorization",
-        "proxy-authenticate",
-        "proxy-connection",
-        "connection",
-        "keep-alive",
-        "te",
-        "trailer",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-    ]
-    .iter()
-    .map(|h| h.as_bytes().to_vec())
-    .collect();
+    const STATIC_HOP_HEADERS: &[&[u8]] = &[
+        b"proxy-authorization",
+        b"proxy-authenticate",
+        b"proxy-connection",
+        b"connection",
+        b"keep-alive",
+        b"te",
+        b"trailer",
+        b"trailers",
+        b"transfer-encoding",
+        b"upgrade",
+    ];
+    let mut extra_hop: Vec<&[u8]> = Vec::new();
     for line in headers {
         if let Some(colon) = line.iter().position(|b| *b == b':') {
             if line[..colon].eq_ignore_ascii_case(b"connection") {
@@ -628,7 +626,7 @@ where
                     .iter()
                     .any(|name| token.eq_ignore_ascii_case(name));
                     if !token.is_empty() && !protected {
-                        hop.push(token.to_ascii_lowercase());
+                        extra_hop.push(token);
                     }
                 }
             }
@@ -646,7 +644,11 @@ where
             head.extend_from_slice(b"Host: ");
             head.extend_from_slice(host.as_bytes());
             head.extend_from_slice(b"\r\n");
-        } else if !hop.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
+        } else if !STATIC_HOP_HEADERS
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+            && !extra_hop.iter().any(|skip| name.eq_ignore_ascii_case(skip))
+        {
             head.extend_from_slice(line);
             head.extend_from_slice(b"\r\n");
         }
@@ -796,6 +798,7 @@ async fn associate(
     let (reply_tx, mut replies) = mpsc::channel::<Packet>(32);
     let pump = async {
         let mut data = vec![0; MAX_DATAGRAM];
+        let mut wire = Vec::with_capacity(2048);
         let mut source = None;
         loop {
             tokio::select! {
@@ -830,7 +833,8 @@ async fn associate(
                 reply = replies.recv() => {
                     let Some(reply) = reply else { break };
                     let Some(source) = source else { continue };
-                    let mut wire = vec![0, 0, 0];
+                    wire.clear();
+                    wire.extend_from_slice(&[0, 0, 0]);
                     // A reply that cannot be encoded is dropped, not fatal.
                     if put_socks_target(&mut wire, &reply.target).is_err() {
                         continue;
@@ -894,6 +898,18 @@ impl AsyncWrite for Prefixed {
         data: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut self.socket).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.socket).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
     }
 
     fn poll_flush(

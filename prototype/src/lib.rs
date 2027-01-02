@@ -333,14 +333,16 @@ mod remnanode_api_socket_tests {
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// Tuned for high-throughput proxy relays: per-CPU arenas scale with core count
-/// without bloating small VMs, tcache_max=131072 caches 64-128 KiB relay/TLS
-/// buffers thread-locally, and 500 ms decay avoids burst page-fault churn.
+/// Tuned for low-RSS proxy relays: capped arenas (`narenas:4`) and a single
+/// background purge thread keep heap overhead small on multi-core hosts,
+/// fast dirty/muzzy decay (`100 ms`/`0 ms`) returns idle pages promptly,
+/// and `tcache_max=32768` avoids pinning large 64-128 KiB relay buffers in
+/// per-thread caches.
 #[cfg(target_env = "musl")]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: &[u8] =
-    b"background_thread:true,percpu_arena:percpu,dirty_decay_ms:500,muzzy_decay_ms:500,thp:never,metadata_thp:disabled,tcache_max:131072\0";
+    b"background_thread:true,max_background_threads:1,narenas:4,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:32768\0";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -2174,8 +2176,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
-            if (xhttp.is_some() || grpc.is_some())
-                && inbound.socket_options.ktls
+            let early_ktls = inbound.socket_options.ktls
+                && (xhttp.is_some()
+                    || grpc.is_some()
+                    || (inbound.fallbacks.is_empty()
+                        && !inbound.users.read().unwrap().values().any(|u| u.vision)));
+            if early_ktls
                 && let Some(tcp_tls) =
                     (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
             {
@@ -3960,12 +3966,39 @@ pub(crate) fn split_boxed_tunnel(
     Box<dyn AsyncRead + Unpin + Send>,
     Box<dyn AsyncWrite + Unpin + Send>,
 ) {
-    let type_id = (&*stream as &dyn std::any::Any).type_id();
+    let any = &*stream as &dyn std::any::Any;
+    let type_id = any.type_id();
     if type_id == std::any::TypeId::of::<TcpStream>() {
         let tcp = (stream as Box<dyn std::any::Any>)
             .downcast::<TcpStream>()
             .expect("verified TcpStream TypeId");
         let (r, w) = tcp.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if any
+        .downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+        .is_some_and(TlsStream::can_unwrap_ktls_socket)
+    {
+        let tls = (stream as Box<dyn std::any::Any>)
+            .downcast::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .expect("verified ClientSide TlsStream TypeId");
+        let (r, w) = tls
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket")
+            .into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if any
+        .downcast_ref::<TlsStream<rustls::ServerSide, TcpStream>>()
+        .is_some_and(TlsStream::can_unwrap_ktls_socket)
+    {
+        let tls = (stream as Box<dyn std::any::Any>)
+            .downcast::<TlsStream<rustls::ServerSide, TcpStream>>()
+            .expect("verified ServerSide TlsStream TypeId");
+        let (r, w) = tls
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket")
+            .into_split();
         return (Box::new(r), Box::new(w));
     }
     if type_id == std::any::TypeId::of::<grpc::Stream>() {
@@ -3993,6 +4026,32 @@ fn split_stream<S: Tunnel>(
         let (r, w) = tcp.into_split();
         return (Box::new(r), Box::new(w));
     }
+    if (&stream as &dyn std::any::Any)
+        .downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+        .is_some_and(TlsStream::can_unwrap_ktls_socket)
+    {
+        let tls = (Box::new(stream) as Box<dyn std::any::Any>)
+            .downcast::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .expect("verified ClientSide TlsStream TypeId");
+        let (r, w) = tls
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket")
+            .into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if (&stream as &dyn std::any::Any)
+        .downcast_ref::<TlsStream<rustls::ServerSide, TcpStream>>()
+        .is_some_and(TlsStream::can_unwrap_ktls_socket)
+    {
+        let tls = (Box::new(stream) as Box<dyn std::any::Any>)
+            .downcast::<TlsStream<rustls::ServerSide, TcpStream>>()
+            .expect("verified ServerSide TlsStream TypeId");
+        let (r, w) = tls
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket")
+            .into_split();
+        return (Box::new(r), Box::new(w));
+    }
     if type_id == std::any::TypeId::of::<grpc::Stream>() {
         let grpc = (Box::new(stream) as Box<dyn std::any::Any>)
             .downcast::<grpc::Stream>()
@@ -4017,8 +4076,13 @@ fn splice_targets(
     if !raw && !downlink {
         return (None, None);
     }
-    let Some(socket) = (&**origin.inner() as &dyn std::any::Any)
-        .downcast_ref::<TcpStream>()
+    let any = &**origin.inner() as &dyn std::any::Any;
+    let tcp = any.downcast_ref::<TcpStream>().or_else(|| {
+        any.downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .filter(|tls| tls.can_unwrap_ktls_socket())
+            .map(TlsStream::tcp_socket)
+    });
+    let Some(socket) = tcp
         .and_then(|socket| splice::dup_socket(socket).ok())
         .map(Arc::new)
     else {
@@ -4089,6 +4153,24 @@ async fn relay_raw_uplink(
 /// or a whole HTTP/2 frame. Taken from a pool only while data flows.
 const RELAY_BUFFER: usize = half_close::RELAY_BUFFER_LEN;
 
+fn is_tls_any(any: &dyn std::any::Any) -> bool {
+    if any.is::<TlsStream>()
+        || any.is::<TlsStream<rustls::ServerSide, finalmask::MaskedTcpStream<TcpStream>>>()
+        || any.is::<TlsStream<rustls::ClientSide, TcpStream>>()
+        || any.is::<TlsStream<rustls::ClientSide, Box<dyn Tunnel>>>()
+        || any.is::<TlsStream<rustls::ClientSide, finalmask::MaskedTcpStream<TcpStream>>>()
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if any.is::<TlsStream<rustls::ServerSide, UnixStream>>()
+        || any.is::<TlsStream<rustls::ClientSide, UnixStream>>()
+    {
+        return true;
+    }
+    false
+}
+
 fn preferred_downlink_cap<T: 'static>(stream: &T) -> usize {
     let any = stream as &dyn std::any::Any;
     if any.is::<grpc::Stream>() {
@@ -4100,6 +4182,9 @@ fn preferred_downlink_cap<T: 'static>(stream: &T) -> usize {
     {
         // One 64 KiB WebSocket frame per read: fewer frames and syscalls.
         ws::WRITE_CHUNK
+    } else if is_tls_any(any) {
+        // Exact multiple of 4 TLS 1.3 records (65,468 B) avoids 68 B runt records.
+        tls_stream::TLS_BULK_BUFFER
     } else {
         #[cfg(unix)]
         if any.is::<ws::ServerWs<UnixStream>>()
@@ -4111,6 +4196,54 @@ fn preferred_downlink_cap<T: 'static>(stream: &T) -> usize {
     }
 }
 
+fn preferred_uplink_cap(origin: &dyn Tunnel) -> usize {
+    if is_tls_any(origin as &dyn std::any::Any) {
+        tls_stream::TLS_BULK_BUFFER
+    } else {
+        RELAY_BUFFER
+    }
+}
+
+fn can_unwrap_splice_client<T: 'static>(stream: &T) -> bool {
+    let any = stream as &dyn std::any::Any;
+    any.is::<TcpStream>()
+        || any
+            .downcast_ref::<TlsStream>()
+            .is_some_and(TlsStream::can_unwrap_ktls_with_plaintext)
+}
+
+fn unwrap_splice_client<T: 'static>(stream: T) -> (TcpStream, Vec<u8>) {
+    let boxed = Box::new(stream) as Box<dyn std::any::Any>;
+    match boxed.downcast::<TcpStream>() {
+        Ok(tcp) => (*tcp, Vec::new()),
+        Err(boxed) => boxed
+            .downcast::<TlsStream>()
+            .expect("verified TlsStream")
+            .take_ktls_socket_and_plaintext()
+            .expect("verified can_unwrap_ktls_with_plaintext"),
+    }
+}
+
+fn can_unwrap_splice_origin(origin: &dyn Tunnel) -> bool {
+    let any = origin as &dyn std::any::Any;
+    any.is::<TcpStream>()
+        || any
+            .downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .is_some_and(TlsStream::can_unwrap_ktls_socket)
+}
+
+fn unwrap_splice_origin(origin: Box<dyn Tunnel>) -> TcpStream {
+    let boxed = origin as Box<dyn std::any::Any>;
+    match boxed.downcast::<TcpStream>() {
+        Ok(tcp) => *tcp,
+        Err(boxed) => boxed
+            .downcast::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .expect("verified ClientSide TlsStream")
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket"),
+    }
+}
+
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
     relay_plain_tcp_with_reply(stream, origin, ReplyHeader::Empty, Vec::new()).await
 }
@@ -4119,31 +4252,24 @@ async fn relay_plain_tcp_with_reply(
     stream: impl Tunnel,
     mut origin: Metered<Box<dyn Tunnel>>,
     reply: ReplyHeader,
-    pending: Vec<u8>,
+    mut pending: Vec<u8>,
 ) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
-    let can_splice_client = (&stream as &dyn std::any::Any).is::<TcpStream>()
-        || (&stream as &dyn std::any::Any)
-            .downcast_ref::<TlsStream>()
-            .is_some_and(TlsStream::can_unwrap_ktls_socket);
     if splice::enabled()
-        && can_splice_client
-        && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
+        && can_unwrap_splice_client(&stream)
+        && can_unwrap_splice_origin(&**origin.inner())
     {
-        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
-        let client: TcpStream = match boxed.downcast::<TcpStream>() {
-            Ok(tcp) => *tcp,
-            Err(boxed) => boxed
-                .downcast::<TlsStream>()
-                .unwrap()
-                .into_ktls_socket()
-                .unwrap(),
-        };
+        let (client, tls_plaintext) = unwrap_splice_client(stream);
+        if !tls_plaintext.is_empty() {
+            if pending.is_empty() {
+                pending = tls_plaintext;
+            } else {
+                pending.extend_from_slice(&tls_plaintext);
+            }
+        }
         let (boxed_origin, meter) = origin.into_parts();
-        let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .unwrap();
+        let mut remote = unwrap_splice_origin(boxed_origin);
         if !pending.is_empty() {
             remote.write_all(&pending).await?;
             meter.add(pending.len(), true);
@@ -4155,6 +4281,7 @@ async fn relay_plain_tcp_with_reply(
         ))
         .await;
     }
+    let uplink_cap = preferred_uplink_cap(&**origin.inner());
     let downlink_cap = preferred_downlink_cap(&stream);
     if !pending.is_empty() {
         origin.write_all(&pending).await?;
@@ -4168,7 +4295,7 @@ async fn relay_plain_tcp_with_reply(
         half_close::copy_with_capacity_progress(
             &mut read,
             &mut destination,
-            RELAY_BUFFER,
+            uplink_cap,
             Some(up_progress),
         )
         .await?;
@@ -4353,6 +4480,12 @@ async fn relay_vision_padded(
             return Ok(write.shutdown().await?);
         }
         progress.add(length);
+        if !encoder.is_padding() {
+            encoder.observe(&buffer[..length]);
+            write.write_all(&buffer[..length]).await?;
+            dirty = true;
+            continue;
+        }
         if out.capacity() == 0 {
             out = half_close::take_scratch_buf();
         }
@@ -4581,17 +4714,22 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
         cx: &mut std::task::Context<'_>,
         dst: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        use std::task::{Poll, ready};
+        use std::task::Poll;
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let start_len = dst.filled().len();
         let this = &mut *self;
         loop {
             match &mut this.state {
                 VisionReadState::Uuid { buf, pos } => {
                     let start = *pos;
                     let mut rb = tokio::io::ReadBuf::new(&mut buf[start..]);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
@@ -4613,7 +4751,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                 VisionReadState::Header { buf, pos } => {
                     let start = *pos;
                     let mut rb = tokio::io::ReadBuf::new(&mut buf[start..]);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return if start == 0 {
@@ -4648,11 +4796,29 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                 }
                 VisionReadState::Content { cmd, left, padding } => {
                     let limit = (*left).min(dst.remaining());
-                    let mut limited = dst.take(limit);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut limited))?;
-                    let n = limited.filled().len();
-                    let init = limited.initialized().len();
-                    drop(limited);
+                    let read_res = {
+                        let mut limited = dst.take(limit);
+                        match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut limited) {
+                            Poll::Ready(Ok(())) => {
+                                let n = limited.filled().len();
+                                let init = limited.initialized().len();
+                                Poll::Ready(Ok((n, init)))
+                            }
+                            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                            Poll::Pending => Poll::Pending,
+                        }
+                    };
+                    let (n, init) = match read_res {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(pair)) => pair,
+                    };
                     // SAFETY: `limited` initialized `init` bytes in `dst`'s unfilled region.
                     unsafe { dst.assume_init(init) };
                     dst.advance(n);
@@ -4668,13 +4834,25 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                             this.finish_frame(cmd)?;
                         }
                     }
-                    return Poll::Ready(Ok(()));
+                    if dst.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
                 VisionReadState::Padding { cmd, left } => {
-                    let mut scratch = [0u8; 1024];
+                    let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
                     let limit = (*left).min(scratch.len());
-                    let mut rb = tokio::io::ReadBuf::new(&mut scratch[..limit]);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    let mut rb = tokio::io::ReadBuf::uninit(&mut scratch[..limit]);
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
@@ -4686,7 +4864,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                     }
                 }
                 VisionReadState::Passthrough => {
-                    return std::pin::Pin::new(&mut this.inner).poll_read(cx, dst);
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, dst) {
+                        Poll::Pending if dst.filled().len() > start_len => {
+                            return Poll::Ready(Ok(()));
+                        }
+                        other => return other,
+                    }
                 }
                 VisionReadState::Stopped => return Poll::Ready(Ok(())),
             }
@@ -4706,6 +4889,34 @@ async fn relay_sniffed_tcp(
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
+    relay_sniffed_tcp_with_pending(
+        stream,
+        backend,
+        target,
+        sniffing,
+        flow,
+        traffic,
+        direct,
+        raw_reader,
+        direct_write,
+        Vec::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_sniffed_tcp_with_pending(
+    stream: impl Tunnel,
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+    raw_reader: Option<SpliceReader>,
+    direct_write: Option<DirectWrite>,
+    pending: Vec<u8>,
+) -> Result<()> {
     relay_sniffed_tcp_level(
         stream,
         backend,
@@ -4718,7 +4929,7 @@ async fn relay_sniffed_tcp(
         direct_write,
         0,
         ReplyHeader::Empty,
-        Vec::new(),
+        pending,
     )
     .await
 }
@@ -4820,21 +5031,16 @@ async fn relay_sniffed_tcp_level(
             policy.uplink_only_timeout(),
         );
         half_close::until_idle(relay, progress, idle).await
-    } else if splice::enabled()
-        && ((&stream as &dyn std::any::Any).is::<TcpStream>()
-            || (&stream as &dyn std::any::Any)
-                .downcast_ref::<TlsStream>()
-                .is_some_and(TlsStream::can_unwrap_ktls_socket))
-    {
-        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
-        let mut client: TcpStream = match boxed.downcast::<TcpStream>() {
-            Ok(tcp) => *tcp,
-            Err(boxed) => boxed
-                .downcast::<TlsStream>()
-                .unwrap()
-                .into_ktls_socket()
-                .unwrap(),
-        };
+    } else if splice::enabled() && can_unwrap_splice_client(&stream) {
+        let (mut client, tls_plaintext) = unwrap_splice_client(stream);
+        let mut pending = pending;
+        if !tls_plaintext.is_empty() {
+            if pending.is_empty() {
+                pending = tls_plaintext;
+            } else {
+                pending.extend_from_slice(&tls_plaintext);
+            }
+        }
         let progress = half_close::Progress::default();
         let (mut origin, leftover_pending) = {
             let (c_read, _) = client.split();
@@ -4854,11 +5060,9 @@ async fn relay_sniffed_tcp_level(
             (origin, leftover)
         };
         let policy = origin.meter().policy().clone();
-        if (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>() {
+        if can_unwrap_splice_origin(&**origin.inner()) {
             let (boxed_origin, meter) = origin.into_parts();
-            let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
-                .downcast::<TcpStream>()
-                .unwrap();
+            let mut remote = unwrap_splice_origin(boxed_origin);
             if !leftover_pending.is_empty() {
                 remote.write_all(&leftover_pending).await?;
                 meter.add(leftover_pending.len(), true);
@@ -4874,6 +5078,7 @@ async fn relay_sniffed_tcp_level(
             origin.write_all(&leftover_pending).await?;
         }
         let idle = policy.conn_idle_timeout();
+        let uplink_cap = preferred_uplink_cap(&**origin.inner());
         let (mut c_read, c_write) = client.into_split();
         let mut write = CoalescingWriter::new(c_write, reply);
         let (mut source, mut destination) = origin.into_split();
@@ -4883,7 +5088,7 @@ async fn relay_sniffed_tcp_level(
             half_close::copy_with_capacity_progress(
                 &mut c_read,
                 &mut destination,
-                RELAY_BUFFER,
+                uplink_cap,
                 Some(up_progress),
             )
             .await?;
@@ -4934,6 +5139,7 @@ async fn relay_sniffed_tcp_level(
         };
         let policy = origin.meter().policy().clone();
         let idle = policy.conn_idle_timeout();
+        let uplink_cap = preferred_uplink_cap(&**origin.inner());
         let (mut source, mut destination) = origin.into_split();
         let up_progress = progress.clone();
         let down_progress = progress.clone();
@@ -4941,7 +5147,7 @@ async fn relay_sniffed_tcp_level(
             half_close::copy_with_capacity_progress(
                 &mut read,
                 &mut destination,
-                RELAY_BUFFER,
+                uplink_cap,
                 Some(up_progress),
             )
             .await?;
@@ -5034,6 +5240,67 @@ mod vision_prefix_tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn vision_stream_reader_batches_consecutive_frames_in_one_read() {
+        let user = Uuid::from_u128(11);
+        let mut wire = user.as_bytes().to_vec();
+        wire.extend(frame(0, b"hello ", 128));
+        wire.extend(frame(0, b"vision ", 256));
+        wire.extend(frame(0, b"batch!", 64));
+        wire.extend(frame(1, b"done", 16));
+        wire.extend(b"tail");
+
+        let mut reader = VisionStreamReader::new_mux(wire.as_slice(), user);
+        let mut buf = [0u8; 1024];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello vision batch!donetail");
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn vision_stream_reader_batches_until_stop_on_direct_and_preserves_raw_tail() {
+        let user = Uuid::from_u128(12);
+        let direct = Arc::new(AtomicBool::new(false));
+        let mut wire = user.as_bytes().to_vec();
+        wire.extend(frame(0, b"part1-", 32));
+        wire.extend(frame(2, b"part2", 48));
+        wire.extend(b"raw_after_direct");
+
+        let mut reader = VisionStreamReader::new(wire.as_slice(), user, Arc::clone(&direct));
+        reader.stop_on_direct = true;
+        let mut buf = [0u8; 256];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"part1-part2");
+        assert!(direct.load(Ordering::Relaxed));
+        assert!(reader.switched_direct);
+        // Subsequent read reports clean stop so caller can hand off to raw splice.
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(reader.into_inner(), b"raw_after_direct");
+    }
+
+    #[tokio::test]
+    async fn vision_stream_reader_delivers_batched_bytes_when_next_frame_is_pending() {
+        let user = Uuid::from_u128(13);
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut first_flight = user.as_bytes().to_vec();
+        first_flight.extend(frame(0, b"first", 40));
+        tx.write_all(&first_flight).await.unwrap();
+
+        let mut reader = VisionStreamReader::new_mux(rx, user);
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(1), reader.read(&mut buf))
+            .await
+            .expect("must deliver buffered frame without blocking for next frame")
+            .unwrap();
+        assert_eq!(&buf[..n], b"first");
+
+        tx.write_all(&frame(1, b"-second", 12)).await.unwrap();
+        drop(tx);
+        let n2 = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"-second");
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
     }
 }
 

@@ -19,8 +19,12 @@ const MAX_HELD: usize = 0xffff;
 /// Plaintext per record of a bulk write: 16 KiB ciphertext minus 17 bytes of
 /// TLS 1.3 inner content type + AEAD tag matches standard 16 KiB TLS 1.3
 /// records (nginx, Caddy) without producing 17-byte trailing fragments.
-const WRITE_RECORD: usize = 16 * 1024 - 17;
-/// A remainder this short is sealed into the record before it.
+pub(crate) const WRITE_RECORD: usize = 16 * 1024 - 17;
+/// Four full 16 KiB TLS 1.3 plaintext records (65,468 bytes), aligned so bulk
+/// relay copies leave zero tail remainder.
+pub(crate) const TLS_BULK_BUFFER: usize = 4 * WRITE_RECORD;
+/// A remainder this short after at least one full record is held in
+/// `tail_plain` to coalesce with the next write (or flushed on `flush`/`shutdown`).
 const MIN_TAIL_RECORD: usize = 1024;
 /// Plaintext taken per write call: an HTTP/2 DATA frame of 64 KiB and its
 /// header leave in one go, not with their last bytes as a packet of their own.
@@ -34,8 +38,8 @@ const MAX_READ_BACKLOG: usize = 256 * 1024;
 const MIN_READ: usize = 4 * 1024;
 const MAX_READ: usize = 64 * 1024;
 
-const TLS_BUF_POOL_LIMIT: usize = 8;
-const TLS_BUF_MAX_CAP: usize = 132 * 1024;
+const TLS_BUF_POOL_LIMIT: usize = 3;
+const TLS_BUF_MAX_CAP: usize = 96 * 1024;
 const TLS_BUF_BUCKET: usize = 16 * 1024;
 
 #[inline]
@@ -137,6 +141,41 @@ fn release_tls_buf(buf: &mut Vec<u8>) {
     }
 }
 
+/// Owned `Vec<u8>` whose backing allocation returns to `TLS_BUF_POOL` on drop
+/// without preventing `TlsStream` from moving `self.socket` out by value.
+#[derive(Default)]
+struct PooledBuf(Vec<u8>);
+
+impl PooledBuf {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn release(&mut self) {
+        release_tls_buf(&mut self.0);
+    }
+}
+
+impl std::ops::Deref for PooledBuf {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        release_tls_buf(&mut self.0);
+    }
+}
+
 /// The one receive buffer: the socket is read ahead into it and records are
 /// decrypted in place, one at a time. rustls' `VecInput` reallocates around
 /// every record. It is released whenever nothing is buffered and the peer is
@@ -196,11 +235,15 @@ impl Input {
     }
 
     /// Reads more, with room for at least `needed` bytes from `record` on.
+    /// When `max_read` is `Some(cap)`, reads at most `cap` bytes from `socket`
+    /// so kTLS-eligible handshakes stop at the exact end of `Finished` without
+    /// pulling pipelined post-handshake bytes out of the kernel socket buffer.
     fn poll_fill(
         &mut self,
         socket: &mut (impl AsyncRead + Unpin),
         cx: &mut Context<'_>,
         needed: usize,
+        max_read: Option<usize>,
     ) -> Poll<io::Result<usize>> {
         let cap = self.bytes.capacity();
         if self.record + needed.max(1) > cap || self.filled == cap {
@@ -224,8 +267,11 @@ impl Input {
         }
         debug_assert_eq!(self.bytes.len(), self.filled);
         let spare = self.bytes.spare_capacity_mut();
-        let room = spare.len();
-        let mut free = ReadBuf::uninit(spare);
+        let room = match max_read {
+            Some(limit) => spare.len().min(limit),
+            None => spare.len(),
+        };
+        let mut free = ReadBuf::uninit(&mut spare[..room]);
         match Pin::new(socket).poll_read(cx, &mut free) {
             Poll::Pending => {
                 self.release();
@@ -243,14 +289,22 @@ impl Input {
                 unsafe {
                     self.bytes.set_len(self.filled);
                 }
-                if got == room {
-                    self.target = (self.target * 2).min(MAX_READ);
-                } else if got < self.target / 4 {
-                    self.target = (self.target / 2).max(MIN_READ);
+                if max_read.is_none() {
+                    if got == room {
+                        self.target = (self.target * 2).min(MAX_READ);
+                    } else if got < self.target / 4 {
+                        self.target = (self.target / 2).max(MIN_READ);
+                    }
                 }
                 Poll::Ready(Ok(got))
             }
         }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        release_tls_buf(&mut self.bytes);
     }
 }
 
@@ -311,10 +365,11 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     socket: Io,
     conn: TlsState<Side>,
     input: Input,
-    plaintext: Vec<u8>,
+    plaintext: PooledBuf,
     plaintext_offset: usize,
-    outgoing: Vec<u8>,
+    outgoing: PooledBuf,
     write_offset: usize,
+    tail_plain: Vec<u8>,
     direct_read: Arc<AtomicBool>,
     direct_write: Arc<AtomicBool>,
     splice_boundary: Option<Arc<AtomicBool>>,
@@ -382,7 +437,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
             ));
         };
         for &length in record_lengths {
-            conn.send_reality_padding(length, &mut self.outgoing)
+            conn.send_reality_padding(length, &mut self.outgoing.0)
                 .map_err(io::Error::other)?;
         }
         self.flush().await
@@ -455,7 +510,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
         while self.plaintext_offset == self.plaintext.len() {
             if matches!(self.conn, TlsState::Ktls(_)) {
                 if self.plaintext.capacity() == 0 {
-                    self.plaintext = take_tls_buf(MIN_READ);
+                    self.plaintext.0 = take_tls_buf(MIN_READ);
                 }
                 self.plaintext.clear();
                 self.plaintext_offset = 0;
@@ -570,7 +625,7 @@ impl<Side: SideData, Io> TlsStream<Side, Io> {
             || self.direct_write.load(Ordering::Relaxed)
             || self.input.pending() != 0
             || self.write_offset < self.outgoing.len()
-            || self.plaintext_offset != self.plaintext.len()
+            || !self.tail_plain.is_empty()
         {
             return false;
         }
@@ -661,6 +716,7 @@ impl<Side: SideData> TlsStream<Side, TcpStream> {
         self.is_ktls_active()
             && self.read_boundary()
             && self.write_offset == self.outgoing.len()
+            && self.tail_plain.is_empty()
             && !self.closing
     }
 
@@ -672,6 +728,30 @@ impl<Side: SideData> TlsStream<Side, TcpStream> {
         } else {
             None
         }
+    }
+
+    /// Whether this stream can be unwrapped into a raw kTLS-offloaded `TcpStream`
+    /// together with any already-decrypted userspace plaintext.
+    pub fn can_unwrap_ktls_with_plaintext(&self) -> bool {
+        self.is_ktls_active()
+            && self.input.pending() == 0
+            && self.write_offset == self.outgoing.len()
+            && self.tail_plain.is_empty()
+            && !self.closing
+    }
+
+    /// Unwraps the underlying kTLS-offloaded `TcpStream` along with any unread
+    /// plaintext buffered before kTLS activation.
+    pub fn take_ktls_socket_and_plaintext(self) -> Option<(TcpStream, Vec<u8>)> {
+        if !self.can_unwrap_ktls_with_plaintext() {
+            return None;
+        }
+        let leftover = if self.plaintext_offset < self.plaintext.len() {
+            self.plaintext[self.plaintext_offset..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Some((self.socket, leftover))
     }
 
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
@@ -762,10 +842,15 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
             Ok(state) if state.is_bidirectional() => {
                 self.input.start = self.input.filled;
                 self.input.release();
-                release_tls_buf(&mut self.plaintext);
-                self.plaintext_offset = 0;
-                release_tls_buf(&mut self.outgoing);
+                if self.plaintext_offset == self.plaintext.len() {
+                    self.plaintext.release();
+                    self.plaintext_offset = 0;
+                }
+                self.outgoing.release();
                 self.write_offset = 0;
+                if self.tail_plain.capacity() > 0 {
+                    self.tail_plain = Vec::new();
+                }
                 self.conn = TlsState::Ktls(Box::new(meta));
                 if let Some(at_boundary) = &self.splice_boundary {
                     at_boundary.store(self.read_boundary(), Ordering::Relaxed);
@@ -808,10 +893,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             socket,
             conn: TlsState::Userspace(Box::new(conn)),
             input: Input::new(preface),
-            plaintext: Vec::new(),
+            plaintext: PooledBuf::new(),
             plaintext_offset: 0,
-            outgoing,
+            outgoing: PooledBuf(outgoing),
             write_offset: 0,
+            tail_plain: Vec::new(),
             direct_read: Arc::new(AtomicBool::new(false)),
             direct_write: Arc::new(AtomicBool::new(false)),
             splice_boundary: None,
@@ -846,7 +932,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if !self.outgoing.is_empty() {
             if let Some(fragment) = fragment.take() {
                 let first = std::mem::take(&mut self.outgoing);
-                fragment.write(&mut self.socket, &first).await?;
+                fragment.write(&mut self.socket, &first[..]).await?;
             }
         }
         self.flush().await
@@ -875,11 +961,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
 
     fn release_idle_buffers(&mut self) {
         if self.plaintext_offset == self.plaintext.len() {
-            release_tls_buf(&mut self.plaintext);
+            self.plaintext.release();
             self.plaintext_offset = 0;
         }
         if self.write_offset == self.outgoing.len() {
-            release_tls_buf(&mut self.outgoing);
+            self.outgoing.release();
             self.write_offset = 0;
         }
     }
@@ -910,6 +996,8 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if self.input.closed {
             return Poll::Ready(Ok(false));
         }
+        let exact_handshake_read = self.secret_extraction_enabled
+            && matches!(&self.conn, TlsState::Userspace(conn) if conn.is_handshaking());
         let input = &mut self.input;
         let size = loop {
             let have = input.pending();
@@ -929,7 +1017,8 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 }
                 size
             };
-            if ready!(input.poll_fill(&mut self.socket, cx, needed))? == 0 {
+            let max_read = exact_handshake_read.then(|| needed.saturating_sub(have).max(1));
+            if ready!(input.poll_fill(&mut self.socket, cx, needed, max_read))? == 0 {
                 if input.pending() != 0 || !input.closed {
                     return Poll::Ready(Err(io::Error::new(
                         ErrorKind::UnexpectedEof,
@@ -949,7 +1038,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 "kTLS activation failed after secret extraction",
             )));
         };
-        let mut handler = conn.read_tls(input, &mut self.outgoing);
+        let mut handler = conn.read_tls(input, &mut self.outgoing.0);
         let mut tls_err = None;
         while let Some(payload) = handler.next_payload() {
             let payload = match payload {
@@ -967,7 +1056,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
             if !bytes.is_empty() {
                 if self.plaintext.capacity() == 0 {
-                    self.plaintext = take_plaintext_buf(bytes.len());
+                    self.plaintext.0 = take_plaintext_buf(bytes.len());
                 }
                 self.plaintext.extend_from_slice(bytes);
             }
@@ -993,22 +1082,71 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         Poll::Ready(Ok(true))
     }
 
-    /// Encrypts the first `size` bytes of `chunks` into records of
-    /// `WRITE_RECORD`, straight from the caller's slices. A short tail, such as
-    /// what an HTTP/2 frame header pushes past a record, joins the last record
-    /// instead of costing a record of its own.
-    fn seal(&mut self, chunks: &[&[u8]], size: usize) -> io::Result<()> {
-        if size == 0 {
+    /// Encrypts any held `tail_plain` followed by the first `size` bytes of
+    /// `chunks` into full `WRITE_RECORD` (16,367 B) TLS 1.3 records. When at
+    /// least one full record was sealed and fewer than `MIN_TAIL_RECORD` bytes
+    /// remain, holds that short tail in `self.tail_plain` (if `allow_tail_hold`)
+    /// so it coalesces with the next write instead of emitting a runt record.
+    fn seal_chunks(
+        &mut self,
+        chunks: &[&[u8]],
+        size: usize,
+        allow_tail_hold: bool,
+    ) -> io::Result<()> {
+        let total = self.tail_plain.len() + size;
+        if total == 0 || (size == 0 && allow_tail_hold) {
             return Ok(());
         }
-        let needed = size + size / WRITE_RECORD * 32 + 256;
-        if self.outgoing.capacity() == 0 {
-            self.outgoing = take_tls_buf(needed);
-        } else if self.outgoing.capacity() - self.outgoing.len() < needed {
-            let target = align_tls_cap(self.outgoing.len() + needed);
-            self.outgoing
-                .reserve_exact(target.saturating_sub(self.outgoing.len()));
+        let rem_after_full = total % WRITE_RECORD;
+        let hold_tail = allow_tail_hold
+            && total >= WRITE_RECORD
+            && rem_after_full > 0
+            && rem_after_full < MIN_TAIL_RECORD;
+        let seal_bytes = if hold_tail {
+            total - rem_after_full
+        } else {
+            total
+        };
+        if seal_bytes > 0 {
+            let needed = seal_bytes + (seal_bytes / WRITE_RECORD + 1) * 32 + 256;
+            if self.outgoing.capacity() == 0 {
+                self.outgoing.0 = take_tls_buf(needed);
+            } else if self.outgoing.capacity() - self.outgoing.len() < needed {
+                let len = self.outgoing.len();
+                let target = align_tls_cap(len + needed);
+                self.outgoing.reserve_exact(target.saturating_sub(len));
+            }
         }
+
+        let mut tail_stack = [0u8; MIN_TAIL_RECORD];
+        let tail_overflow: Vec<u8>;
+        let tail_slice: &[u8] = if self.tail_plain.is_empty() {
+            &[]
+        } else if self.tail_plain.len() <= MIN_TAIL_RECORD {
+            let n = self.tail_plain.len();
+            tail_stack[..n].copy_from_slice(&self.tail_plain);
+            self.tail_plain.clear();
+            &tail_stack[..n]
+        } else {
+            tail_overflow = std::mem::take(&mut self.tail_plain);
+            &tail_overflow[..]
+        };
+
+        let mut all_chunks: [&[u8]; MAX_WRITE_SLICES + 1] = [&[]; MAX_WRITE_SLICES + 1];
+        let mut count = 0;
+        if !tail_slice.is_empty() {
+            all_chunks[count] = tail_slice;
+            count += 1;
+        }
+        for &chunk in chunks {
+            if !chunk.is_empty() {
+                debug_assert!(count < all_chunks.len());
+                all_chunks[count] = chunk;
+                count += 1;
+            }
+        }
+        let active_chunks = &all_chunks[..count];
+
         let TlsState::Userspace(conn) = &mut self.conn else {
             return Err(io::Error::new(
                 ErrorKind::BrokenPipe,
@@ -1016,18 +1154,47 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             ));
         };
         let mut start = 0;
-        while start < size {
-            let mut end = (start + WRITE_RECORD).min(size);
-            if size - end < MIN_TAIL_RECORD {
-                end = size;
-            }
-            let plaintext = match chunks {
+        while start + WRITE_RECORD <= total {
+            let end = start + WRITE_RECORD;
+            let plaintext = match active_chunks {
                 [single] => rustls::crypto::cipher::OutboundPlain::Single(&single[start..end]),
-                _ => rustls::crypto::cipher::OutboundPlain::Multiple { chunks, start, end },
+                _ => rustls::crypto::cipher::OutboundPlain::Multiple {
+                    chunks: active_chunks,
+                    start,
+                    end,
+                },
             };
-            conn.write(plaintext, &mut self.outgoing)
+            conn.write(plaintext, &mut self.outgoing.0)
                 .map_err(io::Error::other)?;
             start = end;
+        }
+        let rem = total - start;
+        if rem > 0 {
+            if allow_tail_hold && start > 0 && rem < MIN_TAIL_RECORD {
+                copy_chunk_range(active_chunks, start, rem, &mut self.tail_plain);
+            } else {
+                let end = total;
+                let plaintext = match active_chunks {
+                    [single] => rustls::crypto::cipher::OutboundPlain::Single(&single[start..end]),
+                    _ => rustls::crypto::cipher::OutboundPlain::Multiple {
+                        chunks: active_chunks,
+                        start,
+                        end,
+                    },
+                };
+                conn.write(plaintext, &mut self.outgoing.0)
+                    .map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_tail_plain(&mut self) -> io::Result<()> {
+        if !self.tail_plain.is_empty() {
+            self.seal_chunks(&[], 0, false)?;
+        }
+        if self.tail_plain.capacity() > 0 {
+            self.tail_plain = Vec::new();
         }
         Ok(())
     }
@@ -1036,10 +1203,14 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if self.direct_write.load(Ordering::Relaxed) {
             // The wire now carries the inner stream; an outer record would corrupt it.
             // Release now-dead TLS write buffers back to the pool so Vision direct connections stay slim.
+            if self.tail_plain.capacity() > 0 {
+                self.tail_plain = Vec::new();
+            }
             if self.outgoing.capacity() > 0 {
-                release_tls_buf(&mut self.outgoing);
+                self.outgoing.release();
             }
             self.write_offset = 0;
+            return Poll::Ready(Ok(()));
         }
         while self.write_offset < self.outgoing.len() {
             let size = ready!(
@@ -1050,11 +1221,31 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
             self.write_offset += size;
         }
-        // A quiet flow then holds no write buffer, as it holds no receive one.
-        release_tls_buf(&mut self.outgoing);
+        // Keep `outgoing` hot across consecutive writes; `poll_flush`,
+        // `release_idle_buffers`, `direct_write`, `try_activate_ktls`, and `Drop`
+        // return it to `TLS_BUF_POOL` once the stream goes idle.
+        self.outgoing.clear();
         self.write_offset = 0;
         Poll::Ready(Ok(()))
     }
+}
+
+fn copy_chunk_range(chunks: &[&[u8]], mut start: usize, mut remaining: usize, dst: &mut Vec<u8>) {
+    dst.reserve(remaining);
+    for &chunk in chunks {
+        if remaining == 0 {
+            break;
+        }
+        if start >= chunk.len() {
+            start -= chunk.len();
+            continue;
+        }
+        let take = (chunk.len() - start).min(remaining);
+        dst.extend_from_slice(&chunk[start..start + take]);
+        start = 0;
+        remaining -= take;
+    }
+    debug_assert_eq!(remaining, 0);
 }
 
 impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<Side, Io> {
@@ -1072,7 +1263,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
             this.take_plaintext(dst);
             if matches!(this.conn, TlsState::Ktls(_)) {
                 if this.plaintext_offset == this.plaintext.len() && this.plaintext.capacity() > 0 {
-                    release_tls_buf(&mut this.plaintext);
+                    this.plaintext.release();
                     this.plaintext_offset = 0;
                 }
                 this.note_boundary();
@@ -1101,7 +1292,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
                         this.input.release();
                     }
                     if this.plaintext.capacity() > 0 {
-                        release_tls_buf(&mut this.plaintext);
+                        this.plaintext.release();
                         this.plaintext_offset = 0;
                     }
                     return Pin::new(&mut this.socket).poll_read(cx, dst);
@@ -1175,7 +1366,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             return Pin::new(&mut stream.socket).poll_write(cx, src);
         }
         let size = src.len().min(MAX_WRITE);
-        stream.seal(&[&src[..size]], size)?;
+        stream.seal_chunks(&[&src[..size]], size, true)?;
         if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
             return Poll::Ready(Err(error));
         }
@@ -1217,7 +1408,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             count += 1;
             size += take;
         }
-        stream.seal(&chunks[..count], size)?;
+        stream.seal_chunks(&chunks[..count], size, true)?;
         if let Poll::Ready(Err(error)) = stream.poll_flush_pending(cx) {
             return Poll::Ready(Err(error));
         }
@@ -1232,19 +1423,32 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &self.conn {
-            TlsState::Ktls(_) => Pin::new(&mut self.socket).poll_flush(cx),
+        let stream = &mut *self;
+        match &stream.conn {
+            TlsState::Ktls(_) => Pin::new(&mut stream.socket).poll_flush(cx),
             TlsState::Failed => Poll::Ready(Err(io::Error::new(
                 ErrorKind::BrokenPipe,
                 "kTLS activation failed after secret extraction",
             ))),
-            TlsState::Userspace(_) => self.poll_flush_pending(cx),
+            TlsState::Userspace(_) => {
+                if stream.direct_write.load(Ordering::Relaxed) {
+                    if stream.tail_plain.capacity() > 0 {
+                        stream.tail_plain = Vec::new();
+                    }
+                } else {
+                    stream.flush_tail_plain()?;
+                }
+                ready!(stream.poll_flush_pending(cx))?;
+                stream.outgoing.release();
+                stream.write_offset = 0;
+                Poll::Ready(Ok(()))
+            }
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = &mut *self;
-        match &mut stream.conn {
+        match &stream.conn {
             TlsState::Ktls(_) => {
                 stream.closing = true;
                 return Pin::new(&mut stream.socket).poll_shutdown(cx);
@@ -1255,15 +1459,23 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
                     "kTLS activation failed after secret extraction",
                 )));
             }
-            TlsState::Userspace(conn) => {
-                if !stream.closing && !stream.direct_write.load(Ordering::Relaxed) {
-                    conn.send_close_notify(&mut stream.outgoing)
-                        .map_err(io::Error::other)?;
-                    stream.closing = true;
-                }
+            TlsState::Userspace(_) => {}
+        }
+        if stream.direct_write.load(Ordering::Relaxed) {
+            if stream.tail_plain.capacity() > 0 {
+                stream.tail_plain = Vec::new();
             }
+        } else if !stream.closing {
+            stream.flush_tail_plain()?;
+            if let TlsState::Userspace(conn) = &mut stream.conn {
+                conn.send_close_notify(&mut stream.outgoing.0)
+                    .map_err(io::Error::other)?;
+            }
+            stream.closing = true;
         }
         ready!(stream.poll_flush_pending(cx))?;
+        stream.outgoing.release();
+        stream.write_offset = 0;
         Pin::new(&mut stream.socket).poll_shutdown(cx)
     }
 }
@@ -1853,6 +2065,8 @@ mod receive_tests {
         assert!(!client_disabled.try_activate_ktls());
         assert!(!server_disabled.is_ktls_active());
         assert!(!client_disabled.is_ktls_active());
+        assert!(!server_disabled.can_unwrap_ktls_socket());
+        assert!(!server_disabled.can_unwrap_ktls_with_plaintext());
 
         client_disabled
             .write_all(b"userspace-still-works")
@@ -1882,10 +2096,20 @@ mod receive_tests {
         assert!(!server.can_extract_ktls_preconditions());
         server.closing = false;
 
-        server.plaintext = vec![1, 2, 3];
+        server.plaintext = PooledBuf(vec![1, 2, 3]);
         server.plaintext_offset = 0;
-        assert!(!server.can_extract_ktls_preconditions());
+        assert!(
+            server.can_extract_ktls_preconditions(),
+            "buffered plaintext MUST allow kTLS activation"
+        );
         server.plaintext.clear();
+
+        server.tail_plain = vec![4, 5, 6];
+        assert!(
+            !server.can_extract_ktls_preconditions(),
+            "unsealed tail_plain MUST block kTLS activation"
+        );
+        server.tail_plain.clear();
 
         // 3. Attempting activation on non-Linux falls back cleanly to userspace TLS;
         //    on Linux with kernel kTLS support, activates bidirectionally and transfers data.
@@ -1905,6 +2129,7 @@ mod receive_tests {
             if server_ktls {
                 assert!(server.read_boundary());
                 assert!(server.can_unwrap_ktls_socket());
+                assert!(server.can_unwrap_ktls_with_plaintext());
             }
         }
 
@@ -1919,5 +2144,213 @@ mod receive_tests {
         let mut reply = [0u8; 8];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply-ok");
+    }
+
+    #[tokio::test]
+    async fn secret_extraction_handshake_stops_before_pipelined_appdata() {
+        struct GatedIo<Io> {
+            inner: Io,
+            wrote: bool,
+            gate: Option<tokio::sync::oneshot::Receiver<()>>,
+        }
+
+        impl<Io: AsyncRead + Unpin> AsyncRead for GatedIo<Io> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.wrote
+                    && let Some(gate) = self.gate.as_mut()
+                {
+                    let _ = ready!(std::future::Future::poll(Pin::new(gate), cx));
+                    self.gate = None;
+                }
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<Io: AsyncWrite + Unpin> AsyncWrite for GatedIo<Io> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+                if n > 0 {
+                    self.wrote = true;
+                }
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let mut server_cfg = ServerConfig::builder(provider.clone())
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap();
+        server_cfg.send_tls13_tickets = rustls::server::Tls13Tickets { default: 0, max: 0 };
+        server_cfg.enable_secret_extraction = true;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client_cfg = ClientConfig::builder(provider)
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+
+        let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let gated_s_io = GatedIo {
+            inner: s_io,
+            wrote: false,
+            gate: Some(rx),
+        };
+
+        let (mut server, client) = tokio::join!(
+            async {
+                TlsStream::accept_masked(gated_s_io, Arc::new(server_cfg), Vec::new(), None)
+                    .await
+                    .unwrap()
+            },
+            async {
+                let name = ServerName::try_from("example.test").unwrap();
+                let mut client = TlsStream::connect(c_io, Arc::new(client_cfg), name)
+                    .await
+                    .unwrap();
+                // Pipeline AppData immediately behind ClientFinished before the server reads it.
+                client.write_all(b"pipelined-after-finished").await.unwrap();
+                client.flush().await.unwrap();
+                let _ = tx.send(());
+                client
+            }
+        );
+
+        assert_eq!(
+            server.input.pending(),
+            0,
+            "handshake with secret extraction must not over-read pipelined AppData"
+        );
+        assert!(server.can_extract_ktls_preconditions());
+
+        let mut got = [0u8; 24];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pipelined-after-finished");
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn tail_coalescing_eliminates_runt_records_across_64k_writes() {
+        // 1. Two consecutive 64 KiB writes before flush coalesce the 68 B tail
+        //    into the next record: 8 full 16367 B records + 1 tail of 136 B + close_notify.
+        let (mut server, mut client, _) = pair().await;
+        let chunk_a: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let chunk_b: Vec<u8> = (0..65_536u32).map(|i| ((i + 17) % 251) as u8).collect();
+        let (_, wire) = tokio::join!(
+            async {
+                server.write_all(&chunk_a).await.unwrap();
+                server.write_all(&chunk_b).await.unwrap();
+                server.flush().await.unwrap();
+                server.shutdown().await.unwrap();
+            },
+            async {
+                let mut wire = Vec::new();
+                client.socket.read_to_end(&mut wire).await.unwrap();
+                wire
+            },
+        );
+        let mut lengths = Vec::new();
+        let mut rest = wire.as_slice();
+        while rest.len() >= 5 {
+            let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            lengths.push(length - 17);
+            rest = &rest[5 + length..];
+        }
+        assert_eq!(
+            lengths[..9],
+            [
+                WRITE_RECORD,
+                WRITE_RECORD,
+                WRITE_RECORD,
+                WRITE_RECORD,
+                WRITE_RECORD,
+                WRITE_RECORD,
+                WRITE_RECORD,
+                WRITE_RECORD,
+                136,
+            ],
+            "expected 8 full records and 1 coalesced 136 B tail, got {lengths:?}"
+        );
+        assert_eq!(lengths.len(), 10, "expected 9 app records + close_notify");
+
+        // Verify byte-exact decryption across coalesced writes.
+        let (mut server, mut client, _) = pair().await;
+        let (_, plain) = tokio::join!(
+            async {
+                server.write_all(&chunk_a).await.unwrap();
+                server.write_all(&chunk_b).await.unwrap();
+                server.flush().await.unwrap();
+            },
+            async {
+                let mut plain = vec![0u8; chunk_a.len() + chunk_b.len()];
+                client.read_exact(&mut plain).await.unwrap();
+                plain
+            },
+        );
+        assert_eq!(&plain[..chunk_a.len()], chunk_a.as_slice());
+        assert_eq!(&plain[chunk_a.len()..], chunk_b.as_slice());
+
+        // 2. Writing TLS_BULK_BUFFER (65,468 B) produces 4 full 16367 B records with 0 remainder.
+        assert_eq!(TLS_BULK_BUFFER, 65_468);
+        let (mut server, mut client, _) = pair().await;
+        let bulk = vec![0x5Au8; TLS_BULK_BUFFER];
+        let (_, wire) = tokio::join!(
+            async {
+                server.write_all(&bulk).await.unwrap();
+                assert!(
+                    server.tail_plain.is_empty(),
+                    "TLS_BULK_BUFFER must leave zero tail remainder"
+                );
+                server.flush().await.unwrap();
+                server.shutdown().await.unwrap();
+            },
+            async {
+                let mut wire = Vec::new();
+                client.socket.read_to_end(&mut wire).await.unwrap();
+                wire
+            },
+        );
+        let mut lengths = Vec::new();
+        let mut rest = wire.as_slice();
+        while rest.len() >= 5 {
+            let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            lengths.push(length - 17);
+            rest = &rest[5 + length..];
+        }
+        assert_eq!(
+            lengths[..4],
+            [WRITE_RECORD, WRITE_RECORD, WRITE_RECORD, WRITE_RECORD]
+        );
+        assert_eq!(lengths.len(), 5, "expected 4 full records + close_notify");
     }
 }
