@@ -689,7 +689,7 @@ sudo ./deploy/setup-speed-redis.sh --bind 10.8.0.1
 Или напрямую с GitHub:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/setup-speed-redis.sh -o /tmp/setup-speed-redis.sh && sudo bash /tmp/setup-speed-redis.sh --bind 10.8.0.1; rm -f /tmp/setup-speed-redis.sh
+curl -fsSL https://raw.githubusercontent.com/xrustnet/xrust/main/deploy/setup-speed-redis.sh -o /tmp/setup-speed-redis.sh && sudo bash /tmp/setup-speed-redis.sh --bind 10.8.0.1; rm -f /tmp/setup-speed-redis.sh
 ```
 
 Скрипт сгенерирует случайный пароль, поднимет контейнер через Docker Compose в `/opt/xrust-speed-redis` и выведет готовые логин, пароль, URL подключения и JSON-фрагмент `policy`. Поддерживаются флаги `--bind`, `--port`, `--user`, `--prefix`, `--dir` и `--uninstall` (полное удаление контейнера и каталога).
@@ -757,7 +757,7 @@ curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/setup
 Необязательный шаг — панель сохранит конфиг и так, если нажать **«Всё равно сохранить»**. Патч [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) добавляет в редактор и WASM-валидатор панели поддержку расширений `xrust` (`tblocker`, `log.inbounds[]`, `version`, `hints`, `realitySettings.requireMlkem`, ограничение скорости и соединений на пользователя `speedLimit`/`speedBurst`/`maxConnectionsPerUser`, нативный `tun`-инбаунд и `mixed`, `sockopt.trustedProxyProtocolSources`, дополнительные маски `finalmask`, `observatory.probeURL` и `reverse`) без перезапуска контейнера и умеет настраивать автопатчинг при обновлениях.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch-remnawave-xrust.sh -o /tmp/patch-remnawave-xrust.sh && sh /tmp/patch-remnawave-xrust.sh; rm -f /tmp/patch-remnawave-xrust.sh
+curl -fsSL https://raw.githubusercontent.com/xrustnet/xrust/main/deploy/patch-remnawave-xrust.sh -o /tmp/patch-remnawave-xrust.sh && sh /tmp/patch-remnawave-xrust.sh; rm -f /tmp/patch-remnawave-xrust.sh
 ```
 
 Чтобы откатить автопатчинг, удалите `docker-compose.override.yml` в папке панели и выполните `docker compose up -d`.
@@ -765,7 +765,7 @@ curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch
 ## Сборка
 
 ```sh
-git clone https://github.com/mironPrivet/xrust.git
+git clone https://github.com/xrustnet/xrust.git
 cd xrust
 cargo build --manifest-path prototype/Cargo.toml --locked --release
 ```
@@ -801,7 +801,7 @@ docker compose up -d --no-deps remnanode
 Скрипт [`deploy/xrust-auto/install.sh`](deploy/xrust-auto/install.sh) ставит XRUST на уже работающую Remnanode и дальше сам подтягивает свежие релизы. Образ не нужно обновлять (`docker compose pull`), compose-файл ноды не правится: скрипт создаёт `docker-compose.override.yml`.
 
 ```sh
-(umask 077; tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/xrust-auto/install.sh -o "$tmp" && sh "$tmp")
+(umask 077; tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/xrustnet/xrust/main/deploy/xrust-auto/install.sh -o "$tmp" && sh "$tmp")
 ```
 
 Запускать от root. Скрипт:
