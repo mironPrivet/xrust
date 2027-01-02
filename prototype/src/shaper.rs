@@ -314,21 +314,36 @@ pub fn resolve_speed_fields(
     }))
 }
 
+/// Read-mostly configuration of an [`AtomicBucket`], isolated on its own
+/// 128-byte cache line so hot-path `tat_ns` CAS writes never invalidate it.
+#[repr(align(128))]
+struct BucketConfig {
+    rate_bps: AtomicU64,
+    /// Precomputed `ceil((1_000_000_000 << 32) / rate_bps)` in 32.32 fixed-point
+    /// nanoseconds per byte (`0` when unlimited).
+    ns_per_byte_fp32: AtomicU64,
+    burst_bytes: AtomicU64,
+    burst_ns: AtomicU64,
+    max_chunk: AtomicUsize,
+    global_sync: AtomicBool,
+}
+
+/// Hot-mutable GCRA scheduling state of an [`AtomicBucket`], isolated on its
+/// own 128-byte cache line.
+#[repr(align(128))]
+struct BucketState {
+    tat_ns: AtomicU64,
+    window: AtomicU64,
+}
+
 /// Lock-free single-direction GCRA (virtual-time token bucket) pacer.
 ///
 /// Uses a single `AtomicU64` (`tat_ns`) CAS loop to assign FIFO departure slots
 /// across any number of concurrent streams sharing the same user bucket.
-/// Padded to 128 bytes so uplink and downlink directions never share cache lines.
-#[repr(align(128))]
+/// Read-mostly config and hot-mutable state occupy distinct 128-byte cache lines.
 pub struct AtomicBucket {
-    rate_bps: AtomicU64,
-    burst_bytes: AtomicU64,
-    burst_ns: AtomicU64,
-    max_chunk: AtomicUsize,
-    tat_ns: AtomicU64,
-    last_active_ns: AtomicU64,
-    window: AtomicU64,
-    global_sync: AtomicBool,
+    config: BucketConfig,
+    state: BucketState,
 }
 
 impl Default for AtomicBucket {
@@ -338,6 +353,22 @@ impl Default for AtomicBucket {
 }
 
 impl AtomicBucket {
+    #[inline]
+    fn compute_ns_per_byte_fp32(rate_bps: u64) -> u64 {
+        if rate_bps == 0 {
+            return 0;
+        }
+        // Maximum value is for rate_bps == 1: (1e9 << 32) = 4.2949e18 < u64::MAX (1.8446e19).
+        (1_000_000_000u128 << 32).div_ceil(rate_bps as u128) as u64
+    }
+
+    #[inline]
+    fn compute_increment_ns(bytes: usize, ns_per_byte_fp32: u64) -> u64 {
+        let prod = (bytes as u128) * (ns_per_byte_fp32 as u128);
+        let ns = (prod + ((1u128 << 32) - 1)) >> 32;
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+
     #[inline]
     fn compute_burst_ns(rate_bps: u64, effective_burst: u64) -> u64 {
         if rate_bps == 0 {
@@ -366,61 +397,72 @@ impl AtomicBucket {
     fn new_with_sync(rate_bps: u64, burst_bytes: u64, global_sync: bool) -> Self {
         let now = now_ns();
         let effective_burst = SpeedLimit::effective_burst(rate_bps, burst_bytes);
+        let ns_per_byte_fp32 = Self::compute_ns_per_byte_fp32(rate_bps);
         let burst_ns = Self::compute_burst_ns(rate_bps, effective_burst);
         let max_chunk = Self::compute_max_chunk(rate_bps, effective_burst);
         Self {
-            rate_bps: AtomicU64::new(rate_bps),
-            burst_bytes: AtomicU64::new(effective_burst),
-            burst_ns: AtomicU64::new(burst_ns),
-            max_chunk: AtomicUsize::new(max_chunk),
-            tat_ns: AtomicU64::new(now),
-            last_active_ns: AtomicU64::new(now),
-            window: AtomicU64::new(0),
-            global_sync: AtomicBool::new(global_sync),
+            config: BucketConfig {
+                rate_bps: AtomicU64::new(rate_bps),
+                ns_per_byte_fp32: AtomicU64::new(ns_per_byte_fp32),
+                burst_bytes: AtomicU64::new(effective_burst),
+                burst_ns: AtomicU64::new(burst_ns),
+                max_chunk: AtomicUsize::new(max_chunk),
+                global_sync: AtomicBool::new(global_sync),
+            },
+            state: BucketState {
+                tat_ns: AtomicU64::new(now),
+                window: AtomicU64::new(0),
+            },
         }
     }
 
     #[inline]
     fn set_global_sync(&self, enabled: bool) {
-        self.global_sync.store(enabled, Ordering::Relaxed);
+        self.config.global_sync.store(enabled, Ordering::Relaxed);
     }
 
     #[inline]
     fn take_window(&self) -> u64 {
-        self.window.swap(0, Ordering::Relaxed)
+        self.state.window.swap(0, Ordering::Relaxed)
     }
 
     /// Atomically updates rate and burst (hot-reload safe).
     pub fn configure(&self, rate_bps: u64, burst_bytes: u64) {
         let effective_burst = SpeedLimit::effective_burst(rate_bps, burst_bytes);
-        if self.rate_bps.load(Ordering::Relaxed) == rate_bps
-            && self.burst_bytes.load(Ordering::Relaxed) == effective_burst
+        if self.config.rate_bps.load(Ordering::Relaxed) == rate_bps
+            && self.config.burst_bytes.load(Ordering::Relaxed) == effective_burst
         {
             return;
         }
+        let ns_per_byte_fp32 = Self::compute_ns_per_byte_fp32(rate_bps);
         let burst_ns = Self::compute_burst_ns(rate_bps, effective_burst);
         let max_chunk = Self::compute_max_chunk(rate_bps, effective_burst);
-        self.burst_bytes.store(effective_burst, Ordering::Release);
-        self.burst_ns.store(burst_ns, Ordering::Release);
-        self.max_chunk.store(max_chunk, Ordering::Release);
-        let prev_rate = self.rate_bps.swap(rate_bps, Ordering::Release);
+        self.config
+            .burst_bytes
+            .store(effective_burst, Ordering::Release);
+        self.config.burst_ns.store(burst_ns, Ordering::Release);
+        self.config.max_chunk.store(max_chunk, Ordering::Release);
+        self.config
+            .ns_per_byte_fp32
+            .store(ns_per_byte_fp32, Ordering::Release);
+        let prev_rate = self.config.rate_bps.swap(rate_bps, Ordering::Release);
         if prev_rate != rate_bps {
             // Reset virtual schedule to `now` so a rate increase/decrease takes effect immediately.
             let now = now_ns();
-            self.tat_ns.store(now, Ordering::Release);
+            self.state.tat_ns.store(now, Ordering::Release);
         }
     }
 
     #[inline]
     pub fn rate_bps(&self) -> u64 {
-        self.rate_bps.load(Ordering::Relaxed)
+        self.config.rate_bps.load(Ordering::Relaxed)
     }
 
     /// Maximum bytes to read/write in one poll so a single chunk never reserves
     /// an excessive slice of virtual time.
     #[inline]
     pub fn max_chunk(&self) -> Option<usize> {
-        let chunk = self.max_chunk.load(Ordering::Relaxed);
+        let chunk = self.config.max_chunk.load(Ordering::Relaxed);
         (chunk != 0).then_some(chunk)
     }
 
@@ -436,34 +478,27 @@ impl AtomicBucket {
         if bytes == 0 {
             return Duration::ZERO;
         }
-        let rate = self.rate_bps.load(Ordering::Acquire);
-        if rate == 0 {
+        let ns_per_byte_fp32 = self.config.ns_per_byte_fp32.load(Ordering::Acquire);
+        if ns_per_byte_fp32 == 0 {
             return Duration::ZERO;
         }
-        if force_window || self.global_sync.load(Ordering::Relaxed) {
-            self.window.fetch_add(bytes as u64, Ordering::Relaxed);
+        if force_window || self.config.global_sync.load(Ordering::Relaxed) {
+            self.state.window.fetch_add(bytes as u64, Ordering::Relaxed);
         }
-        let increment_ns = (bytes as u64).checked_mul(1_000_000_000).map_or_else(
-            || {
-                u64::try_from(((bytes as u128) * 1_000_000_000u128).div_ceil(rate as u128))
-                    .unwrap_or(u64::MAX)
-            },
-            |n| n.div_ceil(rate),
-        );
-        let burst_ns = self.burst_ns.load(Ordering::Acquire);
+        let increment_ns = Self::compute_increment_ns(bytes, ns_per_byte_fp32);
+        let burst_ns = self.config.burst_ns.load(Ordering::Relaxed);
 
         let now = now_ns();
-        self.last_active_ns.store(now, Ordering::Relaxed);
         let min_tat = now.saturating_sub(burst_ns);
 
-        let mut tat = self.tat_ns.load(Ordering::Relaxed);
+        let mut tat = self.state.tat_ns.load(Ordering::Relaxed);
         loop {
             let base = tat.max(min_tat);
             let new_tat = base.saturating_add(increment_ns);
-            match self.tat_ns.compare_exchange_weak(
+            match self.state.tat_ns.compare_exchange_weak(
                 tat,
                 new_tat,
-                Ordering::AcqRel,
+                Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
@@ -474,8 +509,9 @@ impl AtomicBucket {
         }
     }
 
-    fn last_active_ns(&self) -> u64 {
-        self.last_active_ns.load(Ordering::Relaxed)
+    #[inline]
+    fn tat_ns(&self) -> u64 {
+        self.state.tat_ns.load(Ordering::Relaxed)
     }
 }
 
@@ -568,10 +604,9 @@ impl UserBucket {
         self.override_limit.lock().unwrap().is_some()
     }
 
+    #[inline]
     fn last_active_ns(&self) -> u64 {
-        self.uplink
-            .last_active_ns()
-            .max(self.downlink.last_active_ns())
+        self.uplink.tat_ns().max(self.downlink.tat_ns())
     }
 }
 
@@ -605,15 +640,24 @@ impl ShaperPolicy {
 
 const BUCKET_SHARDS: usize = 16;
 
+const _: () = assert!(BUCKET_SHARDS.is_power_of_two());
+const _: () = assert!(BUCKET_SHARDS <= u8::MAX as usize + 1);
+
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
 #[repr(align(128))]
-struct BucketShard(RwLock<HashMap<Arc<str>, Arc<UserBucket>>>);
+struct BucketShard {
+    buckets: CachePadded<RwLock<HashMap<Arc<str>, Arc<UserBucket>>>>,
+    generation: CachePadded<AtomicU64>,
+}
 
 impl BucketShard {
     fn new() -> Self {
-        Self(RwLock::new(HashMap::new()))
+        Self {
+            buckets: CachePadded(RwLock::new(HashMap::new())),
+            generation: CachePadded(AtomicU64::new(1)),
+        }
     }
 }
 
@@ -634,7 +678,6 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 pub struct UserShaper {
     any_enabled: CachePadded<AtomicBool>,
     default_effective_unlimited: CachePadded<AtomicBool>,
-    generation: CachePadded<AtomicU64>,
     policy: CachePadded<RwLock<ShaperPolicy>>,
     buckets: [BucketShard; BUCKET_SHARDS],
     sync_tx: tokio::sync::watch::Sender<(SpeedScope, Option<SpeedRedisConfig>)>,
@@ -646,7 +689,6 @@ impl Default for UserShaper {
         Self {
             any_enabled: CachePadded(AtomicBool::new(false)),
             default_effective_unlimited: CachePadded(AtomicBool::new(true)),
-            generation: CachePadded(AtomicU64::new(1)),
             policy: CachePadded(RwLock::new(ShaperPolicy::default())),
             buckets: std::array::from_fn(|_| BucketShard::new()),
             sync_tx,
@@ -656,8 +698,13 @@ impl Default for UserShaper {
 
 impl UserShaper {
     #[inline]
-    fn bucket_shard(&self, user_key: &str) -> &RwLock<HashMap<Arc<str>, Arc<UserBucket>>> {
-        &self.buckets[(fnv1a(user_key.as_bytes()) as usize) & (BUCKET_SHARDS - 1)].0
+    pub(crate) fn shard_index(user_key: &str) -> usize {
+        (fnv1a(user_key.as_bytes()) as usize) & (BUCKET_SHARDS - 1)
+    }
+
+    #[inline]
+    fn bucket_shard(&self, user_key: &str) -> &BucketShard {
+        &self.buckets[Self::shard_index(user_key)]
     }
 
     #[inline]
@@ -666,8 +713,17 @@ impl UserShaper {
     }
 
     #[inline]
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.0.load(Ordering::Acquire)
+    pub(crate) fn shard_generation_by_index(&self, shard_idx: usize) -> u64 {
+        self.buckets[shard_idx & (BUCKET_SHARDS - 1)]
+            .generation
+            .0
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn shard_generation(&self, user_key: &str) -> u64 {
+        self.shard_generation_by_index(Self::shard_index(user_key))
     }
 
     /// Subscribes to `(SpeedScope, Option<SpeedRedisConfig>)` updates for the distributed sync loop.
@@ -707,7 +763,7 @@ impl UserShaper {
 
         let mut any = policy_guard.has_any_limit();
         for shard in &self.buckets {
-            let buckets = shard.0.read().unwrap();
+            let buckets = shard.buckets.0.read().unwrap();
             for bucket in buckets.values() {
                 let level = bucket.level.load(Ordering::Relaxed);
                 let override_limit = *bucket.override_limit.lock().unwrap();
@@ -720,7 +776,9 @@ impl UserShaper {
             }
         }
         self.any_enabled.0.store(any, Ordering::Release);
-        self.generation.0.fetch_add(1, Ordering::Release);
+        for shard in &self.buckets {
+            shard.generation.0.fetch_add(1, Ordering::Release);
+        }
         drop(policy_guard);
         // Initial policy is applied before the sync task subscribes. send()
         // discards that value if there is no receiver yet.
@@ -732,7 +790,7 @@ impl UserShaper {
         let elapsed = elapsed_secs.max(0.05);
         let mut out = Vec::new();
         for shard in &self.buckets {
-            let buckets = shard.0.read().unwrap();
+            let buckets = shard.buckets.0.read().unwrap();
             for (user_key, bucket) in buckets.iter() {
                 let up_bytes = bucket.uplink.take_window();
                 let down_bytes = bucket.downlink.take_window();
@@ -784,7 +842,7 @@ impl UserShaper {
 
     #[inline]
     fn apply_effective_limit(&self, user_key: &str, effective: SpeedLimit) {
-        let buckets = self.bucket_shard(user_key).read().unwrap();
+        let buckets = self.bucket_shard(user_key).buckets.0.read().unwrap();
         if let Some(bucket) = buckets.get(user_key) {
             bucket.apply_effective(effective);
         }
@@ -793,7 +851,7 @@ impl UserShaper {
     /// Restores all user buckets to their configured `base_limit` (fail-safe on Redis outage or switch to local).
     pub fn reset_effective_limits(&self) {
         for shard in &self.buckets {
-            let buckets = shard.0.read().unwrap();
+            let buckets = shard.buckets.0.read().unwrap();
             for bucket in buckets.values() {
                 let base = bucket.base_limit();
                 bucket.apply_effective(base);
@@ -817,7 +875,7 @@ impl UserShaper {
         if override_limit.is_none()
             && level == 0
             && self.default_effective_unlimited.0.load(Ordering::Acquire)
-            && !shard.read().unwrap().contains_key(user_key)
+            && !shard.buckets.0.read().unwrap().contains_key(user_key)
         {
             return;
         }
@@ -835,7 +893,7 @@ impl UserShaper {
             }
 
             // Fast path: bucket already exists (read lock).
-            let existing = shard.read().unwrap().get(user_key).cloned();
+            let existing = shard.buckets.0.read().unwrap().get(user_key).cloned();
             if let Some(bucket) = existing {
                 let was_shaped = bucket.is_shaped();
                 bucket.level.store(level, Ordering::Relaxed);
@@ -843,7 +901,7 @@ impl UserShaper {
                 bucket.set_global_sync(global_sync);
                 if bucket.base_limit() != effective {
                     bucket.set_base_and_effective(effective);
-                    self.generation.0.fetch_add(1, Ordering::Release);
+                    shard.generation.0.fetch_add(1, Ordering::Release);
                 }
                 if was_shaped && !bucket.is_shaped() {
                     became_unlimited = true;
@@ -851,7 +909,7 @@ impl UserShaper {
             } else if !effective.is_unlimited() || override_limit.is_some() || level != 0 {
                 // Slow path: insert bucket (write lock). Skip inserting unlimited
                 // default-level users without overrides so `buckets` stays compact.
-                let mut buckets = shard.write().unwrap();
+                let mut buckets = shard.buckets.0.write().unwrap();
                 let bucket = buckets.entry(Arc::from(user_key)).or_insert_with(|| {
                     Arc::new(UserBucket::new(
                         level,
@@ -870,7 +928,7 @@ impl UserShaper {
                 if was_shaped && !bucket.is_shaped() {
                     became_unlimited = true;
                 }
-                self.generation.0.fetch_add(1, Ordering::Release);
+                shard.generation.0.fetch_add(1, Ordering::Release);
             }
         }
         // Both `policy` and `buckets` guards are dropped before `recompute_enabled`.
@@ -887,10 +945,15 @@ impl UserShaper {
             }
             return;
         }
-        let buckets_any = self
-            .buckets
-            .iter()
-            .any(|shard| shard.0.read().unwrap().values().any(|b| b.is_shaped()));
+        let buckets_any = self.buckets.iter().any(|shard| {
+            shard
+                .buckets
+                .0
+                .read()
+                .unwrap()
+                .values()
+                .any(|b| b.is_shaped())
+        });
         if self.any_enabled.0.load(Ordering::Relaxed) != buckets_any {
             self.any_enabled.0.store(buckets_any, Ordering::Release);
         }
@@ -905,7 +968,7 @@ impl UserShaper {
             return None;
         }
         let shard = self.bucket_shard(user_key);
-        if let Some(bucket) = shard.read().unwrap().get(user_key) {
+        if let Some(bucket) = shard.buckets.0.read().unwrap().get(user_key) {
             return bucket.is_shaped().then(|| Arc::clone(bucket));
         }
         if self.default_effective_unlimited.0.load(Ordering::Acquire) {
@@ -917,7 +980,7 @@ impl UserShaper {
             return None;
         }
         let global_sync = policy.speed_scope == SpeedScope::Global;
-        let mut buckets = shard.write().unwrap();
+        let mut buckets = shard.buckets.0.write().unwrap();
         let bucket = buckets
             .entry(Arc::from(user_key))
             .or_insert_with(|| Arc::new(UserBucket::new(0, None, effective, global_sync)));
@@ -929,13 +992,10 @@ impl UserShaper {
         if user_key.is_empty() {
             return;
         }
-        let removed = self
-            .bucket_shard(user_key)
-            .write()
-            .unwrap()
-            .remove(user_key);
+        let shard = self.bucket_shard(user_key);
+        let removed = shard.buckets.0.write().unwrap().remove(user_key);
         if let Some(removed) = removed {
-            self.generation.0.fetch_add(1, Ordering::Release);
+            shard.generation.0.fetch_add(1, Ordering::Release);
             if removed.is_shaped() {
                 self.recompute_enabled();
             }
@@ -945,6 +1005,8 @@ impl UserShaper {
     #[cfg(test)]
     pub(crate) fn has_user(&self, user_key: &str) -> bool {
         self.bucket_shard(user_key)
+            .buckets
+            .0
             .read()
             .unwrap()
             .contains_key(user_key)
@@ -956,7 +1018,7 @@ impl UserShaper {
         let now = now_ns();
         let max_idle_ns = max_idle.as_nanos() as u64;
         for shard in &self.buckets {
-            let mut buckets = shard.0.write().unwrap();
+            let mut buckets = shard.buckets.0.write().unwrap();
             buckets.retain(|_, bucket| {
                 Arc::strong_count(bucket) > 1
                     || bucket.has_override()
@@ -968,7 +1030,10 @@ impl UserShaper {
 
     #[cfg(test)]
     pub fn bucket_count(&self) -> usize {
-        self.buckets.iter().map(|s| s.0.read().unwrap().len()).sum()
+        self.buckets
+            .iter()
+            .map(|s| s.buckets.0.read().unwrap().len())
+            .sum()
     }
 }
 
@@ -1481,10 +1546,7 @@ mod tests {
 
         // After both threads finish, the final policy (50Mbit) must match the bucket's rate.
         let bucket = shaper.bucket_for("race@test").unwrap();
-        assert_eq!(
-            bucket.uplink.rate_bps.load(Ordering::Relaxed),
-            updated.speed_limit.uplink_bps
-        );
+        assert_eq!(bucket.uplink.rate_bps(), updated.speed_limit.uplink_bps);
     }
 
     #[test]
@@ -1581,15 +1643,18 @@ mod tests {
         // No-op configure must not disturb `tat_ns`.
         bucket.configure(10_000_000, 64 * 1024);
         let _ = bucket.reserve(32 * 1024);
-        let tat_before = bucket.tat_ns.load(Ordering::Relaxed);
+        let tat_before = bucket.state.tat_ns.load(Ordering::Relaxed);
         bucket.configure(10_000_000, 64 * 1024);
-        assert_eq!(bucket.tat_ns.load(Ordering::Relaxed), tat_before);
+        assert_eq!(bucket.state.tat_ns.load(Ordering::Relaxed), tat_before);
     }
 
     #[test]
     fn configure_user_unlimited_fast_path_and_recompute_on_transition() {
         assert!(std::mem::align_of::<BucketShard>() >= 128);
         assert!(std::mem::size_of::<BucketShard>() >= 128);
+        assert_eq!(std::mem::align_of::<BucketConfig>(), 128);
+        assert_eq!(std::mem::align_of::<BucketState>(), 128);
+        assert_eq!(std::mem::size_of::<AtomicBucket>(), 256);
 
         let shaper = UserShaper::default();
         let limit = SpeedLimit {
@@ -1599,16 +1664,75 @@ mod tests {
         };
         shaper.configure_user("vip@test", 0, Some(limit));
         assert!(shaper.is_enabled());
-        let gen_before = shaper.generation();
+        let gen_before = shaper.shard_generation("plain@test");
 
         // Default level 0 is unlimited and "plain@test" has no bucket: fast-path no-op.
         shaper.configure_user("plain@test", 0, None);
         assert_eq!(shaper.bucket_count(), 1);
-        assert_eq!(shaper.generation(), gen_before);
+        assert_eq!(shaper.shard_generation("plain@test"), gen_before);
         assert!(shaper.is_enabled());
+
+        // Per-shard generation isolation: configuring a user in one shard does not
+        // bump generations of other shards, while apply_policy bumps all shards.
+        let mut other_key = String::new();
+        for i in 0..1000 {
+            let candidate = format!("other-{i}@test");
+            if UserShaper::shard_index(&candidate) != UserShaper::shard_index("vip@test") {
+                other_key = candidate;
+                break;
+            }
+        }
+        assert!(!other_key.is_empty());
+        let vip_gen = shaper.shard_generation("vip@test");
+        let other_gen = shaper.shard_generation(&other_key);
+        shaper.configure_user(
+            "vip@test",
+            0,
+            Some(SpeedLimit {
+                uplink_bps: 2_000_000,
+                downlink_bps: 2_000_000,
+                burst_bytes: 0,
+            }),
+        );
+        assert_eq!(shaper.shard_generation("vip@test"), vip_gen + 1);
+        assert_eq!(shaper.shard_generation(&other_key), other_gen);
+
+        shaper.apply_policy(&LevelPolicy::default(), &HashMap::new());
+        assert_eq!(shaper.shard_generation("vip@test"), vip_gen + 2);
+        assert_eq!(shaper.shard_generation(&other_key), other_gen + 1);
 
         // Transitioning the only shaped user to unlimited triggers recompute_enabled -> false.
         shaper.configure_user("vip@test", 0, None);
         assert!(!shaper.is_enabled());
+    }
+
+    #[test]
+    fn fixed_point_increment_matches_div_ceil_across_rates() {
+        let rates = [
+            1u64,
+            100,
+            10_000,
+            1_250_000,      // 10 Mbit/s
+            3_000_000,      // 24 Mbit/s
+            125_000_000,    // 1 Gbit/s
+            1_000_000_000,  // 8 Gbit/s
+            10_000_000_000, // 80 Gbit/s
+        ];
+        let sizes = [1usize, 64, 1024, 16 * 1024, 64 * 1024];
+        for rate in rates {
+            let fp32 = AtomicBucket::compute_ns_per_byte_fp32(rate);
+            assert!(fp32 > 0);
+            for bytes in sizes {
+                let exact =
+                    u64::try_from(((bytes as u128) * 1_000_000_000u128).div_ceil(rate as u128))
+                        .unwrap_or(u64::MAX);
+                let approx = AtomicBucket::compute_increment_ns(bytes, fp32);
+                assert!(
+                    approx >= exact && approx <= exact.saturating_add(1),
+                    "rate={rate}, bytes={bytes}: exact={exact}, approx={approx}"
+                );
+            }
+        }
+        assert_eq!(AtomicBucket::compute_ns_per_byte_fp32(0), 0);
     }
 }

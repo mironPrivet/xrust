@@ -132,11 +132,6 @@
       "expect": "accept",
       "effective": {
         "targetType": "unix"
-      },
-      "divergence": "reality-abstract-unix-target",
-      "rust": {
-        "expect": "reject",
-        "category": "value"
       }
     },
     {

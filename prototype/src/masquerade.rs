@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri};
 use rustls::ClientConfig;
@@ -29,6 +29,9 @@ use crate::tls_stream::TlsStream;
 use crate::xhttp_link::Outgoing;
 
 const CHUNK: usize = 32 * 1024;
+/// Ping-pong slab capacity (>= 2 * CHUNK) so steady-state file chunk reads
+/// reuse backing memory without per-chunk heap allocation or zero-fill.
+const FILE_SLAB_CAP: usize = 2 * CHUNK;
 const UPSTREAM: Duration = Duration::from_secs(30);
 /// Upstream connections a masquerade proxy keeps at once; Go's pooled
 /// transport never opens a handshake per visitor stream.
@@ -136,7 +139,11 @@ pub struct Proxy {
 /// A response body, read as it is sent.
 pub enum Body {
     Bytes(Bytes),
-    File(tokio::fs::File, u64),
+    File {
+        file: tokio::fs::File,
+        left: u64,
+        buf: BytesMut,
+    },
     /// The permit keeps the upstream slot until the visitor has the whole body.
     Upstream(
         hyper::body::Incoming,
@@ -148,16 +155,24 @@ impl Body {
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
         match self {
             Self::Bytes(data) => Ok((!data.is_empty()).then(|| std::mem::take(data))),
-            Self::File(file, left) => {
+            Self::File { file, left, buf } => {
                 if *left == 0 {
                     return Ok(None);
                 }
-                let mut data = BytesMut::zeroed(CHUNK.min(*left as usize));
-                let size = file.read(&mut data).await?;
+                let want = CHUNK.min(*left as usize);
+                buf.clear();
+                if buf.capacity() < want {
+                    let reserve = if *left as usize > CHUNK {
+                        FILE_SLAB_CAP
+                    } else {
+                        want
+                    };
+                    buf.reserve(reserve);
+                }
+                let size = file.read_buf(&mut (&mut *buf).limit(want)).await?;
                 ensure!(size != 0, "file shrank while being sent");
-                data.truncate(size);
                 *left -= size as u64;
-                Ok(Some(data.freeze()))
+                Ok(Some(buf.split_to(size).freeze()))
             }
             Self::Upstream(body, _) => {
                 use http_body::Body as _;
@@ -488,7 +503,11 @@ async fn files(root: &Path, request: &Request<()>) -> Result<Response<Body>> {
     if request.method() == Method::HEAD {
         return Ok(response.body(Body::Bytes(Bytes::new()))?);
     }
-    Ok(response.body(Body::File(open, size))?)
+    Ok(response.body(Body::File {
+        file: open,
+        left: size,
+        buf: BytesMut::new(),
+    })?)
 }
 
 /// Accepts any certificate, for `insecure`.
@@ -890,5 +909,40 @@ mod tests {
         assert_eq!(range("bytes=4-", 10), Some((4, 10)));
         assert_eq!(range("bytes=-3", 10), Some((7, 10)));
         assert_eq!(range("bytes=20-", 10), None);
+    }
+
+    #[tokio::test]
+    async fn file_body_streams_multi_chunk_and_ranges_via_slab() {
+        let root = std::env::temp_dir().join(format!("masq-slab-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let payload: Vec<u8> = (0..(3 * CHUNK + 137)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("blob.bin"), &payload).unwrap();
+
+        let masquerade = Masquerade::Files(root.clone());
+        let (status, got) = get(&masquerade, "/blob.bin").await;
+        assert_eq!(status, 200);
+        assert_eq!(got, payload);
+
+        let range_req = Request::get("https://site.test/blob.bin")
+            .header(
+                header::RANGE,
+                format!("bytes={}-{}", CHUNK - 10, 2 * CHUNK + 19),
+            )
+            .body(())
+            .unwrap();
+        let (_, body) = mpsc::channel(1);
+        let resp = masquerade
+            .serve(range_req, body, "127.0.0.1".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let mut resp_body = resp.into_body();
+        let mut slice = Vec::new();
+        while let Some(part) = resp_body.next().await.unwrap() {
+            slice.extend_from_slice(&part);
+        }
+        assert_eq!(slice, &payload[CHUNK - 10..=2 * CHUNK + 19]);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -811,6 +811,9 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
 
 const ONLINE_SHARDS: usize = 16;
 
+const _: () = assert!(ONLINE_SHARDS.is_power_of_two());
+const _: () = assert!(ONLINE_SHARDS <= u8::MAX as usize + 1);
+
 fn online_shard(email: &str) -> usize {
     (fnv1a(email.as_bytes()) as usize) & (ONLINE_SHARDS - 1)
 }
@@ -920,16 +923,21 @@ fn with_traffic_name<R>(kind: &str, tag: &str, direction: &str, with: impl FnOnc
 }
 
 /// The traffic counter of `kind`/`tag`, looked up (or registered) without
-/// allocating once it exists.
+/// allocating once it exists. Multi-stream user counters dynamically promote to
+/// sharded stripes once shared across concurrent sessions.
 fn traffic_counter(
     registry: &CounterRegistry,
     kind: &str,
     tag: &str,
     direction: &str,
 ) -> Arc<Counter> {
-    with_traffic_name(kind, tag, direction, |name| {
+    let counter = with_traffic_name(kind, tag, direction, |name| {
         registry.get_or_create(name, kind != "user")
-    })
+    });
+    if kind == "user" && Arc::strong_count(&counter) > 2 {
+        counter.enable_sharding();
+    }
+    counter
 }
 
 impl CounterRegistry {
@@ -1073,15 +1081,8 @@ pub struct OnlineGuard {
 
 impl Drop for OnlineGuard {
     fn drop(&mut self) {
-        let mut online = self.stats.online[self.shard]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let remove_user = online
-            .get_mut(self.email.as_ref())
-            .is_some_and(|user| user.ips.remove(&self.ip));
-        if remove_user {
-            online.remove(self.email.as_ref());
-        }
+        self.stats
+            .untrack_online(self.shard, self.email.as_ref(), self.ip);
     }
 }
 
@@ -1107,25 +1108,25 @@ const LIMITER_SHARDS: usize = 16;
 #[derive(Default)]
 pub struct UserConnLimiter {
     max_per_user: CachePadded<AtomicUsize>,
-    counts: [CachePadded<RwLock<HashMap<Arc<str>, Arc<AtomicUsize>>>>; LIMITER_SHARDS],
+    counts: [CachePadded<RwLock<HashMap<Arc<str>, Arc<CachePadded<AtomicUsize>>>>>; LIMITER_SHARDS],
 }
 
 /// RAII guard that decrements a user's active connection count on drop.
 pub struct ConnGuard {
-    counter: Option<Arc<AtomicUsize>>,
+    counter: Option<Arc<CachePadded<AtomicUsize>>>,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         if let Some(counter) = &self.counter {
-            counter.fetch_sub(1, Ordering::AcqRel);
+            counter.fetch_sub(1, Ordering::Release);
         }
     }
 }
 
 impl UserConnLimiter {
     #[inline]
-    fn shard(&self, user_key: &str) -> &RwLock<HashMap<Arc<str>, Arc<AtomicUsize>>> {
+    fn shard(&self, user_key: &str) -> &RwLock<HashMap<Arc<str>, Arc<CachePadded<AtomicUsize>>>> {
         &self.counts[(fnv1a(user_key.as_bytes()) as usize) & (LIMITER_SHARDS - 1)]
     }
 
@@ -1164,7 +1165,7 @@ impl UserConnLimiter {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(Arc::from(user_key))
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .or_insert_with(|| Arc::new(CachePadded(AtomicUsize::new(0))))
                 .clone()
         };
         let mut current = counter.load(Ordering::Acquire);
@@ -1271,6 +1272,54 @@ impl Traffic {
                 stats.prune_user_counters();
             }
         });
+    }
+
+    /// Tracks one online session inline without cloning `Arc<Traffic>` or `Arc<str>`.
+    /// The caller MUST invoke [`Self::untrack_online`] with the same `(shard, email, ip)`
+    /// when the session ends.
+    fn track_online_inline(&self, email: &str, ip: IpAddr, level: u32) -> Option<(u8, IpAddr)> {
+        if !self.policy.user_online_enabled(level) {
+            return None;
+        }
+        let ip = ip.to_canonical();
+        let local =
+            ip == IpAddr::from(Ipv4Addr::LOCALHOST) || ip == IpAddr::from(Ipv6Addr::LOCALHOST);
+        if email.is_empty() || local {
+            return None;
+        }
+        let time = now();
+        let shard = online_shard(email);
+        let mut online = self.online[shard].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(user) = online.get_mut(email) {
+            user.ips.add(ip, time);
+        } else {
+            let key: Arc<str> = Arc::from(email);
+            online.insert(
+                key.clone(),
+                OnlineUser {
+                    key,
+                    ips: OnlineIps::One(
+                        ip,
+                        OnlineIp {
+                            sessions: 1,
+                            last_seen: time,
+                        },
+                    ),
+                },
+            );
+        }
+        drop(online);
+        Some((shard as u8, ip))
+    }
+
+    fn untrack_online(&self, shard: usize, email: &str, ip: IpAddr) {
+        let mut online = self.online[shard].lock().unwrap_or_else(|e| e.into_inner());
+        let remove_user = online
+            .get_mut(email)
+            .is_some_and(|user| user.ips.remove(&ip));
+        if remove_user {
+            online.remove(email);
+        }
     }
 
     /// Counts one session of `email` from `ip` until the guard is dropped.
@@ -1414,16 +1463,28 @@ struct MeterInner {
     email_end: usize,
     inbound_end: usize,
     has_outbound: bool,
+    /// Precomputed `UserShaper` bucket shard index for `self.shaper_key()`.
+    shaper_shard: u8,
     /// The shaper/limiter key when the user has no email: its UUID.
     id_key: Option<Box<str>>,
-    /// Keeps the user online for as long as any clone of the meter lives.
-    _online: Option<OnlineGuard>,
+    /// Keeps the user online for as long as any clone of the meter lives,
+    /// stored inline and untracked in `Drop` via `self.stats` without an extra
+    /// `Arc<Traffic>` or `Arc<str>` refcount pair.
+    online: Option<(u8, IpAddr)>,
     up: OnceLock<Handles>,
     down: OnceLock<Handles>,
     bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
     shaper_miss_gen: AtomicU64,
     clash: Option<crate::api_clash::ClashConnectionHandle>,
     level: u32,
+}
+
+impl Drop for MeterInner {
+    fn drop(&mut self) {
+        if let Some((shard, ip)) = self.online {
+            self.stats.untrack_online(shard as usize, self.email(), ip);
+        }
+    }
 }
 
 /// The counters one direction of a session adds to: inbound, outbound, user.
@@ -1458,23 +1519,40 @@ const SHARDS: usize = crate::metrics::BYTE_SHARDS;
 #[derive(Default)]
 struct CounterShard(AtomicI64);
 
+/// Traffic byte counter padded to 128 bytes to prevent false sharing between
+/// adjacent user counters. Shared inbound/outbound counters start sharded across
+/// `SHARDS` cache-line-padded stripes; per-user counters start unsharded and
+/// lazily promote to sharded stripes when shared across concurrent sessions.
+#[repr(align(128))]
 pub struct Counter {
     value: AtomicI64,
-    shards: Option<Box<[CounterShard; SHARDS]>>,
+    shards: OnceLock<Box<[CounterShard; SHARDS]>>,
 }
 
 impl Counter {
     fn new(shared: bool) -> Self {
+        let shards = OnceLock::new();
+        if shared {
+            let _ = shards.set(Box::new(std::array::from_fn(|_| CounterShard::default())));
+        }
         Self {
             value: AtomicI64::new(0),
-            shards: shared.then(|| Box::new(std::array::from_fn(|_| CounterShard::default()))),
+            shards,
         }
     }
 
+    #[inline]
+    fn enable_sharding(&self) {
+        let _ = self
+            .shards
+            .get_or_init(|| Box::new(std::array::from_fn(|_| CounterShard::default())));
+    }
+
+    #[inline]
     fn add(&self, shard: usize, size: i64) {
         let counter = self
             .shards
-            .as_ref()
+            .get()
             .map_or(&self.value, |shards| &shards[shard & (SHARDS - 1)].0);
         counter.fetch_add(size, Relaxed);
     }
@@ -1483,19 +1561,22 @@ impl Counter {
 pub fn read_counter(counter: &Counter, reset: bool) -> i64 {
     let read = |value: &AtomicI64| {
         if reset {
-            value.swap(0, Relaxed)
+            if value.load(Relaxed) != 0 {
+                value.swap(0, Relaxed)
+            } else {
+                0
+            }
         } else {
             value.load(Relaxed)
         }
     };
-    counter.shards.as_ref().map_or_else(
-        || read(&counter.value),
-        |shards| {
-            shards
-                .iter()
-                .fold(0_i64, |total, shard| total.saturating_add(read(&shard.0)))
-        },
-    )
+    let mut total = read(&counter.value);
+    if let Some(shards) = counter.shards.get() {
+        for shard in shards.iter() {
+            total = total.saturating_add(read(&shard.0));
+        }
+    }
+    total
 }
 
 impl Meter {
@@ -1529,8 +1610,10 @@ impl Meter {
         ip: IpAddr,
         level: u32,
     ) -> Self {
-        let online = stats.track_online_level(email, ip, level);
+        let online = stats.track_online_inline(email, ip, level);
         let id_key = (email.is_empty() && !id.is_nil()).then(|| id.to_string().into_boxed_str());
+        let shaper_shard =
+            crate::shaper::UserShaper::shard_index(id_key.as_deref().unwrap_or(email)) as u8;
         let outbound_len = outbound.map_or(0, str::len);
         let mut names = String::with_capacity(email.len() + inbound.len() + outbound_len);
         names.push_str(email);
@@ -1542,8 +1625,9 @@ impl Meter {
             email_end: email.len(),
             inbound_end: email.len() + inbound.len(),
             has_outbound: outbound.is_some(),
+            shaper_shard,
             id_key,
-            _online: online,
+            online,
             up: OnceLock::new(),
             down: OnceLock::new(),
             bucket: OnceLock::new(),
@@ -1596,7 +1680,10 @@ impl Meter {
         if !inner.stats.shaper.is_enabled() {
             return None;
         }
-        let shaper_gen = inner.stats.shaper.generation();
+        let shaper_gen = inner
+            .stats
+            .shaper
+            .shard_generation_by_index(inner.shaper_shard as usize);
         if inner.shaper_miss_gen.load(Relaxed) == shaper_gen {
             return None;
         }
@@ -1680,6 +1767,12 @@ impl Meter {
     }
 }
 
+/// Local byte accumulation threshold before flushing `Metered<T>` traffic
+/// updates to shared atomic counters. Pending bytes also flush immediately on
+/// `Poll::Pending`, EOF, error, `poll_flush`, `poll_shutdown`, `into_parts`,
+/// `into_split`, and `Drop`.
+const METER_FLUSH_THRESHOLD: usize = 256 * 1024;
+
 pub struct Metered<T> {
     inner: T,
     meter: Meter,
@@ -1687,6 +1780,14 @@ pub struct Metered<T> {
     read_sleeping: bool,
     write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     write_sleeping: bool,
+    pending_read: usize,
+    pending_write: usize,
+}
+
+impl<T> Drop for Metered<T> {
+    fn drop(&mut self) {
+        self.flush_pending();
+    }
 }
 
 impl<T> Metered<T> {
@@ -1698,7 +1799,31 @@ impl<T> Metered<T> {
             read_sleeping: false,
             write_sleep: None,
             write_sleeping: false,
+            pending_read: 0,
+            pending_write: 0,
         }
+    }
+
+    #[inline]
+    fn flush_pending_read(&mut self) {
+        if self.pending_read > 0 {
+            let n = std::mem::take(&mut self.pending_read);
+            self.meter.add(n, false);
+        }
+    }
+
+    #[inline]
+    fn flush_pending_write(&mut self) {
+        if self.pending_write > 0 {
+            let n = std::mem::take(&mut self.pending_write);
+            self.meter.add(n, true);
+        }
+    }
+
+    #[inline]
+    fn flush_pending(&mut self) {
+        self.flush_pending_read();
+        self.flush_pending_write();
     }
 
     pub fn inner(&self) -> &T {
@@ -1709,8 +1834,18 @@ impl<T> Metered<T> {
         &self.meter
     }
 
-    pub fn into_parts(self) -> (T, Meter) {
-        (self.inner, self.meter)
+    pub fn into_parts(mut self) -> (T, Meter) {
+        self.flush_pending();
+        // Drop armed timers before suppressing `Drop` via `ManuallyDrop`.
+        self.read_sleep = None;
+        self.write_sleep = None;
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop::drop` will not run
+        // and no field will be double-dropped. `read_sleep` and `write_sleep` are
+        // already `None` and `pending_read`/`pending_write` have been flushed.
+        let inner = unsafe { std::ptr::read(&this.inner) };
+        let meter = unsafe { std::ptr::read(&this.meter) };
+        (inner, meter)
     }
 }
 
@@ -1721,10 +1856,11 @@ impl Metered<Box<dyn crate::backend::Tunnel>> {
         Metered<Box<dyn AsyncRead + Unpin + Send>>,
         Metered<Box<dyn AsyncWrite + Unpin + Send>>,
     ) {
-        let (read, write) = crate::split_boxed_tunnel(self.inner);
+        let (inner, meter) = self.into_parts();
+        let (read, write) = crate::split_boxed_tunnel(inner);
         (
-            Metered::new(read, self.meter.clone()),
-            Metered::new(write, self.meter),
+            Metered::new(read, meter.clone()),
+            Metered::new(write, meter),
         )
     }
 }
@@ -1745,6 +1881,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         if this.meter.is_clash_cancelled() {
+            this.flush_pending_read();
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "connection closed by Clash API",
@@ -1754,6 +1891,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
             if let Some(sleep) = this.read_sleep.as_mut()
                 && sleep.as_mut().poll(cx).is_pending()
             {
+                this.flush_pending_read();
                 return Poll::Pending;
             }
             this.read_sleeping = false;
@@ -1793,14 +1931,27 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
             (result, n)
         };
 
-        if read_bytes > 0 {
-            this.meter.add(read_bytes, false);
-            if let Some(bucket) = bucket {
-                let wait = bucket.reserve(read_bytes, false);
-                if !wait.is_zero() {
-                    arm_sleep(&mut this.read_sleep, wait);
-                    this.read_sleeping = true;
+        match &result {
+            Poll::Ready(Ok(())) => {
+                if read_bytes > 0 {
+                    this.pending_read = this.pending_read.saturating_add(read_bytes);
+                    if let Some(bucket) = bucket {
+                        let wait = bucket.reserve(read_bytes, false);
+                        if !wait.is_zero() {
+                            arm_sleep(&mut this.read_sleep, wait);
+                            this.read_sleeping = true;
+                        }
+                    }
+                    if this.pending_read >= METER_FLUSH_THRESHOLD {
+                        this.flush_pending_read();
+                    }
+                } else {
+                    // EOF (or 0-byte read): flush any accumulated bytes immediately.
+                    this.flush_pending_read();
                 }
+            }
+            Poll::Pending | Poll::Ready(Err(_)) => {
+                this.flush_pending_read();
             }
         }
         result
@@ -1815,6 +1966,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         if this.meter.is_clash_cancelled() {
+            this.flush_pending_write();
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "connection closed by Clash API",
@@ -1824,6 +1976,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
             if let Some(sleep) = this.write_sleep.as_mut()
                 && sleep.as_mut().poll(cx).is_pending()
             {
+                this.flush_pending_write();
                 return Poll::Pending;
             }
             this.write_sleeping = false;
@@ -1835,27 +1988,37 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
             _ => bytes,
         };
         let result = Pin::new(&mut this.inner).poll_write(cx, to_write);
-        if let Poll::Ready(Ok(size)) = result
-            && size > 0
-        {
-            this.meter.add(size, true);
-            if let Some(bucket) = bucket {
-                let wait = bucket.reserve(size, true);
-                if !wait.is_zero() {
-                    arm_sleep(&mut this.write_sleep, wait);
-                    this.write_sleeping = true;
+        match result {
+            Poll::Ready(Ok(size)) if size > 0 => {
+                this.pending_write = this.pending_write.saturating_add(size);
+                if let Some(bucket) = bucket {
+                    let wait = bucket.reserve(size, true);
+                    if !wait.is_zero() {
+                        arm_sleep(&mut this.write_sleep, wait);
+                        this.write_sleeping = true;
+                    }
                 }
+                if this.pending_write >= METER_FLUSH_THRESHOLD {
+                    this.flush_pending_write();
+                }
+            }
+            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) | Poll::Pending => {
+                this.flush_pending_write();
             }
         }
         result
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.flush_pending();
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.flush_pending();
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -2831,6 +2994,133 @@ mod tests {
                 .counts
                 .iter()
                 .all(|shard| shard.read().unwrap().is_empty())
+        );
+    }
+
+    #[test]
+    fn counter_is_cache_line_padded_and_promotes_multi_stream_user_losslessly() {
+        assert_eq!(std::mem::align_of::<Counter>(), 128);
+        assert_eq!(std::mem::size_of::<Counter>(), 128);
+
+        let stats = Arc::new(Traffic::default());
+        let s1 = session(&stats, "multi@test", "198.51.100.1");
+        s1.add(100, true);
+        {
+            let up = stats
+                .counters
+                .get("user>>>multi@test>>>traffic>>>uplink")
+                .unwrap();
+            // Single stream keeps the counter unsharded.
+            assert!(up.shards.get().is_none());
+            assert_eq!(read_counter(&up, false), 100);
+        }
+
+        // Concurrent second session promotes the user counter to sharded stripes without losing prior bytes.
+        let s2 = session(&stats, "multi@test", "198.51.100.2");
+        s2.add(250, true);
+        let up = stats
+            .counters
+            .get("user>>>multi@test>>>traffic>>>uplink")
+            .unwrap();
+        assert!(up.shards.get().is_some());
+        assert_eq!(read_counter(&up, true), 350);
+        assert_eq!(read_counter(&up, false), 0);
+
+        // Concurrent adds + resets across threads after promotion keep every byte.
+        let finished = AtomicUsize::new(0);
+        let mut collected = 0i64;
+        thread::scope(|scope| {
+            for shard in 0..SHARDS {
+                let up = &up;
+                let finished = &finished;
+                scope.spawn(move || {
+                    for _ in 0..2_000 {
+                        up.add(shard, 13);
+                    }
+                    finished.fetch_add(1, Relaxed);
+                });
+            }
+            while finished.load(Relaxed) != SHARDS {
+                collected += read_counter(&up, true);
+                thread::yield_now();
+            }
+        });
+        collected += read_counter(&up, true);
+        assert_eq!(collected, SHARDS as i64 * 2_000 * 13);
+        drop(s1);
+        drop(s2);
+    }
+
+    #[tokio::test]
+    async fn metered_batches_until_threshold_and_flushes_on_flush_eof_into_parts_and_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let stats = Arc::new(Traffic::default());
+
+        // 1. Write batching: small writes stay pending until flush/shutdown/threshold.
+        let (writer, mut reader) = tokio::io::duplex(512 * 1024);
+        let drain = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            while reader.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+        let meter = session(&stats, "batch@test", "198.51.100.5");
+        let mut metered = Metered::new(writer, meter);
+
+        let small = vec![1u8; 4096];
+        metered.write_all(&small).await.unwrap();
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "batch@test", "uplink", false),
+            None
+        );
+
+        // poll_flush flushes accumulated write bytes immediately.
+        metered.flush().await.unwrap();
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "batch@test", "uplink", false),
+            Some(4096)
+        );
+
+        // Crossing 256 KiB flushes automatically without needing flush/Pending/drop.
+        let big = vec![2u8; METER_FLUSH_THRESHOLD];
+        metered.write_all(&big).await.unwrap();
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "batch@test", "uplink", false),
+            Some((4096 + METER_FLUSH_THRESHOLD) as i64)
+        );
+
+        // into_parts flushes any remaining pending bytes before disassembling.
+        metered.write_all(&small).await.unwrap();
+        let (_inner, _meter) = metered.into_parts();
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "batch@test", "uplink", false),
+            Some((8192 + METER_FLUSH_THRESHOLD) as i64)
+        );
+        drain.abort();
+
+        // 2. Read batching: flushes on EOF and on Drop.
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        tx.write_all(&[3u8; 1024]).await.unwrap();
+        drop(tx);
+        let meter_r = session(&stats, "batch-r@test", "198.51.100.6");
+        let mut metered_r = Metered::new(rx, meter_r);
+        let mut out = vec![0u8; 2048];
+        let n = metered_r.read(&mut out).await.unwrap();
+        assert_eq!(n, 1024);
+        // Drop flushes pending read bytes even before reading EOF.
+        drop(metered_r);
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "batch-r@test", "downlink", false),
+            Some(1024)
         );
     }
 }

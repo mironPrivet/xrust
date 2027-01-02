@@ -1,7 +1,6 @@
 //! Hysteria 2 outbound, following Xray's `proxy/hysteria` client: one QUIC
 //! connection to the server carries every TCP stream and UDP session.
 
-use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{
@@ -12,15 +11,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::hysteria::{
-    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, RawDatagram,
-    STATUS_AUTH_OK, encode_whole, padding, put_padding, put_varint,
+    Defragmenter, FRAME_TCP_REQUEST, FragmentEncoder, MAX_ADDRESS, MAX_PADDING, RawDatagram,
+    STATUS_AUTH_OK, encode_whole, padding, put_padding, put_varint, read_varint_slice,
 };
 use crate::quic::{self, Congestion, Params};
 use crate::routing::{Router, Target};
@@ -69,7 +68,7 @@ struct Connection {
     _http: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     /// Whether the server relays UDP.
     udp: bool,
-    sessions: Mutex<HashMap<u32, Inbox>>,
+    sessions: Mutex<quic::FastIntMap<u32, Inbox>>,
     next_session: AtomicU32,
 }
 
@@ -199,11 +198,13 @@ impl Outbound {
         let connection = self.connection(router).await?;
         let (mut send, receive) = connection.quic.open_bi().await?;
         let address = target.authority();
-        let mut request = BytesMut::with_capacity(6 + address.len() + 512);
-        put_varint(&mut request, FRAME_TCP_REQUEST);
-        put_varint(&mut request, address.len() as u64);
-        request.put_slice(address.as_bytes());
-        put_padding(&mut request, 64, 512);
+        let request = quic::with_tx_slab(16 + address.len() + 512, |buf| {
+            put_varint(buf, FRAME_TCP_REQUEST);
+            put_varint(buf, address.len() as u64);
+            buf.put_slice(address.as_bytes());
+            put_padding(buf, 64, 512);
+            buf.split().freeze()
+        });
         send.write_all(&request).await?;
         Ok(Stream {
             send,
@@ -438,24 +439,13 @@ impl Session {
             self.last_target = Some((target.clone(), authority));
         }
         let address = self.last_target.as_ref().unwrap().1.as_str();
-        self.next_packet = self.next_packet.wrapping_add(1).max(1);
         if let Some(whole) = encode_whole(self.id, address, data, limit) {
             self.connection.quic.send_datagram_wait(whole).await?;
             return Ok(());
         }
-        let datagram = Datagram {
-            session: self.id,
-            packet: 0,
-            fragment: 0,
-            count: 1,
-            address: address.to_owned(),
-            data: Bytes::copy_from_slice(data),
-        };
-        for part in datagram.fragments(limit, self.next_packet) {
-            self.connection
-                .quic
-                .send_datagram_wait(part.encode())
-                .await?;
+        self.next_packet = self.next_packet.wrapping_add(1).max(1);
+        for part in FragmentEncoder::new(self.id, self.next_packet, address, data, limit) {
+            self.connection.quic.send_datagram_wait(part).await?;
         }
         Ok(())
     }
@@ -480,21 +470,10 @@ pub struct Stream {
 
 /// The length of the response header at the front of `data`, once all there.
 fn response_length(data: &[u8]) -> Result<Option<usize>> {
-    let varint = |at: usize| -> Option<(u64, usize)> {
-        let first = *data.get(at)?;
-        let length = 1 << (first >> 6);
-        let bytes = data.get(at..at + length)?;
-        let value = bytes[1..]
-            .iter()
-            .fold(u64::from(first & 0x3f), |value, &byte| {
-                value << 8 | u64::from(byte)
-            });
-        Some((value, at + length))
-    };
     let Some(&status) = data.first() else {
         return Ok(None);
     };
-    let Some((message, at)) = varint(1) else {
+    let Some((message, at)) = read_varint_slice(data, 1) else {
         return Ok(None);
     };
     ensure!(message <= MAX_MESSAGE, "invalid Hysteria message length");
@@ -507,7 +486,7 @@ fn response_length(data: &[u8]) -> Result<Option<usize>> {
         "Hysteria server refused: {}",
         String::from_utf8_lossy(text)
     );
-    let Some((filler, at)) = varint(end) else {
+    let Some((filler, at)) = read_varint_slice(data, end) else {
         return Ok(None);
     };
     ensure!(filler <= MAX_PADDING, "invalid Hysteria padding length");
@@ -530,13 +509,40 @@ impl AsyncRead for Stream {
                 cx,
                 &mut read
             ))?;
-            if read.filled().is_empty() {
+            let filled = read.filled();
+            if filled.is_empty() {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }
-            header.extend_from_slice(read.filled());
+            if header.is_empty() {
+                if let Some(length) = response_length(filled).map_err(io::Error::other)? {
+                    this.response = None;
+                    let trailing = &filled[length..];
+                    if !trailing.is_empty() {
+                        let copied = trailing.len().min(buffer.remaining());
+                        buffer.put_slice(&trailing[..copied]);
+                        if copied < trailing.len() {
+                            this.early = Bytes::copy_from_slice(&trailing[copied..]);
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                    break;
+                }
+                header.extend_from_slice(filled);
+                continue;
+            }
+            header.extend_from_slice(filled);
             if let Some(length) = response_length(header).map_err(io::Error::other)? {
-                this.early = Bytes::copy_from_slice(&header[length..]);
-                this.response = None;
+                let header = this.response.take().unwrap();
+                let trailing = &header[length..];
+                if !trailing.is_empty() {
+                    let copied = trailing.len().min(buffer.remaining());
+                    buffer.put_slice(&trailing[..copied]);
+                    if copied < trailing.len() {
+                        this.early = Bytes::from(header).slice(length + copied..);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                break;
             }
         }
         if !this.early.is_empty() {

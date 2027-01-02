@@ -83,7 +83,7 @@ impl Settings {
 }
 
 /// The header block and whatever arrived after it.
-async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(String, Vec<u8>)> {
+async fn read_head(stream: &mut (dyn AsyncRead + Unpin + Send)) -> Result<(String, Vec<u8>)> {
     let mut data = Vec::with_capacity(1024);
     let mut scan_from = 0usize;
     loop {
@@ -134,14 +134,22 @@ fn upgrades(head: &str) -> bool {
 
 /// The server's side. The address is the client a trusted proxy names.
 pub async fn accept<S>(
-    mut stream: S,
+    stream: S,
     settings: &Settings,
     trusted_forwarding_headers: &[String],
-) -> Result<(Prefixed<S>, Option<IpAddr>)>
+) -> Result<(Prefixed, Option<IpAddr>)>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (head, rest) = read_head(&mut stream).await?;
+    accept_boxed(Box::new(stream), settings, trusted_forwarding_headers).await
+}
+
+pub(crate) async fn accept_boxed(
+    mut stream: Box<dyn crate::backend::Tunnel>,
+    settings: &Settings,
+    trusted_forwarding_headers: &[String],
+) -> Result<(Prefixed, Option<IpAddr>)> {
+    let (head, rest) = read_head(&mut *stream).await?;
     let mut lines = head.split("\r\n");
     let mut request = lines.next().unwrap_or_default().split(' ');
     let (method, target) = (request.next(), request.next().unwrap_or_default());
@@ -214,19 +222,23 @@ where
     response.push_str("\r\n");
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
-    Ok((Prefixed::new(rest, stream), forwarded))
+    Ok((Prefixed::from_boxed(rest, stream), forwarded))
 }
 
 /// The client's side. `host` is the name to ask for when the settings give none.
-pub async fn connect<S>(
-    mut stream: S,
+pub async fn connect<S>(stream: S, settings: &Settings, host: &str, agent: &str) -> Result<Prefixed>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    connect_boxed(Box::new(stream), settings, host, agent).await
+}
+
+pub(crate) async fn connect_boxed(
+    mut stream: Box<dyn crate::backend::Tunnel>,
     settings: &Settings,
     host: &str,
     agent: &str,
-) -> Result<Prefixed<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+) -> Result<Prefixed> {
     let host = if settings.host.is_empty() {
         host
     } else {
@@ -276,14 +288,14 @@ where
     request.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
-    let (head, rest) = read_head(&mut stream).await?;
+    let (head, rest) = read_head(&mut *stream).await?;
     if head.split(' ').nth(1) != Some("101") || !upgrades(&head) {
         bail!(
             "HTTPUpgrade refused: {}",
             head.split("\r\n").next().unwrap_or_default()
         );
     }
-    Ok(Prefixed::new(rest, stream))
+    Ok(Prefixed::from_boxed(rest, stream))
 }
 
 #[cfg(test)]

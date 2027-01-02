@@ -9,7 +9,8 @@ mod imp {
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
 
-    const LOCAL_PIPE_LIMIT: usize = 8;
+    const LOCAL_PIPE_LIMIT: usize = 4;
+    const LOCAL_BIG_PIPE_LIMIT: usize = 2;
     const POOL_SHARDS: usize = 8;
     const GLOBAL_PIPE_CAP: usize = 512;
     /// Go's maxSpliceSize: the most one splice asks for, and the capacity of a busy pipe.
@@ -36,6 +37,7 @@ mod imp {
 
     thread_local! {
         static LOCAL_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+        static LOCAL_BIG_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
         static THREAD_SHARD: usize = NEXT_THREAD_SHARD.fetch_add(1, Relaxed) & (POOL_SHARDS - 1);
     }
 
@@ -144,21 +146,30 @@ mod imp {
     struct Lease {
         pipe: Option<Pipe>,
         pending: usize,
-        /// Bytes carried since the last attempt to grow the pipe.
-        carried: usize,
     }
 
     impl Lease {
-        fn acquire() -> io::Result<Self> {
-            let local = LOCAL_PIPES
-                .try_with(|pool| pool.borrow_mut().pop())
-                .ok()
-                .flatten();
-            let reused = local.or_else(|| {
-                let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                SHARD_POOLS[shard].lock().unwrap().pop()
-            });
-            let pipe = match reused {
+        fn acquire(prefer_big: bool) -> io::Result<Self> {
+            let local_big = if prefer_big {
+                LOCAL_BIG_PIPES
+                    .try_with(|pool| pool.borrow_mut().pop())
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let reused = local_big
+                .or_else(|| {
+                    LOCAL_PIPES
+                        .try_with(|pool| pool.borrow_mut().pop())
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+                    SHARD_POOLS[shard].lock().unwrap().pop()
+                });
+            let mut pipe = match reused {
                 Some(pipe) => pipe,
                 None => {
                     let slot = PipeSlot::acquire(&OPEN, max_open_pipes())?;
@@ -183,18 +194,24 @@ mod imp {
                     }
                 }
             };
+            if prefer_big && pipe.big.is_none() {
+                pipe.grow();
+            }
             Ok(Self {
                 pipe: Some(pipe),
                 pending: 0,
-                carried: 0,
             })
         }
 
-        fn record(&mut self, size: usize) {
-            self.carried = self.carried.saturating_add(size);
-            if self.carried >= GROW_AFTER {
-                self.carried = 0;
-                self.pipe.as_mut().expect("active splice pipe").grow();
+        fn grow(&mut self) {
+            if let Some(pipe) = self.pipe.as_mut() {
+                pipe.grow();
+            }
+        }
+
+        fn shrink(&mut self) {
+            if let Some(pipe) = self.pipe.as_mut() {
+                pipe.shrink();
             }
         }
 
@@ -225,25 +242,47 @@ mod imp {
         fn drop(&mut self) {
             // Cancellation can leave payload in the pipe. Close that pipe to keep
             // data from different connections isolated.
-            if self.pending == 0 && self.pipe.as_mut().is_some_and(Pipe::shrink) {
-                let pipe = self.pipe.take().expect("active splice pipe");
-                let returned = LOCAL_PIPES.try_with(|pool| {
+            if self.pending != 0 {
+                return;
+            }
+            let Some(mut pipe) = self.pipe.take() else {
+                return;
+            };
+            if pipe.big.is_some() && BIG.load(Relaxed) < BIG_PIPES {
+                let returned = LOCAL_BIG_PIPES.try_with(|pool| {
                     let mut pool = pool.borrow_mut();
-                    if pool.len() < LOCAL_PIPE_LIMIT {
+                    if pool.len() < LOCAL_BIG_PIPE_LIMIT {
                         pool.push(pipe);
                         None
                     } else {
                         Some(pipe)
                     }
                 });
-                if let Ok(Some(pipe)) = returned {
-                    let cap = global_shard_limit();
-                    if cap > 0 {
-                        let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                        let mut pool = SHARD_POOLS[shard].lock().unwrap();
-                        if pool.len() < cap {
-                            pool.push(pipe);
-                        }
+                match returned {
+                    Ok(None) => return,
+                    Ok(Some(p)) => pipe = p,
+                    Err(_) => return,
+                }
+            }
+            if !pipe.shrink() {
+                return;
+            }
+            let returned = LOCAL_PIPES.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < LOCAL_PIPE_LIMIT {
+                    pool.push(pipe);
+                    None
+                } else {
+                    Some(pipe)
+                }
+            });
+            if let Ok(Some(pipe)) = returned {
+                let cap = global_shard_limit();
+                if cap > 0 {
+                    let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+                    let mut pool = SHARD_POOLS[shard].lock().unwrap();
+                    if pool.len() < cap {
+                        pool.push(pipe);
                     }
                 }
             }
@@ -303,54 +342,56 @@ mod imp {
         shaper: Option<(&crate::state::Meter, bool)>,
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
-        let mut lease = match Lease::acquire() {
-            Ok(lease) => lease,
-            Err(_) => return Ok(Transfer::Buffered(Vec::new())),
-        };
-        let pipe_in = lease.pipe().write.as_raw_fd();
-        let pipe_out = lease.pipe().read.as_raw_fd();
+        let mut carried = 0usize;
+        let mut want_big = false;
+        let input_fd = input.as_raw_fd();
+        let output_fd = output.as_raw_fd();
         loop {
-            let chunk = shaper
+            input.readable().await?;
+            let initial_chunk = shaper
                 .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
                 .map_or(CHUNK, |limit| limit.min(CHUNK));
-            if chunk <= SMALL {
-                lease.carried = 0;
-                if let Some(pipe) = lease.pipe.as_mut() {
-                    pipe.shrink();
-                }
+            if initial_chunk <= SMALL {
+                carried = 0;
+                want_big = false;
             }
-            let n = input
-                .async_io(Interest::READABLE, || {
-                    move_bytes(input.as_raw_fd(), pipe_in, chunk)
-                })
-                .await;
-            lease.pending = match n {
-                Ok(0) => return Ok(Transfer::Complete),
-                Ok(size) => size,
-                Err(error) if unsupported(&error) => return Ok(Transfer::Buffered(Vec::new())),
-                Err(error) => return Err(error),
+            let mut lease = match Lease::acquire(want_big && initial_chunk > SMALL) {
+                Ok(lease) => lease,
+                Err(_) => return Ok(Transfer::Buffered(Vec::new())),
             };
-            let moved = lease.pending;
+            let pipe_in = lease.pipe().write.as_raw_fd();
+            let pipe_out = lease.pipe().read.as_raw_fd();
             let mut burst = 0usize;
-            while lease.pending != 0 {
-                let n = output
-                    .async_io(Interest::WRITABLE, || {
-                        move_bytes(pipe_out, output.as_raw_fd(), lease.pending)
-                    })
-                    .await;
-                let size = match n {
+            loop {
+                let chunk = shaper
+                    .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
+                    .map_or(CHUNK, |limit| limit.min(CHUNK));
+                if chunk <= SMALL {
+                    carried = 0;
+                    want_big = false;
+                    lease.shrink();
+                }
+                let n = input.try_io(Interest::READABLE, || move_bytes(input_fd, pipe_in, chunk));
+                lease.pending = match n {
                     Ok(0) => {
                         if burst != 0 {
                             written(burst);
                         }
-                        return Err(ErrorKind::WriteZero.into());
+                        return Ok(Transfer::Complete);
                     }
                     Ok(size) => size,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        drop(lease);
+                        break;
+                    }
                     Err(error) if unsupported(&error) => {
                         if burst != 0 {
                             written(burst);
                         }
-                        return Ok(Transfer::Buffered(lease.drain()?));
+                        return Ok(Transfer::Buffered(Vec::new()));
                     }
                     Err(error) => {
                         if burst != 0 {
@@ -359,19 +400,70 @@ mod imp {
                         return Err(error);
                     }
                 };
-                lease.pending -= size;
-                burst += size;
-                if chunk > SMALL {
-                    lease.record(size);
+                let moved = lease.pending;
+                while lease.pending != 0 {
+                    let n = match output.try_io(Interest::WRITABLE, || {
+                        move_bytes(pipe_out, output_fd, lease.pending)
+                    }) {
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            if burst != 0 {
+                                written(burst);
+                                burst = 0;
+                            }
+                            output
+                                .async_io(Interest::WRITABLE, || {
+                                    move_bytes(pipe_out, output_fd, lease.pending)
+                                })
+                                .await
+                        }
+                        other => other,
+                    };
+                    let size = match n {
+                        Ok(0) => {
+                            if burst != 0 {
+                                written(burst);
+                            }
+                            return Err(ErrorKind::WriteZero.into());
+                        }
+                        Ok(size) => size,
+                        Err(error) if unsupported(&error) => {
+                            if burst != 0 {
+                                written(burst);
+                            }
+                            return Ok(Transfer::Buffered(lease.drain()?));
+                        }
+                        Err(error) => {
+                            if burst != 0 {
+                                written(burst);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    lease.pending -= size;
+                    burst += size;
+                    if chunk > SMALL {
+                        carried = carried.saturating_add(size);
+                        if carried >= GROW_AFTER {
+                            carried = 0;
+                            want_big = true;
+                            lease.grow();
+                        }
+                    }
                 }
-            }
-            if burst != 0 {
-                written(burst);
-            }
-            if let Some((meter, uplink)) = shaper {
-                let wait = meter.reserve_shape(moved, uplink);
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
+                if burst >= CHUNK {
+                    written(burst);
+                    burst = 0;
+                }
+                if let Some((meter, uplink)) = shaper {
+                    let wait = meter.reserve_shape(moved, uplink);
+                    if !wait.is_zero() {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        drop(lease);
+                        tokio::time::sleep(wait).await;
+                        break;
+                    }
                 }
             }
         }
@@ -480,20 +572,113 @@ mod imp {
 
         // 1 MiB pipes (Go's) cost a tenth of the syscalls, but the kernel gives a user without
         // CAP_SYS_RESOURCE room for only 64 of them; pipes created past that hold 8 KiB.
-        // So only a pipe that carries bulk data grows, and it shrinks before being reused.
+        // So only a pipe that carries bulk data grows, and idle big pipes are cached in a small
+        // thread-local pool before shrinking back to SMALL.
         #[test]
         fn only_a_busy_pipe_grows_to_the_go_size() -> io::Result<()> {
+            LOCAL_BIG_PIPES.with(|pool| pool.borrow_mut().clear());
             let capacity = |lease: &Lease| unsafe {
                 libc::fcntl(lease.pipe().write.as_raw_fd(), libc::F_GETPIPE_SZ)
             };
-            let mut lease = Lease::acquire()?;
+            let mut lease = Lease::acquire(false)?;
             assert_eq!(capacity(&lease), 64 * 1024);
-            lease.record(GROW_AFTER - 1);
-            assert_eq!(capacity(&lease), 64 * 1024);
-            lease.record(1);
+            lease.grow();
             assert_eq!(capacity(&lease), 1 << 20);
-            assert!(lease.pipe.as_mut().unwrap().shrink());
-            assert_eq!(capacity(&lease), 64 * 1024);
+            let big_fd = lease.pipe().write.as_raw_fd();
+            drop(lease);
+            // Re-acquiring with prefer_big reuses the parked 1 MiB pipe without shrinking.
+            let mut reused = Lease::acquire(true)?;
+            assert_eq!(reused.pipe().write.as_raw_fd(), big_fd);
+            assert_eq!(capacity(&reused), 1 << 20);
+            reused.shrink();
+            assert_eq!(capacity(&reused), 64 * 1024);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn idle_copy_shaped_releases_lease_and_reuses_pipe_across_flows() -> io::Result<()> {
+            LOCAL_PIPES.with(|pool| pool.borrow_mut().clear());
+            LOCAL_BIG_PIPES.with(|pool| pool.borrow_mut().clear());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+
+            let (mut client1, (input1, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let (mut output1, (mut origin1, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let relay1 = tokio::spawn(async move {
+                let mut total = 0usize;
+                let res = copy_shaped(&input1, &output1, None, |n| total += n).await?;
+                assert!(matches!(res, Transfer::Complete));
+                output1.shutdown().await?;
+                Ok::<_, io::Error>(total)
+            });
+
+            // While flow 1 is idle before receiving any data, it must not hold a pipe lease
+            // (a spurious initial epoll readability wake-up may acquire and immediately return one).
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(LOCAL_PIPES.with(|pool| pool.borrow().len()) <= 1);
+
+            // Send one burst and verify flow 1 returns its lease to LOCAL_PIPES once idle again.
+            client1.write_all(b"hello").await?;
+            let mut buf = [0u8; 5];
+            origin1.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"hello");
+            for _ in 0..8 {
+                if LOCAL_PIPES.with(|pool| pool.borrow().len()) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                LOCAL_PIPES.with(|pool| pool.borrow().len()),
+                1,
+                "idle splice flow must release its pipe lease on WouldBlock"
+            );
+            let pipe_fd_after_flow1 =
+                LOCAL_PIPES.with(|pool| pool.borrow().last().unwrap().write.as_raw_fd());
+
+            // Flow 2 runs while flow 1 is still open and idle, reusing the released pipe.
+            let (mut client2, (input2, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let (mut output2, (mut origin2, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let relay2 = tokio::spawn(async move {
+                let mut total = 0usize;
+                let res = copy_shaped(&input2, &output2, None, |n| total += n).await?;
+                assert!(matches!(res, Transfer::Complete));
+                output2.shutdown().await?;
+                Ok::<_, io::Error>(total)
+            });
+            client2.write_all(b"world").await?;
+            origin2.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"world");
+            for _ in 0..8 {
+                if LOCAL_PIPES.with(|pool| pool.borrow().len()) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(LOCAL_PIPES.with(|pool| pool.borrow().len()), 1);
+            assert_eq!(
+                LOCAL_PIPES.with(|pool| pool.borrow().last().unwrap().write.as_raw_fd()),
+                pipe_fd_after_flow1,
+                "second flow should reuse the released pipe instead of allocating another"
+            );
+
+            // Flow 1 resumes cleanly after releasing its lease.
+            client1.write_all(b"!").await?;
+            let mut one = [0u8; 1];
+            origin1.read_exact(&mut one).await?;
+            assert_eq!(&one, b"!");
+
+            client1.shutdown().await?;
+            client2.shutdown().await?;
+            assert_eq!(relay1.await.unwrap()?, 6);
+            assert_eq!(relay2.await.unwrap()?, 5);
             Ok(())
         }
 

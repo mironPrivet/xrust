@@ -36,7 +36,11 @@
 
 ### Производительность и оптимизации
 
-- Оптимизирована работа с TLS, HTTP/2 (XHTTP/gRPC), WebSocket, `splice(2)` и буферами — кратно меньшее потребление RAM (13–30 MiB против 49–162 MiB у Go Xray), меньше нагрузка на CPU и выше скорость установки соединений (`conn/s`). Подробные замеры и расшифровка метрик: [бенчмарки xrust v36 vs Go Xray](docs/BENCHMARKS.md).
+- **Размер и память (`v49`):** статический Linux-бинарник **21.96 MiB** (−57% vs `v48`), старт **5.4 ms**, **Idle RSS 11.4 MiB** (−42% vs `v48`), **Peak RSS 13–20 MiB** против 49–162 MiB у Go Xray.
+- **Data-plane и Linux offload:** кастомный WebSocket с AVX2/NEON XOR-маскированием (**+75%** 1-stream, **−56% CPU** vs `v48`), Vision **858 MB/s** 1-stream / **1294 MB/s** 4-stream (**−40% CPU**), kTLS, `splice(2)`, `io_uring` с `IORING_REGISTER_BUFFERS` и `IORING_OP_SEND_ZC`, UDP GSO/GRO offload и полная поддержка `customSockopt`. Подробные замеры: [бенчмарки xrust v49 vs v48 vs v36 и Go Xray](docs/BENCHMARKS.md).
+- **Active Probing Defense (`probeDefense`):** встроенная защита от активного зондирования и брутфорса (невалидные REALITY `shortId`, replay-атаки, перебор VLESS UUID, сканеры) — 64-шардовый sliding-window трекер с авто-баном, опциональным `tarpitMs`, webhook-уведомлением и метриками Prometheus.
+- **Расширенная совместимость с Xray-core:** VLESS UUIDv5 (короткие ID 1–30 байт), REALITY `@abstract` unix-сокеты на Linux, условия маршрутизации `attrs` (HTTP-заголовки) и `localOS`.
+- **Встроенные инструменты диагностики и бенчмарков:** `xrust bench` (loopback-бенчмарк `tcp`/`vless`/`ss2022` с выводом throughput, p50/p99 latency и RSS, включая `--json`) и `xrust doctor` (проверки конфига, REALITY `dest`, BBR, `ulimit -n`, kTLS, `io_uring` и MTU/PMTU).
 - Протоколы **VMess** и **Trojan** не поддерживаются: это устаревшие протоколы, которые не нужны в современном ядре.
 
 ### Отпечатки TLS / REALITY (`fingerprint`)

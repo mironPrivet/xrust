@@ -2607,6 +2607,8 @@ struct OutboundSockopt {
     /// Opt-in Linux Kernel TLS (kTLS) offload for non-Vision, non-REALITY TLS outbounds.
     #[serde(default)]
     ktls: bool,
+    #[serde(default)]
+    custom_sockopt: Vec<crate::config::CustomSockoptConfig>,
     #[serde(skip)]
     bind: Option<IpAddr>,
 }
@@ -2694,10 +2696,21 @@ impl OutboundSockopt {
             None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
             None => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
-        Ok(
+        let socket =
             crate::address::bind_udp_with(SocketAddr::new(source, 0), self.mark, &self.interface)
-                .await?,
-        )
+                .await?;
+        #[cfg(unix)]
+        if !self.custom_sockopt.is_empty() {
+            use std::os::fd::AsRawFd;
+            crate::address::tolerate(
+                crate::config::SocketOptions::apply_custom_sockopt_fd(
+                    &self.custom_sockopt,
+                    socket.as_raw_fd(),
+                ),
+                "customSockopt",
+            );
+        }
+        Ok(socket)
     }
 
     fn apply_tcp(&self, socket: &TcpStream) -> Result<()> {
@@ -2726,6 +2739,17 @@ impl OutboundSockopt {
                     settings.with_interval(Duration::from_secs(self.tcp_keep_alive_interval));
             }
             SockRef::from(socket).set_tcp_keepalive(&settings)?;
+        }
+        #[cfg(unix)]
+        if !self.custom_sockopt.is_empty() {
+            use std::os::fd::AsRawFd;
+            crate::address::tolerate(
+                crate::config::SocketOptions::apply_custom_sockopt_fd(
+                    &self.custom_sockopt,
+                    socket.as_raw_fd(),
+                ),
+                "customSockopt",
+            );
         }
         Ok(())
     }
@@ -3498,7 +3522,8 @@ impl VlessProxy {
             Transport::HttpUpgrade { settings, host } => {
                 let io = self.secured(router).await?;
                 let stream =
-                    crate::httpupgrade::connect(io, settings, host, transport::BROWSER).await?;
+                    crate::httpupgrade::connect_boxed(io, settings, host, transport::BROWSER)
+                        .await?;
                 VlessStream::Wrapped(Box::new(stream))
             }
             Transport::Grpc {
@@ -4403,6 +4428,32 @@ mod send_through_tests {
             .await
             .unwrap();
         assert!(stream.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn outbound_sockopt_applies_custom_sockopt_to_tcp_and_udp() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sockopt: OutboundSockopt = serde_json::from_value(json!({
+            "customSockopt": [
+                {
+                    "level": "SOL_SOCKET",
+                    "opt": "SO_KEEPALIVE",
+                    "value": "1",
+                    "type": "int"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(sockopt.custom_sockopt.len(), 1);
+        let stream = connect_sockopt("127.0.0.1", listener.local_addr().unwrap().port(), &sockopt)
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+        let udp = sockopt
+            .bind_udp("127.0.0.1:1".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(udp.local_addr().unwrap().port() > 0);
     }
 
     #[test]

@@ -320,6 +320,9 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     // 2. System / OS diagnostics
     check_sysctl(config_meta.uses_tun_or_tproxy, opts.lang, &mut report);
     check_fd_limits(opts.lang, &mut report);
+    check_ktls(opts.lang, &mut report);
+    check_io_uring(opts.lang, &mut report);
+    check_mtu_pmtu(opts.lang, &mut report);
     report.merge(ntp_report);
     report.merge(dns_report);
 
@@ -1634,6 +1637,298 @@ fn evaluate_fd_limit(soft: u64, hard: u64, lang: Lang, report: &mut DoctorReport
     }
 }
 
+const MTU_WARN_THRESHOLD: u32 = 1400;
+
+fn check_ktls(lang: Lang, report: &mut DoctorReport) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.ktls_non_linux",
+            lang.pick(
+                "kTLS check N/A on non-Linux host",
+                "проверка kTLS неприменима на не-Linux системе",
+            ),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let module_loaded = Path::new("/sys/module/tls").exists()
+            || std::fs::read_to_string("/proc/modules")
+                .map(|m| m.lines().any(|l| l.starts_with("tls ")))
+                .unwrap_or(false);
+        let ulp_ok = probe_ktls_ulp();
+        evaluate_ktls(module_loaded, ulp_ok, lang, report);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_ktls_ulp() -> bool {
+    const TCP_ULP: libc::c_int = 31;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return false;
+        }
+        let ulp = b"tls\0";
+        let rc = libc::setsockopt(
+            fd,
+            libc::SOL_TCP,
+            TCP_ULP,
+            ulp.as_ptr().cast(),
+            ulp.len() as libc::socklen_t,
+        );
+        libc::close(fd);
+        rc == 0
+    }
+}
+
+fn evaluate_ktls(module_loaded: bool, ulp_ok: bool, lang: Lang, report: &mut DoctorReport) {
+    if module_loaded || ulp_ok {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.ktls_available",
+            lang.pick(
+                "kernel TLS (kTLS) offload is available",
+                "ядерный TLS (kTLS) offload доступен",
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.ktls_unavailable",
+            lang.pick(
+                "kernel TLS (kTLS) module not loaded (optional; enable with: modprobe tls)",
+                "модуль kernel TLS (kTLS) не загружен (опционально; включите: modprobe tls)",
+            ),
+        );
+    }
+}
+
+fn parse_kernel_major_minor(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_str = parts.next()?;
+    let minor_digits: String = minor_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn check_io_uring(lang: Lang, report: &mut DoctorReport) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.io_uring_non_linux",
+            lang.pick(
+                "io_uring check N/A on non-Linux host",
+                "проверка io_uring неприменима на не-Linux системе",
+            ),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let release = read_proc_sys("/proc/sys/kernel/osrelease");
+        let disabled =
+            read_proc_sys("/proc/sys/kernel/io_uring_disabled").and_then(|s| s.parse::<u64>().ok());
+        evaluate_io_uring(release.as_deref(), disabled, lang, report);
+    }
+}
+
+fn evaluate_io_uring(
+    kernel_release: Option<&str>,
+    io_uring_disabled: Option<u64>,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    if let Some(disabled) = io_uring_disabled {
+        if disabled >= 2 {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.io_uring_disabled",
+                format!(
+                    "kernel.io_uring_disabled={disabled} ({})",
+                    lang.pick(
+                        "io_uring disabled by sysctl",
+                        "io_uring отключён через sysctl"
+                    )
+                ),
+            );
+            return;
+        } else if disabled == 1 {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.io_uring_restricted",
+                format!(
+                    "kernel.io_uring_disabled=1 ({})",
+                    lang.pick(
+                        "io_uring disabled for unprivileged processes",
+                        "io_uring отключён для непривилегированных процессов"
+                    )
+                ),
+            );
+            return;
+        }
+    }
+
+    if let Some(rel) = kernel_release {
+        if let Some((major, minor)) = parse_kernel_major_minor(rel) {
+            if (major, minor) < (5, 10) {
+                report.push(
+                    Severity::Warning,
+                    "system",
+                    "system.io_uring_old_kernel",
+                    format!(
+                        "kernel {rel} ({})",
+                        lang.pick(
+                            "io_uring recommended on Linux >= 5.10",
+                            "io_uring рекомендуется на Linux >= 5.10"
+                        )
+                    ),
+                );
+                return;
+            }
+            report.push(
+                Severity::Info,
+                "system",
+                "system.io_uring_available",
+                format!(
+                    "io_uring available (kernel {rel}, kernel.io_uring_disabled={})",
+                    io_uring_disabled.unwrap_or(0)
+                ),
+            );
+            return;
+        }
+    }
+
+    report.push(
+        Severity::Info,
+        "system",
+        "system.io_uring_unknown",
+        lang.pick(
+            "io_uring availability could not be determined",
+            "доступность io_uring не удалось определить",
+        ),
+    );
+}
+
+fn check_mtu_pmtu(lang: Lang, report: &mut DoctorReport) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.mtu_non_linux",
+            lang.pick(
+                "Linux interface MTU / PMTU checks skipped on non-Linux host",
+                "проверки MTU / PMTU интерфейсов Linux пропущены на не-Linux системе",
+            ),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut ifaces = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "lo" {
+                    continue;
+                }
+                let operstate =
+                    std::fs::read_to_string(entry.path().join("operstate")).unwrap_or_default();
+                let state = operstate.trim();
+                if state == "down" {
+                    continue;
+                }
+                if let Some(mtu) = std::fs::read_to_string(entry.path().join("mtu"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    ifaces.push((name, mtu));
+                }
+            }
+        }
+        ifaces.sort_by(|a, b| a.0.cmp(&b.0));
+        let ip_no_pmtu_disc =
+            read_proc_sys("/proc/sys/net/ipv4/ip_no_pmtu_disc").and_then(|s| s.parse::<u64>().ok());
+        evaluate_mtu_pmtu(&ifaces, ip_no_pmtu_disc, lang, report);
+    }
+}
+
+fn evaluate_mtu_pmtu(
+    ifaces: &[(String, u32)],
+    ip_no_pmtu_disc: Option<u64>,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    if let Some(val) = ip_no_pmtu_disc {
+        if val != 0 {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.pmtu_disc_disabled",
+                format!(
+                    "net.ipv4.ip_no_pmtu_disc={val} ({})",
+                    lang.pick(
+                        "Path MTU discovery disabled; recommended: 0",
+                        "обнаружение Path MTU отключено; рекомендуется: 0"
+                    )
+                ),
+            );
+        }
+    }
+
+    if ifaces.is_empty() {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.mtu_none",
+            lang.pick(
+                "no active non-loopback network interfaces found",
+                "активные не-loopback сетевые интерфейсы не найдены",
+            ),
+        );
+        return;
+    }
+
+    let mut any_low = false;
+    for (name, mtu) in ifaces {
+        if *mtu < MTU_WARN_THRESHOLD {
+            any_low = true;
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.mtu_low",
+                format!(
+                    "interface {name} MTU={mtu} (< {MTU_WARN_THRESHOLD}; {})",
+                    lang.pick(
+                        "PPPoE/tunnel fragmentation risk for QUIC/WireGuard/Hysteria2",
+                        "риск фрагментации PPPoE/туннеля для QUIC/WireGuard/Hysteria2"
+                    )
+                ),
+            );
+        }
+    }
+    if !any_low {
+        let summary: Vec<String> = ifaces.iter().map(|(n, m)| format!("{n}={m}")).collect();
+        report.push(
+            Severity::Info,
+            "system",
+            "system.mtu_ok",
+            format!("active interface MTUs ok: {}", summary.join(", ")),
+        );
+    }
+}
+
 async fn check_ntp_sync(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
     let (timedatectl_out, chronyc_out) = tokio::join!(
         run_cmd_capture(
@@ -2752,5 +3047,79 @@ mod tests {
         let text = report.format_text(Lang::En);
         assert!(!has_cyrillic(&text));
         assert!(text.contains("[Info] [doctor] summary:"));
+    }
+
+    #[test]
+    fn evaluate_ktls_reports_available_and_unavailable() {
+        let mut r_ok = DoctorReport::new();
+        evaluate_ktls(true, false, Lang::En, &mut r_ok);
+        assert!(
+            r_ok.findings
+                .iter()
+                .any(|f| f.code == "system.ktls_available")
+        );
+
+        let mut r_no = DoctorReport::new();
+        evaluate_ktls(false, false, Lang::En, &mut r_no);
+        assert!(
+            r_no.findings
+                .iter()
+                .any(|f| f.code == "system.ktls_unavailable")
+        );
+    }
+
+    #[test]
+    fn evaluate_io_uring_checks_disabled_and_kernel_version() {
+        assert_eq!(parse_kernel_major_minor("6.8.0-45-generic"), Some((6, 8)));
+        assert_eq!(parse_kernel_major_minor("5.4.12-lts"), Some((5, 4)));
+
+        let mut r_ok = DoctorReport::new();
+        evaluate_io_uring(Some("6.6.12"), Some(0), Lang::En, &mut r_ok);
+        assert!(
+            r_ok.findings
+                .iter()
+                .any(|f| f.code == "system.io_uring_available")
+        );
+
+        let mut r_dis = DoctorReport::new();
+        evaluate_io_uring(Some("6.6.12"), Some(2), Lang::En, &mut r_dis);
+        assert!(
+            r_dis
+                .findings
+                .iter()
+                .any(|f| f.code == "system.io_uring_disabled")
+        );
+        assert_eq!(r_dis.warnings, 1);
+
+        let mut r_old = DoctorReport::new();
+        evaluate_io_uring(Some("5.4.0"), Some(0), Lang::En, &mut r_old);
+        assert!(
+            r_old
+                .findings
+                .iter()
+                .any(|f| f.code == "system.io_uring_old_kernel")
+        );
+        assert_eq!(r_old.warnings, 1);
+    }
+
+    #[test]
+    fn evaluate_mtu_pmtu_warns_on_low_mtu_and_disabled_pmtu() {
+        let mut r_warn = DoctorReport::new();
+        let ifaces = vec![("eth0".to_owned(), 1500), ("ppp0".to_owned(), 1380)];
+        evaluate_mtu_pmtu(&ifaces, Some(1), Lang::En, &mut r_warn);
+        assert!(r_warn.findings.iter().any(|f| f.code == "system.mtu_low"));
+        assert!(
+            r_warn
+                .findings
+                .iter()
+                .any(|f| f.code == "system.pmtu_disc_disabled")
+        );
+        assert_eq!(r_warn.warnings, 2);
+
+        let mut r_ok = DoctorReport::new();
+        let ok_ifaces = vec![("eth0".to_owned(), 1500)];
+        evaluate_mtu_pmtu(&ok_ifaces, Some(0), Lang::En, &mut r_ok);
+        assert!(r_ok.findings.iter().any(|f| f.code == "system.mtu_ok"));
+        assert_eq!(r_ok.warnings, 0);
     }
 }

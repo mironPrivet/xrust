@@ -78,6 +78,11 @@ impl Encoder {
         !self.padding && self.packets_to_filter <= 0
     }
 
+    /// True while Vision padding frames are still being emitted.
+    pub fn is_padding(&self) -> bool {
+        self.padding
+    }
+
     /// Bytes of the other direction: they decide whether TLS 1.3 allows direct copy.
     pub fn observe(&mut self, data: &[u8]) {
         if self.packets_to_filter > 0 {
@@ -390,10 +395,10 @@ fn for_each_reshaped<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8], bool)) {
         if chunk.len() < MAX_CONTENT {
             f(chunk, is_last_outer);
         } else {
-            let split = chunk
-                .windows(APPLICATION_DATA.len())
-                .rposition(|window| window == APPLICATION_DATA)
-                .filter(|index| (21..=MAX_CONTENT).contains(index))
+            let max_idx = MAX_CONTENT.min(chunk.len().saturating_sub(3));
+            let split = (21..=max_idx)
+                .rev()
+                .find(|&i| chunk[i] == 0x17 && chunk[i + 1] == 0x03 && chunk[i + 2] == 0x03)
                 .unwrap_or(BUFFER / 2);
             let (head, tail) = chunk.split_at(split);
             f(head, false);
@@ -850,5 +855,31 @@ mod tests {
         let out2 = encoder.encode(&app[2..]);
         assert!(out2.switch_to_direct);
         assert_eq!(out2.raw_tail_start, app.len() - 2);
+    }
+
+    #[test]
+    fn is_padding_reflects_encoder_state_and_reshape_splits_in_valid_range() {
+        let user = Uuid::from_u128(10);
+        let mut encoder = Encoder::new(user, true);
+        assert!(encoder.is_padding());
+        let _ = encoder.encode(&server_hello(0x1301, true));
+        assert!(encoder.is_padding());
+        let _ = encoder.encode(&application_data(32));
+        assert!(!encoder.is_padding());
+
+        // Chunk with APPLICATION_DATA inside 21..=MAX_CONTENT splits right there.
+        let mut chunk = vec![0x55; BUFFER];
+        chunk[100..103].copy_from_slice(APPLICATION_DATA);
+        chunk[5000..5003].copy_from_slice(APPLICATION_DATA);
+        let mut parts = Vec::new();
+        for_each_reshaped(&chunk, |slice, _| parts.push(slice.len()));
+        assert_eq!(parts, vec![5000, BUFFER - 5000]);
+
+        // Marker only below index 21 falls back to BUFFER / 2.
+        let mut no_valid = vec![0x55; BUFFER];
+        no_valid[10..13].copy_from_slice(APPLICATION_DATA);
+        let mut parts = Vec::new();
+        for_each_reshaped(&no_valid, |slice, _| parts.push(slice.len()));
+        assert_eq!(parts, vec![BUFFER / 2, BUFFER - BUFFER / 2]);
     }
 }

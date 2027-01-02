@@ -7,7 +7,10 @@ use crate::routing::{Host, Target, validate_domain};
 
 pub const VERSION: u8 = 0;
 
-/// Parse a VLESS UUID string, supporting Xray's `:xxxx` 4-hex-digit route suffix.
+/// Parse a VLESS UUID string, supporting:
+/// - Standard 36-char UUIDs
+/// - Xray's 1..=30-byte non-UUID strings (derived via UUIDv5 with zero namespace)
+/// - Xray's `:xxxx` 4-hex-digit route suffix
 ///
 /// If `input` contains `:`, inspects the suffix after the last `:`:
 /// - If 4 valid hex digits: parses the base UUID from the prefix and overwrites
@@ -23,7 +26,7 @@ pub fn parse_uuid(input: &str) -> Result<uuid::Uuid> {
             let b1 = u8::from_str_radix(&suffix[2..4], 16).map_err(|_| {
                 anyhow::anyhow!("invalid UUID route suffix: expected four hex digits")
             })?;
-            let base = uuid::Uuid::parse_str(prefix)?;
+            let base = parse_base_uuid(prefix)?;
             let mut bytes = *base.as_bytes();
             bytes[6] = b0;
             bytes[7] = b1;
@@ -37,7 +40,25 @@ pub fn parse_uuid(input: &str) -> Result<uuid::Uuid> {
             ),
         );
     }
-    Ok(uuid::Uuid::parse_str(input)?)
+    parse_base_uuid(input)
+}
+
+fn parse_base_uuid(input: &str) -> Result<uuid::Uuid> {
+    if let Ok(parsed) = uuid::Uuid::parse_str(input) {
+        return Ok(parsed);
+    }
+    if !input.is_empty() && input.len() <= 30 {
+        let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(&[0u8; 16]);
+        ctx.update(input.as_bytes());
+        let sum = ctx.finish();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&sum.as_ref()[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x50;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        return Ok(uuid::Uuid::from_bytes(bytes));
+    }
+    bail!("invalid VLESS UUID: expected a standard UUID or 1..=30 byte string")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +458,30 @@ mod tests {
         // Non-4-char suffix falls back to parsing full string as-is (which fails here)
         assert!(parse_uuid(&format!("{base_str}:123")).is_err());
         assert!(parse_uuid(&format!("{base_str}:12345")).is_err());
+    }
+
+    #[test]
+    fn parse_uuid_v5_short_ids_match_xray_core() {
+        // Xray 26.11.9 `xray uuid -i example` -> feb54431-301b-52bb-a6dd-e1e93e81bb9e
+        let derived = parse_uuid("example").unwrap();
+        assert_eq!(derived.to_string(), "feb54431-301b-52bb-a6dd-e1e93e81bb9e");
+
+        // Boundary lengths: 1 byte and 30 bytes succeed with UUIDv5 version/variant bits
+        for input in ["a".to_owned(), "x".repeat(30)] {
+            let u = parse_uuid(&input).unwrap();
+            assert_eq!(u.as_bytes()[6] >> 4, 5);
+            assert_eq!(u.as_bytes()[8] >> 6, 2);
+        }
+
+        // Route suffix `:xxxx` works with 1..=30 byte IDs
+        let routed = parse_uuid("example:1a2b").unwrap();
+        assert_eq!(routed.as_bytes()[..6], derived.as_bytes()[..6]);
+        assert_eq!(routed.as_bytes()[6..8], [0x1a, 0x2b]);
+        assert_eq!(routed.as_bytes()[8..], derived.as_bytes()[8..]);
+
+        // Empty and >30-byte non-UUID strings are rejected
+        assert!(parse_uuid("").is_err());
+        assert!(parse_uuid(&"a".repeat(31)).is_err());
     }
 
     #[tokio::test]

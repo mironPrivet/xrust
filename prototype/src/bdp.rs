@@ -4,9 +4,10 @@
 //! doubles the window while a sample of bytes received during one ping fills most of it.
 
 use std::future::poll_fn;
+use std::ops::Deref;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -22,10 +23,11 @@ pub const H2_BASE_WINDOW: u32 = 64 << 10;
 /// Upper bound for adaptive per-stream receive windows (4 MiB).
 pub const STREAM_WINDOW_LIMIT: u32 = 4 << 20;
 /// Process-wide budget for adaptive per-stream receive window growth above `H2_BASE_WINDOW`.
-/// With `S` active streams (`S < GROWTH_STREAM_CUTOFF`), each stream's adaptive ceiling is
-/// `base + budget / S`; at or above `GROWTH_STREAM_CUTOFF`, growth is disabled and windows
-/// return to `base`, keeping total receive buffers predictably bounded without shrinking the
-/// connection window.
+/// With `S` active streams (`S < GROWTH_STREAM_CUTOFF`), `S` is quantized upward to the
+/// next power-of-two bucket `B` (`1, 2, 4, 8, 16, 32, 64`) and each stream's adaptive
+/// ceiling is `base + budget / B`; at or above `GROWTH_STREAM_CUTOFF`, growth is disabled
+/// and windows return to `base`, keeping total receive buffers predictably bounded without
+/// shrinking the connection window or locking on intra-bucket stream churn.
 pub const PROCESS_WINDOW_BUDGET: usize = 16 << 20;
 /// Active stream count at which adaptive window growth is disabled in favor of `H2_BASE_WINDOW`.
 pub const GROWTH_STREAM_CUTOFF: usize = 64;
@@ -33,8 +35,22 @@ const ALPHA: f64 = 0.9;
 const BETA: f64 = 0.66;
 const GAMMA: u64 = 2;
 
+/// Bit 0 of `Received::bytes` records whether `bdp::run` is armed to wait for
+/// incoming bytes; bits 1..64 store the 63-bit byte count (`count << 1`).
+const WAITING_BIT: u64 = 1;
+const BYTES_COUNT_MASK: u64 = (1u64 << 63) - 1;
+
 #[repr(align(128))]
 struct CachePadded<T>(T);
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 struct CachedCeiling {
     ceiling: AtomicU32,
@@ -102,13 +118,27 @@ impl WindowBudget {
         delta >= step || ((cur == 0 || cur == STREAM_WINDOW_LIMIT) && last != cur)
     }
 
+    /// Quantizes active stream counts into power-of-two buckets (`1, 2, 4, 8, 16, 32, 64`)
+    /// below `GROWTH_STREAM_CUTOFF`, and `usize::MAX` at or above `GROWTH_STREAM_CUTOFF`.
+    ///
+    /// Rounding up (`next_power_of_two`) preserves the process memory budget
+    /// (`streams * (budget / bucket) <= budget`) while letting intra-bucket stream churn
+    /// (e.g. 5..=8, 9..=16, 17..=32, 33..=63) skip `watch::Sender` locking and division.
     #[inline]
-    fn compute_state(&self, streams: usize) -> (u32, u32, bool, u32) {
-        let disabled = streams >= GROWTH_STREAM_CUTOFF;
-        if disabled {
+    fn stream_bucket(streams: usize) -> usize {
+        if streams >= GROWTH_STREAM_CUTOFF {
+            usize::MAX
+        } else {
+            streams.max(1).next_power_of_two()
+        }
+    }
+
+    #[inline]
+    fn compute_state_for_bucket(&self, bucket: usize) -> (u32, u32, bool, u32) {
+        if bucket == usize::MAX {
             (0u32, H2_BASE_WINDOW, true, 0u32)
         } else {
-            let raw_bonus = self.budget / streams.max(1);
+            let raw_bonus = self.budget / bucket;
             let bonus = raw_bonus.min(u32::MAX as usize) as u32;
             let ceiling = H2_BASE_WINDOW
                 .saturating_add(bonus)
@@ -120,14 +150,21 @@ impl WindowBudget {
     }
 
     fn update_stream_state(&self, prev_streams: usize, next_streams: usize) {
-        if self.compute_state(prev_streams) == self.compute_state(next_streams) {
+        let prev_bucket = Self::stream_bucket(prev_streams);
+        let next_bucket = Self::stream_bucket(next_streams);
+        if prev_bucket == next_bucket {
+            return;
+        }
+        if self.compute_state_for_bucket(prev_bucket) == self.compute_state_for_bucket(next_bucket)
+        {
             return;
         }
         // Re-read `active_streams` under `pressure`'s internal lock so concurrent
         // stream open/close cannot overwrite `cached` or `pressure` with stale values.
         self.pressure.send_if_modified(|last| {
             let streams = self.active_streams.0.load(Acquire);
-            let (bonus, ceiling, disabled, cur) = self.compute_state(streams);
+            let bucket = Self::stream_bucket(streams);
+            let (bonus, ceiling, disabled, cur) = self.compute_state_for_bucket(bucket);
             if self.cached.0.ceiling.load(Relaxed) != ceiling {
                 self.cached.0.ceiling.store(ceiling, Release);
             }
@@ -225,16 +262,26 @@ impl Estimator {
     }
 }
 
+struct ReceivedWakeups {
+    arrived: Notify,
+    stream_activity: Notify,
+}
+
 /// Bytes received on a connection, reported by its streams.
 pub struct Received {
+    /// Hot RX byte counter (bits 1..64) packed with `WAITING_BIT` (bit 0).
+    /// Isolated on its own 128-byte cache line so per-frame RX accounting never
+    /// false-shares with `window`, `budget`, `active_streams`, or `Notify` waitlists.
+    bytes: CachePadded<AtomicU64>,
+    /// Active stream counter, isolated on its own 128-byte cache line so stream
+    /// open/close churn does not invalidate `bytes` or read-mostly `window`/`budget`.
+    active_streams: CachePadded<AtomicUsize>,
+    /// Cold wakeup waitlists, isolated from hot counters and read-mostly control fields.
+    wakeups: CachePadded<ReceivedWakeups>,
     /// Receive window each stream of the connection should have, 0 while it keeps
-    /// the one it opened with. See [`StreamWindow`].
+    /// the one it opened with. See [`StreamWindow`]. Grouped with `budget` on a
+    /// read-mostly cache line.
     window: AtomicU32,
-    bytes: AtomicU64,
-    waiting: AtomicBool,
-    arrived: Notify,
-    active_streams: AtomicUsize,
-    stream_activity: Notify,
     budget: Arc<WindowBudget>,
 }
 
@@ -256,15 +303,27 @@ impl Drop for StreamGuard {
     }
 }
 
+/// Clears `WAITING_BIT` if the `arrived` future exits or is cancelled by `tokio::select!`.
+struct WaitGuard<'a>(&'a Received);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.is_waiting() {
+            self.0.bytes.fetch_and(!WAITING_BIT, Release);
+        }
+    }
+}
+
 impl Received {
     pub fn with_budget(budget: Arc<WindowBudget>) -> Self {
         Self {
+            bytes: CachePadded(AtomicU64::new(0)),
+            active_streams: CachePadded(AtomicUsize::new(0)),
+            wakeups: CachePadded(ReceivedWakeups {
+                arrived: Notify::new(),
+                stream_activity: Notify::new(),
+            }),
             window: AtomicU32::new(0),
-            bytes: AtomicU64::new(0),
-            waiting: AtomicBool::new(false),
-            arrived: Notify::new(),
-            active_streams: AtomicUsize::new(0),
-            stream_activity: Notify::new(),
             budget,
         }
     }
@@ -287,16 +346,56 @@ impl Received {
         }
     }
 
+    #[inline]
     pub fn add(&self, bytes: usize) {
-        self.bytes.fetch_add(bytes as u64, SeqCst);
-        if self.waiting.load(SeqCst) && self.waiting.swap(false, SeqCst) {
-            self.arrived.notify_one();
+        if bytes == 0 {
+            return;
         }
+        // Single-atomic hot path: bits 1..64 hold the 63-bit byte count and bit 0
+        // holds `WAITING_BIT`. Adding an even delta (`bytes << 1`) can never carry
+        // into bit 0 (even on 64-bit wraparound).
+        //
+        // Soundness (zero lost wakeups, no `SeqCst`):
+        // Both `add`'s `fetch_add(delta, Relaxed)` and `bdp::run`'s
+        // `fetch_or(WAITING_BIT, AcqRel)` are RMW operations on the *same* atomic
+        // word `self.bytes`, so they are totally ordered in its modification order:
+        //   1. If `fetch_add` precedes `fetch_or`, `bdp::run` observes the updated
+        //      byte count in `fetch_or`'s return value and returns without sleeping.
+        //   2. If `fetch_or` precedes `fetch_add`, `fetch_add` observes `WAITING_BIT`
+        //      set (unless another producer already cleared it and called `notify_one`)
+        //      and enters `wake_waiter()`.
+        let prev = self
+            .bytes
+            .fetch_add((bytes as u64).wrapping_shl(1), Relaxed);
+        if (prev & WAITING_BIT) != 0 {
+            self.wake_waiter();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_waiter(&self) {
+        // `Acquire` synchronizes-with `bdp::run`'s `fetch_or(WAITING_BIT, AcqRel)`
+        // across the release sequence formed by any intervening `Relaxed` `fetch_add`
+        // RMWs, ensuring `notified.enable()` happens-before `notify_one()`.
+        if (self.bytes.fetch_and(!WAITING_BIT, Acquire) & WAITING_BIT) != 0 {
+            self.wakeups.arrived.notify_one();
+        }
+    }
+
+    #[inline]
+    fn bytes_received(&self) -> u64 {
+        self.bytes.load(Relaxed) >> 1
+    }
+
+    #[inline]
+    fn is_waiting(&self) -> bool {
+        (self.bytes.load(Relaxed) & WAITING_BIT) != 0
     }
 
     pub fn track_stream(self: &Arc<Self>) -> Arc<StreamGuard> {
         if self.active_streams.fetch_add(1, Release) == 0 {
-            self.stream_activity.notify_waiters();
+            self.wakeups.stream_activity.notify_waiters();
         }
         self.budget.add_stream();
         Arc::new(StreamGuard {
@@ -408,7 +507,7 @@ pub async fn run(
     let mut estimator = Estimator::new(if adaptive { window } else { limit }, limit);
     let mut published = window;
     let mut pressure = received.budget().subscribe();
-    let mut seen = received.bytes.load(Acquire);
+    let mut seen = received.bytes_received();
     enum QuietOutcome {
         Activity(u64),
         Ping,
@@ -429,8 +528,8 @@ pub async fn run(
         }
         let can_grow = adaptive && estimator.window < cap;
         let watch_data = can_grow;
-        if !watch_data && received.waiting.load(Relaxed) {
-            received.waiting.store(false, Release);
+        if !watch_data && received.is_waiting() {
+            received.bytes.fetch_and(!WAITING_BIT, Release);
         }
         let seen_snapshot = seen;
         let activity_snapshot = last_activity;
@@ -440,16 +539,16 @@ pub async fn run(
             if !watch_data {
                 return std::future::pending().await;
             }
+            let _wait_guard = WaitGuard(&received);
             loop {
-                if received.bytes.load(Acquire) != seen_snapshot {
+                if received.bytes_received() != seen_snapshot {
                     return;
                 }
-                let notified = received.arrived.notified();
+                let notified = received.wakeups.arrived.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                received.waiting.store(true, SeqCst);
-                if received.bytes.load(SeqCst) != seen_snapshot {
-                    received.waiting.store(false, Release);
+                let prev = received.bytes.fetch_or(WAITING_BIT, AcqRel);
+                if (prev >> 1) != seen_snapshot {
                     return;
                 }
                 notified.await;
@@ -462,13 +561,13 @@ pub async fn run(
             let mut deadline = activity_snapshot + ka.idle;
             loop {
                 if !ka.permit_without_stream && received.active_streams.load(Acquire) == 0 {
-                    let notified = received.stream_activity.notified();
+                    let notified = received.wakeups.stream_activity.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if received.active_streams.load(Acquire) == 0 {
                         notified.await;
                         if !can_grow {
-                            let cur = received.bytes.load(Acquire);
+                            let cur = received.bytes_received();
                             if cur != seen_snapshot {
                                 return QuietOutcome::Activity(cur);
                             }
@@ -480,7 +579,7 @@ pub async fn run(
                 tokio::time::sleep_until(deadline).await;
                 if ka.permit_without_stream || received.active_streams.load(Acquire) > 0 {
                     if !can_grow {
-                        let cur = received.bytes.load(Acquire);
+                        let cur = received.bytes_received();
                         if cur != seen_snapshot {
                             return QuietOutcome::Activity(cur);
                         }
@@ -522,11 +621,12 @@ pub async fn run(
         if !answered {
             return;
         }
-        seen = received.bytes.load(Acquire);
+        seen = received.bytes_received();
         last_activity = Instant::now();
         if measuring {
             let cap = received.budget().ceiling(window, limit);
-            if let Some(next) = estimator.sample_capped(seen - before, sent.elapsed(), cap) {
+            let delta = seen.wrapping_sub(before) & BYTES_COUNT_MASK;
+            if let Some(next) = estimator.sample_capped(delta, sent.elapsed(), cap) {
                 published = next;
                 received.set_window(next);
                 if grown.send(next).is_err() {
@@ -923,7 +1023,7 @@ mod tests {
         for _ in 0..20 {
             received.add(16 << 10);
             assert!(
-                !received.waiting.load(Relaxed),
+                !received.is_waiting(),
                 "steady-state keepalive must not arm per-frame data wakeup"
             );
             tokio::select! {
@@ -949,11 +1049,11 @@ mod tests {
         assert_eq!(*pressure.borrow_and_update(), STREAM_WINDOW_LIMIT);
 
         let expected = |streams: usize, base: u32, limit: u32| -> u32 {
-            let s = streams.max(1);
-            if s >= GROWTH_STREAM_CUTOFF {
+            if streams >= GROWTH_STREAM_CUTOFF {
                 return base.min(limit);
             }
-            let bonus = (PROCESS_WINDOW_BUDGET / s).min(u32::MAX as usize) as u32;
+            let bucket = streams.max(1).next_power_of_two();
+            let bonus = (PROCESS_WINDOW_BUDGET / bucket).min(u32::MAX as usize) as u32;
             base.saturating_add(bonus).min(limit).max(base)
         };
 
@@ -1047,8 +1147,9 @@ mod tests {
         assert_eq!(*pressure.borrow_and_update(), 0);
 
         held.pop();
+        let bucket_63 = (GROWTH_STREAM_CUTOFF - 1).next_power_of_two();
         let expected_63 = H2_BASE_WINDOW
-            .saturating_add((PROCESS_WINDOW_BUDGET / (GROWTH_STREAM_CUTOFF - 1)) as u32)
+            .saturating_add((PROCESS_WINDOW_BUDGET / bucket_63) as u32)
             .min(STREAM_WINDOW_LIMIT);
         assert_eq!(
             budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
@@ -1117,11 +1218,11 @@ mod tests {
             true,
         ));
 
-        // Repeatedly wait until `bdp::run` enters the Dekker wait state (`waiting == true`)
+        // Repeatedly wait until `bdp::run` enters the wait state (`WAITING_BIT == 1`)
         // and deliver 1 byte (never saturates Estimator); every wakeup must produce a PING.
         for i in 0..200 {
             tokio::time::timeout(Duration::from_secs(2), async {
-                while !received.waiting.load(SeqCst) {
+                while !received.is_waiting() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1130,12 +1231,102 @@ mod tests {
             received.add(1);
             tokio::time::timeout(Duration::from_secs(2), ping_rx.recv())
                 .await
-                .unwrap_or_else(|_| panic!("bdp::run missed Dekker wakeup at iteration {i}"))
+                .unwrap_or_else(|_| panic!("bdp::run missed wakeup at iteration {i}"))
                 .expect("peer task exited early");
         }
 
         bdp_task.abort();
         conn_task.abort();
         peer_task.abort();
+    }
+
+    #[test]
+    fn received_fields_are_cache_line_isolated() {
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU64>>(), 128);
+        assert_eq!(std::mem::size_of::<CachePadded<AtomicU64>>(), 128);
+        let received = Received::with_budget(WindowBudget::new(PROCESS_WINDOW_BUDGET));
+        let bytes_line = (&*received.bytes as *const AtomicU64 as usize) / 128;
+        let streams_line = (&*received.active_streams as *const AtomicUsize as usize) / 128;
+        let wakeups_line = (&*received.wakeups as *const ReceivedWakeups as usize) / 128;
+        let window_line = (&received.window as *const AtomicU32 as usize) / 128;
+        assert_ne!(bytes_line, streams_line);
+        assert_ne!(bytes_line, wakeups_line);
+        assert_ne!(bytes_line, window_line);
+        assert_ne!(streams_line, wakeups_line);
+        assert_ne!(streams_line, window_line);
+        assert_ne!(wakeups_line, window_line);
+    }
+
+    #[test]
+    fn received_packed_bytes_wraparound_preserves_waiting_bit() {
+        let received = Received::with_budget(WindowBudget::new(PROCESS_WINDOW_BUDGET));
+        // Place counter 4 bytes below 63-bit wraparound with WAITING_BIT set.
+        let near_max = (BYTES_COUNT_MASK - 3) << 1;
+        received.bytes.store(near_max | WAITING_BIT, Release);
+        assert!(received.is_waiting());
+        let before = received.bytes_received();
+        received.add(0);
+        assert_eq!(received.bytes_received(), before);
+        assert!(received.is_waiting());
+        // Adding 10 bytes wraps the 63-bit counter cleanly, triggers wake_waiter (clears bit 0),
+        // and preserves exact delta modulo 2^63.
+        received.add(10);
+        assert!(!received.is_waiting());
+        let after = received.bytes_received();
+        assert_eq!(after.wrapping_sub(before) & BYTES_COUNT_MASK, 10);
+    }
+
+    #[test]
+    fn window_budget_quantization_skips_pressure_churn_within_buckets() {
+        let budget = WindowBudget::new(PROCESS_WINDOW_BUDGET);
+        let received = Arc::new(Received::with_budget(budget.clone()));
+        let mut pressure = budget.subscribe();
+        let _ = pressure.borrow_and_update();
+
+        let mut guards = Vec::new();
+        // Enter bucket 8 (5 streams) and consume the bucket-transition notification.
+        for _ in 0..5 {
+            guards.push(received.track_stream());
+        }
+        assert!(pressure.has_changed().unwrap());
+        let bucket8_val = *pressure.borrow_and_update();
+        let bucket8_ceiling = budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT);
+
+        // Churn within 5..=8 streams must produce zero watch notifications and identical ceilings.
+        for _ in 0..10 {
+            for _ in 5..8 {
+                guards.push(received.track_stream());
+                assert!(!pressure.has_changed().unwrap());
+                assert_eq!(
+                    budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+                    bucket8_ceiling
+                );
+            }
+            for _ in 5..8 {
+                guards.pop();
+                assert!(!pressure.has_changed().unwrap());
+                assert_eq!(
+                    budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+                    bucket8_ceiling
+                );
+            }
+        }
+        assert_eq!(*pressure.borrow(), bucket8_val);
+
+        // Enter bucket 64 (33 streams) and verify 33..=63 churn stays silent.
+        while guards.len() < 33 {
+            guards.push(received.track_stream());
+        }
+        assert!(pressure.has_changed().unwrap());
+        let _ = pressure.borrow_and_update();
+        let bucket64_ceiling = budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT);
+        for _ in 33..63 {
+            guards.push(received.track_stream());
+            assert!(!pressure.has_changed().unwrap());
+            assert_eq!(
+                budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+                bucket64_ceiling
+            );
+        }
     }
 }

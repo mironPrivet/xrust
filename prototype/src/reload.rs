@@ -1845,11 +1845,12 @@ fn reuse_post_handshake(old: &Arc<Inbound>, new: &mut Inbound) -> bool {
 }
 
 fn same_reality_target(a: &config::RealityTarget, b: &config::RealityTarget) -> bool {
-    use config::RealityTarget::{Address, Domain, Unix};
+    use config::RealityTarget::{AbstractUnix, Address, Domain, Unix};
     match (a, b) {
         (Address(a), Address(b)) => a == b,
         (Domain(a), Domain(b)) => a == b,
         (Unix(a), Unix(b)) => a == b,
+        (AbstractUnix(a), AbstractUnix(b)) => a == b,
         _ => false,
     }
 }

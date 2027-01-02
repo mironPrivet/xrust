@@ -141,6 +141,43 @@ pub fn encode_punch_packet_with_padding(
     Ok(packet)
 }
 
+/// Zero-allocation fast path for checking whether a UDP datagram is a valid
+/// realm punch packet. Returns `None` without allocating on non-punch packets
+/// (100% of normal application UDP traffic).
+pub fn try_decode_punch_packet(
+    c: CryptoRef,
+    packet: &[u8],
+    meta: &PunchMetadata,
+) -> Option<PunchPacket> {
+    if !(PUNCH_MIN_WIRE_LEN..=PUNCH_MAX_WIRE_LEN).contains(&packet.len()) {
+        return None;
+    }
+    let salt = &packet[..PUNCH_SALT_LEN];
+    let body = &packet[PUNCH_SALT_LEN..];
+    let mask = c.sha256(&[&meta.obfs_key, salt]);
+
+    let magic_wire = u64::from_ne_bytes(body[..8].try_into().unwrap())
+        ^ u64::from_ne_bytes(mask[..8].try_into().unwrap());
+    if magic_wire != u64::from_ne_bytes(PUNCH_MAGIC) {
+        return None;
+    }
+
+    let packet_type = match body[8] ^ mask[8] {
+        0x01 => PunchPacketType::Hello,
+        0x02 => PunchPacketType::Ack,
+        _ => return None,
+    };
+    let nonce_a = u128::from_ne_bytes(body[9..PUNCH_HEADER_LEN].try_into().unwrap())
+        ^ u128::from_ne_bytes(mask[9..PUNCH_HEADER_LEN].try_into().unwrap());
+    if nonce_a != u128::from_ne_bytes(meta.nonce) {
+        return None;
+    }
+    Some(PunchPacket {
+        packet_type,
+        padding_length: body.len() - PUNCH_HEADER_LEN,
+    })
+}
+
 pub fn decode_punch_packet(
     c: CryptoRef,
     packet: &[u8],
@@ -271,8 +308,9 @@ impl RealmConfig {
     }
 
     /// Checks whether a UDP datagram is a valid realm punch packet for this config.
+    #[inline]
     pub fn decode_udp_punch(&self, packet: &[u8]) -> Option<PunchPacket> {
-        decode_punch_packet(self.crypto, packet, &self.meta).ok()
+        try_decode_punch_packet(self.crypto, packet, &self.meta)
     }
 }
 

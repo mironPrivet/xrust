@@ -142,6 +142,7 @@ pub async fn bind_udp_with(
     mark: u32,
     device: &str,
 ) -> std::io::Result<UdpSocket> {
+    #[cfg(not(target_os = "linux"))]
     if mark == 0 && device.is_empty() && !has_fd_protector() {
         return UdpSocket::bind(bind).await;
     }
@@ -160,6 +161,10 @@ pub async fn bind_udp_with(
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = mark;
+    let _ = crate::udp_offload::configure_udp_socket(
+        &socket,
+        &crate::udp_offload::UdpOffloadConfig::gso_only(),
+    );
     socket.set_nonblocking(true)?;
     socket.bind(&bind.into())?;
     UdpSocket::from_std(socket.into())
@@ -177,6 +182,10 @@ pub fn bind_inbound_udp(
         tolerate(socket.set_only_v6(options.v6only), "v6only");
     }
     apply_udp_socket_options(&socket, options)?;
+    let _ = crate::udp_offload::configure_udp_socket(
+        &socket,
+        &crate::udp_offload::UdpOffloadConfig::gso_only(),
+    );
     socket.set_nonblocking(true)?;
     socket.bind(&bind.into())?;
     UdpSocket::from_std(socket.into())
@@ -221,6 +230,9 @@ pub fn apply_tcp_listener_options(
             "tcpCongestion",
         );
     }
+    if !options.custom_sockopt.is_empty() {
+        tolerate(options.apply_to_socket(socket), "customSockopt");
+    }
     Ok(())
 }
 
@@ -230,7 +242,11 @@ pub fn apply_udp_socket_options(
     options: &crate::config::SocketOptions,
 ) -> std::io::Result<()> {
     let mark = u32::try_from(options.mark).unwrap_or(0);
-    apply_socket2_options(socket, mark, &options.interface)
+    apply_socket2_options(socket, mark, &options.interface)?;
+    if !options.custom_sockopt.is_empty() {
+        tolerate(options.apply_to_socket(socket), "customSockopt");
+    }
+    Ok(())
 }
 
 /// Longest interface name Linux accepts (`IFNAMSIZ` is 16 including the NUL).
@@ -558,10 +574,23 @@ pub async fn connect(
     options: &Options,
 ) -> Result<TcpStream> {
     let Some(happy) = happy.filter(|happy| happy.races() && addresses.len() > 1) else {
+        match addresses {
+            [] => bail!("no address to dial"),
+            [address] => {
+                return dial_within(DIAL_TIMEOUT, *address, options)
+                    .await
+                    .map_err(Into::into);
+            }
+            _ => {}
+        }
         let mut failure = None;
         let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
         for (index, &address) in addresses.iter().enumerate() {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let left = if index == 0 {
+                DIAL_TIMEOUT
+            } else {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
             let share = attempt_budget(left, addresses.len() - index);
             match dial_within(share, address, options).await {
                 Ok(stream) => return Ok(stream),

@@ -18,22 +18,26 @@ pub const MAX_RECORD_BODY: usize = 16640;
 pub const MAX_PADDING_TOTAL: i64 = 18 + 65535;
 
 /// `EncodeLength(l)`: 2-byte big-endian.
+#[inline]
 pub fn encode_length(l: usize) -> [u8; 2] {
     [(l >> 8) as u8, l as u8]
 }
 
 /// `DecodeLength(b)`: 2-byte big-endian. `b` must hold at least two bytes.
+#[inline]
 pub fn decode_length(b: &[u8]) -> usize {
     (usize::from(b[0]) << 8) | usize::from(b[1])
 }
 
 /// `EncodeHeader(h, l)`: a TLS 1.3 application-data record header.
+#[inline]
 pub fn encode_header(l: usize) -> [u8; RECORD_HEADER_LEN] {
     [23, 3, 3, (l >> 8) as u8, l as u8]
 }
 
 /// `DecodeHeader(h)`: the record body length, or `None` for a wrong prefix
 /// or a length outside `17..=16640`, exactly where Go returns an error.
+#[inline]
 pub fn decode_header(h: &[u8; RECORD_HEADER_LEN]) -> Option<usize> {
     if h[0] != 23 || h[1] != 3 || h[2] != 3 {
         return None;
@@ -124,6 +128,7 @@ pub fn parse_padding(padding: &str) -> Result<Padding, PaddingError> {
 /// `crypto.RandBetween(from, to)`: uniform in `[from, to)` after ordering the
 /// bounds, and `from` itself when they are equal or adjacent. `next_u64`
 /// supplies uniformly random 64-bit words.
+#[inline]
 pub fn rand_between(from: i64, to: i64, next_u64: &mut impl FnMut() -> u64) -> i64 {
     let (from, to) = if from > to { (to, from) } else { (from, to) };
     // Exact in i128; at most 2^64 - 1, so it fits in u64.

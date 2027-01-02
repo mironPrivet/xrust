@@ -32,6 +32,10 @@ pub const MAX_REGISTERED_BUFFERS: usize = 64;
 /// Default number of fixed registered buffers per ring.
 pub const DEFAULT_REGISTERED_BUFFERS: usize = 1;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Configuration for the experimental `io_uring` relay path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +51,10 @@ pub struct IoUringConfig {
     /// Number of fixed buffers registered with `IORING_REGISTER_BUFFERS` (`0..=64`).
     /// `0` disables buffer registration and uses regular `IORING_OP_READ`/`WRITE`.
     pub registered_buffers: usize,
+    /// Use `IORING_OP_SEND_ZC` (zero-copy send) on Linux 6.0+ with automatic
+    /// fallback to `IORING_OP_WRITE_FIXED`/`IORING_OP_WRITE` when unsupported.
+    #[serde(default = "default_true")]
+    pub send_zc: bool,
 }
 
 impl Default for IoUringConfig {
@@ -57,6 +65,7 @@ impl Default for IoUringConfig {
             sqpoll: false,
             buf_size: DEFAULT_BUF_SIZE,
             registered_buffers: DEFAULT_REGISTERED_BUFFERS,
+            send_zc: true,
         }
     }
 }
@@ -132,6 +141,9 @@ impl IoUringConfig {
         {
             cfg.registered_buffers = n;
         }
+        if let Some(val) = lookup("XRUST_IO_URING_SEND_ZC") {
+            cfg.send_zc = parse_bool_flag(&val);
+        }
         cfg
     }
 
@@ -168,6 +180,7 @@ impl IoUringConfig {
             sqpoll: self.sqpoll,
             buf_size: self.buf_size.clamp(MIN_BUF_SIZE, MAX_BUF_SIZE),
             registered_buffers: self.registered_buffers.min(MAX_REGISTERED_BUFFERS),
+            send_zc: self.send_zc,
         }
     }
 }
@@ -208,10 +221,26 @@ pub enum Backend {
     TokioCopy,
 }
 
-/// Returns the cached process-wide [`IoUringConfig`] parsed from environment variables.
+static GLOBAL_CONFIG: OnceLock<IoUringConfig> = OnceLock::new();
+
+/// Installs the process-wide [`IoUringConfig`] from parsed configuration at startup.
+///
+/// If `XRUST_IO_URING` is explicitly enabled in the environment, environment
+/// settings take precedence. Returns `true` if this call initialized the config.
+pub fn configure_global(config: IoUringConfig) -> bool {
+    let env_cfg = IoUringConfig::from_env();
+    let merged = if env_cfg.enabled {
+        env_cfg.sanitized()
+    } else {
+        config.sanitized()
+    };
+    GLOBAL_CONFIG.set(merged).is_ok()
+}
+
+/// Returns the cached process-wide [`IoUringConfig`] (configured at startup or
+/// parsed from environment variables).
 pub fn global_config() -> &'static IoUringConfig {
-    static CONFIG: OnceLock<IoUringConfig> = OnceLock::new();
-    CONFIG.get_or_init(|| IoUringConfig::from_env().sanitized())
+    GLOBAL_CONFIG.get_or_init(|| IoUringConfig::from_env().sanitized())
 }
 
 /// Returns `true` if `XRUST_IO_URING` is explicitly enabled in the environment.
@@ -387,6 +416,19 @@ mod imp {
     const IORING_OP_ASYNC_CANCEL: u8 = 14;
     const IORING_OP_READ: u8 = 22;
     const IORING_OP_WRITE: u8 = 23;
+    const IORING_OP_SEND_ZC: u8 = 53;
+
+    const IORING_CQE_F_MORE: u32 = 1 << 1;
+    const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+    const IORING_RECVSEND_FIXED_BUF: u16 = 1 << 2;
+
+    /// Minimum write size (bytes) before using `IORING_OP_SEND_ZC`; smaller
+    /// writes use `WRITE_FIXED`/`WRITE` to avoid extra notification CQE overhead.
+    const SEND_ZC_MIN_BYTES: usize = 4096;
+
+    /// Process-wide sticky disable if the running kernel rejects `IORING_OP_SEND_ZC`.
+    static SEND_ZC_UNSUPPORTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -608,8 +650,10 @@ mod imp {
         req_sqpoll: bool,
         req_buf_size: usize,
         req_registered: bool,
+        req_send_zc: bool,
         buffers: Vec<Box<[u8]>>,
         registered: bool,
+        send_zc: bool,
         tainted: bool,
         in_flight: Option<u64>,
         next_user_data: u64,
@@ -636,6 +680,7 @@ mod imp {
                             && r.req_sqpoll == cfg.sqpoll
                             && r.req_buf_size == cfg.buf_size
                             && r.req_registered == req_registered
+                            && r.req_send_zc == cfg.send_zc
                     })
                     .map(|idx| pool.swap_remove(idx))
             });
@@ -752,8 +797,10 @@ mod imp {
                 req_sqpoll: cfg.sqpoll,
                 req_buf_size: cfg.buf_size,
                 req_registered: cfg.registered_buffers > 0,
+                req_send_zc: cfg.send_zc,
                 buffers,
                 registered,
+                send_zc: cfg.send_zc && !SEND_ZC_UNSUPPORTED.load(Ordering::Relaxed),
                 tainted: false,
                 in_flight: None,
                 next_user_data: 1,
@@ -821,7 +868,7 @@ mod imp {
             Ok(())
         }
 
-        fn try_reap(&mut self, expected_user_data: u64) -> io::Result<Option<i32>> {
+        fn try_reap(&mut self, expected_user_data: u64) -> io::Result<Option<(i32, u32)>> {
             unsafe {
                 let cq_base = self.cq_base();
                 let cq_head = &*(cq_base.add(self.cq_off.head as usize) as *const AtomicU32);
@@ -839,8 +886,13 @@ mod imp {
                     self.tainted = true;
                     return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
                 }
-                self.in_flight = None;
-                Ok(Some(cqe.res))
+                // If `IORING_CQE_F_MORE` is set (e.g. `IORING_OP_SEND_ZC` awaiting
+                // its `IORING_CQE_F_NOTIF` buffer-release CQE), keep `in_flight`
+                // armed until the final notification CQE is reaped.
+                if (cqe.flags & IORING_CQE_F_MORE) == 0 {
+                    self.in_flight = None;
+                }
+                Ok(Some((cqe.res, cqe.flags)))
             }
         }
 
@@ -877,6 +929,23 @@ mod imp {
             }
         }
 
+        async fn await_cqe(
+            &mut self,
+            async_fd: &AsyncFd<RawFd>,
+            user_data: u64,
+        ) -> io::Result<(i32, u32)> {
+            loop {
+                if let Some(cqe) = self.try_reap(user_data)? {
+                    return Ok(cqe);
+                }
+                let mut guard = async_fd.readable().await?;
+                if let Some(cqe) = self.try_reap(user_data)? {
+                    return Ok(cqe);
+                }
+                guard.clear_ready();
+            }
+        }
+
         async fn submit_and_await(
             &mut self,
             async_fd: &AsyncFd<RawFd>,
@@ -884,16 +953,8 @@ mod imp {
         ) -> io::Result<i32> {
             let user_data = sqe.user_data;
             self.submit_sqe(sqe)?;
-            loop {
-                if let Some(res) = self.try_reap(user_data)? {
-                    return Ok(res);
-                }
-                let mut guard = async_fd.readable().await?;
-                if let Some(res) = self.try_reap(user_data)? {
-                    return Ok(res);
-                }
-                guard.clear_ready();
-            }
+            let (res, _flags) = self.await_cqe(async_fd, user_data).await?;
+            Ok(res)
         }
 
         async fn read_once_async(
@@ -953,8 +1014,59 @@ mod imp {
             let addr = unsafe { self.buffers[buf_idx].as_ptr().add(offset) } as u64;
             let registered = self.registered;
             loop {
+                let use_zc = self.send_zc
+                    && clamped >= SEND_ZC_MIN_BYTES
+                    && !SEND_ZC_UNSUPPORTED.load(Ordering::Relaxed);
                 let user_data = self.next_user_data;
                 self.next_user_data = self.next_user_data.wrapping_add(1);
+                if use_zc {
+                    let sqe = IoUringSqe {
+                        opcode: IORING_OP_SEND_ZC,
+                        ioprio: if registered {
+                            IORING_RECVSEND_FIXED_BUF
+                        } else {
+                            0
+                        },
+                        fd,
+                        addr,
+                        len: clamped as u32,
+                        op_flags: libc::MSG_NOSIGNAL as u32,
+                        user_data,
+                        buf_index: if registered { buf_idx as u16 } else { 0 },
+                        ..Default::default()
+                    };
+                    self.submit_sqe(sqe)?;
+                    let (res, flags) = self.await_cqe(async_fd, user_data).await?;
+                    // Wait for the kernel buffer-release notification CQE before
+                    // returning so the caller never mutates a buffer still in DMA.
+                    if (flags & IORING_CQE_F_MORE) != 0 {
+                        loop {
+                            let (_notif_res, notif_flags) =
+                                self.await_cqe(async_fd, user_data).await?;
+                            if (notif_flags & IORING_CQE_F_NOTIF) != 0
+                                || (notif_flags & IORING_CQE_F_MORE) == 0
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if res < 0 {
+                        let err = io::Error::from_raw_os_error(-res);
+                        if err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                        ) {
+                            self.send_zc = false;
+                            SEND_ZC_UNSUPPORTED.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(res as usize);
+                }
                 let sqe = IoUringSqe {
                     opcode: if registered {
                         IORING_OP_WRITE_FIXED
@@ -1216,6 +1328,7 @@ mod tests {
         assert!(!cfg.sqpoll);
         assert_eq!(cfg.buf_size, DEFAULT_BUF_SIZE);
         assert_eq!(cfg.registered_buffers, DEFAULT_REGISTERED_BUFFERS);
+        assert!(cfg.send_zc);
         assert_eq!(cfg.validate(), Ok(()));
     }
 
@@ -1227,10 +1340,14 @@ mod tests {
             sqpoll: true,
             buf_size: 128 * 1024,
             registered_buffers: 8,
+            send_zc: false,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: IoUringConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, cfg);
+        // Omitting send_zc defaults to true.
+        let minimal: IoUringConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(minimal.send_zc);
     }
 
     #[test]
@@ -1244,6 +1361,7 @@ mod tests {
         env.insert("XRUST_IO_URING_SQPOLL", "true");
         env.insert("XRUST_IO_URING_BUF_SIZE", "131072");
         env.insert("XRUST_IO_URING_REGISTERED_BUFFERS", "4");
+        env.insert("XRUST_IO_URING_SEND_ZC", "false");
 
         let parsed = IoUringConfig::from_env_with(|k| env.get(k).map(|v| (*v).to_string()));
         assert!(parsed.enabled);
@@ -1251,6 +1369,7 @@ mod tests {
         assert!(parsed.sqpoll);
         assert_eq!(parsed.buf_size, 131_072);
         assert_eq!(parsed.registered_buffers, 4);
+        assert!(!parsed.send_zc);
         assert_eq!(parsed.validate(), Ok(()));
 
         for truthy in ["1", "true", "TRUE", "yes", "on"] {

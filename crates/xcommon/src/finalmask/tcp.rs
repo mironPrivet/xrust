@@ -357,17 +357,29 @@ impl TcpMasks {
             }
         }
         strip.retain(|s| !matches!(s, Strip::Fixed(0)));
+        let codec_count = layers
+            .iter()
+            .filter(|l| matches!(l, Layer::Codec(_)))
+            .count();
+        let pending_headers = layers
+            .iter()
+            .filter(|l| matches!(l, Layer::Header(h) if !h.done))
+            .count();
         TcpSession {
             masks: self.clone(),
             is_server,
             preamble_sent: false,
             proxy,
             layers,
+            codec_count,
+            pending_headers,
             strip,
             addrs: (None, None),
             started: false,
             failed: false,
             hs_out: Vec::new(),
+            scratch_a: Vec::new(),
+            scratch_b: Vec::new(),
         }
     }
 }
@@ -381,7 +393,7 @@ fn encode_codec_into(codec: &mut Codec, data: &[u8], out: &mut Vec<u8>) -> Resul
             }
             out.extend_from_slice(data);
         }
-        Codec::Xmc(x) => out.extend_from_slice(&x.encode_write(data)),
+        Codec::Xmc(x) => x.encode_write_into(data, out),
     }
     Ok(())
 }
@@ -461,6 +473,10 @@ pub struct TcpSession {
     /// Codecs and `header-custom` engines in mask order (index 0 is the
     /// innermost, next to the payload; the last is next to the socket).
     layers: Vec<Layer>,
+    /// Cached number of `Layer::Codec` entries in `layers`.
+    codec_count: usize,
+    /// Cached number of unfinished `Layer::Header` entries in `layers`.
+    pending_headers: usize,
     strip: VecDeque<Strip>,
     /// Local and remote socket address for the engines.
     addrs: (Option<SocketAddr>, Option<SocketAddr>),
@@ -469,18 +485,23 @@ pub struct TcpSession {
     /// Handshake writes already passed through the outer layers, not yet
     /// taken by the caller.
     hs_out: Vec<(Vec<u8>, Duration)>,
+    /// Reusable ping-pong scratch buffers for multi-codec stacking.
+    scratch_a: Vec<u8>,
+    scratch_b: Vec<u8>,
 }
 
 impl TcpSession {
     /// Whether writes need [`Self::encode`] (otherwise they pass as they are).
+    #[inline]
     pub fn has_codecs(&self) -> bool {
-        self.layers.iter().any(|l| matches!(l, Layer::Codec(_)))
+        self.codec_count > 0
     }
 
     /// Whether reads need [`Self::decode`]; true while a `header-custom`
     /// handshake is pending.
+    #[inline]
     pub fn transforms_reads(&self) -> bool {
-        self.has_codecs()
+        self.codec_count > 0
             || !self.strip.is_empty()
             || self.proxy_header_pending()
             || self.handshake_pending()
@@ -491,13 +512,9 @@ impl TcpSession {
     /// caller must hold payload writes ([`Self::encode`] refuses them) and
     /// keep feeding reads to [`Self::decode`]. False without that mask and
     /// after a failure (see [`Self::handshake_failed`]).
+    #[inline]
     pub fn handshake_pending(&self) -> bool {
-        !self.failed
-            && (!self.hs_out.is_empty()
-                || self
-                    .layers
-                    .iter()
-                    .any(|l| matches!(l, Layer::Header(h) if !h.done)))
+        !self.failed && (!self.hs_out.is_empty() || self.pending_headers > 0)
     }
 
     /// The `header-custom` handshake failed (a mismatch, a failed item or a
@@ -638,39 +655,44 @@ impl TcpSession {
             !self.handshake_pending(),
             "header-custom handshake is not finished"
         );
-        let mut codec_count = 0usize;
-        let mut single_idx = 0usize;
-        for (i, layer) in self.layers.iter().enumerate() {
-            if matches!(layer, Layer::Codec(_)) {
-                codec_count += 1;
-                single_idx = i;
-            }
-        }
+        let codec_count = self.codec_count;
         if codec_count == 0 {
             out.extend_from_slice(buf);
             return Ok(());
         }
         if codec_count == 1 {
-            if let Layer::Codec(codec) = &mut self.layers[single_idx] {
-                return encode_codec_into(codec, buf, out);
-            }
-        }
-        let mut cur: Option<Vec<u8>> = None;
-        let mut seen = 0usize;
-        for layer in &mut self.layers {
-            if let Layer::Codec(codec) = layer {
-                seen += 1;
-                let input = cur.as_deref().unwrap_or(buf);
-                if seen == codec_count {
-                    encode_codec_into(codec, input, out)?;
-                } else {
-                    let mut next = Vec::with_capacity(input.len());
-                    encode_codec_into(codec, input, &mut next)?;
-                    cur = Some(next);
+            for layer in &mut self.layers {
+                if let Layer::Codec(codec) = layer {
+                    return encode_codec_into(codec, buf, out);
                 }
             }
         }
-        Ok(())
+        let mut scratch_a = std::mem::take(&mut self.scratch_a);
+        let mut scratch_b = std::mem::take(&mut self.scratch_b);
+        let mut have_cur = false;
+        let mut seen = 0usize;
+        let res = (|| -> Result<()> {
+            for layer in &mut self.layers {
+                if let Layer::Codec(codec) = layer {
+                    seen += 1;
+                    let input = if have_cur { &scratch_a[..] } else { buf };
+                    if seen == codec_count {
+                        encode_codec_into(codec, input, out)?;
+                    } else {
+                        scratch_b.clear();
+                        encode_codec_into(codec, input, &mut scratch_b)?;
+                        std::mem::swap(&mut scratch_a, &mut scratch_b);
+                        have_cur = true;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        scratch_a.clear();
+        scratch_b.clear();
+        self.scratch_a = scratch_a;
+        self.scratch_b = scratch_b;
+        res
     }
 
     /// Decodes bytes read from the peer, appending payload to `out`. While a
@@ -691,46 +713,57 @@ impl TcpSession {
         }
         // Fast path: 0 active layers copies directly to `out`; 1 active codec
         // layer decodes `wire` directly into `out` with zero intermediate `Vec`s.
-        let mut active_count = 0usize;
-        let mut single_idx = 0usize;
-        for (i, layer) in self.layers.iter().enumerate() {
-            if !matches!(layer, Layer::Header(h) if h.done) {
-                active_count += 1;
-                single_idx = i;
-            }
-        }
+        let active_count = self.codec_count + self.pending_headers;
         if active_count == 0 {
             out.extend_from_slice(wire);
             return Ok(());
         }
-        if active_count == 1 {
-            if let Layer::Codec(codec) = &mut self.layers[single_idx] {
-                return decode_codec(codec, wire, out);
+        if active_count == 1 && self.codec_count == 1 {
+            for layer in &mut self.layers {
+                if let Layer::Codec(codec) = layer {
+                    return decode_codec(codec, wire, out);
+                }
             }
         }
 
-        let mut cur: Option<Vec<u8>> = None;
-        for idx in (0..self.layers.len()).rev() {
-            let next = match &mut self.layers[idx] {
-                Layer::Codec(codec) => {
-                    let input = cur.as_deref().unwrap_or(wire);
-                    let mut buf = Vec::with_capacity(input.len());
-                    decode_codec(codec, input, &mut buf)?;
-                    buf
+        // Multi-layer decode reusing `scratch_a` / `scratch_b` across calls.
+        let mut scratch_a = std::mem::take(&mut self.scratch_a);
+        let mut scratch_b = std::mem::take(&mut self.scratch_b);
+        let mut have_cur = false;
+        let res = (|| -> Result<()> {
+            for idx in (0..self.layers.len()).rev() {
+                match &mut self.layers[idx] {
+                    Layer::Codec(codec) => {
+                        let input = if have_cur { &scratch_a[..] } else { wire };
+                        scratch_b.clear();
+                        decode_codec(codec, input, &mut scratch_b)?;
+                        if scratch_b.is_empty() {
+                            return Ok(());
+                        }
+                        std::mem::swap(&mut scratch_a, &mut scratch_b);
+                        have_cur = true;
+                    }
+                    Layer::Header(h) if h.done => continue,
+                    Layer::Header(_) => {
+                        let input = if have_cur { &scratch_a[..] } else { wire };
+                        scratch_b.clear();
+                        self.feed_header_into(idx, input, &mut scratch_b)?;
+                        if scratch_b.is_empty() {
+                            return Ok(());
+                        }
+                        std::mem::swap(&mut scratch_a, &mut scratch_b);
+                        have_cur = true;
+                    }
                 }
-                Layer::Header(h) if h.done => continue,
-                Layer::Header(_) => {
-                    let input = cur.as_deref().unwrap_or(wire);
-                    self.feed_header(idx, input)?
-                }
-            };
-            if next.is_empty() {
-                return Ok(());
             }
-            cur = Some(next);
-        }
-        out.extend_from_slice(cur.as_deref().unwrap_or(wire));
-        Ok(())
+            out.extend_from_slice(if have_cur { &scratch_a[..] } else { wire });
+            Ok(())
+        })();
+        scratch_a.clear();
+        scratch_b.clear();
+        self.scratch_a = scratch_a;
+        self.scratch_b = scratch_b;
+        res
     }
 
     /// Runs the engines once, at the first need.
@@ -758,7 +791,12 @@ impl TcpSession {
                     Some(TcpMask::HeaderCustom(cfg)) => {
                         h.engine = Some(TcpHeaderEngine::new(cfg, server, local, remote, crypto));
                     }
-                    _ => h.done = true,
+                    _ => {
+                        if !h.done {
+                            h.done = true;
+                            self.pending_headers = self.pending_headers.saturating_sub(1);
+                        }
+                    }
                 }
             }
         }
@@ -784,7 +822,12 @@ impl TcpSession {
                     Err(_) => self.failed = true,
                 },
                 Step::NeedRead(_) => return,
-                Step::Done => h.done = true,
+                Step::Done => {
+                    if !h.done {
+                        h.done = true;
+                        self.pending_headers = self.pending_headers.saturating_sub(1);
+                    }
+                }
                 Step::Failed(_) => self.failed = true,
             }
         }
@@ -807,8 +850,8 @@ impl TcpSession {
     }
 
     /// Feeds decoded bytes to the engine of layer `idx` (the active one);
-    /// returns what is left after its handshake ended.
-    fn feed_header(&mut self, idx: usize, data: &[u8]) -> Result<Vec<u8>> {
+    /// appends what is left after its handshake ended into `out`.
+    fn feed_header_into(&mut self, idx: usize, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let mut pos = 0;
         while pos < data.len() {
             self.ensure_engine(idx);
@@ -827,7 +870,8 @@ impl TcpSession {
                 bail!("{AUTH_FAILED}");
             }
         }
-        Ok(data[pos..].to_vec())
+        out.extend_from_slice(&data[pos..]);
+        Ok(())
     }
 
     fn strip_preamble<'a>(&mut self, mut wire: &'a [u8]) -> Result<&'a [u8]> {

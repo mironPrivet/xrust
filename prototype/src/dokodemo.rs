@@ -684,8 +684,10 @@ async fn serve_udp(
     let fixed_target = inbound.fixed_target(local_addr);
     let listener = canonical_address(local_addr);
     let mut sessions: SessionTable<UdpSession> = SessionTable::new(MAX_UDP_SESSIONS, UDP_IDLE);
-    let mut batch =
-        crate::tproxy::UdpRecvBatch::new(crate::tproxy::DEFAULT_RECV_BATCH_SIZE, MAX_DATAGRAM);
+    let mut batch = crate::tproxy::UdpRecvBatch::new_without_orig_dst(
+        crate::tproxy::DEFAULT_RECV_BATCH_SIZE,
+        MAX_DATAGRAM,
+    );
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -708,10 +710,20 @@ async fn serve_udp(
                     continue;
                 }
                 let now = Instant::now();
+                let mut last_checked_ip: Option<(IpAddr, bool)> = None;
                 for pkt in batch.iter() {
                     let raw_peer = pkt.peer;
                     let peer = canonical_address(raw_peer);
-                    if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+                    let peer_ip = peer.ip();
+                    let banned = match last_checked_ip {
+                        Some((ip, banned)) if ip == peer_ip => banned,
+                        _ => {
+                            let banned = crate::tblocker::registry().is_ip_banned(peer_ip);
+                            last_checked_ip = Some((peer_ip, banned));
+                            banned
+                        }
+                    };
+                    if banned {
                         continue;
                     }
                     let data = pkt.data;

@@ -151,7 +151,9 @@ impl TcpAcceptor {
                 accepted = accept_tcp(&self.listener) => accepted?,
             };
             let peer = canonical_address(peer);
-            if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+            if crate::tblocker::registry().is_ip_banned(peer.ip())
+                || crate::probe_defense::global().is_banned(peer.ip())
+            {
                 log_inbound_event(
                     &self.tag,
                     self.protocol,

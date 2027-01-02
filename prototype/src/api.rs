@@ -1051,9 +1051,9 @@ struct PbRoutingRule {
     vless_route_list: Option<PbPortList>,
     #[prost(message, optional, tag = "22")]
     webhook: Option<PbWebhook>,
-    // Conditions without runtime support, read only to reject them.
-    #[prost(bytes = "vec", repeated, tag = "15")]
-    attributes: Vec<Vec<u8>>,
+    #[prost(map = "string, string", tag = "15")]
+    attributes: HashMap<String, String>,
+    // Conditions without protobuf AddRule support, read only to reject them.
     #[prost(string, repeated, tag = "21")]
     process: Vec<String>,
     #[prost(string, repeated, tag = "23")]
@@ -1234,9 +1234,9 @@ fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Sta
     }
     let mut rules = Vec::with_capacity(pb_cfg.rule.len());
     for r in pb_cfg.rule {
-        if !r.attributes.is_empty() || !r.process.is_empty() || !r.local_os.is_empty() {
+        if !r.process.is_empty() {
             return Err(Status::invalid_argument(
-                "attrs, process and localOS rule conditions are not supported",
+                "process rule condition is not supported in protobuf AddRule",
             ));
         }
         let mut nets = Vec::new();
@@ -1272,6 +1272,15 @@ fn decode_add_rules(typed: routing::TypedMessage) -> Result<Vec<RuleConfig>, Sta
             .webhook
             .map(|hook| WebhookConfig::new(hook.url, hook.deduplication.into()));
         rc.vless_route = pb_ports_to_json(r.vless_route_list);
+        if !r.attributes.is_empty() {
+            let map: serde_json::Map<String, serde_json::Value> = r
+                .attributes
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::Value::String(v)))
+                .collect();
+            rc.attrs = Some(serde_json::Value::Object(map));
+        }
+        rc.local_os = StringList(r.local_os);
         rules.push(rc);
     }
     Ok(rules)
@@ -3608,12 +3617,7 @@ mod tests {
                 field(11, &field(2, &field(1, &field(1, &[1, 2, 3])))),
             ),
             ("empty DomainRule", field(2, &[])),
-            (
-                "attributes",
-                field(15, &[field(1, b"k"), field(2, b"v")].concat()),
-            ),
             ("process", field(21, b"curl")),
-            ("local OS", field(23, b"linux")),
             ("unix network", field(13, &[4])),
         ];
         for (name, extra) in cases {

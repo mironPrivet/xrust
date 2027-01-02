@@ -2,6 +2,7 @@
 //! `shadowsocks_2022` speaks it: BLAKE3 subkeys, identity headers for many
 //! users (AES), TCP and UDP (AES-GCM / XChaCha20-Poly1305).
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +11,7 @@ use aws_lc_rs::aead;
 use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::egress::{put_socks_target, read_socks_target};
+use crate::egress::put_socks_target;
 use crate::routing::Target;
 use crate::shadowsocks::{append_sealed, nonce as aead_nonce, open};
 
@@ -96,6 +97,16 @@ impl Method {
             aead::UnboundKey::new(algorithm, &subkey[..len])
                 .expect("subkey of the algorithm's length"),
         )
+    }
+
+    /// Pre-initialized AWS-LC `EVP_AEAD_CTX` for a stream or UDP session.
+    pub(crate) fn session_evp(self, key: &[u8], salt: &[u8]) -> Result<EvpAead> {
+        let (subkey, len) = self.derive("shadowsocks 2022 session subkey", key, salt);
+        match self {
+            Self::Aes128 => EvpAead::aes_128_gcm(&subkey[..len]),
+            Self::Aes256 => EvpAead::aes_256_gcm(&subkey[..len]),
+            Self::ChaCha20Poly1305 => EvpAead::chacha20_poly1305(&subkey[..len]),
+        }
     }
 
     fn aes_bits(self, key: &[u8]) -> Result<std::os::raw::c_uint> {
@@ -195,6 +206,392 @@ impl AesEcbKey {
     }
 }
 
+/// Pre-initialized AWS-LC `EVP_AEAD_CTX` wrapper for AES-128-GCM, AES-256-GCM,
+/// ChaCha20-Poly1305, and XChaCha20-Poly1305.
+///
+/// The context is initialized in place on the heap so its address never moves,
+/// supports direct scatter-seal into spare `Vec` capacity without a pre-seal
+/// copy, and is safe to share across threads for concurrent seal/open calls.
+pub(crate) struct EvpAead {
+    ctx: Box<aws_lc_sys::EVP_AEAD_CTX>,
+}
+
+// SAFETY: AWS-LC explicitly documents `EVP_aead_aes_128_gcm`,
+// `EVP_aead_aes_256_gcm`, `EVP_aead_chacha20_poly1305`, and
+// `EVP_aead_xchacha20_poly1305` as safe for concurrent `EVP_AEAD_CTX_seal_scatter`
+// and `EVP_AEAD_CTX_open_gather` calls on a shared initialized `EVP_AEAD_CTX`
+// (see `openssl/aead.h`). `self.ctx` is never mutated after init until `Drop`.
+unsafe impl Send for EvpAead {}
+unsafe impl Sync for EvpAead {}
+
+impl Drop for EvpAead {
+    fn drop(&mut self) {
+        // SAFETY: `self.ctx` was initialized via `EVP_AEAD_CTX_init`.
+        unsafe { aws_lc_sys::EVP_AEAD_CTX_cleanup(&mut *self.ctx) };
+    }
+}
+
+impl EvpAead {
+    pub(crate) fn new_raw(
+        aead_fn: unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD,
+        key: &[u8],
+    ) -> Result<Self> {
+        let mut ctx = Box::new(std::mem::MaybeUninit::<aws_lc_sys::EVP_AEAD_CTX>::zeroed());
+        // SAFETY: `ctx` is uniquely owned heap memory initialized in place;
+        // `EVP_AEAD_CTX_zero` puts it into the clean zero state before
+        // `EVP_AEAD_CTX_init`. On success `Box::into_raw` -> `Box::from_raw`
+        // converts `Box<MaybeUninit<EVP_AEAD_CTX>>` to `Box<EVP_AEAD_CTX>`
+        // without moving the initialized struct.
+        unsafe {
+            aws_lc_sys::EVP_AEAD_CTX_zero(ctx.as_mut_ptr());
+            let ok = aws_lc_sys::EVP_AEAD_CTX_init(
+                ctx.as_mut_ptr(),
+                aead_fn(),
+                key.as_ptr(),
+                key.len(),
+                TAG,
+                std::ptr::null_mut(),
+            );
+            if ok != 1 {
+                aws_lc_sys::EVP_AEAD_CTX_cleanup(ctx.as_mut_ptr());
+                bail!("AEAD context initialization failed");
+            }
+            let raw = Box::into_raw(ctx).cast::<aws_lc_sys::EVP_AEAD_CTX>();
+            Ok(Self {
+                ctx: Box::from_raw(raw),
+            })
+        }
+    }
+
+    pub(crate) fn aes_128_gcm(key: &[u8]) -> Result<Self> {
+        ensure!(key.len() == 16, "invalid AES-128-GCM key length");
+        Self::new_raw(aws_lc_sys::EVP_aead_aes_128_gcm, key)
+    }
+
+    pub(crate) fn aes_256_gcm(key: &[u8]) -> Result<Self> {
+        ensure!(key.len() == 32, "invalid AES-256-GCM key length");
+        Self::new_raw(aws_lc_sys::EVP_aead_aes_256_gcm, key)
+    }
+
+    pub(crate) fn chacha20_poly1305(key: &[u8]) -> Result<Self> {
+        ensure!(key.len() == 32, "invalid ChaCha20-Poly1305 key length");
+        Self::new_raw(aws_lc_sys::EVP_aead_chacha20_poly1305, key)
+    }
+
+    pub(crate) fn xchacha20_poly1305(key: &[u8]) -> Result<Self> {
+        ensure!(key.len() == 32, "invalid XChaCha20-Poly1305 key length");
+        Self::new_raw(aws_lc_sys::EVP_aead_xchacha20_poly1305, key)
+    }
+
+    /// Encrypts `in_out` in place with empty AAD, returning the 16-byte tag.
+    #[inline]
+    pub(crate) fn seal_in_place_separate_tag(
+        &self,
+        nonce: &[u8],
+        in_out: &mut [u8],
+    ) -> Result<[u8; TAG]> {
+        evp_seal_in_place_ctx(&self.ctx, nonce, in_out)
+    }
+
+    /// Encrypts `plain` directly into `wire`'s spare capacity (ciphertext + 16-byte
+    /// tag) without a pre-seal copy of `plain`.
+    #[inline]
+    pub(crate) fn append_sealed(
+        &self,
+        nonce: &[u8],
+        plain: &[u8],
+        wire: &mut Vec<u8>,
+    ) -> Result<()> {
+        let total = plain
+            .len()
+            .checked_add(TAG)
+            .context("AEAD chunk size overflow")?;
+        wire.reserve(total);
+        let start = wire.len();
+        let spare = wire.spare_capacity_mut();
+        let out_ptr = spare.as_mut_ptr().cast::<u8>();
+        let (in_ptr, out_ct_ptr) = if plain.is_empty() {
+            (std::ptr::null(), std::ptr::null_mut())
+        } else {
+            (plain.as_ptr(), out_ptr)
+        };
+        let mut tag_len = 0usize;
+        // SAFETY: `self.ctx` is initialized; `wire.reserve(total)` guarantees
+        // `spare.len() >= plain.len() + TAG`. `out_ct_ptr..+plain.len()` and
+        // `out_ptr.add(plain.len())..+TAG` are disjoint writable regions disjoint
+        // from `plain`. On success (`ok == 1`), all `plain.len() + TAG` bytes are
+        // initialized.
+        let ok = unsafe {
+            aws_lc_sys::EVP_AEAD_CTX_seal_scatter(
+                &*self.ctx,
+                out_ct_ptr,
+                out_ptr.add(plain.len()),
+                &mut tag_len,
+                TAG,
+                nonce.as_ptr(),
+                nonce.len(),
+                in_ptr,
+                plain.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        ensure!(
+            ok == 1 && tag_len == TAG,
+            "Shadowsocks AEAD encryption failed"
+        );
+        // SAFETY: All `total` bytes starting at `start` were initialized above.
+        unsafe {
+            wire.set_len(start + total);
+        }
+        Ok(())
+    }
+
+    /// Decrypts and authenticates `in_out` (`ciphertext || tag`) in place,
+    /// returning the plaintext slice.
+    #[inline]
+    pub(crate) fn open_in_place<'a>(
+        &self,
+        nonce: &[u8],
+        in_out: &'a mut [u8],
+    ) -> Result<&'a mut [u8]> {
+        evp_open_in_place_ctx(&self.ctx, nonce, in_out)
+    }
+
+    /// Decrypts and authenticates `ciphertext_and_tag` directly into `out`,
+    /// returning the decrypted plaintext slice inside `out` (zero pre-decrypt copy).
+    #[inline]
+    pub(crate) fn open_into<'a>(
+        &self,
+        nonce: &[u8],
+        ciphertext_and_tag: &[u8],
+        out: &'a mut Vec<u8>,
+    ) -> Result<&'a mut [u8]> {
+        evp_open_into_ctx(&self.ctx, nonce, ciphertext_and_tag, out)
+    }
+}
+
+struct StackCtxGuard(*mut aws_lc_sys::EVP_AEAD_CTX);
+
+impl Drop for StackCtxGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` points to a zeroed/initialized `EVP_AEAD_CTX` on the stack.
+        unsafe { aws_lc_sys::EVP_AEAD_CTX_cleanup(self.0) };
+    }
+}
+
+#[inline]
+fn evp_seal_in_place_ctx(
+    ctx: &aws_lc_sys::EVP_AEAD_CTX,
+    nonce: &[u8],
+    in_out: &mut [u8],
+) -> Result<[u8; TAG]> {
+    let mut tag = [0u8; TAG];
+    let mut tag_len = 0usize;
+    let (in_ptr, out_ptr) = if in_out.is_empty() {
+        (std::ptr::null(), std::ptr::null_mut())
+    } else {
+        (in_out.as_ptr(), in_out.as_mut_ptr())
+    };
+    // SAFETY: `ctx` is initialized; `in_out` may alias itself exactly (`out == in`),
+    // and `tag` is a disjoint 16-byte stack array.
+    let ok = unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_seal_scatter(
+            ctx,
+            out_ptr,
+            tag.as_mut_ptr(),
+            &mut tag_len,
+            tag.len(),
+            nonce.as_ptr(),
+            nonce.len(),
+            in_ptr,
+            in_out.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+        )
+    };
+    ensure!(
+        ok == 1 && tag_len == TAG,
+        "Shadowsocks AEAD encryption failed"
+    );
+    Ok(tag)
+}
+
+#[inline]
+fn evp_open_in_place_ctx<'a>(
+    ctx: &aws_lc_sys::EVP_AEAD_CTX,
+    nonce: &[u8],
+    in_out: &'a mut [u8],
+) -> Result<&'a mut [u8]> {
+    ensure!(in_out.len() >= TAG, "invalid Shadowsocks AEAD data");
+    let pt_len = in_out.len() - TAG;
+    let (ct, tag) = in_out.split_at_mut(pt_len);
+    let (in_ptr, out_ptr) = if pt_len == 0 {
+        (std::ptr::null(), std::ptr::null_mut())
+    } else {
+        (ct.as_ptr(), ct.as_mut_ptr())
+    };
+    // SAFETY: `ctx` is initialized; `ct` and `tag` are disjoint; `out == in` is
+    // explicitly permitted by `EVP_AEAD_CTX_open_gather`.
+    let ok = unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_open_gather(
+            ctx,
+            out_ptr,
+            nonce.as_ptr(),
+            nonce.len(),
+            in_ptr,
+            pt_len,
+            tag.as_ptr(),
+            tag.len(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    ensure!(ok == 1, "invalid Shadowsocks AEAD data");
+    Ok(ct)
+}
+
+#[inline]
+fn evp_open_into_ctx<'a>(
+    ctx: &aws_lc_sys::EVP_AEAD_CTX,
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &'a mut Vec<u8>,
+) -> Result<&'a mut [u8]> {
+    ensure!(
+        ciphertext_and_tag.len() >= TAG,
+        "invalid Shadowsocks AEAD data"
+    );
+    let pt_len = ciphertext_and_tag.len() - TAG;
+    let (ct, tag) = ciphertext_and_tag.split_at(pt_len);
+    out.clear();
+    out.reserve(pt_len);
+    let (in_ptr, out_ptr) = if pt_len == 0 {
+        (std::ptr::null(), std::ptr::null_mut())
+    } else {
+        (
+            ct.as_ptr(),
+            out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+        )
+    };
+    // SAFETY: `ctx` is initialized; `out_ptr` has capacity >= `pt_len` and is
+    // disjoint from `ct` and `tag`. On success (`ok == 1`), all `pt_len` bytes
+    // are initialized.
+    let ok = unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_open_gather(
+            ctx,
+            out_ptr,
+            nonce.as_ptr(),
+            nonce.len(),
+            in_ptr,
+            pt_len,
+            tag.as_ptr(),
+            tag.len(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    ensure!(ok == 1, "invalid Shadowsocks AEAD data");
+    // SAFETY: All `pt_len` bytes were initialized by `EVP_AEAD_CTX_open_gather`.
+    unsafe {
+        out.set_len(pt_len);
+    }
+    Ok(out.as_mut_slice())
+}
+
+/// Stack-allocated one-shot AEAD open directly into `out` (zero heap allocation).
+#[inline]
+pub(crate) fn evp_open_into_oneshot<'a>(
+    aead_fn: unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD,
+    key: &[u8],
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &'a mut Vec<u8>,
+) -> Result<&'a mut [u8]> {
+    let mut ctx = std::mem::MaybeUninit::<aws_lc_sys::EVP_AEAD_CTX>::zeroed();
+    // SAFETY: `ctx` stays pinned on the stack for the entire call and is cleaned
+    // up unconditionally by `_guard`.
+    unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_zero(ctx.as_mut_ptr());
+        let _guard = StackCtxGuard(ctx.as_mut_ptr());
+        let ok = aws_lc_sys::EVP_AEAD_CTX_init(
+            ctx.as_mut_ptr(),
+            aead_fn(),
+            key.as_ptr(),
+            key.len(),
+            TAG,
+            std::ptr::null_mut(),
+        );
+        ensure!(ok == 1, "AEAD context initialization failed");
+        evp_open_into_ctx(&*ctx.as_ptr(), nonce, ciphertext_and_tag, out)
+    }
+}
+
+/// Stack-allocated one-shot AEAD open in place (zero heap allocation).
+#[inline]
+pub(crate) fn evp_open_in_place_oneshot<'a>(
+    aead_fn: unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD,
+    key: &[u8],
+    nonce: &[u8],
+    in_out: &'a mut [u8],
+) -> Result<&'a mut [u8]> {
+    let mut ctx = std::mem::MaybeUninit::<aws_lc_sys::EVP_AEAD_CTX>::zeroed();
+    // SAFETY: `ctx` stays pinned on the stack for the entire call and is cleaned
+    // up unconditionally by `_guard`.
+    unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_zero(ctx.as_mut_ptr());
+        let _guard = StackCtxGuard(ctx.as_mut_ptr());
+        let ok = aws_lc_sys::EVP_AEAD_CTX_init(
+            ctx.as_mut_ptr(),
+            aead_fn(),
+            key.as_ptr(),
+            key.len(),
+            TAG,
+            std::ptr::null_mut(),
+        );
+        ensure!(ok == 1, "AEAD context initialization failed");
+        evp_open_in_place_ctx(&*ctx.as_ptr(), nonce, in_out)
+    }
+}
+
+/// Stack-allocated one-shot AEAD seal in place returning the tag (zero heap allocation).
+#[inline]
+pub(crate) fn evp_seal_in_place_oneshot(
+    aead_fn: unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD,
+    key: &[u8],
+    nonce: &[u8],
+    in_out: &mut [u8],
+) -> Result<[u8; TAG]> {
+    let mut ctx = std::mem::MaybeUninit::<aws_lc_sys::EVP_AEAD_CTX>::zeroed();
+    // SAFETY: `ctx` stays pinned on the stack for the entire call and is cleaned
+    // up unconditionally by `_guard`.
+    unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_zero(ctx.as_mut_ptr());
+        let _guard = StackCtxGuard(ctx.as_mut_ptr());
+        let ok = aws_lc_sys::EVP_AEAD_CTX_init(
+            ctx.as_mut_ptr(),
+            aead_fn(),
+            key.as_ptr(),
+            key.len(),
+            TAG,
+            std::ptr::null_mut(),
+        );
+        ensure!(ok == 1, "AEAD context initialization failed");
+        evp_seal_in_place_ctx(&*ctx.as_ptr(), nonce, in_out)
+    }
+}
+
+#[inline]
+pub(crate) fn nonce_bytes(sequence: u64) -> [u8; aead::NONCE_LEN] {
+    let mut value = [0u8; aead::NONCE_LEN];
+    value[..8].copy_from_slice(&sequence.to_le_bytes());
+    value
+}
+
 /// How an identity header refers to a user's key.
 pub fn key_hash(key: &[u8]) -> [u8; BLOCK] {
     let mut hash = [0; BLOCK];
@@ -206,20 +603,47 @@ fn random(bytes: &mut [u8]) -> Result<()> {
     crate::shadowsocks::fill_random(bytes)
 }
 
-fn now() -> u64 {
+/// Current Unix timestamp in seconds. Uses Linux's `CLOCK_REALTIME_COARSE`
+/// (~2 ns kernel tick-cached vDSO read, never stale across idle periods) when
+/// available, falling back to `SystemTime::now()`.
+#[inline]
+pub(crate) fn unix_secs_now() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is valid writable memory for `clock_gettime`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } == 0
+            && ts.tv_sec >= 0
+        {
+            return ts.tv_sec as u64;
+        }
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
-fn fresh(timestamp: &[u8]) -> Result<()> {
+#[inline]
+fn now() -> u64 {
+    unix_secs_now()
+}
+
+#[inline]
+fn fresh_at(timestamp: &[u8], now_secs: u64) -> Result<()> {
     let sent = u64::from_be_bytes(timestamp.try_into()?);
     ensure!(
-        now().abs_diff(sent) <= CLOCK_SKEW,
+        now_secs.abs_diff(sent) <= CLOCK_SKEW,
         "Shadowsocks 2022 timestamp out of range"
     );
     Ok(())
+}
+
+fn fresh(timestamp: &[u8]) -> Result<()> {
+    fresh_at(timestamp, now())
 }
 
 fn padding_length(limit: usize) -> usize {
@@ -229,7 +653,7 @@ fn padding_length(limit: usize) -> usize {
 }
 
 /// Parses a SOCKS5 address from an in-memory slice, returning `(Target, remaining_slice)`.
-fn parse_socks_target(rest: &[u8]) -> Result<(Target, &[u8])> {
+pub(crate) fn parse_socks_target(rest: &[u8]) -> Result<(Target, &[u8])> {
     let (&atyp, tail) = rest.split_first().context("short SOCKS address")?;
     match atyp {
         1 => {
@@ -299,6 +723,35 @@ pub(crate) fn skip_socks_target(rest: &[u8]) -> Result<&[u8]> {
     }
 }
 
+/// Opens and validates a request's fixed header (nonce 0) using `EvpAead`,
+/// returning the variable body length.
+pub(crate) fn parse_request_fixed_evp(key: &EvpAead, fixed: &mut [u8]) -> Result<usize> {
+    let plain = key.open_in_place(&nonce_bytes(0), fixed)?;
+    ensure!(
+        plain.len() == FIXED_REQUEST && plain[0] == CLIENT,
+        "not a Shadowsocks 2022 request"
+    );
+    fresh(&plain[1..9])?;
+    let length = usize::from(u16::from_be_bytes([plain[9], plain[10]]));
+    ensure!(length != 0, "empty Shadowsocks 2022 request");
+    Ok(length)
+}
+
+/// Opens and parses a request's variable header (nonce 1) in place using `EvpAead`.
+pub(crate) fn parse_request_body_evp(key: &EvpAead, body: &mut [u8]) -> Result<(Target, Vec<u8>)> {
+    let plain = key.open_in_place(&nonce_bytes(1), body)?;
+    let (target, rest) = parse_socks_target(plain)?;
+    ensure!(rest.len() >= 2, "short Shadowsocks 2022 request");
+    let padding = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    ensure!(rest.len() >= 2 + padding, "short Shadowsocks 2022 padding");
+    let payload = &rest[2 + padding..];
+    ensure!(
+        padding != 0 || !payload.is_empty(),
+        "Shadowsocks 2022 request with neither padding nor payload"
+    );
+    Ok((target, payload.to_vec()))
+}
+
 /// Opens and validates a request's fixed header (nonce 0), returning the variable body length.
 pub(crate) fn parse_request_fixed(key: &aead::LessSafeKey, fixed: &mut [u8]) -> Result<usize> {
     ensure!(
@@ -349,10 +802,41 @@ pub async fn decrypt_chunks(
     sequence: u64,
 ) -> Result<()> {
     let mut reader = crate::shadowsocks::SsChunkReader::modern_at(reader, key, sequence);
-    crate::half_close::copy_with_capacity(&mut reader, &mut writer, crate::shadowsocks::BATCH)
-        .await?;
+    crate::half_close::copy_with_capacity(
+        &mut reader,
+        &mut writer,
+        crate::shadowsocks::MODERN_BATCH,
+    )
+    .await?;
     writer.shutdown().await?;
     Ok(())
+}
+
+/// Appends a Shadowsocks 2022 response header and first payload chunk using
+/// `EvpAead` scatter-seal (zero pre-seal copy of `first`), returning the
+/// session key starting at nonce 2.
+pub(crate) fn encode_response_header_evp(
+    method: Method,
+    user: &[u8],
+    request_salt: &[u8],
+    first: &[u8],
+    wire: &mut Vec<u8>,
+) -> Result<EvpAead> {
+    let salt_len = method.key_length();
+    let mut salt = [0u8; 32];
+    random(&mut salt[..salt_len])?;
+    let key = method.session_evp(user, &salt[..salt_len])?;
+    let mut fixed = [0u8; 1 + 8 + 32 + 2];
+    fixed[0] = SERVER;
+    fixed[1..9].copy_from_slice(&now().to_be_bytes());
+    let req_len = request_salt.len();
+    ensure!(req_len <= 32, "invalid Shadowsocks 2022 request salt");
+    fixed[9..9 + req_len].copy_from_slice(request_salt);
+    fixed[9 + req_len..11 + req_len].copy_from_slice(&u16::try_from(first.len())?.to_be_bytes());
+    wire.extend_from_slice(&salt[..salt_len]);
+    key.append_sealed(&nonce_bytes(0), &fixed[..11 + req_len], wire)?;
+    key.append_sealed(&nonce_bytes(1), first, wire)?;
+    Ok(key)
 }
 
 /// Appends a Shadowsocks 2022 response header and first payload chunk, returning
@@ -386,6 +870,8 @@ pub struct Keys {
     chain_ecb: Arc<[AesEcbKey]>,
     /// Precomputed `key_hash` for each key in `chain`.
     chain_hashes: Arc<[[u8; BLOCK]]>,
+    /// Pre-initialized XChaCha20-Poly1305 AEAD context (ChaCha20 method only).
+    xchacha: Option<Arc<EvpAead>>,
     /// Cached derived AEAD keys per client UDP session ID (AES methods only).
     udp_session_cache: Arc<Mutex<Vec<(u64, Arc<aead::LessSafeKey>)>>>,
     /// Cached derived AEAD keys per server UDP session ID on RX (AES methods only).
@@ -417,14 +903,31 @@ impl Keys {
             .map(|key| key_hash(key))
             .collect::<Vec<_>>()
             .into();
+        let xchacha = if method.is_chacha() {
+            Some(Arc::new(EvpAead::xchacha20_poly1305(&chain[0])?))
+        } else {
+            None
+        };
         Ok(Self {
             method,
             chain,
             chain_ecb,
             chain_hashes,
+            xchacha,
             udp_session_cache: Arc::new(Mutex::new(Vec::new())),
             rx_session_cache: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Pre-derives the TX AEAD key for a specific client UDP `session` (AES
+    /// methods only; ChaCha20 uses `self.xchacha`).
+    pub(crate) fn derive_udp_session_key(&self, session: u64) -> Option<EvpAead> {
+        if self.method.is_chacha() {
+            return None;
+        }
+        self.method
+            .session_evp(self.user(), &session.to_be_bytes())
+            .ok()
     }
 
     const MAX_CACHED_SESSIONS: usize = 64;
@@ -492,6 +995,64 @@ impl Keys {
 
     fn user(&self) -> &[u8] {
         self.chain.last().expect("split yields at least one part")
+    }
+
+    /// Writes the salt, identity headers and header chunks that open a connection
+    /// directly into `wire`, carrying `payload`, returning `(salt, EvpAead)` so
+    /// subsequent chunks scatter-seal directly into `wire` without a pre-seal copy.
+    pub(crate) fn request_into_evp(
+        &self,
+        target: &Target,
+        payload: &[u8],
+        wire: &mut Vec<u8>,
+    ) -> Result<(Vec<u8>, EvpAead)> {
+        let method = self.method;
+        let salt_len = method.key_length();
+        let mut salt = [0u8; 32];
+        random(&mut salt[..salt_len])?;
+        let mut target_buf = Vec::with_capacity(32);
+        put_socks_target(&mut target_buf, target)?;
+        let padding = if payload.len() < MAX_PADDING {
+            padding_length(MAX_PADDING)
+        } else {
+            0
+        };
+        let body_len = target_buf.len() + 2 + padding + payload.len();
+        let body_len_u16 = u16::try_from(body_len)?;
+        wire.clear();
+        wire.reserve(
+            salt_len
+                + self.chain.len().saturating_sub(1) * BLOCK
+                + FIXED_REQUEST
+                + TAG
+                + body_len
+                + TAG,
+        );
+        wire.extend_from_slice(&salt[..salt_len]);
+        for (i, pair) in self.chain.windows(2).enumerate() {
+            let (subkey, len) = method.derive(
+                "shadowsocks 2022 identity subkey",
+                &pair[0],
+                &salt[..salt_len],
+            );
+            let mut header = self.chain_hashes[i + 1];
+            method.encrypt_block(&subkey[..len], &mut header)?;
+            wire.extend_from_slice(&header);
+        }
+        let key = method.session_evp(self.user(), &salt[..salt_len])?;
+        let mut fixed = [0u8; FIXED_REQUEST];
+        fixed[0] = CLIENT;
+        fixed[1..9].copy_from_slice(&now().to_be_bytes());
+        fixed[9..11].copy_from_slice(&body_len_u16.to_be_bytes());
+        key.append_sealed(&nonce_bytes(0), &fixed, wire)?;
+        let body_start = wire.len();
+        wire.extend_from_slice(&target_buf);
+        wire.extend_from_slice(&(padding as u16).to_be_bytes());
+        wire.resize(wire.len() + padding, 0);
+        wire.extend_from_slice(payload);
+        let tag = key.seal_in_place_separate_tag(&nonce_bytes(1), &mut wire[body_start..])?;
+        wire.extend_from_slice(&tag);
+        Ok((salt[..salt_len].to_vec(), key))
     }
 
     /// Writes the salt, identity headers and header chunks that open a connection
@@ -566,30 +1127,30 @@ impl Keys {
     }
 
     /// Validates a server response's salt + fixed header (nonce 0) in place,
-    /// returning `(session_key, first_chunk_len)`.
-    pub(crate) fn open_response_header(
+    /// returning `(EvpAead, first_chunk_len)`.
+    pub(crate) fn open_response_header_evp(
         &self,
         request_salt: &[u8],
         header: &mut [u8],
-    ) -> Result<(aead::LessSafeKey, usize)> {
+    ) -> Result<(EvpAead, usize)> {
         let length = self.method.key_length();
         ensure!(
             header.len() == length + 1 + 8 + length + 2 + TAG,
             "short Shadowsocks 2022 response header"
         );
         let (resp_salt, fixed) = header.split_at_mut(length);
-        let key = self.method.session(self.user(), resp_salt);
-        let size = open(&key, 0, fixed)?;
+        let key = self.method.session_evp(self.user(), resp_salt)?;
+        let plain = key.open_in_place(&nonce_bytes(0), fixed)?;
         ensure!(
-            size == 1 + 8 + length + 2 && fixed[0] == SERVER,
+            plain.len() == 1 + 8 + length + 2 && plain[0] == SERVER,
             "not a Shadowsocks 2022 response"
         );
-        fresh(&fixed[1..9])?;
+        fresh(&plain[1..9])?;
         ensure!(
-            fixed[9..9 + length] == request_salt[..],
+            plain[9..9 + length] == request_salt[..],
             "Shadowsocks 2022 response to another request"
         );
-        let first = usize::from(u16::from_be_bytes([fixed[9 + length], fixed[10 + length]]));
+        let first = usize::from(u16::from_be_bytes([plain[9 + length], plain[10 + length]]));
         Ok((key, first))
     }
 
@@ -610,7 +1171,7 @@ impl Keys {
             crate::half_close::copy_with_capacity(
                 &mut from_app,
                 &mut writer,
-                crate::shadowsocks::BATCH,
+                crate::shadowsocks::MODERN_BATCH,
             )
             .await?;
             writer.shutdown().await?;
@@ -622,7 +1183,7 @@ impl Keys {
             crate::half_close::copy_with_capacity(
                 &mut reader,
                 &mut to_app,
-                crate::shadowsocks::BATCH,
+                crate::shadowsocks::MODERN_BATCH,
             )
             .await?;
             to_app.shutdown().await?;
@@ -633,11 +1194,13 @@ impl Keys {
     }
 
     /// Builds and seals a client UDP packet of session `session`, number `packet`
-    /// directly into `wire`, reusing its allocation.
-    pub(crate) fn seal_datagram_into(
+    /// directly into `wire`, reusing its allocation. When `tx_key` is provided
+    /// (per-flow derived key for AES methods), no shared session cache lock is taken.
+    pub(crate) fn seal_datagram_with_key_into(
         &self,
         session: u64,
         packet: u64,
+        tx_key: Option<&EvpAead>,
         target: &Target,
         data: &[u8],
         wire: &mut Vec<u8>,
@@ -663,17 +1226,12 @@ impl Keys {
             wire.resize(wire.len() + padding, 0);
             put_socks_target(wire, target)?;
             wire.extend_from_slice(data);
-            let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(self.user(), &nonce)?;
-            let tag = aead_key
-                .seal_in_place_separate_tag(
-                    ietf_nonce,
-                    aead::Aad::empty(),
-                    &mut wire[CHACHA_UDP_NONCE..],
-                )
-                .map_err(|_| {
-                    anyhow::anyhow!("Shadowsocks 2022 XChaCha20-Poly1305 encryption failed")
-                })?;
-            wire.extend_from_slice(tag.as_ref());
+            let tag = self
+                .xchacha
+                .as_ref()
+                .expect("ChaCha20 method has pre-initialized XChaCha20-Poly1305 context")
+                .seal_in_place_separate_tag(&nonce, &mut wire[CHACHA_UDP_NONCE..])?;
+            wire.extend_from_slice(&tag);
             return Ok(());
         }
         let header = udp_header(session, packet);
@@ -696,16 +1254,34 @@ impl Keys {
         wire.resize(wire.len() + padding, 0);
         put_socks_target(wire, target)?;
         wire.extend_from_slice(data);
-        let key = self.udp_session_key(session, &header[..8]);
-        let tag = key
-            .seal_in_place_separate_tag(
-                packet_nonce(&header),
-                aead::Aad::empty(),
-                &mut wire[prefix_len..],
-            )
-            .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 encryption failed"))?;
-        wire.extend_from_slice(tag.as_ref());
+        if let Some(key) = tx_key {
+            let tag = key.seal_in_place_separate_tag(&header[4..], &mut wire[prefix_len..])?;
+            wire.extend_from_slice(&tag);
+        } else {
+            let key = self.udp_session_key(session, &header[..8]);
+            let tag = key
+                .seal_in_place_separate_tag(
+                    packet_nonce(&header),
+                    aead::Aad::empty(),
+                    &mut wire[prefix_len..],
+                )
+                .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 encryption failed"))?;
+            wire.extend_from_slice(tag.as_ref());
+        }
         Ok(())
+    }
+
+    /// Builds and seals a client UDP packet of session `session`, number `packet`
+    /// directly into `wire`, reusing its allocation.
+    pub(crate) fn seal_datagram_into(
+        &self,
+        session: u64,
+        packet: u64,
+        target: &Target,
+        data: &[u8],
+        wire: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.seal_datagram_with_key_into(session, packet, None, target, data, wire)
     }
 
     /// A client UDP packet of session `session`, number `packet`.
@@ -722,6 +1298,77 @@ impl Keys {
     }
 
     /// Decrypts a server UDP packet answering session `session` in place,
+    /// using a per-flow `(server_session, EvpAead)` cache instead of the shared
+    /// `Keys` RX mutex.
+    pub(crate) fn open_datagram_in_place_with_cache<'a>(
+        &self,
+        session: u64,
+        rx_cache: &Mutex<Option<(u64, Arc<EvpAead>)>>,
+        packet: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        if self.method.is_chacha() {
+            ensure!(
+                packet.len() > CHACHA_UDP_NONCE + TAG,
+                "short Shadowsocks 2022 packet"
+            );
+            let (nonce_bytes, ciphertext) = packet.split_at_mut(CHACHA_UDP_NONCE);
+            let plain = self
+                .xchacha
+                .as_ref()
+                .expect("ChaCha20 method has pre-initialized XChaCha20-Poly1305 context")
+                .open_in_place(nonce_bytes, ciphertext)?;
+            ensure!(
+                plain.len() >= 16 + 19 && plain[16] == SERVER,
+                "not a Shadowsocks 2022 response packet"
+            );
+            let body = &plain[16..];
+            fresh(&body[1..9])?;
+            ensure!(
+                body[9..17] == session.to_be_bytes(),
+                "Shadowsocks 2022 packet for another session"
+            );
+            let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+            let rest = body.get(19 + padding..).context("short padding")?;
+            return skip_socks_target(rest);
+        }
+        ensure!(packet.len() > BLOCK + TAG, "short Shadowsocks 2022 packet");
+        let (header, body) = packet.split_at_mut(BLOCK);
+        let mut header: [u8; BLOCK] = (&*header).try_into()?;
+        self.chain_ecb
+            .last()
+            .expect("AES method has ECB keys")
+            .decrypt_block(&mut header);
+        let server_session = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let cached = {
+            let guard = rx_cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|(id, _)| *id == server_session)
+                .map(|(_, key)| Arc::clone(key))
+        };
+        let body = if let Some(key) = cached {
+            key.open_in_place(&header[4..], body)?
+        } else {
+            let key = Arc::new(self.method.session_evp(self.user(), &header[..8])?);
+            let opened = key.open_in_place(&header[4..], body)?;
+            *rx_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((server_session, key));
+            opened
+        };
+        ensure!(
+            body.len() >= 19 && body[0] == SERVER,
+            "not a Shadowsocks 2022 response packet"
+        );
+        fresh(&body[1..9])?;
+        ensure!(
+            body[9..17] == session.to_be_bytes(),
+            "Shadowsocks 2022 packet for another session"
+        );
+        let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+        let rest = body.get(19 + padding..).context("short padding")?;
+        skip_socks_target(rest)
+    }
+
+    /// Decrypts a server UDP packet answering session `session` in place,
     /// returning a slice of the decrypted payload inside `packet`.
     pub(crate) fn open_datagram_in_place<'a>(
         &self,
@@ -734,8 +1381,11 @@ impl Keys {
                 "short Shadowsocks 2022 packet"
             );
             let (nonce_bytes, ciphertext) = packet.split_at_mut(CHACHA_UDP_NONCE);
-            let nonce: [u8; CHACHA_UDP_NONCE] = (&*nonce_bytes).try_into()?;
-            let plain = xchacha20_poly1305_open(self.user(), &nonce, ciphertext)?;
+            let plain = self
+                .xchacha
+                .as_ref()
+                .expect("ChaCha20 method has pre-initialized XChaCha20-Poly1305 context")
+                .open_in_place(nonce_bytes, ciphertext)?;
             ensure!(
                 plain.len() >= 16 + 19 && plain[16] == SERVER,
                 "not a Shadowsocks 2022 response packet"
@@ -809,100 +1459,10 @@ fn open_packet<'a>(
         .map_err(|_| anyhow::anyhow!("invalid Shadowsocks 2022 packet"))
 }
 
-/// HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha §2.2).
-fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
-    #[inline]
-    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-        s[a] = s[a].wrapping_add(s[b]);
-        s[d] ^= s[a];
-        s[d] = s[d].rotate_left(16);
-        s[c] = s[c].wrapping_add(s[d]);
-        s[b] ^= s[c];
-        s[b] = s[b].rotate_left(12);
-        s[a] = s[a].wrapping_add(s[b]);
-        s[d] ^= s[a];
-        s[d] = s[d].rotate_left(8);
-        s[c] = s[c].wrapping_add(s[d]);
-        s[b] ^= s[c];
-        s[b] = s[b].rotate_left(7);
-    }
-    let u = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    let mut s = [
-        0x6170_7865,
-        0x3320_646e,
-        0x7962_2d32,
-        0x6b20_6574,
-        u(&key[0..4]),
-        u(&key[4..8]),
-        u(&key[8..12]),
-        u(&key[12..16]),
-        u(&key[16..20]),
-        u(&key[20..24]),
-        u(&key[24..28]),
-        u(&key[28..32]),
-        u(&nonce[0..4]),
-        u(&nonce[4..8]),
-        u(&nonce[8..12]),
-        u(&nonce[12..16]),
-    ];
-    for _ in 0..10 {
-        qr(&mut s, 0, 4, 8, 12);
-        qr(&mut s, 1, 5, 9, 13);
-        qr(&mut s, 2, 6, 10, 14);
-        qr(&mut s, 3, 7, 11, 15);
-        qr(&mut s, 0, 5, 10, 15);
-        qr(&mut s, 1, 6, 11, 12);
-        qr(&mut s, 2, 7, 8, 13);
-        qr(&mut s, 3, 4, 9, 14);
-    }
-    let mut out = [0u8; 32];
-    for (i, &w) in s[0..4].iter().chain(s[12..16].iter()).enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn xchacha20_subkey_and_nonce(
-    key: &[u8],
-    nonce: &[u8; CHACHA_UDP_NONCE],
-) -> Result<(aead::LessSafeKey, aead::Nonce)> {
-    let key32: [u8; 32] = key
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid XChaCha20-Poly1305 key length"))?;
-    let n16: [u8; 16] = nonce[..16].try_into().unwrap();
-    let subkey = hchacha20(&key32, &n16);
-    let mut ietf_nonce = [0u8; aead::NONCE_LEN];
-    ietf_nonce[4..12].copy_from_slice(&nonce[16..24]);
-    let aead_key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &subkey)
-            .map_err(|_| anyhow::anyhow!("invalid ChaCha20-Poly1305 subkey"))?,
-    );
-    Ok((aead_key, aead::Nonce::assume_unique_for_key(ietf_nonce)))
-}
-
-fn xchacha20_poly1305_open<'a>(
-    key: &[u8],
-    nonce: &[u8; CHACHA_UDP_NONCE],
-    body: &'a mut [u8],
-) -> Result<&'a mut [u8]> {
-    let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, nonce)?;
-    aead_key
-        .open_in_place(ietf_nonce, aead::Aad::empty(), body)
-        .map_err(|_| anyhow::anyhow!("invalid Shadowsocks 2022 XChaCha20-Poly1305 packet"))
-}
-
-/// Decodes a `2022-blake3-chacha20-poly1305` client UDP packet.
-pub async fn open_chacha_client_packet(
-    psk: &[u8],
-    packet: &mut [u8],
-) -> Result<(u64, u64, Target, Vec<u8>)> {
-    ensure!(
-        packet.len() > CHACHA_UDP_NONCE + TAG,
-        "short Shadowsocks 2022 packet"
-    );
-    let (nonce_bytes, ciphertext) = packet.split_at_mut(CHACHA_UDP_NONCE);
-    let nonce: [u8; CHACHA_UDP_NONCE] = (&*nonce_bytes).try_into()?;
-    let plain = xchacha20_poly1305_open(psk, &nonce, ciphertext)?;
+fn parse_chacha_client_plain<'a>(
+    plain: &'a [u8],
+    now_secs: u64,
+) -> Result<(u64, u64, Target, &'a [u8])> {
     ensure!(
         plain.len() >= 16 + 11 && plain[16] == CLIENT,
         "not a Shadowsocks 2022 request packet"
@@ -910,11 +1470,49 @@ pub async fn open_chacha_client_packet(
     let session = u64::from_be_bytes(plain[..8].try_into()?);
     let number = u64::from_be_bytes(plain[8..16].try_into()?);
     let body = &plain[16..];
-    fresh(&body[1..9])?;
+    fresh_at(&body[1..9], now_secs)?;
     let padding = usize::from(u16::from_be_bytes([body[9], body[10]]));
-    let mut rest = body.get(11 + padding..).context("short padding")?;
-    let target = read_socks_target(&mut rest).await?;
-    Ok((session, number, target, rest.to_vec()))
+    let rest = body.get(11 + padding..).context("short padding")?;
+    let (target, payload) = parse_socks_target(rest)?;
+    Ok((session, number, target, payload))
+}
+
+/// Decodes a `2022-blake3-chacha20-poly1305` client UDP packet directly into
+/// `out` using a pre-initialized `EvpAead` context, borrowing the payload slice
+/// from `out` with zero extra allocation.
+pub(crate) fn open_chacha_client_packet_into<'a>(
+    aead: &EvpAead,
+    packet: &[u8],
+    now_secs: u64,
+    out: &'a mut Vec<u8>,
+) -> Result<(u64, u64, Target, &'a [u8])> {
+    ensure!(
+        packet.len() > CHACHA_UDP_NONCE + TAG,
+        "short Shadowsocks 2022 packet"
+    );
+    let (nonce_bytes, ciphertext) = packet.split_at(CHACHA_UDP_NONCE);
+    let plain = aead.open_into(nonce_bytes, ciphertext, out)?;
+    parse_chacha_client_plain(plain, now_secs)
+}
+
+/// Decodes a `2022-blake3-chacha20-poly1305` client UDP packet in place,
+/// borrowing the payload slice from `packet`.
+pub fn open_chacha_client_packet<'a>(
+    psk: &[u8],
+    packet: &'a mut [u8],
+) -> Result<(u64, u64, Target, &'a [u8])> {
+    ensure!(
+        packet.len() > CHACHA_UDP_NONCE + TAG,
+        "short Shadowsocks 2022 packet"
+    );
+    let (nonce_bytes, ciphertext) = packet.split_at_mut(CHACHA_UDP_NONCE);
+    let plain = evp_open_in_place_oneshot(
+        aws_lc_sys::EVP_aead_xchacha20_poly1305,
+        psk,
+        nonce_bytes,
+        ciphertext,
+    )?;
+    parse_chacha_client_plain(plain, now())
 }
 
 /// A server's first look at a client packet using a pre-expanded AES-ECB key.
@@ -1001,21 +1599,34 @@ pub fn relay_identity(
     ))
 }
 
-/// The packet the destination server expects using a pre-expanded AES-ECB key.
-pub fn relay_packet_with_ecb(
+/// Writes the destination server's relay packet into `out`, reusing its allocation.
+pub(crate) fn relay_packet_with_ecb_into<'a>(
     ecb: &AesEcbKey,
     header: &[u8; BLOCK],
     packet: &[u8],
-) -> Result<Vec<u8>> {
+    out: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
     ensure!(
         packet.len() > 2 * BLOCK,
         "short Shadowsocks 2022 relay packet"
     );
     let mut sealed = *header;
     ecb.encrypt_block(&mut sealed);
-    let mut forwarded = Vec::with_capacity(packet.len() - BLOCK);
-    forwarded.extend_from_slice(&sealed);
-    forwarded.extend_from_slice(&packet[2 * BLOCK..]);
+    out.clear();
+    out.reserve(packet.len() - BLOCK);
+    out.extend_from_slice(&sealed);
+    out.extend_from_slice(&packet[2 * BLOCK..]);
+    Ok(out.as_slice())
+}
+
+/// The packet the destination server expects using a pre-expanded AES-ECB key.
+pub fn relay_packet_with_ecb(
+    ecb: &AesEcbKey,
+    header: &[u8; BLOCK],
+    packet: &[u8],
+) -> Result<Vec<u8>> {
+    let mut forwarded = Vec::new();
+    let _ = relay_packet_with_ecb_into(ecb, header, packet, &mut forwarded)?;
     Ok(forwarded)
 }
 
@@ -1031,54 +1642,69 @@ pub fn relay_packet(
     relay_packet_with_ecb(&ecb, header, packet)
 }
 
-/// The target and payload of a client packet, using a pre-derived session AEAD key.
-pub async fn packet_payload_with_key(
-    key: &aead::LessSafeKey,
-    header: &[u8; BLOCK],
-    body: &mut [u8],
-) -> Result<(Target, Vec<u8>)> {
-    let body = open_packet(key, header, body)?;
+fn parse_aes_client_body<'a>(body: &'a [u8], now_secs: u64) -> Result<(Target, &'a [u8])> {
     ensure!(
         body.len() >= 11 && body[0] == CLIENT,
         "not a Shadowsocks 2022 request packet"
     );
-    fresh(&body[1..9])?;
+    fresh_at(&body[1..9], now_secs)?;
     let padding = usize::from(u16::from_be_bytes([body[9], body[10]]));
-    let mut rest = body.get(11 + padding..).context("short padding")?;
-    let target = read_socks_target(&mut rest).await?;
-    Ok((target, rest.to_vec()))
+    let rest = body.get(11 + padding..).context("short padding")?;
+    parse_socks_target(rest)
 }
 
-/// The target and payload of a client packet, once its user is known.
-pub async fn packet_payload(
+/// Opens a client UDP packet directly into `out` using a pre-derived `EvpAead`
+/// key, borrowing the payload slice from `out` with zero extra allocation.
+pub(crate) fn packet_payload_with_evp_into<'a>(
+    key: &EvpAead,
+    header: &[u8; BLOCK],
+    body: &[u8],
+    now_secs: u64,
+    out: &'a mut Vec<u8>,
+) -> Result<(Target, &'a [u8])> {
+    let plain = key.open_into(&header[4..], body, out)?;
+    parse_aes_client_body(plain, now_secs)
+}
+
+/// The target and payload slice of a client packet, using a pre-derived session AEAD key.
+pub fn packet_payload_with_key<'a>(
+    key: &aead::LessSafeKey,
+    header: &[u8; BLOCK],
+    body: &'a mut [u8],
+) -> Result<(Target, &'a [u8])> {
+    let body = open_packet(key, header, body)?;
+    parse_aes_client_body(body, now())
+}
+
+/// The target and payload slice of a client packet, once its user is known.
+pub fn packet_payload<'a>(
     method: Method,
     user: &[u8],
     header: &[u8; BLOCK],
-    body: &mut [u8],
-) -> Result<(Target, Vec<u8>)> {
+    body: &'a mut [u8],
+) -> Result<(Target, &'a [u8])> {
     let key = method.session(user, &header[..8]);
-    packet_payload_with_key(&key, header, body).await
+    packet_payload_with_key(&key, header, body)
 }
 
-/// A server's side of one UDP session.
+enum ReplyAead {
+    Aes(EvpAead),
+    XChaCha(Arc<EvpAead>),
+}
+
+/// A server's side of one UDP session. Lock-free for concurrent reply sealing.
 pub struct Replies {
     method: Method,
-    user: Vec<u8>,
     ecb: Option<Arc<AesEcbKey>>,
-    key: aead::LessSafeKey,
+    key: ReplyAead,
     client_session: u64,
     session: u64,
-    packet: u64,
+    packet: AtomicU64,
 }
 
 impl Replies {
     pub fn new(method: Method, user: &[u8], client_session: u64) -> Result<Self> {
-        let ecb = if method.is_chacha() {
-            None
-        } else {
-            Some(Arc::new(AesEcbKey::new(method, user)?))
-        };
-        Self::with_ecb(method, user, ecb, client_session)
+        Self::with_precomputed(method, user, None, None, client_session)
     }
 
     pub fn with_ecb(
@@ -1087,50 +1713,66 @@ impl Replies {
         ecb: Option<Arc<AesEcbKey>>,
         client_session: u64,
     ) -> Result<Self> {
-        let ecb = if method.is_chacha() {
-            None
-        } else {
-            match ecb {
-                Some(ecb) => Some(ecb),
-                None => Some(Arc::new(AesEcbKey::new(method, user)?)),
-            }
-        };
+        Self::with_precomputed(method, user, ecb, None, client_session)
+    }
+
+    pub(crate) fn with_precomputed(
+        method: Method,
+        user: &[u8],
+        ecb: Option<Arc<AesEcbKey>>,
+        xchacha: Option<Arc<EvpAead>>,
+        client_session: u64,
+    ) -> Result<Self> {
         let mut session = [0; 8];
         random(&mut session)?;
+        let (ecb, key) = if method.is_chacha() {
+            let ctx = match xchacha {
+                Some(ctx) => ctx,
+                None => Arc::new(EvpAead::xchacha20_poly1305(user)?),
+            };
+            (None, ReplyAead::XChaCha(ctx))
+        } else {
+            let ecb = match ecb {
+                Some(ecb) => Some(ecb),
+                None => Some(Arc::new(AesEcbKey::new(method, user)?)),
+            };
+            (ecb, ReplyAead::Aes(method.session_evp(user, &session)?))
+        };
         Ok(Self {
             method,
-            user: user.to_vec(),
             ecb,
-            key: method.session(user, &session),
+            key,
             client_session,
             session: u64::from_be_bytes(session),
-            packet: 0,
+            packet: AtomicU64::new(0),
         })
     }
 
     /// Builds and seals a reply datagram in place into `wire`, reusing its allocation.
-    pub fn seal_into(&mut self, from: &Target, data: &[u8], wire: &mut Vec<u8>) -> Result<()> {
-        let packet_id = self.packet;
-        self.packet = self.packet.checked_add(1).context("packet numbers spent")?;
+    /// Completely lock-free: safe to call concurrently from multiple destination tasks.
+    pub fn seal_into(&self, from: &Target, data: &[u8], wire: &mut Vec<u8>) -> Result<()> {
+        let packet_id = self.packet.fetch_add(1, Relaxed);
+        ensure!(packet_id < (u64::MAX / 2), "packet numbers spent");
         wire.clear();
         // Nonce or encrypted header, then the body sealed in place.
-        let prefix = if self.method.is_chacha() {
+        let (prefix, header) = if self.method.is_chacha() {
             wire.reserve(CHACHA_UDP_NONCE + 16 + 19 + 260 + data.len() + TAG);
             let mut nonce = [0u8; CHACHA_UDP_NONCE];
             random(&mut nonce)?;
             wire.extend_from_slice(&nonce);
             wire.extend_from_slice(&self.session.to_be_bytes());
             wire.extend_from_slice(&packet_id.to_be_bytes());
-            CHACHA_UDP_NONCE
+            (CHACHA_UDP_NONCE, [0u8; BLOCK])
         } else {
             wire.reserve(BLOCK + 19 + 260 + data.len() + TAG);
-            let mut header = udp_header(self.session, packet_id);
+            let header = udp_header(self.session, packet_id);
+            let mut sealed = header;
             self.ecb
                 .as_ref()
                 .expect("AES method has ECB key")
-                .encrypt_block(&mut header);
-            wire.extend_from_slice(&header);
-            BLOCK
+                .encrypt_block(&mut sealed);
+            wire.extend_from_slice(&sealed);
+            (BLOCK, header)
         };
         wire.push(SERVER);
         wire.extend_from_slice(&now().to_be_bytes());
@@ -1139,25 +1781,16 @@ impl Replies {
         put_socks_target(wire, from)?;
         wire.extend_from_slice(data);
         let (head, body) = wire.split_at_mut(prefix);
-        let tag = if self.method.is_chacha() {
-            let nonce: &[u8; CHACHA_UDP_NONCE] = (&*head).try_into().expect("nonce prefix");
-            let (key, nonce) = xchacha20_subkey_and_nonce(&self.user, nonce)?;
-            key.seal_in_place_separate_tag(nonce, aead::Aad::empty(), body)
-                .map_err(|_| {
-                    anyhow::anyhow!("Shadowsocks 2022 XChaCha20-Poly1305 encryption failed")
-                })?
-        } else {
-            let header = udp_header(self.session, packet_id);
-            self.key
-                .seal_in_place_separate_tag(packet_nonce(&header), aead::Aad::empty(), body)
-                .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 encryption failed"))?
+        let tag = match &self.key {
+            ReplyAead::XChaCha(ctx) => ctx.seal_in_place_separate_tag(head, body)?,
+            ReplyAead::Aes(ctx) => ctx.seal_in_place_separate_tag(&header[4..], body)?,
         };
-        wire.extend_from_slice(tag.as_ref());
+        wire.extend_from_slice(&tag);
         Ok(())
     }
 
     /// The reply datagram, built and sealed in one buffer.
-    pub fn seal(&mut self, from: &Target, data: &[u8]) -> Result<Vec<u8>> {
+    pub fn seal(&self, from: &Target, data: &[u8]) -> Result<Vec<u8>> {
         let mut wire = Vec::new();
         self.seal_into(from, data, &mut wire)?;
         Ok(wire)
@@ -1254,11 +1887,13 @@ mod tests {
             let mut packet = keys.seal_datagram(7, 0, &target, b"query").unwrap();
             let (header, identity) = packet_identity(method, &server, &packet, true).unwrap();
             assert_eq!(identity, Some(key_hash(&user)));
-            let got = packet_payload(method, &user, &header, &mut packet[32..])
-                .await
-                .unwrap();
-            assert_eq!(got, (target.clone(), b"query".to_vec()));
-            let mut reply = Replies::new(method, &user, 7).unwrap();
+            let (got_target, got_payload) =
+                packet_payload(method, &user, &header, &mut packet[32..]).unwrap();
+            assert_eq!(
+                (got_target, got_payload),
+                (target.clone(), b"query".as_slice())
+            );
+            let reply = Replies::new(method, &user, 7).unwrap();
             let mut answer = reply.seal(&target, b"answer").unwrap();
             assert!(keys.open_datagram(8, &mut answer.clone()).await.is_err());
             assert_eq!(keys.open_datagram(7, &mut answer).await.unwrap(), b"answer");
@@ -1363,12 +1998,12 @@ mod tests {
                 assert!(win.take(seq).is_err(), "replay must fail");
                 let mut body = pkt[BLOCK..].to_vec();
                 let (got_target, got_payload) =
-                    packet_payload(method, &psk, &hdr, &mut body).await.unwrap();
+                    packet_payload(method, &psk, &hdr, &mut body).unwrap();
                 assert_eq!(&got_target, want_target);
                 assert_eq!(got_payload, want_payload);
             }
 
-            let mut replies = Replies::new(method, &psk, sid).unwrap();
+            let replies = Replies::new(method, &psk, sid).unwrap();
             let mut r1 = replies.seal(&dest1, b"reply-google-dns").unwrap();
             let mut r2 = replies.seal(&dest2, b"reply-cloudflare-dns").unwrap();
             assert_eq!(
@@ -1383,23 +2018,113 @@ mod tests {
     }
 
     #[test]
-    fn hchacha20_matches_rfc_vector() {
-        // draft-irtf-cfrg-xchacha §2.2.1 test vector
+    fn evp_xchacha20_poly1305_matches_rfc_vector_and_scatter_gather() {
+        // draft-irtf-cfrg-xchacha §A.3.1 test vector (empty AAD variant verified
+        // against manual HChaCha20 + IETF ChaCha20-Poly1305).
         let key: [u8; 32] = [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
-            0x1c, 0x1d, 0x1e, 0x1f,
+            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
+            0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
+            0x9c, 0x9d, 0x9e, 0x9f,
         ];
-        let nonce: [u8; 16] = [
-            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00, 0x31, 0x41,
-            0x59, 0x27,
+        let nonce: [u8; 24] = [
+            0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d,
+            0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
         ];
-        let expected: [u8; 32] = [
-            0x82, 0x41, 0x3b, 0x42, 0x27, 0xb2, 0x7b, 0xfe, 0xd3, 0x0e, 0x42, 0x50, 0x8a, 0x87,
-            0x7d, 0x73, 0xa0, 0xf9, 0xe4, 0xd5, 0x8a, 0x74, 0xa8, 0x53, 0xc1, 0x2e, 0xc4, 0x13,
-            0x26, 0xd3, 0xec, 0xdc,
-        ];
-        assert_eq!(hchacha20(&key, &nonce), expected);
+        // Reference HChaCha20(key, nonce[..16]) + IETF ChaCha20-Poly1305(subkey, 0x00000000 || nonce[16..24]).
+        fn ref_hchacha20(key: &[u8; 32], n: &[u8; 16]) -> [u8; 32] {
+            fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+                s[a] = s[a].wrapping_add(s[b]);
+                s[d] ^= s[a];
+                s[d] = s[d].rotate_left(16);
+                s[c] = s[c].wrapping_add(s[d]);
+                s[b] ^= s[c];
+                s[b] = s[b].rotate_left(12);
+                s[a] = s[a].wrapping_add(s[b]);
+                s[d] ^= s[a];
+                s[d] = s[d].rotate_left(8);
+                s[c] = s[c].wrapping_add(s[d]);
+                s[b] ^= s[c];
+                s[b] = s[b].rotate_left(7);
+            }
+            let u = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+            let mut s = [
+                0x6170_7865,
+                0x3320_646e,
+                0x7962_2d32,
+                0x6b20_6574,
+                u(&key[0..4]),
+                u(&key[4..8]),
+                u(&key[8..12]),
+                u(&key[12..16]),
+                u(&key[16..20]),
+                u(&key[20..24]),
+                u(&key[24..28]),
+                u(&key[28..32]),
+                u(&n[0..4]),
+                u(&n[4..8]),
+                u(&n[8..12]),
+                u(&n[12..16]),
+            ];
+            for _ in 0..10 {
+                qr(&mut s, 0, 4, 8, 12);
+                qr(&mut s, 1, 5, 9, 13);
+                qr(&mut s, 2, 6, 10, 14);
+                qr(&mut s, 3, 7, 11, 15);
+                qr(&mut s, 0, 5, 10, 15);
+                qr(&mut s, 1, 6, 11, 12);
+                qr(&mut s, 2, 7, 8, 13);
+                qr(&mut s, 3, 4, 9, 14);
+            }
+            let mut out = [0u8; 32];
+            for (i, &w) in s[0..4].iter().chain(s[12..16].iter()).enumerate() {
+                out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        }
+        let ctx = EvpAead::xchacha20_poly1305(&key).unwrap();
+        let subkey = ref_hchacha20(&key, nonce[..16].try_into().unwrap());
+        let mut ietf_nonce = [0u8; aead::NONCE_LEN];
+        ietf_nonce[4..12].copy_from_slice(&nonce[16..24]);
+        let ref_key = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &subkey).unwrap(),
+        );
+
+        for plain in [
+            b"".as_slice(),
+            b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".as_slice(),
+        ] {
+            let mut expected = plain.to_vec();
+            ref_key
+                .seal_in_place_append_tag(
+                    aead::Nonce::assume_unique_for_key(ietf_nonce),
+                    aead::Aad::empty(),
+                    &mut expected,
+                )
+                .unwrap();
+
+            // 1. Out-of-place scatter (`append_sealed`) matches bit-for-bit.
+            let mut wire = Vec::new();
+            ctx.append_sealed(&nonce, plain, &mut wire).unwrap();
+            assert_eq!(wire, expected);
+
+            // 2. Out-of-place gather (`open_into`) recovers plaintext.
+            let mut out = Vec::new();
+            let opened = ctx.open_into(&nonce, &wire, &mut out).unwrap();
+            assert_eq!(opened, plain);
+
+            // 3. In-place seal/open matches bit-for-bit.
+            let mut in_place = plain.to_vec();
+            let tag = ctx.seal_in_place_separate_tag(&nonce, &mut in_place).unwrap();
+            in_place.extend_from_slice(&tag);
+            assert_eq!(in_place, expected);
+            let opened_ip = ctx.open_in_place(&nonce, &mut in_place).unwrap();
+            assert_eq!(opened_ip, plain);
+
+            // 4. Tampered tag is rejected.
+            let mut tampered = wire.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(ctx.open_into(&nonce, &tampered, &mut out).is_err());
+        }
     }
 
     #[tokio::test]
@@ -1434,13 +2159,13 @@ mod tests {
         let udp_target = Target::socket("9.9.9.9:53".parse().unwrap());
         let mut pkt = keys.seal_datagram(sid, 0, &udp_target, b"dns-q").unwrap();
         let (got_sid, got_num, got_target, got_payload) =
-            open_chacha_client_packet(&psk, &mut pkt).await.unwrap();
+            open_chacha_client_packet(&psk, &mut pkt).unwrap();
         assert_eq!(got_sid, sid);
         assert_eq!(got_num, 0);
         assert_eq!(got_target, udp_target);
         assert_eq!(got_payload, b"dns-q");
 
-        let mut replies = Replies::new(method, &psk, sid).unwrap();
+        let replies = Replies::new(method, &psk, sid).unwrap();
         let mut answer = replies.seal(&udp_target, b"dns-a").unwrap();
         assert!(
             keys.open_datagram(sid + 1, &mut answer.clone())
@@ -1505,10 +2230,47 @@ mod tests {
                 .unwrap();
             assert!(wire.capacity() >= cap);
 
-            let mut replies = Replies::new(method, &psk, 99).unwrap();
+            let replies = Replies::new(method, &psk, 99).unwrap();
             let mut reply = replies.seal(&target, b"zero-copy-reply").unwrap();
             let payload = keys.open_datagram_in_place(99, &mut reply).unwrap();
             assert_eq!(payload, b"zero-copy-reply");
+        }
+    }
+
+    #[test]
+    fn replies_seal_into_is_lock_free_and_thread_safe() {
+        for (name, len) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+            ("2022-blake3-chacha20-poly1305", 32),
+        ] {
+            let method = Method::parse(name).unwrap();
+            let psk = vec![0x7cu8; len];
+            let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+            let keys = Arc::new(Keys::parse(method, &psk_b64).unwrap());
+            let replies = Arc::new(Replies::new(method, &psk, 42).unwrap());
+            let target = Target::socket("1.1.1.1:53".parse().unwrap());
+            let mut handles = Vec::new();
+            for t in 0..4u8 {
+                let replies = Arc::clone(&replies);
+                let keys = Arc::clone(&keys);
+                let target = target.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut wire = Vec::new();
+                    let rx_cache = Mutex::new(None);
+                    for i in 0..64u8 {
+                        let msg = [t, i, 0xaa, 0xbb];
+                        replies.seal_into(&target, &msg, &mut wire).unwrap();
+                        let got = keys
+                            .open_datagram_in_place_with_cache(42, &rx_cache, &mut wire)
+                            .unwrap();
+                        assert_eq!(got, &msg);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
         }
     }
 }

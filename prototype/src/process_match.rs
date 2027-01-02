@@ -96,7 +96,7 @@ pub fn lookup_process(
     if entry.inode != 0
         && let Some(cached) = lookup_cached_inode(entry.inode, entry.uid)
     {
-        return Some(cached);
+        return Some((*cached).clone());
     }
 
     let mut info = ProcessInfo {
@@ -125,7 +125,11 @@ pub fn lookup_process(
     info.package_name = lookup_cached_package(entry.uid);
 
     if entry.inode != 0 {
-        store_cached_inodes(entry.inode, &extra_inodes, info.clone());
+        store_cached_inodes(
+            entry.inode,
+            &extra_inodes,
+            std::sync::Arc::new(info.clone()),
+        );
     }
 
     Some(info)
@@ -507,22 +511,27 @@ const MAX_CACHED_PID_PROBES: usize = 64;
 const MAX_OPPORTUNISTIC_INODES: usize = 64;
 
 #[cfg(target_os = "linux")]
-fn inode_cache() -> &'static std::sync::RwLock<HashMap<u64, (std::time::Instant, ProcessInfo)>> {
+fn inode_cache()
+-> &'static std::sync::RwLock<HashMap<u64, (std::time::Instant, std::sync::Arc<ProcessInfo>)>> {
     static CACHE: std::sync::OnceLock<
-        std::sync::RwLock<HashMap<u64, (std::time::Instant, ProcessInfo)>>,
+        std::sync::RwLock<HashMap<u64, (std::time::Instant, std::sync::Arc<ProcessInfo>)>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
 }
 
 #[cfg(target_os = "linux")]
-fn lookup_cached_inode(inode: u64, uid: u32) -> Option<ProcessInfo> {
+fn lookup_cached_inode(inode: u64, uid: u32) -> Option<std::sync::Arc<ProcessInfo>> {
     let guard = inode_cache().read().ok()?;
     let (ts, info) = guard.get(&inode)?;
-    (ts.elapsed() < INODE_CACHE_TTL && info.uid == Some(uid)).then(|| info.clone())
+    (ts.elapsed() < INODE_CACHE_TTL && info.uid == Some(uid)).then(|| std::sync::Arc::clone(info))
 }
 
 #[cfg(target_os = "linux")]
-fn store_cached_inodes(primary_inode: u64, extra_inodes: &[u64], info: ProcessInfo) {
+fn store_cached_inodes(
+    primary_inode: u64,
+    extra_inodes: &[u64],
+    info: std::sync::Arc<ProcessInfo>,
+) {
     if let Ok(mut guard) = inode_cache().write() {
         let now = std::time::Instant::now();
         let needed = 1usize.saturating_add(extra_inodes.len());
@@ -537,7 +546,7 @@ fn store_cached_inodes(primary_inode: u64, extra_inodes: &[u64], info: ProcessIn
                 break;
             }
             if inode != 0 && inode != primary_inode {
-                guard.insert(inode, (now, info.clone()));
+                guard.insert(inode, (now, std::sync::Arc::clone(&info)));
             }
         }
         if primary_inode != 0 {
@@ -1511,5 +1520,28 @@ org.telegram.messenger 10145 0 /data/user/0/org.telegram.messenger default none 
         let len = format_pid_cstr(u32::MAX, &mut buf);
         assert_eq!(&buf[..len], b"4294967295");
         assert_eq!(buf[len], 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inode_cache_shares_arc_across_primary_and_extra_inodes() {
+        let primary = u64::MAX - 10_001;
+        let extra = [u64::MAX - 10_002, u64::MAX - 10_003];
+        let info = std::sync::Arc::new(ProcessInfo {
+            process_name: Some("curl".into()),
+            process_path: Some("/usr/bin/curl".into()),
+            uid: Some(4242),
+            package_name: Some("com.example.app".into()),
+        });
+        store_cached_inodes(primary, &extra, std::sync::Arc::clone(&info));
+
+        let hit_primary = lookup_cached_inode(primary, 4242).expect("primary hit");
+        let hit_extra0 = lookup_cached_inode(extra[0], 4242).expect("extra[0] hit");
+        let hit_extra1 = lookup_cached_inode(extra[1], 4242).expect("extra[1] hit");
+        assert!(std::sync::Arc::ptr_eq(&info, &hit_primary));
+        assert!(std::sync::Arc::ptr_eq(&info, &hit_extra0));
+        assert!(std::sync::Arc::ptr_eq(&info, &hit_extra1));
+        // UID mismatch must miss.
+        assert!(lookup_cached_inode(primary, 9999).is_none());
     }
 }

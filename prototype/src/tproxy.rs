@@ -667,12 +667,26 @@ pub fn bind_tproxy_tcp_listener(
     v6only: bool,
     mark: Option<u32>,
 ) -> Result<TcpListener> {
+    bind_tproxy_tcp_listener_with_options(addr, v6only, mark, None)
+}
+
+/// Binds a TCP listener configured with `IP_TRANSPARENT`, optional `SO_MARK`,
+/// and optional inbound `SocketOptions` (`interface`, `tcpCongestion`, etc.).
+pub fn bind_tproxy_tcp_listener_with_options(
+    addr: SocketAddr,
+    v6only: bool,
+    mark: Option<u32>,
+    options: Option<&crate::config::SocketOptions>,
+) -> Result<TcpListener> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_reuse_address(true)?;
     if addr.is_ipv6() {
         sock.set_only_v6(v6only)?;
     }
     set_ip_transparent(&sock, addr.is_ipv6())?;
+    if let Some(opts) = options {
+        crate::address::apply_tcp_listener_options(&sock, opts)?;
+    }
     if let Some(m) = mark
         && m != 0
     {
@@ -681,7 +695,7 @@ pub fn bind_tproxy_tcp_listener(
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())
         .with_context(|| format!("bind TPROXY TCP listener on {addr}"))?;
-    sock.listen(1024)?;
+    sock.listen(crate::LISTEN_BACKLOG)?;
     Ok(TcpListener::from_std(sock.into())?)
 }
 
@@ -884,70 +898,162 @@ struct ParsedMeta {
     orig_dst: Option<SocketAddr>,
 }
 
+/// Heap-allocated buffer owned by raw pointer rather than `Box<[T]>` so moving
+/// [`UdpRecvBatch`] by value or borrowing slices after `recvmmsg` never retags
+/// or invalidates the raw pointers cached in `iovec` / `mmsghdr`.
+struct RawBuf<T> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+}
+
+// SAFETY: `RawBuf<T>` has exclusive ownership of its heap allocation, matching `Box<[T]>`.
+unsafe impl<T: Send> Send for RawBuf<T> {}
+// SAFETY: Shared references only permit shared reads when `T: Sync`.
+unsafe impl<T: Sync> Sync for RawBuf<T> {}
+
+impl<T> RawBuf<T> {
+    fn from_boxed_slice(boxed: Box<[T]>) -> Self {
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed) as *mut T;
+        // SAFETY: `Box::into_raw` is always non-null (even for zero-length slices).
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(raw) };
+        Self { ptr, len }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `self.ptr` points to `self.len` valid elements exclusively owned by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T> Drop for RawBuf<T> {
+    fn drop(&mut self) {
+        let slice = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
+        // SAFETY: `slice` was produced by `Box::into_raw` with the exact same `len`
+        // and has not been freed yet.
+        unsafe {
+            drop(Box::from_raw(slice));
+        }
+    }
+}
+
 /// Reusable batched UDP receiver backed by Linux `recvmmsg` with `MaybeUninit`
 /// payload, peer-address, and ancillary-data buffers (falling back to single
 /// `recv_from` into a `MaybeUninit` buffer on non-Linux platforms).
 ///
-/// Allocates all scratch buffers once so the receive loop performs zero
-/// per-call zero-initialization and zero per-packet heap allocations.
+/// Allocates all scratch buffers once and pre-initializes invariant `iovec` /
+/// `mmsghdr` pointers in the constructor so the receive loop performs zero
+/// per-call zero-initialization, zero per-packet heap allocations, and zero
+/// work on `EAGAIN` retries.
 pub struct UdpRecvBatch {
     batch_size: usize,
     buf_size: usize,
-    payloads: Box<[std::mem::MaybeUninit<u8>]>,
     parsed: Vec<ParsedMeta>,
     #[cfg(target_os = "linux")]
-    iovecs: Box<[libc::iovec]>,
+    with_orig_dst: bool,
     #[cfg(target_os = "linux")]
-    addrs: Box<[std::mem::MaybeUninit<libc::sockaddr_storage>]>,
-    #[cfg(target_os = "linux")]
-    cmsgs: Box<[std::mem::MaybeUninit<CmsgBuf>]>,
+    dirty_slots: usize,
+    // Drop order: `headers` -> `iovecs` -> backing buffers (`payloads`, `addrs`, `cmsgs`).
     #[cfg(target_os = "linux")]
     headers: Box<[libc::mmsghdr]>,
+    #[cfg(target_os = "linux")]
+    iovecs: RawBuf<libc::iovec>,
+    payloads: RawBuf<std::mem::MaybeUninit<u8>>,
+    #[cfg(target_os = "linux")]
+    addrs: RawBuf<std::mem::MaybeUninit<libc::sockaddr_storage>>,
+    #[cfg(target_os = "linux")]
+    cmsgs: RawBuf<std::mem::MaybeUninit<CmsgBuf>>,
 }
 
 // SAFETY: `UdpRecvBatch` uniquely owns all backing buffers referenced by its
-// Linux `iovec`/`mmsghdr` scratch arrays; raw pointers are only populated and
-// dereferenced synchronously inside `&mut self` calls to `recv_from`.
+// Linux `iovec`/`mmsghdr` scratch arrays; raw pointers into those heap buffers
+// are initialized once in the constructor and only dereferenced synchronously
+// inside `&mut self` calls to `recv_from`.
 #[cfg(target_os = "linux")]
 unsafe impl Send for UdpRecvBatch {}
 
 impl UdpRecvBatch {
     /// Creates a reusable batch receiver for up to `batch_size` datagrams of up
-    /// to `max_datagram` bytes each.
+    /// to `max_datagram` bytes each, capturing Linux `IP_ORIGDSTADDR` /
+    /// `IPV6_ORIGDSTADDR` ancillary control data when available.
     pub fn new(batch_size: usize, max_datagram: usize) -> Self {
+        Self::with_orig_dst(batch_size, max_datagram, true)
+    }
+
+    /// Creates a reusable batch receiver that skips ancillary
+    /// original-destination buffers (`msg_control = NULL`, zero `cmsgs`
+    /// allocation on Linux). Prefer this when callers do not use `orig_dst`.
+    pub fn new_without_orig_dst(batch_size: usize, max_datagram: usize) -> Self {
+        Self::with_orig_dst(batch_size, max_datagram, false)
+    }
+
+    fn with_orig_dst(batch_size: usize, max_datagram: usize, with_orig_dst: bool) -> Self {
         let buf_size = max_datagram.max(1);
         #[cfg(target_os = "linux")]
         let effective_batch = batch_size.max(1);
         #[cfg(not(target_os = "linux"))]
         let effective_batch: usize = {
-            let _ = batch_size;
+            let _ = (batch_size, with_orig_dst);
             1
         };
         let total_bytes = effective_batch
             .checked_mul(buf_size)
             .expect("UdpRecvBatch buffer size overflow");
-        let payloads = Box::new_uninit_slice(total_bytes);
-        Self {
-            batch_size: effective_batch,
-            buf_size,
-            payloads,
-            parsed: Vec::with_capacity(effective_batch),
-            #[cfg(target_os = "linux")]
-            iovecs: vec![
-                libc::iovec {
-                    iov_base: std::ptr::null_mut(),
-                    iov_len: 0,
-                };
-                effective_batch
-            ]
-            .into_boxed_slice(),
-            #[cfg(target_os = "linux")]
-            addrs: Box::new_uninit_slice(effective_batch),
-            #[cfg(target_os = "linux")]
-            cmsgs: Box::new_uninit_slice(effective_batch),
-            #[cfg(target_os = "linux")]
-            headers: vec![unsafe { std::mem::zeroed::<libc::mmsghdr>() }; effective_batch]
-                .into_boxed_slice(),
+        let payloads = RawBuf::from_boxed_slice(Box::new_uninit_slice(total_bytes));
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut batch = Self {
+                batch_size: effective_batch,
+                buf_size,
+                parsed: Vec::with_capacity(effective_batch),
+                with_orig_dst,
+                dirty_slots: 0,
+                headers: vec![unsafe { std::mem::zeroed::<libc::mmsghdr>() }; effective_batch]
+                    .into_boxed_slice(),
+                iovecs: RawBuf::from_boxed_slice(
+                    vec![
+                        libc::iovec {
+                            iov_base: std::ptr::null_mut(),
+                            iov_len: 0,
+                        };
+                        effective_batch
+                    ]
+                    .into_boxed_slice(),
+                ),
+                payloads,
+                addrs: RawBuf::from_boxed_slice(Box::new_uninit_slice(effective_batch)),
+                cmsgs: RawBuf::from_boxed_slice(Box::new_uninit_slice(if with_orig_dst {
+                    effective_batch
+                } else {
+                    0
+                })),
+            };
+            batch.init_headers();
+            batch
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                batch_size: effective_batch,
+                buf_size,
+                parsed: Vec::with_capacity(effective_batch),
+                payloads,
+            }
         }
     }
 
@@ -999,14 +1105,20 @@ impl UdpRecvBatch {
     }
 
     #[cfg(target_os = "linux")]
-    fn prepare_headers(&mut self) {
+    fn init_headers(&mut self) {
         let count = self.batch_size;
         let buf_size = self.buf_size;
+        let with_orig_dst = self.with_orig_dst;
         let payloads_ptr = self.payloads.as_mut_ptr();
         let iovecs_ptr = self.iovecs.as_mut_ptr();
         let addrs_ptr = self.addrs.as_mut_ptr();
         let cmsgs_ptr = self.cmsgs.as_mut_ptr();
+        let namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         for i in 0..count {
+            // SAFETY: `i < count == self.batch_size`; `payloads` has `count * buf_size`
+            // elements, `iovecs` and `addrs` have `count` elements, and `cmsgs` has
+            // `count` elements whenever `with_orig_dst` is true. All four buffers are
+            // owned by `RawBuf`, so moving `self` never invalidates these heap pointers.
             unsafe {
                 let iov = iovecs_ptr.add(i);
                 iov.write(libc::iovec {
@@ -1015,16 +1127,46 @@ impl UdpRecvBatch {
                 });
                 let hdr = &mut self.headers[i];
                 hdr.msg_hdr.msg_name = addrs_ptr.add(i).cast();
-                hdr.msg_hdr.msg_namelen =
-                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_hdr.msg_namelen = namelen;
                 hdr.msg_hdr.msg_iov = iov;
                 hdr.msg_hdr.msg_iovlen = 1 as _;
-                hdr.msg_hdr.msg_control = cmsgs_ptr.add(i).cast();
-                hdr.msg_hdr.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+                if with_orig_dst {
+                    hdr.msg_hdr.msg_control = cmsgs_ptr.add(i).cast();
+                    hdr.msg_hdr.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+                } else {
+                    hdr.msg_hdr.msg_control = std::ptr::null_mut();
+                    hdr.msg_hdr.msg_controllen = 0 as _;
+                }
                 hdr.msg_hdr.msg_flags = 0;
                 hdr.msg_len = 0;
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn reset_dirty_headers(&mut self) {
+        let dirty = self.dirty_slots;
+        if dirty == 0 {
+            return;
+        }
+        let namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if self.with_orig_dst {
+            let controllen = std::mem::size_of::<CmsgBuf>() as _;
+            for hdr in &mut self.headers[..dirty] {
+                hdr.msg_hdr.msg_namelen = namelen;
+                hdr.msg_hdr.msg_controllen = controllen;
+                hdr.msg_hdr.msg_flags = 0;
+                hdr.msg_len = 0;
+            }
+        } else {
+            for hdr in &mut self.headers[..dirty] {
+                hdr.msg_hdr.msg_namelen = namelen;
+                hdr.msg_hdr.msg_flags = 0;
+                hdr.msg_len = 0;
+            }
+        }
+        self.dirty_slots = 0;
     }
 
     /// Receives a batch of datagrams (along with peer and optional original
@@ -1038,9 +1180,10 @@ impl UdpRecvBatch {
 
         self.parsed.clear();
         let fd = socket.as_raw_fd();
+        let with_orig_dst = self.with_orig_dst;
         let received = socket
             .async_io(tokio::io::Interest::READABLE, || {
-                self.prepare_headers();
+                self.reset_dirty_headers();
                 let n = unsafe {
                     libc::recvmmsg(
                         fd,
@@ -1051,23 +1194,40 @@ impl UdpRecvBatch {
                     )
                 };
                 if n < 0 {
-                    return Err(std::io::Error::last_os_error());
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::WouldBlock {
+                        self.dirty_slots = self.batch_size;
+                    }
+                    return Err(err);
                 }
-                Ok(n as usize)
+                let received = (n as usize).min(self.batch_size);
+                self.dirty_slots = received;
+                Ok(received)
             })
             .await
-            .context("recvmmsg(IP_ORIGDSTADDR) failed")?;
+            .context(if with_orig_dst {
+                "recvmmsg(IP_ORIGDSTADDR) failed"
+            } else {
+                "recvmmsg failed"
+            })?;
 
-        let received = received.min(self.batch_size);
         for i in 0..received {
             let msg_hdr = &self.headers[i].msg_hdr;
             let len = (self.headers[i].msg_len as usize).min(self.buf_size);
-            let peer =
-                unsafe { sockaddr_from_raw(self.addrs[i].as_ptr(), msg_hdr.msg_namelen as usize) };
+            let peer = unsafe {
+                sockaddr_from_raw(
+                    self.addrs.as_ptr().add(i).cast::<libc::sockaddr_storage>(),
+                    msg_hdr.msg_namelen as usize,
+                )
+            };
             let Some(peer) = peer else {
                 continue;
             };
-            let orig_dst = unsafe { extract_orig_dst(msg_hdr) };
+            let orig_dst = if with_orig_dst {
+                unsafe { extract_orig_dst(msg_hdr) }
+            } else {
+                None
+            };
             self.parsed.push(ParsedMeta {
                 slot: i,
                 len,
@@ -1083,7 +1243,8 @@ impl UdpRecvBatch {
     #[cfg(not(target_os = "linux"))]
     pub async fn recv_from(&mut self, socket: &UdpSocket) -> Result<usize> {
         self.parsed.clear();
-        let mut read_buf = tokio::io::ReadBuf::uninit(&mut self.payloads[..self.buf_size]);
+        let mut read_buf =
+            tokio::io::ReadBuf::uninit(&mut self.payloads.as_mut_slice()[..self.buf_size]);
         let peer = std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut read_buf))
             .await
             .context("UDP recv_from failed")?;
@@ -1409,5 +1570,95 @@ mod tests {
             received,
             payloads.iter().map(|p| p.to_vec()).collect::<Vec<_>>()
         );
+
+        // Second round verifies `reset_dirty_headers` reuses dirty slots cleanly.
+        let round2: &[&[u8]] = &[b"delta", b"epsilon-2"];
+        for p in round2 {
+            client.send_to(p, server_addr).await.unwrap();
+        }
+        let mut received2 = Vec::new();
+        while received2.len() < round2.len() {
+            let n = batch.recv_from(&server).await.unwrap();
+            assert_eq!(n, batch.len());
+            for pkt in batch.iter() {
+                assert_eq!(pkt.peer, client_addr);
+                received2.push(pkt.data.to_vec());
+            }
+        }
+        assert_eq!(
+            received2,
+            round2.iter().map(|p| p.to_vec()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_recv_batch_without_orig_dst_receives_datagrams_and_is_send() {
+        fn assert_send<T: Send>() {}
+        fn assert_future_send<F: std::future::Future + Send>(_: &F) {}
+        assert_send::<UdpRecvBatch>();
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let batch = UdpRecvBatch::new_without_orig_dst(8, 2048);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!batch.with_orig_dst);
+            assert_eq!(batch.cmsgs.len, 0);
+            assert_eq!(batch.dirty_slots, 0);
+            assert!(
+                batch
+                    .headers
+                    .iter()
+                    .all(|h| h.msg_hdr.msg_control.is_null() && h.msg_hdr.msg_controllen == 0)
+            );
+        }
+
+        let round1: &[&[u8]] = &[b"one", b"two-packet", b"three"];
+        let round2: &[&[u8]] = &[b"four", b"five-again"];
+        for p in round1 {
+            client.send_to(p, server_addr).await.unwrap();
+        }
+
+        // Move `batch` by value across a task boundary to verify `Send` and
+        // pointer stability of pre-initialized `iovec` / `mmsghdr` slots.
+        let recv_task = tokio::spawn(async move {
+            let mut batch = batch;
+            let mut got1 = Vec::new();
+            while got1.len() < round1.len() {
+                let fut = batch.recv_from(&server);
+                assert_future_send(&fut);
+                let n = fut.await.unwrap();
+                assert_eq!(n, batch.len());
+                assert!(!batch.is_empty());
+                for pkt in batch.iter() {
+                    assert_eq!(pkt.peer, client_addr);
+                    assert_eq!(pkt.orig_dst, None);
+                    got1.push(pkt.data.to_vec());
+                }
+            }
+            (batch, server, got1)
+        });
+
+        let (mut batch, server, got1) = recv_task.await.unwrap();
+        assert_eq!(got1, round1.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
+
+        // Second round exercises `reset_dirty_headers` with `with_orig_dst == false`.
+        for p in round2 {
+            client.send_to(p, server_addr).await.unwrap();
+        }
+        let mut got2 = Vec::new();
+        while got2.len() < round2.len() {
+            let n = batch.recv_from(&server).await.unwrap();
+            assert_eq!(n, batch.len());
+            for pkt in batch.iter() {
+                assert_eq!(pkt.peer, client_addr);
+                assert_eq!(pkt.orig_dst, None);
+                got2.push(pkt.data.to_vec());
+            }
+        }
+        assert_eq!(got2, round2.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
     }
 }

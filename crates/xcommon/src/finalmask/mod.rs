@@ -25,6 +25,7 @@
 //! The two cores agree with each other; agreement with Go is only claimed
 //! where a module says so.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use serde::Deserialize;
 
 macro_rules! bail {
     ($($arg:tt)*) => {
-        return Err($crate::finalmask::Error::new(format!($($arg)*)))
+        return Err($crate::finalmask::Error::from_args(format_args!($($arg)*)))
     };
 }
 
@@ -62,11 +63,52 @@ pub mod xmc;
 
 /// A mask that could not be configured or a packet that does not decode.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error(Cow<'static, str>);
 
 impl Error {
-    pub fn new(message: impl Into<String>) -> Self {
+    #[cold]
+    #[inline(never)]
+    pub fn new(message: impl Into<Cow<'static, str>>) -> Self {
         Self(message.into())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub const fn from_static(message: &'static str) -> Self {
+        Self(Cow::Borrowed(message))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn from_args(args: fmt::Arguments<'_>) -> Self {
+        match args.as_str() {
+            Some(s) => Self(Cow::Borrowed(s)),
+            None => Self(Cow::Owned(args.to_string())),
+        }
+    }
+}
+
+impl From<String> for Error {
+    #[cold]
+    #[inline(never)]
+    fn from(s: String) -> Self {
+        Self(Cow::Owned(s))
+    }
+}
+
+impl From<&'static str> for Error {
+    #[cold]
+    #[inline(never)]
+    fn from(s: &'static str) -> Self {
+        Self(Cow::Borrowed(s))
+    }
+}
+
+impl From<Cow<'static, str>> for Error {
+    #[cold]
+    #[inline(never)]
+    fn from(s: Cow<'static, str>) -> Self {
+        Self(s)
     }
 }
 
@@ -80,7 +122,7 @@ impl std::error::Error for Error {}
 
 impl From<Error> for std::io::Error {
     fn from(e: Error) -> Self {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, e.0)
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
     }
 }
 
@@ -135,6 +177,33 @@ pub trait Aead: Send + Sync {
     fn seal(&self, nonce: &[u8; 12], buf: &mut Vec<u8>);
     /// Checks and removes the tag, then decrypts `buf` in place.
     fn open(&self, nonce: &[u8; 12], buf: &mut Vec<u8>) -> bool;
+
+    /// Encrypts `in_out` in place and returns the 16-byte authentication tag.
+    /// Implementors with a slice-based AEAD API should override this to avoid
+    /// copying into a temporary `Vec`.
+    fn seal_slice(&self, nonce: &[u8; 12], in_out: &mut [u8]) -> [u8; 16] {
+        let mut tmp = Vec::with_capacity(in_out.len() + 16);
+        tmp.extend_from_slice(in_out);
+        self.seal(nonce, &mut tmp);
+        let len = in_out.len();
+        in_out.copy_from_slice(&tmp[..len]);
+        tmp[len..len + 16].try_into().unwrap()
+    }
+
+    /// Checks the trailing 16-byte tag in `in_out`, decrypts in place, and
+    /// returns the plaintext length (`in_out.len() - 16`) on success.
+    fn open_slice(&self, nonce: &[u8; 12], in_out: &mut [u8]) -> Option<usize> {
+        if in_out.len() < 16 {
+            return None;
+        }
+        let mut tmp = in_out.to_vec();
+        if !self.open(nonce, &mut tmp) {
+            return None;
+        }
+        let len = tmp.len();
+        in_out[..len].copy_from_slice(&tmp);
+        Some(len)
+    }
 }
 
 /// The crypto a core lends the masks.
@@ -292,6 +361,37 @@ pub(crate) fn byte_range(range: Option<Range>, what: &str) -> Result<(u8, u8)> {
     }
 }
 
+/// Go's `RandBytesBetween` mapping of random bytes into `min_b..=max_b`,
+/// using bit-exact Barrett reduction (zero runtime divisions).
+#[inline]
+pub(crate) fn map_to_byte_range(buf: &mut [u8], min_b: u8, max_b: u8) {
+    if min_b == 0 && max_b == 255 {
+        return;
+    }
+    let lo = min_b.min(max_b);
+    let hi = min_b.max(max_b);
+    let span = u32::from(hi - lo) + 1;
+    if span == 1 {
+        buf.fill(lo);
+        return;
+    }
+    if span.is_power_of_two() {
+        let mask = (span - 1) as u8;
+        for b in buf {
+            *b = lo + (*b & mask);
+        }
+        return;
+    }
+    // Exact Barrett reduction for all x in 0..=255 and span in 2..=255:
+    // recip = ceil(2^16 / span); x * recip >> 16 == x / span identically.
+    let recip = (1u32 << 16).div_ceil(span);
+    for b in buf {
+        let x = u32::from(*b);
+        let q = (x * recip) >> 16;
+        *b = lo + (x - q * span) as u8;
+    }
+}
+
 /// `len` random bytes, each mapped into `min_b..=max_b`.
 pub fn fill_random_bytes(c: CryptoRef, len: usize, min_b: u8, max_b: u8) -> Vec<u8> {
     if len == 0 {
@@ -299,14 +399,7 @@ pub fn fill_random_bytes(c: CryptoRef, len: usize, min_b: u8, max_b: u8) -> Vec<
     }
     let mut out = vec![0u8; len];
     c.fill(&mut out);
-    if min_b > 0 || max_b < 255 {
-        let lo = u16::from(min_b.min(max_b));
-        let hi = u16::from(min_b.max(max_b));
-        let span = (hi - lo) + 1;
-        for b in &mut out {
-            *b = (lo + (u16::from(*b) % span)) as u8;
-        }
-    }
+    map_to_byte_range(&mut out, min_b, max_b);
     out
 }
 
@@ -425,6 +518,20 @@ pub(crate) mod test_crypto {
             buf.truncate(body);
             ok
         }
+
+        fn seal_slice(&self, nonce: &[u8; 12], in_out: &mut [u8]) -> [u8; 16] {
+            let tag = sha(&[&self.0[..], nonce, in_out].concat());
+            tag[..16].try_into().unwrap()
+        }
+
+        fn open_slice(&self, nonce: &[u8; 12], in_out: &mut [u8]) -> Option<usize> {
+            if in_out.len() < 16 {
+                return None;
+            }
+            let body = in_out.len() - 16;
+            let tag = sha(&[&self.0[..], nonce, &in_out[..body]].concat());
+            (tag[..16] == in_out[body..]).then_some(body)
+        }
     }
 }
 
@@ -480,5 +587,20 @@ mod tests {
         assert_eq!(u[0], 0x55);
         assert_eq!(u[15], 0x00);
         assert!(parse_uuid("550e8400").is_none());
+    }
+
+    #[test]
+    fn map_to_byte_range_matches_exact_modulo_for_all_pairs() {
+        for lo in 0u8..=255 {
+            for hi in lo..=255 {
+                let mut got: Vec<u8> = (0u8..=255).collect();
+                map_to_byte_range(&mut got, lo, hi);
+                let span = u16::from(hi - lo) + 1;
+                for (x, &v) in got.iter().enumerate() {
+                    let expected = (u16::from(lo) + (x as u16 % span)) as u8;
+                    assert_eq!(v, expected, "lo={lo}, hi={hi}, x={x}");
+                }
+            }
+        }
     }
 }

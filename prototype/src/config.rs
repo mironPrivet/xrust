@@ -337,6 +337,7 @@ pub struct Config {
     pub clash_api: Option<crate::api_clash::ClashApiConfig>,
     pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
     pub io_uring: crate::io_uring_copy::IoUringConfig,
+    pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
     pub metrics_listen: Option<SocketAddr>,
     pub cert_reloader: Arc<crate::cert_reload::CertReloader>,
     pub backend: Arc<Backend>,
@@ -633,6 +634,8 @@ const PROFILE_FIELDS: &[&str] = &[
     "auto_redirect",
     "ioUring",
     "io_uring",
+    "probeDefense",
+    "probe_defense",
 ];
 
 #[derive(Deserialize)]
@@ -672,6 +675,8 @@ struct Profile {
     pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
     #[serde(default, rename = "ioUring", alias = "io_uring")]
     pub io_uring: crate::io_uring_copy::IoUringConfig,
+    #[serde(default, rename = "probeDefense", alias = "probe_defense")]
+    pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
 }
 
 #[derive(Deserialize)]
@@ -1735,120 +1740,127 @@ impl SocketOptions {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-
-            fn matches_current_os(system: &str) -> bool {
-                let sys = system.trim();
-                if sys.is_empty() {
-                    return true;
-                }
-                if cfg!(target_os = "macos") && sys.eq_ignore_ascii_case("darwin") {
-                    return true;
-                }
-                sys.eq_ignore_ascii_case(std::env::consts::OS)
-            }
-
-            fn parse_sockopt_int(raw: &str) -> Option<i32> {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("SOL_SOCKET") {
-                    return Some(libc::SOL_SOCKET);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_IP") {
-                    return Some(libc::IPPROTO_IP);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_IPV6") {
-                    return Some(libc::IPPROTO_IPV6);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_TCP") {
-                    return Some(libc::IPPROTO_TCP);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_UDP") {
-                    return Some(libc::IPPROTO_UDP);
-                }
-                if trimmed.eq_ignore_ascii_case("SO_REUSEADDR") {
-                    return Some(libc::SO_REUSEADDR);
-                }
-                if trimmed.eq_ignore_ascii_case("SO_KEEPALIVE") {
-                    return Some(libc::SO_KEEPALIVE);
-                }
-                if trimmed.eq_ignore_ascii_case("TCP_NODELAY") {
-                    return Some(libc::TCP_NODELAY);
-                }
-                if let Some(hex) = trimmed
-                    .strip_prefix("0x")
-                    .or_else(|| trimmed.strip_prefix("0X"))
-                {
-                    return i32::from_str_radix(hex, 16).ok();
-                }
-                trimmed.parse::<i32>().ok()
-            }
-
-            let fd = socket.as_raw_fd();
-            for entry in &self.custom_sockopt {
-                if !matches_current_os(&entry.system) {
-                    continue;
-                }
-                let level = parse_sockopt_int(&entry.level).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid customSockopt level {:?}", entry.level),
-                    )
-                })?;
-                let opt = parse_sockopt_int(&entry.opt).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid customSockopt opt {:?}", entry.opt),
-                    )
-                })?;
-                let rc = match entry.kind.trim().to_ascii_lowercase().as_str() {
-                    "" | "int" => {
-                        let val = parse_sockopt_int(&entry.value).ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("invalid customSockopt int value {:?}", entry.value),
-                            )
-                        })?;
-                        // SAFETY: `val` is a valid `i32` for the duration of `setsockopt`.
-                        unsafe {
-                            libc::setsockopt(
-                                fd,
-                                level,
-                                opt,
-                                (&val as *const i32).cast(),
-                                std::mem::size_of::<i32>() as libc::socklen_t,
-                            )
-                        }
-                    }
-                    "str" => {
-                        let bytes = entry.value.as_bytes();
-                        // SAFETY: `bytes` points to valid memory of length `bytes.len()`.
-                        unsafe {
-                            libc::setsockopt(
-                                fd,
-                                level,
-                                opt,
-                                bytes.as_ptr().cast(),
-                                bytes.len() as libc::socklen_t,
-                            )
-                        }
-                    }
-                    other => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unsupported customSockopt type {other:?}"),
-                        ));
-                    }
-                };
-                if rc != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
+            Self::apply_custom_sockopt_fd(&self.custom_sockopt, socket.as_raw_fd())
         }
         #[cfg(not(unix))]
         {
             let _ = socket;
             Ok(())
         }
+    }
+
+    /// Applies `customSockopt` entries matching the current OS to a raw Unix socket FD.
+    #[cfg(unix)]
+    pub fn apply_custom_sockopt_fd(
+        entries: &[CustomSockoptConfig],
+        fd: std::os::fd::RawFd,
+    ) -> std::io::Result<()> {
+        fn matches_current_os(system: &str) -> bool {
+            let sys = system.trim();
+            if sys.is_empty() {
+                return true;
+            }
+            if cfg!(target_os = "macos") && sys.eq_ignore_ascii_case("darwin") {
+                return true;
+            }
+            sys.eq_ignore_ascii_case(std::env::consts::OS)
+        }
+
+        fn parse_sockopt_int(raw: &str) -> Option<i32> {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("SOL_SOCKET") {
+                return Some(libc::SOL_SOCKET);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_IP") {
+                return Some(libc::IPPROTO_IP);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_IPV6") {
+                return Some(libc::IPPROTO_IPV6);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_TCP") {
+                return Some(libc::IPPROTO_TCP);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_UDP") {
+                return Some(libc::IPPROTO_UDP);
+            }
+            if trimmed.eq_ignore_ascii_case("SO_REUSEADDR") {
+                return Some(libc::SO_REUSEADDR);
+            }
+            if trimmed.eq_ignore_ascii_case("SO_KEEPALIVE") {
+                return Some(libc::SO_KEEPALIVE);
+            }
+            if trimmed.eq_ignore_ascii_case("TCP_NODELAY") {
+                return Some(libc::TCP_NODELAY);
+            }
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                return i32::from_str_radix(hex, 16).ok();
+            }
+            trimmed.parse::<i32>().ok()
+        }
+
+        for entry in entries {
+            if !matches_current_os(&entry.system) {
+                continue;
+            }
+            let level = parse_sockopt_int(&entry.level).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid customSockopt level {:?}", entry.level),
+                )
+            })?;
+            let opt = parse_sockopt_int(&entry.opt).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid customSockopt opt {:?}", entry.opt),
+                )
+            })?;
+            let rc = match entry.kind.trim().to_ascii_lowercase().as_str() {
+                "" | "int" => {
+                    let val = parse_sockopt_int(&entry.value).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid customSockopt int value {:?}", entry.value),
+                        )
+                    })?;
+                    // SAFETY: `val` is a valid `i32` for the duration of `setsockopt`.
+                    unsafe {
+                        libc::setsockopt(
+                            fd,
+                            level,
+                            opt,
+                            (&val as *const i32).cast(),
+                            std::mem::size_of::<i32>() as libc::socklen_t,
+                        )
+                    }
+                }
+                "str" => {
+                    let bytes = entry.value.as_bytes();
+                    // SAFETY: `bytes` points to valid memory of length `bytes.len()`.
+                    unsafe {
+                        libc::setsockopt(
+                            fd,
+                            level,
+                            opt,
+                            bytes.as_ptr().cast(),
+                            bytes.len() as libc::socklen_t,
+                        )
+                    }
+                }
+                other => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unsupported customSockopt type {other:?}"),
+                    ));
+                }
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1953,6 +1965,7 @@ pub enum RealityTarget {
     Address(SocketAddr),
     Domain(Target),
     Unix(PathBuf),
+    AbstractUnix(String),
 }
 
 impl RealityTarget {
@@ -1966,7 +1979,7 @@ impl RealityTarget {
                         && address.port() == listener.port()
                         && (address.ip().is_loopback() || address.ip().is_unspecified()))
             }
-            Self::Domain(_) | Self::Unix(_) => false,
+            Self::Domain(_) | Self::Unix(_) | Self::AbstractUnix(_) => false,
         }
     }
 }
@@ -1998,6 +2011,12 @@ impl RealityTarget {
     pub fn parse(value: &str) -> Result<RealityTarget> {
         if value.starts_with('/') && !value.as_bytes().contains(&0) {
             return Ok(RealityTarget::Unix(PathBuf::from(value)));
+        }
+        if let Some(name) = value.strip_prefix('@') {
+            if !name.is_empty() && !name.as_bytes().contains(&0) {
+                return Ok(RealityTarget::AbstractUnix(name.to_owned()));
+            }
+            bail!("invalid target address");
         }
         if let Ok(port) = value.parse::<u16>() {
             if port != 0 {
@@ -2060,6 +2079,14 @@ mod reality_target_tests {
         assert!(
             matches!(target, RealityTarget::Unix(path) if path == PathBuf::from("/dev/shm/nginx.sock"))
         );
+    }
+
+    #[test]
+    fn accepts_and_validates_abstract_unix_socket_target() {
+        let Holder(target) = serde_json::from_str::<Holder>(r#""@nginx.sock""#).unwrap();
+        assert!(matches!(target, RealityTarget::AbstractUnix(name) if name == "nginx.sock"));
+        assert!(RealityTarget::parse("@").is_err());
+        assert!(RealityTarget::parse("@bad\0name").is_err());
     }
 
     #[test]
@@ -2288,16 +2315,31 @@ impl VerifyServerName {
             .any(|allowed| allowed.eq_ignore_ascii_case(name))
     }
 
-    pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {
+    pub fn classify(&self, probe: &RealityClientHelloProbe) -> Result<RealityProbeVerdict> {
         if self.require_mlkem && !client_hello_has_mlkem768_share(probe.handshake()) {
-            return Ok(false);
+            return Ok(RealityProbeVerdict::Rejected);
         }
         if !self.matches(probe.server_name()) || !self.reality.verify_client_hello_probe(probe)? {
-            return Ok(false);
+            return Ok(RealityProbeVerdict::Rejected);
         }
         let token = *blake3::hash(probe.handshake()).as_bytes();
-        Ok(self.replay_cache.check_and_insert(token))
+        if self.replay_cache.check_and_insert(token) {
+            Ok(RealityProbeVerdict::Accepted)
+        } else {
+            Ok(RealityProbeVerdict::Replay)
+        }
     }
+
+    pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {
+        Ok(self.classify(probe)? == RealityProbeVerdict::Accepted)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealityProbeVerdict {
+    Accepted,
+    Rejected,
+    Replay,
 }
 
 impl ClientHelloVerifier for VerifyServerName {
@@ -3775,6 +3817,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         config.clash_api = clash_api;
         config.auto_redirect = profile.auto_redirect;
         config.io_uring = profile.io_uring;
+        config.probe_defense = profile.probe_defense;
         config.anytls = anytls;
         config.tuic = tuic;
         config.shadowtls = shadowtls;
@@ -4319,7 +4362,7 @@ pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
         .collect();
     let target_type = match &reality.target {
         RealityTarget::Address(_) | RealityTarget::Domain(_) => "tcp",
-        RealityTarget::Unix(_) => "unix",
+        RealityTarget::Unix(_) | RealityTarget::AbstractUnix(_) => "unix",
     };
     Ok(serde_json::json!({
         "ok": true,
@@ -4710,6 +4753,7 @@ fn assemble(
         clash_api: None,
         auto_redirect: None,
         io_uring: crate::io_uring_copy::IoUringConfig::default(),
+        probe_defense: crate::probe_defense::ProbeDefenseConfig::default(),
         metrics_listen,
         cert_reloader,
         backend: Arc::new(backend),

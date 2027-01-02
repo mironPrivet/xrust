@@ -34,7 +34,7 @@
         "xray_router_simple_and_balancer",
         "xray_router_ip_on_demand_and_ip_if_non_match",
         "domain_strategy_is_case_insensitive_and_unknown_is_as_is",
-        "rule_attrs_fail_closed_and_empty_entries_are_ignored",
+        "rule_attrs_and_local_os_matching_and_validation",
         "exact_and_suffix_match_parity"
       ],
       "go_tests": [

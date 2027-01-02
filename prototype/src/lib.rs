@@ -1,3 +1,4 @@
+#[cfg(feature = "abi")]
 pub mod abi;
 pub mod acme;
 pub mod address;
@@ -8,6 +9,7 @@ mod backend;
 mod balancer;
 mod bbr;
 mod bdp;
+pub mod bench;
 mod cert_reload;
 mod cli;
 mod cli_api;
@@ -56,6 +58,7 @@ pub mod naive;
 mod net_monitor;
 #[cfg(test)]
 mod panel_compat_tests;
+pub mod probe_defense;
 pub mod process_match;
 pub mod proxy_groups;
 mod proxy_protocol;
@@ -333,14 +336,16 @@ mod remnanode_api_socket_tests {
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// Tuned for high-throughput proxy relays: per-CPU arenas scale with core count
-/// without bloating small VMs, tcache_max=131072 caches 64-128 KiB relay/TLS
-/// buffers thread-locally, and 500 ms decay avoids burst page-fault churn.
+/// Tuned for low-RSS proxy relays: capped arenas (`narenas:4`) and a single
+/// background purge thread keep heap overhead small on multi-core hosts,
+/// fast dirty/muzzy decay (`100 ms`/`0 ms`) returns idle pages promptly,
+/// and `tcache_max=32768` avoids pinning large 64-128 KiB relay buffers in
+/// per-thread caches.
 #[cfg(target_env = "musl")]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: &[u8] =
-    b"background_thread:true,percpu_arena:percpu,dirty_decay_ms:500,muzzy_decay_ms:500,thp:never,metadata_thp:disabled,tcache_max:131072\0";
+    b"background_thread:true,max_background_threads:1,narenas:4,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:32768\0";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -361,6 +366,7 @@ enum CliAction {
     Convert(Vec<String>),
     Doctor(Vec<String>),
     Probe(Vec<String>),
+    Bench(Vec<String>),
     Strict {
         paths: Vec<String>,
         json: bool,
@@ -465,6 +471,10 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         "probe" => {
             args.next();
             return Ok(CliAction::Probe(args.collect()));
+        }
+        "bench" => {
+            args.next();
+            return Ok(CliAction::Bench(args.collect()));
         }
         "run" => {
             args.next();
@@ -673,6 +683,7 @@ pub async fn run_cli() -> Result<()> {
         CliAction::Convert(args) => return cli::run_convert(&args),
         CliAction::Doctor(args) => return doctor::run_doctor(&args).await,
         CliAction::Probe(args) => return doctor::run_probe(&args).await,
+        CliAction::Bench(args) => return bench::run_bench(&args).await,
         CliAction::Run {
             paths,
             test_only,
@@ -692,6 +703,8 @@ pub async fn run_cli() -> Result<()> {
         return Ok(());
     }
     log::started();
+    io_uring_copy::configure_global(config.io_uring.clone());
+    probe_defense::configure_global(config.probe_defense.clone());
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1189,7 +1202,7 @@ where
         0,
     )
     .await?;
-    relay_plain_tcp_with_reply(stream, origin, ReplyHeader::Empty, Vec::new()).await
+    relay_plain_tcp_with_reply(box_tunnel(stream), origin, ReplyHeader::Empty, Vec::new()).await
 }
 
 pub(crate) fn bind(inbound: &Inbound, address: SocketAddr) -> Result<TcpListener> {
@@ -1368,7 +1381,7 @@ async fn unix_session(
         )
         .await??;
     }
-    cleartext_session(socket, peer, listener, inbound, backend, traffic).await
+    cleartext_session(Box::new(socket), peer, listener, inbound, backend, traffic).await
 }
 
 /// XHTTP over HTTP/3.
@@ -1405,7 +1418,10 @@ pub(crate) async fn serve_http3(
                 incoming
             }
         };
-        if tblocker::registry().is_ip_banned(canonical_address(incoming.remote_address()).ip()) {
+        let remote_ip = canonical_address(incoming.remote_address()).ip();
+        if tblocker::registry().is_ip_banned(remote_ip)
+            || probe_defense::global().is_banned(remote_ip)
+        {
             incoming.refuse();
             continue;
         }
@@ -1458,7 +1474,7 @@ pub(crate) async fn serve_http3(
 
 /// gRPC, XHTTP and WebSocket without TLS of their own.
 async fn cleartext_session(
-    socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    socket: Box<dyn Tunnel>,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -1495,7 +1511,7 @@ async fn cleartext_session(
         Transport::WebSocket(settings) => {
             let (stream, forwarded_ip) = timeout(
                 CONNECT_TIMEOUT,
-                ws::accept(
+                ws::accept_boxed(
                     socket,
                     settings,
                     &inbound.socket_options.trusted_x_forwarded_for,
@@ -1523,7 +1539,7 @@ async fn cleartext_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn upgrade_session(
-    socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    socket: Box<dyn Tunnel>,
     settings: &httpupgrade::Settings,
     peer: SocketAddr,
     listener: SocketAddr,
@@ -1534,7 +1550,7 @@ async fn upgrade_session(
     let trusted = &inbound.socket_options.trusted_x_forwarded_for;
     let (stream, forwarded) = timeout(
         CONNECT_TIMEOUT,
-        httpupgrade::accept(socket, settings, trusted),
+        httpupgrade::accept_boxed(socket, settings, trusted),
     )
     .await??;
     let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
@@ -1552,7 +1568,7 @@ async fn upgrade_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn grpc_session(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: Box<dyn Tunnel>,
     settings: &grpc::Settings,
     trusted: &[String],
     peer: SocketAddr,
@@ -1573,7 +1589,7 @@ async fn grpc_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn xhttp_session(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: Box<dyn Tunnel>,
     settings: &Arc<xhttp::Settings>,
     trusted: &[String],
     peer: SocketAddr,
@@ -1734,7 +1750,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let direct = stream.direct_read_control();
     let direct_write = stream.direct_write_switch();
     vless_session_with_user(
-        stream,
+        Box::new(stream),
         peer,
         listener,
         inbound,
@@ -2052,7 +2068,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             };
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
-                    stream,
+                    Box::new(stream),
                     settings,
                     &inbound.socket_options.trusted_x_forwarded_for,
                     peer,
@@ -2065,7 +2081,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             if let Some(settings) = grpc {
                 return Box::pin(grpc_session(
-                    stream,
+                    Box::new(stream),
                     settings,
                     &inbound.socket_options.trusted_x_forwarded_for,
                     peer,
@@ -2098,7 +2114,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
             Box::pin(cleartext_session(
-                socket, peer, listener, inbound, backend, traffic,
+                Box::new(socket),
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
             ))
             .await
         }
@@ -2121,8 +2142,8 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             let (stream, forwarded_ip) = timeout(
                 CONNECT_TIMEOUT,
-                ws::accept(
-                    stream,
+                ws::accept_boxed(
+                    Box::new(stream),
                     settings,
                     &inbound.socket_options.trusted_x_forwarded_for,
                 ),
@@ -2158,7 +2179,13 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 tcp_tls.try_activate_ktls();
             }
             Box::pin(upgrade_session(
-                stream, settings, peer, listener, inbound, backend, traffic,
+                Box::new(stream),
+                settings,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
             ))
             .await
         }
@@ -2174,8 +2201,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
-            if (xhttp.is_some() || grpc.is_some())
-                && inbound.socket_options.ktls
+            let early_ktls = inbound.socket_options.ktls
+                && (xhttp.is_some()
+                    || grpc.is_some()
+                    || (inbound.fallbacks.is_empty()
+                        && !inbound.users.read().unwrap().values().any(|u| u.vision)));
+            if early_ktls
                 && let Some(tcp_tls) =
                     (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
             {
@@ -2183,7 +2214,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
-                    stream,
+                    Box::new(stream),
                     settings,
                     &inbound.socket_options.trusted_x_forwarded_for,
                     peer,
@@ -2196,7 +2227,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             if let Some(settings) = grpc {
                 return Box::pin(grpc_session(
-                    stream,
+                    Box::new(stream),
                     settings,
                     &inbound.socket_options.trusted_x_forwarded_for,
                     peer,
@@ -2332,7 +2363,7 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let hello = async {
         timeout(
             CONNECT_TIMEOUT,
-            client_hello(&mut socket, &mut preface, verifier),
+            client_hello(&mut socket, &mut preface, verifier, site.peer.ip()),
         )
         .await
         .unwrap_or(Ok(None))
@@ -2769,6 +2800,14 @@ async fn connect_reality_target(
             "Unix REALITY target '{}' is not supported on this OS",
             path.display()
         ),
+        #[cfg(target_os = "linux")]
+        RealityTarget::AbstractUnix(name) => Ok(RealityConnection::Unix(
+            crate::go_router::connect_abstract(name).await?,
+        )),
+        #[cfg(not(target_os = "linux"))]
+        RealityTarget::AbstractUnix(name) => {
+            bail!("abstract Unix REALITY target '@{name}' is only supported on Linux")
+        }
     }
 }
 
@@ -2912,6 +2951,19 @@ fn request_timeout(transport: &Transport, policy: &state::RuntimePolicy) -> Opti
     }
 }
 
+/// Converts any `Tunnel` into a `Box<dyn Tunnel>` without double-boxing if
+/// `T` is already `Box<dyn Tunnel>`, preserving `Any` downcasts (`TcpStream`,
+/// `TlsStream`, `ws::ServerWs`, `grpc::Stream`).
+fn box_tunnel<T: Tunnel>(stream: T) -> Box<dyn Tunnel> {
+    let mut opt = Some(stream);
+    if let Some(already) =
+        (&mut opt as &mut dyn std::any::Any).downcast_mut::<Option<Box<dyn Tunnel>>>()
+    {
+        return already.take().unwrap();
+    }
+    Box::new(opt.unwrap())
+}
+
 pub(crate) async fn vless_session(
     stream: impl Tunnel,
     peer: SocketAddr,
@@ -2922,14 +2974,22 @@ pub(crate) async fn vless_session(
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     vless_session_with_user(
-        stream, peer, listener, inbound, backend, traffic, direct, None, None,
+        box_tunnel(stream),
+        peer,
+        listener,
+        inbound,
+        backend,
+        traffic,
+        direct,
+        None,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn vless_session_with_user(
-    mut stream: impl Tunnel,
+    mut stream: Box<dyn Tunnel>,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -2943,7 +3003,7 @@ async fn vless_session_with_user(
         if inbound.socket_options.ktls
             && !matches!(inbound.transport, Transport::Reality { .. })
             && let Some(tcp_tls) =
-                (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+                (&mut *stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
         {
             tcp_tls.try_activate_ktls();
         }
@@ -2951,7 +3011,7 @@ async fn vless_session_with_user(
             .map(|limit| Instant::now() + limit);
         let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
         return Box::pin(vless_session_inner(
-            encrypted,
+            Box::new(encrypted),
             peer,
             listener,
             inbound,
@@ -2979,7 +3039,7 @@ async fn vless_session_with_user(
 
 #[allow(clippy::too_many_arguments)]
 async fn vless_session_inner(
-    mut stream: impl Tunnel,
+    mut stream: Box<dyn Tunnel>,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -3000,7 +3060,7 @@ async fn vless_session_inner(
         hint_cap,
         target,
         pending,
-    } = Box::pin(before(deadline, request_header(&mut stream))).await??;
+    } = Box::pin(before(deadline, request_header(&mut *stream))).await??;
     let server_hint = if hint_cap >= crate::hints::CAP_V1 {
         traffic.load_sampler.current_hint()
     } else {
@@ -3008,13 +3068,26 @@ async fn vless_session_inner(
     };
     let user = match prefetched_user {
         Some((uid, u)) if uid == id => u,
-        _ => inbound
-            .users
-            .read()
-            .unwrap()
-            .get(&state::user_key(id))
-            .cloned()
-            .context("invalid VLESS UUID")?,
+        _ => {
+            let found = inbound
+                .users
+                .read()
+                .unwrap()
+                .get(&state::user_key(id))
+                .cloned();
+            match found {
+                Some(u) => u,
+                None => {
+                    let outcome = probe_defense::global()
+                        .record_failure(peer.ip(), probe_defense::ProbeCategory::VlessUnknownUuid);
+                    let tarpit = outcome.tarpit();
+                    if !tarpit.is_zero() {
+                        tokio::time::sleep(tarpit).await;
+                    }
+                    bail!("invalid VLESS UUID");
+                }
+            }
+        }
     };
     // Subscribe to revocation now: `revoked()` only snapshots the generation on its
     // first poll, so a kick between lookup and the final select would be missed.
@@ -3072,7 +3145,7 @@ async fn vless_session_inner(
     if !vision
         && inbound.socket_options.ktls
         && !matches!(inbound.transport, Transport::Reality { .. })
-        && let Some(tcp_tls) = (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+        && let Some(tcp_tls) = (&mut *stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
     {
         tcp_tls.try_activate_ktls();
     }
@@ -3148,14 +3221,14 @@ async fn vless_session_inner(
             let target = target.context("missing TCP target")?;
             let raw_reader =
                 if vision && splice::enabled() && matches!(backend.as_ref(), Backend::Native(_)) {
-                    (&mut stream as &mut dyn std::any::Any)
+                    (&mut *stream as &mut dyn std::any::Any)
                         .downcast_mut::<TlsStream>()
                         .and_then(TlsStream::prepare_splice)
                 } else {
                     None
                 };
             let direct_write = if vision {
-                (&stream as &dyn std::any::Any)
+                (&*stream as &dyn std::any::Any)
                     .downcast_ref::<TlsStream>()
                     .and_then(|tls| {
                         tls.direct_write(raw_reader.as_ref().map(SpliceReader::shared_socket))
@@ -3213,7 +3286,7 @@ async fn vless_session_inner(
                 flow,
                 sniffing: &inbound.sniffing,
             };
-            let (read, write) = split_stream(stream);
+            let (read, write) = split_boxed_tunnel(stream);
             let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
             } else {
@@ -3234,7 +3307,7 @@ async fn vless_session_inner(
                 listener,
             };
             let socket = if sing && context.inbound.smux.and_then(|cfg| cfg.brutal).is_some() {
-                let io = &stream as &dyn std::any::Any;
+                let io = &*stream as &dyn std::any::Any;
                 io.downcast_ref::<TcpStream>()
                     .or_else(|| io.downcast_ref::<TlsStream>().map(TlsStream::tcp_socket))
                     .map(splice::dup_socket)
@@ -3243,7 +3316,7 @@ async fn vless_session_inner(
             } else {
                 None
             };
-            let (read, write) = split_stream(stream);
+            let (read, write) = split_boxed_tunnel(stream);
             let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
             } else {
@@ -3411,11 +3484,38 @@ async fn client_hello<Io: AsyncRead + Unpin>(
     socket: &mut Io,
     bytes: &mut Vec<u8>,
     verifier: &VerifyServerName,
+    peer_ip: std::net::IpAddr,
 ) -> Result<Option<RealityClientHelloProbe>> {
     let Some(hello) = read_client_hello_probe(socket, bytes).await? else {
+        let outcome =
+            probe_defense::global().record_failure(peer_ip, probe_defense::ProbeCategory::Scanner);
+        let tarpit = outcome.tarpit();
+        if !tarpit.is_zero() {
+            tokio::time::sleep(tarpit).await;
+        }
         return Ok(None);
     };
-    Ok(matches!(verifier.accepts(&hello), Ok(true)).then_some(hello))
+    match verifier.classify(&hello) {
+        Ok(config::RealityProbeVerdict::Accepted) => Ok(Some(hello)),
+        Ok(config::RealityProbeVerdict::Replay) => {
+            let outcome = probe_defense::global()
+                .record_failure(peer_ip, probe_defense::ProbeCategory::RealityReplay);
+            let tarpit = outcome.tarpit();
+            if !tarpit.is_zero() {
+                tokio::time::sleep(tarpit).await;
+            }
+            Ok(None)
+        }
+        Ok(config::RealityProbeVerdict::Rejected) | Err(_) => {
+            let outcome = probe_defense::global()
+                .record_failure(peer_ip, probe_defense::ProbeCategory::RealityShortId);
+            let tarpit = outcome.tarpit();
+            if !tarpit.is_zero() {
+                tokio::time::sleep(tarpit).await;
+            }
+            Ok(None)
+        }
+    }
 }
 
 async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Output> {
@@ -3483,7 +3583,7 @@ struct ParsedVlessRequest {
     pending: Vec<u8>,
 }
 
-async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<ParsedVlessRequest> {
+async fn request_header(reader: &mut (dyn AsyncRead + Unpin + Send)) -> Result<ParsedVlessRequest> {
     let mut buf = [0u8; 512];
     let mut n = reader.read(&mut buf).await?;
     if n == 0 {
@@ -3960,12 +4060,39 @@ pub(crate) fn split_boxed_tunnel(
     Box<dyn AsyncRead + Unpin + Send>,
     Box<dyn AsyncWrite + Unpin + Send>,
 ) {
-    let type_id = (&*stream as &dyn std::any::Any).type_id();
+    let any = &*stream as &dyn std::any::Any;
+    let type_id = any.type_id();
     if type_id == std::any::TypeId::of::<TcpStream>() {
         let tcp = (stream as Box<dyn std::any::Any>)
             .downcast::<TcpStream>()
             .expect("verified TcpStream TypeId");
         let (r, w) = tcp.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if any
+        .downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+        .is_some_and(TlsStream::can_unwrap_ktls_socket)
+    {
+        let tls = (stream as Box<dyn std::any::Any>)
+            .downcast::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .expect("verified ClientSide TlsStream TypeId");
+        let (r, w) = tls
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket")
+            .into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if any
+        .downcast_ref::<TlsStream<rustls::ServerSide, TcpStream>>()
+        .is_some_and(TlsStream::can_unwrap_ktls_socket)
+    {
+        let tls = (stream as Box<dyn std::any::Any>)
+            .downcast::<TlsStream<rustls::ServerSide, TcpStream>>()
+            .expect("verified ServerSide TlsStream TypeId");
+        let (r, w) = tls
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket")
+            .into_split();
         return (Box::new(r), Box::new(w));
     }
     if type_id == std::any::TypeId::of::<grpc::Stream>() {
@@ -3985,23 +4112,7 @@ fn split_stream<S: Tunnel>(
     Box<dyn AsyncRead + Unpin + Send>,
     Box<dyn AsyncWrite + Unpin + Send>,
 ) {
-    let type_id = std::any::TypeId::of::<S>();
-    if type_id == std::any::TypeId::of::<TcpStream>() {
-        let tcp = (Box::new(stream) as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .expect("verified TcpStream TypeId");
-        let (r, w) = tcp.into_split();
-        return (Box::new(r), Box::new(w));
-    }
-    if type_id == std::any::TypeId::of::<grpc::Stream>() {
-        let grpc = (Box::new(stream) as Box<dyn std::any::Any>)
-            .downcast::<grpc::Stream>()
-            .expect("verified grpc::Stream TypeId");
-        let (r, w) = grpc.into_split();
-        return (Box::new(r), Box::new(w));
-    }
-    let (r, w) = tokio::io::split(stream);
-    (Box::new(r), Box::new(w))
+    split_boxed_tunnel(box_tunnel(stream))
 }
 
 /// The origin socket's descriptor for each direction that may splice after
@@ -4017,8 +4128,13 @@ fn splice_targets(
     if !raw && !downlink {
         return (None, None);
     }
-    let Some(socket) = (&**origin.inner() as &dyn std::any::Any)
-        .downcast_ref::<TcpStream>()
+    let any = &**origin.inner() as &dyn std::any::Any;
+    let tcp = any.downcast_ref::<TcpStream>().or_else(|| {
+        any.downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .filter(|tls| tls.can_unwrap_ktls_socket())
+            .map(TlsStream::tcp_socket)
+    });
+    let Some(socket) = tcp
         .and_then(|socket| splice::dup_socket(socket).ok())
         .map(Arc::new)
     else {
@@ -4089,61 +4205,113 @@ async fn relay_raw_uplink(
 /// or a whole HTTP/2 frame. Taken from a pool only while data flows.
 const RELAY_BUFFER: usize = half_close::RELAY_BUFFER_LEN;
 
-fn preferred_downlink_cap<T: 'static>(stream: &T) -> usize {
+fn is_tls_any(any: &dyn std::any::Any) -> bool {
+    if any.is::<TlsStream>()
+        || any.is::<TlsStream<rustls::ServerSide, finalmask::MaskedTcpStream<TcpStream>>>()
+        || any.is::<TlsStream<rustls::ClientSide, TcpStream>>()
+        || any.is::<TlsStream<rustls::ClientSide, Box<dyn Tunnel>>>()
+        || any.is::<TlsStream<rustls::ClientSide, finalmask::MaskedTcpStream<TcpStream>>>()
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if any.is::<TlsStream<rustls::ServerSide, UnixStream>>()
+        || any.is::<TlsStream<rustls::ClientSide, UnixStream>>()
+    {
+        return true;
+    }
+    false
+}
+
+fn preferred_downlink_cap(stream: &dyn Tunnel) -> usize {
     let any = stream as &dyn std::any::Any;
     if any.is::<grpc::Stream>() {
         grpc::HUNK_DATA
-    } else if any.is::<ws::ServerWs<TcpStream>>()
-        || any.is::<ws::ServerWs<TlsStream>>()
-        || any.is::<ws::ServerWs<finalmask::MaskedTcpStream<TcpStream>>>()
-        || any.is::<ws::ServerWs<TlsStream<rustls::ServerSide, finalmask::MaskedTcpStream<TcpStream>>>>()
-    {
+    } else if any.is::<ws::ServerWs>() {
         // One 64 KiB WebSocket frame per read: fewer frames and syscalls.
         ws::WRITE_CHUNK
+    } else if is_tls_any(any) {
+        // Exact multiple of 4 TLS 1.3 records (65,468 B) avoids 68 B runt records.
+        tls_stream::TLS_BULK_BUFFER
     } else {
-        #[cfg(unix)]
-        if any.is::<ws::ServerWs<UnixStream>>()
-            || any.is::<ws::ServerWs<TlsStream<rustls::ServerSide, UnixStream>>>()
-        {
-            return ws::WRITE_CHUNK;
-        }
         RELAY_BUFFER
     }
 }
 
+fn preferred_uplink_cap(origin: &dyn Tunnel) -> usize {
+    if is_tls_any(origin as &dyn std::any::Any) {
+        tls_stream::TLS_BULK_BUFFER
+    } else {
+        RELAY_BUFFER
+    }
+}
+
+fn can_unwrap_splice_client(stream: &dyn Tunnel) -> bool {
+    let any = stream as &dyn std::any::Any;
+    any.is::<TcpStream>()
+        || any
+            .downcast_ref::<TlsStream>()
+            .is_some_and(TlsStream::can_unwrap_ktls_with_plaintext)
+}
+
+fn unwrap_splice_client(stream: Box<dyn Tunnel>) -> (TcpStream, Vec<u8>) {
+    let boxed = stream as Box<dyn std::any::Any>;
+    match boxed.downcast::<TcpStream>() {
+        Ok(tcp) => (*tcp, Vec::new()),
+        Err(boxed) => boxed
+            .downcast::<TlsStream>()
+            .expect("verified TlsStream")
+            .take_ktls_socket_and_plaintext()
+            .expect("verified can_unwrap_ktls_with_plaintext"),
+    }
+}
+
+fn can_unwrap_splice_origin(origin: &dyn Tunnel) -> bool {
+    let any = origin as &dyn std::any::Any;
+    any.is::<TcpStream>()
+        || any
+            .downcast_ref::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .is_some_and(TlsStream::can_unwrap_ktls_socket)
+}
+
+fn unwrap_splice_origin(origin: Box<dyn Tunnel>) -> TcpStream {
+    let boxed = origin as Box<dyn std::any::Any>;
+    match boxed.downcast::<TcpStream>() {
+        Ok(tcp) => *tcp,
+        Err(boxed) => boxed
+            .downcast::<TlsStream<rustls::ClientSide, TcpStream>>()
+            .expect("verified ClientSide TlsStream")
+            .into_ktls_socket()
+            .expect("verified can_unwrap_ktls_socket"),
+    }
+}
+
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
-    relay_plain_tcp_with_reply(stream, origin, ReplyHeader::Empty, Vec::new()).await
+    relay_plain_tcp_with_reply(box_tunnel(stream), origin, ReplyHeader::Empty, Vec::new()).await
 }
 
 async fn relay_plain_tcp_with_reply(
-    stream: impl Tunnel,
+    stream: Box<dyn Tunnel>,
     mut origin: Metered<Box<dyn Tunnel>>,
     reply: ReplyHeader,
-    pending: Vec<u8>,
+    mut pending: Vec<u8>,
 ) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
-    let can_splice_client = (&stream as &dyn std::any::Any).is::<TcpStream>()
-        || (&stream as &dyn std::any::Any)
-            .downcast_ref::<TlsStream>()
-            .is_some_and(TlsStream::can_unwrap_ktls_socket);
     if splice::enabled()
-        && can_splice_client
-        && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
+        && can_unwrap_splice_client(&*stream)
+        && can_unwrap_splice_origin(&**origin.inner())
     {
-        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
-        let client: TcpStream = match boxed.downcast::<TcpStream>() {
-            Ok(tcp) => *tcp,
-            Err(boxed) => boxed
-                .downcast::<TlsStream>()
-                .unwrap()
-                .into_ktls_socket()
-                .unwrap(),
-        };
+        let (client, tls_plaintext) = unwrap_splice_client(stream);
+        if !tls_plaintext.is_empty() {
+            if pending.is_empty() {
+                pending = tls_plaintext;
+            } else {
+                pending.extend_from_slice(&tls_plaintext);
+            }
+        }
         let (boxed_origin, meter) = origin.into_parts();
-        let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .unwrap();
+        let mut remote = unwrap_splice_origin(boxed_origin);
         if !pending.is_empty() {
             remote.write_all(&pending).await?;
             meter.add(pending.len(), true);
@@ -4155,11 +4323,12 @@ async fn relay_plain_tcp_with_reply(
         ))
         .await;
     }
-    let downlink_cap = preferred_downlink_cap(&stream);
+    let uplink_cap = preferred_uplink_cap(&**origin.inner());
+    let downlink_cap = preferred_downlink_cap(&*stream);
     if !pending.is_empty() {
         origin.write_all(&pending).await?;
     }
-    let (mut read, write) = split_stream(stream);
+    let (mut read, write) = split_boxed_tunnel(stream);
     let mut write = CoalescingWriter::new(write, reply);
     let (mut source, mut destination) = origin.into_split();
     let up_progress = progress.clone();
@@ -4168,7 +4337,7 @@ async fn relay_plain_tcp_with_reply(
         half_close::copy_with_capacity_progress(
             &mut read,
             &mut destination,
-            RELAY_BUFFER,
+            uplink_cap,
             Some(up_progress),
         )
         .await?;
@@ -4353,6 +4522,12 @@ async fn relay_vision_padded(
             return Ok(write.shutdown().await?);
         }
         progress.add(length);
+        if !encoder.is_padding() {
+            encoder.observe(&buffer[..length]);
+            write.write_all(&buffer[..length]).await?;
+            dirty = true;
+            continue;
+        }
         if out.capacity() == 0 {
             out = half_close::take_scratch_buf();
         }
@@ -4416,7 +4591,7 @@ async fn relay_vision_padded(
 
 #[allow(clippy::too_many_arguments)]
 async fn relay_vision_tcp(
-    stream: impl Tunnel,
+    stream: Box<dyn Tunnel>,
     origin: Metered<Box<dyn Tunnel>>,
     id: Uuid,
     direct: Option<&AtomicBool>,
@@ -4430,7 +4605,7 @@ async fn relay_vision_tcp(
     let idle = policy.conn_idle_timeout();
     let (raw_target, raw_source) =
         splice_targets(&origin, raw_reader.is_some(), direct_write.as_ref());
-    let (read, write) = split_stream(stream);
+    let (read, write) = split_boxed_tunnel(stream);
     let mut read = PrefixedReader::new(pending, read);
     let mut write = CoalescingWriter::new(write, reply);
     let (mut source, mut destination) = origin.into_split();
@@ -4581,17 +4756,22 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
         cx: &mut std::task::Context<'_>,
         dst: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        use std::task::{Poll, ready};
+        use std::task::Poll;
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let start_len = dst.filled().len();
         let this = &mut *self;
         loop {
             match &mut this.state {
                 VisionReadState::Uuid { buf, pos } => {
                     let start = *pos;
                     let mut rb = tokio::io::ReadBuf::new(&mut buf[start..]);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
@@ -4613,7 +4793,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                 VisionReadState::Header { buf, pos } => {
                     let start = *pos;
                     let mut rb = tokio::io::ReadBuf::new(&mut buf[start..]);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return if start == 0 {
@@ -4648,11 +4838,29 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                 }
                 VisionReadState::Content { cmd, left, padding } => {
                     let limit = (*left).min(dst.remaining());
-                    let mut limited = dst.take(limit);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut limited))?;
-                    let n = limited.filled().len();
-                    let init = limited.initialized().len();
-                    drop(limited);
+                    let read_res = {
+                        let mut limited = dst.take(limit);
+                        match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut limited) {
+                            Poll::Ready(Ok(())) => {
+                                let n = limited.filled().len();
+                                let init = limited.initialized().len();
+                                Poll::Ready(Ok((n, init)))
+                            }
+                            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                            Poll::Pending => Poll::Pending,
+                        }
+                    };
+                    let (n, init) = match read_res {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(pair)) => pair,
+                    };
                     // SAFETY: `limited` initialized `init` bytes in `dst`'s unfilled region.
                     unsafe { dst.assume_init(init) };
                     dst.advance(n);
@@ -4668,13 +4876,25 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                             this.finish_frame(cmd)?;
                         }
                     }
-                    return Poll::Ready(Ok(()));
+                    if dst.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
                 VisionReadState::Padding { cmd, left } => {
-                    let mut scratch = [0u8; 1024];
+                    let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
                     let limit = (*left).min(scratch.len());
-                    let mut rb = tokio::io::ReadBuf::new(&mut scratch[..limit]);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    let mut rb = tokio::io::ReadBuf::uninit(&mut scratch[..limit]);
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
@@ -4686,7 +4906,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                     }
                 }
                 VisionReadState::Passthrough => {
-                    return std::pin::Pin::new(&mut this.inner).poll_read(cx, dst);
+                    match std::pin::Pin::new(&mut this.inner).poll_read(cx, dst) {
+                        Poll::Pending if dst.filled().len() > start_len => {
+                            return Poll::Ready(Ok(()));
+                        }
+                        other => return other,
+                    }
                 }
                 VisionReadState::Stopped => return Poll::Ready(Ok(())),
             }
@@ -4706,8 +4931,36 @@ async fn relay_sniffed_tcp(
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
 ) -> Result<()> {
-    relay_sniffed_tcp_level(
+    relay_sniffed_tcp_with_pending(
         stream,
+        backend,
+        target,
+        sniffing,
+        flow,
+        traffic,
+        direct,
+        raw_reader,
+        direct_write,
+        Vec::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_sniffed_tcp_with_pending(
+    stream: impl Tunnel,
+    backend: &Backend,
+    target: &routing::Target,
+    sniffing: &sniff::Sniffing,
+    flow: Flow<'_>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+    raw_reader: Option<SpliceReader>,
+    direct_write: Option<DirectWrite>,
+    pending: Vec<u8>,
+) -> Result<()> {
+    relay_sniffed_tcp_level(
+        box_tunnel(stream),
         backend,
         target,
         sniffing,
@@ -4718,14 +4971,14 @@ async fn relay_sniffed_tcp(
         direct_write,
         0,
         ReplyHeader::Empty,
-        Vec::new(),
+        pending,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn relay_sniffed_tcp_level(
-    stream: impl Tunnel,
+    stream: Box<dyn Tunnel>,
     backend: &Backend,
     target: &routing::Target,
     sniffing: &sniff::Sniffing,
@@ -4739,7 +4992,7 @@ async fn relay_sniffed_tcp_level(
     pending: Vec<u8>,
 ) -> Result<()> {
     if let Some(direct) = direct {
-        let (read, write) = split_stream(stream);
+        let (read, write) = split_boxed_tunnel(stream);
         let read = PrefixedReader::new(pending, read);
         let mut write = CoalescingWriter::new(write, reply);
         let mut vision = VisionStreamReader::new(read, flow.id, direct);
@@ -4820,21 +5073,16 @@ async fn relay_sniffed_tcp_level(
             policy.uplink_only_timeout(),
         );
         half_close::until_idle(relay, progress, idle).await
-    } else if splice::enabled()
-        && ((&stream as &dyn std::any::Any).is::<TcpStream>()
-            || (&stream as &dyn std::any::Any)
-                .downcast_ref::<TlsStream>()
-                .is_some_and(TlsStream::can_unwrap_ktls_socket))
-    {
-        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
-        let mut client: TcpStream = match boxed.downcast::<TcpStream>() {
-            Ok(tcp) => *tcp,
-            Err(boxed) => boxed
-                .downcast::<TlsStream>()
-                .unwrap()
-                .into_ktls_socket()
-                .unwrap(),
-        };
+    } else if splice::enabled() && can_unwrap_splice_client(&*stream) {
+        let (mut client, tls_plaintext) = unwrap_splice_client(stream);
+        let mut pending = pending;
+        if !tls_plaintext.is_empty() {
+            if pending.is_empty() {
+                pending = tls_plaintext;
+            } else {
+                pending.extend_from_slice(&tls_plaintext);
+            }
+        }
         let progress = half_close::Progress::default();
         let (mut origin, leftover_pending) = {
             let (c_read, _) = client.split();
@@ -4854,11 +5102,9 @@ async fn relay_sniffed_tcp_level(
             (origin, leftover)
         };
         let policy = origin.meter().policy().clone();
-        if (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>() {
+        if can_unwrap_splice_origin(&**origin.inner()) {
             let (boxed_origin, meter) = origin.into_parts();
-            let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
-                .downcast::<TcpStream>()
-                .unwrap();
+            let mut remote = unwrap_splice_origin(boxed_origin);
             if !leftover_pending.is_empty() {
                 remote.write_all(&leftover_pending).await?;
                 meter.add(leftover_pending.len(), true);
@@ -4874,6 +5120,7 @@ async fn relay_sniffed_tcp_level(
             origin.write_all(&leftover_pending).await?;
         }
         let idle = policy.conn_idle_timeout();
+        let uplink_cap = preferred_uplink_cap(&**origin.inner());
         let (mut c_read, c_write) = client.into_split();
         let mut write = CoalescingWriter::new(c_write, reply);
         let (mut source, mut destination) = origin.into_split();
@@ -4883,7 +5130,7 @@ async fn relay_sniffed_tcp_level(
             half_close::copy_with_capacity_progress(
                 &mut c_read,
                 &mut destination,
-                RELAY_BUFFER,
+                uplink_cap,
                 Some(up_progress),
             )
             .await?;
@@ -4910,8 +5157,8 @@ async fn relay_sniffed_tcp_level(
         );
         half_close::until_idle(relay, progress, idle).await
     } else {
-        let downlink_cap = preferred_downlink_cap(&stream);
-        let (read, write) = split_stream(stream);
+        let downlink_cap = preferred_downlink_cap(&*stream);
+        let (read, write) = split_boxed_tunnel(stream);
         let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
             read
         } else {
@@ -4934,6 +5181,7 @@ async fn relay_sniffed_tcp_level(
         };
         let policy = origin.meter().policy().clone();
         let idle = policy.conn_idle_timeout();
+        let uplink_cap = preferred_uplink_cap(&**origin.inner());
         let (mut source, mut destination) = origin.into_split();
         let up_progress = progress.clone();
         let down_progress = progress.clone();
@@ -4941,7 +5189,7 @@ async fn relay_sniffed_tcp_level(
             half_close::copy_with_capacity_progress(
                 &mut read,
                 &mut destination,
-                RELAY_BUFFER,
+                uplink_cap,
                 Some(up_progress),
             )
             .await?;
@@ -5034,6 +5282,67 @@ mod vision_prefix_tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn vision_stream_reader_batches_consecutive_frames_in_one_read() {
+        let user = Uuid::from_u128(11);
+        let mut wire = user.as_bytes().to_vec();
+        wire.extend(frame(0, b"hello ", 128));
+        wire.extend(frame(0, b"vision ", 256));
+        wire.extend(frame(0, b"batch!", 64));
+        wire.extend(frame(1, b"done", 16));
+        wire.extend(b"tail");
+
+        let mut reader = VisionStreamReader::new_mux(wire.as_slice(), user);
+        let mut buf = [0u8; 1024];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello vision batch!donetail");
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn vision_stream_reader_batches_until_stop_on_direct_and_preserves_raw_tail() {
+        let user = Uuid::from_u128(12);
+        let direct = Arc::new(AtomicBool::new(false));
+        let mut wire = user.as_bytes().to_vec();
+        wire.extend(frame(0, b"part1-", 32));
+        wire.extend(frame(2, b"part2", 48));
+        wire.extend(b"raw_after_direct");
+
+        let mut reader = VisionStreamReader::new(wire.as_slice(), user, Arc::clone(&direct));
+        reader.stop_on_direct = true;
+        let mut buf = [0u8; 256];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"part1-part2");
+        assert!(direct.load(Ordering::Relaxed));
+        assert!(reader.switched_direct);
+        // Subsequent read reports clean stop so caller can hand off to raw splice.
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(reader.into_inner(), b"raw_after_direct");
+    }
+
+    #[tokio::test]
+    async fn vision_stream_reader_delivers_batched_bytes_when_next_frame_is_pending() {
+        let user = Uuid::from_u128(13);
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut first_flight = user.as_bytes().to_vec();
+        first_flight.extend(frame(0, b"first", 40));
+        tx.write_all(&first_flight).await.unwrap();
+
+        let mut reader = VisionStreamReader::new_mux(rx, user);
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(1), reader.read(&mut buf))
+            .await
+            .expect("must deliver buffered frame without blocking for next frame")
+            .unwrap();
+        assert_eq!(&buf[..n], b"first");
+
+        tx.write_all(&frame(1, b"-second", 12)).await.unwrap();
+        drop(tx);
+        let n2 = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"-second");
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
     }
 }
 

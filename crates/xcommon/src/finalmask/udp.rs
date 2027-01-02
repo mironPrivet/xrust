@@ -18,8 +18,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::ops::Range as StdRange;
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -32,7 +35,10 @@ use super::noise_exp::NoiseExp;
 use super::realm::RealmConfig;
 use super::sudoku::SudokuConfig;
 use super::xmc::XmcConfig;
-use super::{byte_range, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, Range, Result};
+use super::{
+    byte_range, map_to_byte_range, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, Range,
+    Result,
+};
 
 const PER_PEER_MAX_ENTRIES: usize = 4096;
 const PER_PEER_IDLE_TTL: Duration = Duration::from_secs(120);
@@ -214,8 +220,32 @@ impl<T> BoundedPeerMap<T> {
         true
     }
 
+    #[cfg(test)]
     fn insert(&mut self, peer: SocketAddr, val: T) {
         let _ = self.insert_weighted_at(peer, val, 0, Instant::now());
+    }
+
+    /// Updates an existing non-expired entry in place (throttling LRU `order`
+    /// pushes to once per `NOISE_ORDER_PUSH_INTERVAL`), or inserts a new entry.
+    fn upsert_throttled(&mut self, peer: SocketAddr, val: T, now: Instant) {
+        if let Some(record) = self.entries.get_mut(&peer) {
+            if now.saturating_duration_since(record.seen) < self.idle_ttl {
+                record.seen = now;
+                record.value = val;
+                if now.saturating_duration_since(record.last_order_push)
+                    >= NOISE_ORDER_PUSH_INTERVAL
+                {
+                    record.last_order_push = now;
+                    let stamp = self.next_stamp.wrapping_add(1);
+                    self.next_stamp = stamp;
+                    record.stamp = stamp;
+                    self.order.push_back((peer, stamp));
+                    self.maybe_compact();
+                }
+                return;
+            }
+        }
+        let _ = self.insert_weighted_at(peer, val, 0, now);
     }
 
     #[cfg(test)]
@@ -232,10 +262,158 @@ impl<T> BoundedPeerMap<T> {
 /// State a codec keeps per peer address.
 type PerPeer<T> = Arc<Mutex<BoundedPeerMap<T>>>;
 
+/// Headroom/tailroom cursor over a `Vec<u8>` slice starting at `base`, allowing
+/// stacked UDP layers to prepend headers and append tags in O(1) without
+/// full-packet `copy_within` shifts per layer.
+pub(crate) struct PacketWindow<'a> {
+    buf: &'a mut Vec<u8>,
+    /// Floor offset inside `buf` (0 for standalone buffers; segment start for
+    /// GSO batch buffers).
+    base: usize,
+    head: usize,
+    tail: usize,
+}
+
+impl<'a> PacketWindow<'a> {
+    /// Initializes a window at `buf.len()` with `headroom` zeroed bytes ahead
+    /// of `payload` and reserved `tailroom` after it.
+    fn append_payload(
+        buf: &'a mut Vec<u8>,
+        headroom: usize,
+        tailroom: usize,
+        payload: &[u8],
+    ) -> Self {
+        let base = buf.len();
+        buf.reserve(headroom + payload.len() + tailroom);
+        buf.resize(base + headroom, 0);
+        buf.extend_from_slice(payload);
+        let head = base + headroom;
+        let tail = head + payload.len();
+        Self {
+            buf,
+            base,
+            head,
+            tail,
+        }
+    }
+
+    fn from_vec(buf: &'a mut Vec<u8>) -> Self {
+        let tail = buf.len();
+        Self {
+            buf,
+            base: 0,
+            head: 0,
+            tail,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.tail - self.head
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[self.head..self.tail]
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[self.head..self.tail]
+    }
+
+    /// Reserves `n` bytes directly ahead of the current window and returns a
+    /// mutable slice to write the prefix into. O(1) whenever pre-reserved
+    /// headroom is sufficient.
+    #[inline]
+    fn prepend(&mut self, n: usize) -> &mut [u8] {
+        if self.head - self.base >= n {
+            self.head -= n;
+            return &mut self.buf[self.head..self.head + n];
+        }
+        let extra = n - (self.head - self.base);
+        let len = self.tail - self.head;
+        let new_tail = self.tail + extra;
+        if new_tail > self.buf.len() {
+            self.buf.resize(new_tail, 0);
+        }
+        self.buf.copy_within(self.head..self.tail, self.base + n);
+        self.head = self.base;
+        self.tail = self.base + n + len;
+        &mut self.buf[self.head..self.head + n]
+    }
+
+    #[inline]
+    fn append_slice(&mut self, s: &[u8]) {
+        if self.tail == self.buf.len() {
+            self.buf.extend_from_slice(s);
+            self.tail += s.len();
+        } else {
+            let new_tail = self.tail + s.len();
+            if new_tail > self.buf.len() {
+                self.buf.resize(new_tail, 0);
+            }
+            self.buf[self.tail..new_tail].copy_from_slice(s);
+            self.tail = new_tail;
+        }
+    }
+
+    #[inline(always)]
+    fn consume_head(&mut self, n: usize) {
+        self.head += n;
+    }
+
+    #[inline(always)]
+    fn truncate_len(&mut self, new_len: usize) {
+        self.tail = self.head + new_len;
+    }
+
+    /// Replaces the active window with the contents of `other`, preserving
+    /// `base` for any preceding GSO segments.
+    fn replace_from_slice(&mut self, data: &[u8]) {
+        self.buf.truncate(self.base);
+        self.buf.extend_from_slice(data);
+        self.head = self.base;
+        self.tail = self.base + data.len();
+    }
+
+    /// Replaces the active window by swapping when `base == 0`, or copying when
+    /// `base > 0`.
+    fn replace_from_vec(&mut self, other: &mut Vec<u8>) {
+        if self.base == 0 {
+            std::mem::swap(self.buf, other);
+            self.head = 0;
+            self.tail = self.buf.len();
+        } else {
+            self.replace_from_slice(other);
+        }
+    }
+
+    /// Finalizes the window at `base + reserve_prefix`, ensuring `reserve_prefix`
+    /// bytes immediately precede the returned active range (zero-copy when
+    /// headroom matched).
+    fn finish_with_prefix(self, reserve_prefix: usize) -> StdRange<usize> {
+        let target_head = self.base + reserve_prefix;
+        let len = self.tail - self.head;
+        if self.head != target_head {
+            let target_tail = target_head + len;
+            if target_tail > self.buf.len() {
+                self.buf.resize(target_tail, 0);
+            }
+            self.buf.copy_within(self.head..self.tail, target_head);
+            self.buf.truncate(target_tail);
+            return target_head..target_tail;
+        }
+        self.buf.truncate(self.tail);
+        self.head..self.tail
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. mkcp-original (FNV-1a 32-bit + u16 length + 4-byte XOR cascade)
 // ---------------------------------------------------------------------------
 
+#[inline]
 fn fnv1a_32(data: &[u8]) -> u32 {
     let mut hash: u32 = 2_166_136_261;
     for &b in data {
@@ -245,57 +423,84 @@ fn fnv1a_32(data: &[u8]) -> u32 {
     hash
 }
 
+#[inline]
 fn xorfwd(x: &mut [u8]) {
-    for i in 4..x.len() {
-        x[i] ^= x[i - 4];
+    if x.len() <= 4 {
+        return;
+    }
+    let mut prev = u32::from_ne_bytes(x[..4].try_into().unwrap());
+    let (chunks, rem) = x[4..].as_chunks_mut::<4>();
+    for chunk in chunks {
+        prev ^= u32::from_ne_bytes(*chunk);
+        *chunk = prev.to_ne_bytes();
+    }
+    if !rem.is_empty() {
+        let prev_bytes = prev.to_ne_bytes();
+        for (b, &p) in rem.iter_mut().zip(&prev_bytes) {
+            *b ^= p;
+        }
     }
 }
 
+#[inline]
 fn xorbkd(x: &mut [u8]) {
-    for i in (4..x.len()).rev() {
-        x[i] ^= x[i - 4];
+    if x.len() <= 4 {
+        return;
+    }
+    // Forward pass keeping the prior 4 ciphertext bytes in `prev` so all 4
+    // u32 XORs in each 16-byte block are independent and auto-vectorize cleanly,
+    // with no resize/pad/truncate required for non-multiple-of-4 lengths.
+    let mut prev = u32::from_ne_bytes(x[..4].try_into().unwrap());
+    let (blocks16, tail) = x[4..].as_chunks_mut::<16>();
+    for block in blocks16 {
+        let w0 = u32::from_ne_bytes(block[0..4].try_into().unwrap());
+        let w1 = u32::from_ne_bytes(block[4..8].try_into().unwrap());
+        let w2 = u32::from_ne_bytes(block[8..12].try_into().unwrap());
+        let w3 = u32::from_ne_bytes(block[12..16].try_into().unwrap());
+        block[0..4].copy_from_slice(&(w0 ^ prev).to_ne_bytes());
+        block[4..8].copy_from_slice(&(w1 ^ w0).to_ne_bytes());
+        block[8..12].copy_from_slice(&(w2 ^ w1).to_ne_bytes());
+        block[12..16].copy_from_slice(&(w3 ^ w2).to_ne_bytes());
+        prev = w3;
+    }
+    let (chunks, rem) = tail.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let cur = u32::from_ne_bytes(*chunk);
+        *chunk = (cur ^ prev).to_ne_bytes();
+        prev = cur;
+    }
+    if !rem.is_empty() {
+        let prev_bytes = prev.to_ne_bytes();
+        for (b, &p) in rem.iter_mut().zip(&prev_bytes) {
+            *b ^= p;
+        }
     }
 }
 
-fn mkcp_original_seal_in_place(buf: &mut Vec<u8>) -> Result<()> {
-    let plain_len = buf.len();
+fn mkcp_original_seal_window(win: &mut PacketWindow<'_>) -> Result<()> {
+    let plain_len = win.len();
     ensure!(
         plain_len <= u16::MAX as usize,
         "mkcp-original payload too large"
     );
-    let orig_len = 6 + plain_len;
-    let pad = (4 - (orig_len % 4)) % 4;
-    buf.resize(orig_len + pad, 0);
-    buf.copy_within(0..plain_len, 6);
-    buf[4..6].copy_from_slice(&(plain_len as u16).to_be_bytes());
-
-    let auth = fnv1a_32(&buf[4..orig_len]);
-    buf[..4].copy_from_slice(&auth.to_be_bytes());
-
-    xorfwd(buf);
-    buf.truncate(orig_len);
+    let hdr = win.prepend(6);
+    hdr[4..6].copy_from_slice(&(plain_len as u16).to_be_bytes());
+    let slice = win.as_mut_slice();
+    let auth = fnv1a_32(&slice[4..]);
+    slice[..4].copy_from_slice(&auth.to_be_bytes());
+    xorfwd(slice);
     Ok(())
 }
 
-fn mkcp_original_open_in_place(buf: &mut Vec<u8>) -> Result<()> {
-    ensure!(buf.len() >= 6, "mkcp-original packet too short");
-    let orig_len = buf.len();
-    let pad = (4 - (orig_len % 4)) % 4;
-    if pad > 0 {
-        buf.resize(orig_len + pad, 0);
-    }
-    xorbkd(buf);
-    buf.truncate(orig_len);
-
-    let expected = u32::from_be_bytes(buf[..4].try_into().unwrap());
-    let actual = fnv1a_32(&buf[4..]);
+fn mkcp_original_open_slice(slice: &mut [u8]) -> Result<StdRange<usize>> {
+    ensure!(slice.len() >= 6, "mkcp-original packet too short");
+    xorbkd(slice);
+    let expected = u32::from_be_bytes(slice[..4].try_into().unwrap());
+    let actual = fnv1a_32(&slice[4..]);
     ensure!(expected == actual, "mkcp-original invalid auth");
-
-    let len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    ensure!(buf.len() - 6 == len, "mkcp-original invalid length");
-    buf.copy_within(6..orig_len, 0);
-    buf.truncate(len);
-    Ok(())
+    let len = u16::from_be_bytes([slice[4], slice[5]]) as usize;
+    ensure!(slice.len() - 6 == len, "mkcp-original invalid length");
+    Ok(6..slice.len())
 }
 
 pub fn mkcp_original_seal(plain: &[u8]) -> Result<Vec<u8>> {
@@ -303,21 +508,20 @@ pub fn mkcp_original_seal(plain: &[u8]) -> Result<Vec<u8>> {
         plain.len() <= u16::MAX as usize,
         "mkcp-original payload too large"
     );
-    let orig_len = 6 + plain.len();
-    let pad = (4 - (orig_len % 4)) % 4;
-    let mut buf = Vec::with_capacity(orig_len + pad);
-    buf.extend_from_slice(plain);
-    mkcp_original_seal_in_place(&mut buf)?;
+    let mut buf = Vec::with_capacity(6 + plain.len());
+    let mut win = PacketWindow::append_payload(&mut buf, 6, 0, plain);
+    mkcp_original_seal_window(&mut win)?;
+    let _ = win.finish_with_prefix(0);
     Ok(buf)
 }
 
 pub fn mkcp_original_open(wire: &[u8]) -> Result<Vec<u8>> {
     ensure!(wire.len() >= 6, "mkcp-original packet too short");
-    let orig_len = wire.len();
-    let pad = (4 - (orig_len % 4)) % 4;
-    let mut buf = Vec::with_capacity(orig_len + pad);
-    buf.extend_from_slice(wire);
-    mkcp_original_open_in_place(&mut buf)?;
+    let mut buf = wire.to_vec();
+    let range = mkcp_original_open_slice(&mut buf)?;
+    let len = range.len();
+    buf.copy_within(range, 0);
+    buf.truncate(len);
     Ok(buf)
 }
 
@@ -343,42 +547,39 @@ impl MkcpAes128Gcm {
 
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(12 + plain.len() + 16);
-        out.extend_from_slice(plain);
-        self.seal_in_place(&mut out)?;
+        let mut win = PacketWindow::append_payload(&mut out, 12, 16, plain);
+        self.seal_window(&mut win)?;
+        let _ = win.finish_with_prefix(0);
         Ok(out)
     }
 
-    fn seal_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
+    fn seal_window(&self, win: &mut PacketWindow<'_>) -> Result<()> {
         let mut nonce = [0u8; 12];
         self.crypto.fill(&mut nonce);
-        buf.reserve(12 + 16);
-        self.key.seal(&nonce, buf);
-        let ct_len = buf.len();
-        buf.resize(ct_len + 12, 0);
-        buf.copy_within(0..ct_len, 12);
-        buf[..12].copy_from_slice(&nonce);
+        let tag = self.key.seal_slice(&nonce, win.as_mut_slice());
+        win.append_slice(&tag);
+        win.prepend(12).copy_from_slice(&nonce);
         Ok(())
     }
 
     pub fn open(&self, wire: &[u8]) -> Result<Vec<u8>> {
         ensure!(wire.len() >= 12 + 16, "mkcp-aes128gcm packet too short");
-        let nonce: [u8; 12] = wire[..12].try_into().unwrap();
-        let mut buf = wire[12..].to_vec();
-        ensure!(
-            self.key.open(&nonce, &mut buf),
-            "mkcp-aes128gcm open failed"
-        );
+        let mut buf = wire.to_vec();
+        let range = self.open_slice(&mut buf)?;
+        let len = range.len();
+        buf.copy_within(range, 0);
+        buf.truncate(len);
         Ok(buf)
     }
 
-    fn open_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
-        ensure!(buf.len() >= 12 + 16, "mkcp-aes128gcm packet too short");
-        let nonce: [u8; 12] = buf[..12].try_into().unwrap();
-        let body_len = buf.len() - 12;
-        buf.copy_within(12.., 0);
-        buf.truncate(body_len);
-        ensure!(self.key.open(&nonce, buf), "mkcp-aes128gcm open failed");
-        Ok(())
+    fn open_slice(&self, slice: &mut [u8]) -> Result<StdRange<usize>> {
+        ensure!(slice.len() >= 12 + 16, "mkcp-aes128gcm packet too short");
+        let nonce: [u8; 12] = slice[..12].try_into().unwrap();
+        let plain_len = self
+            .key
+            .open_slice(&nonce, &mut slice[12..])
+            .ok_or_else(|| Error::from_static("mkcp-aes128gcm open failed"))?;
+        Ok(12..(12 + plain_len))
     }
 }
 
@@ -562,12 +763,9 @@ impl MkcpHeader {
         out
     }
 
-    fn seal_in_place(&self, buf: &mut Vec<u8>) {
+    fn seal_window(&self, win: &mut PacketWindow<'_>) {
         let hlen = self.size();
-        let old_len = buf.len();
-        buf.resize(old_len + hlen, 0);
-        buf.copy_within(0..old_len, hlen);
-        self.write_header(&mut buf[..hlen]);
+        self.write_header(win.prepend(hlen));
     }
 
     pub fn open(&self, wire: &[u8]) -> Result<Vec<u8>> {
@@ -576,13 +774,10 @@ impl MkcpHeader {
         Ok(wire[hlen..].to_vec())
     }
 
-    fn open_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
+    fn open_slice(&self, slice: &[u8]) -> Result<StdRange<usize>> {
         let hlen = self.size();
-        ensure!(buf.len() >= hlen, "mkcp header packet too short");
-        let new_len = buf.len() - hlen;
-        buf.copy_within(hlen.., 0);
-        buf.truncate(new_len);
-        Ok(())
+        ensure!(slice.len() >= hlen, "mkcp header packet too short");
+        Ok(hlen..slice.len())
     }
 }
 
@@ -1204,6 +1399,10 @@ fn match_items(
     Some(ctx.vars)
 }
 
+/// Return type of [`HeaderCustomUdp::open_slice`]: optional payload slice range
+/// (`None` when consumed as a standalone handshake) plus replies to send back.
+type HeaderCustomOpenSlice = (Option<StdRange<usize>>, Vec<Vec<u8>>);
+
 impl HeaderCustomUdp {
     pub fn from_settings(
         c: CryptoRef,
@@ -1532,32 +1731,36 @@ impl HeaderCustomUdp {
         })
     }
 
-    /// Seals `buf` in place, returning any leading standalone handshake
-    /// requests to send before it.
-    fn seal_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<Vec<Vec<u8>>> {
+    /// Seals `win` in place without moving payload bytes, returning any leading
+    /// standalone handshake requests to send before it.
+    fn seal_window(&self, peer: SocketAddr, win: &mut PacketWindow<'_>) -> Result<Vec<Vec<u8>>> {
         if !self.standalone && !self.uses_vars {
             let hlen = self.send_len;
-            let old_len = buf.len();
-            let total = hlen
-                .checked_add(old_len)
-                .filter(|&n| n <= usize::from(u16::MAX))
-                .ok_or_else(|| Error::new("header-custom udp packet too large"))?;
+            let old_len = win.len();
+            ensure!(
+                hlen.checked_add(old_len)
+                    .is_some_and(|n| n <= usize::from(u16::MAX)),
+                "header-custom udp packet too large"
+            );
             if hlen > 0 {
-                buf.resize(total, 0);
-                buf.copy_within(0..old_len, hlen);
-                if let Err(err) = self.write_stateless_prefix(peer, &mut buf[..hlen]) {
-                    buf.copy_within(hlen..total, 0);
-                    buf.truncate(old_len);
+                let dst = win.prepend(hlen);
+                if let Err(err) = self.write_stateless_prefix(peer, dst) {
+                    win.consume_head(hlen);
                     return Err(err);
                 }
             }
+            return Ok(Vec::new());
+        }
+        // Standalone server never emits handshake requests on outbound send:
+        // skip `Instant::now()` and `self.lock()` completely.
+        if self.standalone && !self.is_client {
             return Ok(Vec::new());
         }
         let now = Instant::now();
         let mut inner = self.lock();
         if self.standalone {
             let mut before = Vec::new();
-            if self.is_client && !inner.state.contains(&peer, now) {
+            if !inner.state.contains(&peer, now) {
                 let mut retried = false;
                 match inner.pending.get_mut(&peer) {
                     Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_RETRY => {}
@@ -1602,7 +1805,7 @@ impl HeaderCustomUdp {
         ensure!(
             header
                 .len()
-                .checked_add(buf.len())
+                .checked_add(win.len())
                 .is_some_and(|n| n <= usize::from(u16::MAX)),
             "header-custom udp packet too large"
         );
@@ -1610,12 +1813,17 @@ impl HeaderCustomUdp {
         drop(inner);
         let hlen = header.len();
         if hlen > 0 {
-            let old_len = buf.len();
-            buf.resize(old_len + hlen, 0);
-            buf.copy_within(0..old_len, hlen);
-            buf[..hlen].copy_from_slice(&header);
+            win.prepend(hlen).copy_from_slice(&header);
         }
         Ok(Vec::new())
+    }
+
+    #[cfg(test)]
+    fn seal_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        let mut win = PacketWindow::from_vec(buf);
+        let before = self.seal_window(peer, &mut win)?;
+        let _ = win.finish_with_prefix(0);
+        Ok(before)
     }
 
     /// The payload of `wire` from `peer`; an error when the header does not
@@ -1709,26 +1917,24 @@ impl HeaderCustomUdp {
         })
     }
 
-    /// Opens `buf` in place, returning `(is_payload, replies)`.
-    fn open_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<(bool, Vec<Vec<u8>>)> {
+    /// Opens `slice` without moving bytes, returning `(Some(payload_range), replies)`
+    /// or `(None, replies)` when the datagram was consumed as a standalone handshake.
+    fn open_slice(&self, peer: SocketAddr, slice: &[u8]) -> Result<HeaderCustomOpenSlice> {
         if !self.standalone && !self.uses_vars {
             ensure!(
-                self.match_stateless_prefix(buf),
+                self.match_stateless_prefix(slice),
                 "header-custom udp header mismatch"
             );
-            if self.read_len > 0 {
-                let new_len = buf.len() - self.read_len;
-                buf.copy_within(self.read_len.., 0);
-                buf.truncate(new_len);
-            }
-            return Ok((true, Vec::new()));
+            return Ok((Some(self.read_len..slice.len()), Vec::new()));
+        }
+        // Check standalone length BEFORE `Instant::now()` and `self.lock()` so
+        // 99.9%+ of normal application datagrams take a lock-free fast path.
+        if self.standalone && slice.len() != self.read_len {
+            return Ok((Some(0..slice.len()), Vec::new()));
         }
         let now = Instant::now();
         let mut inner = self.lock();
         if self.standalone {
-            if buf.len() != self.read_len {
-                return Ok((true, Vec::new()));
-            }
             if self.is_client {
                 inner.pending.purge_expired(now);
                 let waiter = inner
@@ -1738,32 +1944,32 @@ impl HeaderCustomUdp {
                     .map(|p| p.vars.clone());
                 if let Some(waiter) = waiter {
                     if let Some(vars) =
-                        match_items(&self.server_items, buf, self.read_len, Some(&waiter))
+                        match_items(&self.server_items, slice, self.read_len, Some(&waiter))
                     {
                         inner.state.set(peer, &vars, now);
                         inner.pending.remove(&peer);
-                        return Ok((false, Vec::new()));
+                        return Ok((None, Vec::new()));
                     }
                 }
-            } else if let Some(vars) = match_items(&self.client_items, buf, self.read_len, None) {
+            } else if let Some(vars) = match_items(&self.client_items, slice, self.read_len, None) {
                 let mut budget = self.lock_budget();
                 if !budget.reserve(peer, now) {
-                    return Ok((false, Vec::new()));
+                    return Ok((None, Vec::new()));
                 }
                 let mut ctx = self.eval_ctx(peer, self.server_uses_metadata);
                 ctx.vars = vars;
                 let reply = evaluate_items(&self.server_items, &mut ctx, self.crypto)
                     .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
-                if check_standalone_reply(buf.len(), reply.len()).is_err()
+                if check_standalone_reply(slice.len(), reply.len()).is_err()
                     || !budget.charge_bytes(reply.len())
                 {
-                    return Ok((false, Vec::new()));
+                    return Ok((None, Vec::new()));
                 }
                 drop(budget);
                 inner.state.set(peer, &ctx.vars, now);
-                return Ok((false, vec![reply]));
+                return Ok((None, vec![reply]));
             }
-            return Ok((true, Vec::new()));
+            return Ok((Some(0..slice.len()), Vec::new()));
         }
 
         let items = if self.is_client {
@@ -1772,18 +1978,29 @@ impl HeaderCustomUdp {
             &self.client_items
         };
         let initial = inner.state.get(&peer, now);
-        let Some(vars) = match_items(items, buf, self.read_len, initial.as_ref()) else {
+        let Some(vars) = match_items(items, slice, self.read_len, initial.as_ref()) else {
             bail!("header-custom udp header mismatch");
         };
         inner.state.set(peer, &vars, now);
         inner.last_vars = vars;
         drop(inner);
-        if self.read_len > 0 {
-            let new_len = buf.len() - self.read_len;
-            buf.copy_within(self.read_len.., 0);
-            buf.truncate(new_len);
+        Ok((Some(self.read_len..slice.len()), Vec::new()))
+    }
+
+    #[cfg(test)]
+    fn open_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<(bool, Vec<Vec<u8>>)> {
+        let (range, replies) = self.open_slice(peer, buf)?;
+        match range {
+            Some(r) => {
+                let len = r.len();
+                if r.start > 0 {
+                    buf.copy_within(r, 0);
+                }
+                buf.truncate(len);
+                Ok((true, replies))
+            }
+            None => Ok((false, replies)),
         }
-        Ok((true, Vec::new()))
     }
 
     #[cfg(test)]
@@ -1844,11 +2061,57 @@ pub struct UdpNoiseItem {
     pub delay: Range,
 }
 
+/// Atomic per-peer timestamps relative to [`UdpNoise::epoch`] (in microseconds)
+/// so active peers update deadlines under a shared `RwLock::read()` (or
+/// completely lock-free on the single-peer client fast path) without taking a
+/// global exclusive lock on every packet.
+struct NoisePeer {
+    deadline_us: AtomicU64,
+    seen_us: AtomicU64,
+    last_order_push_us: AtomicU64,
+    /// Exact `Instant` fallback when a caller supplies a synthetic timestamp
+    /// earlier than `epoch`.
+    deadline: Instant,
+}
+
+impl NoisePeer {
+    fn new(now: Instant, deadline: Instant, epoch: Instant) -> Self {
+        let seen_us = now
+            .checked_duration_since(epoch)
+            .map_or(u64::MAX, |d| d.as_micros() as u64);
+        let deadline_us = deadline
+            .checked_duration_since(epoch)
+            .map_or(u64::MAX, |d| d.as_micros() as u64);
+        Self {
+            deadline_us: AtomicU64::new(deadline_us),
+            seen_us: AtomicU64::new(seen_us),
+            last_order_push_us: AtomicU64::new(seen_us),
+            deadline,
+        }
+    }
+}
+
+/// Lock-free single-peer cache (client outbound fast path).
+struct SinglePeerNoise {
+    peer: SocketAddr,
+    deadline_us: AtomicU64,
+    seen_us: AtomicU64,
+    last_order_push_us: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct UdpNoise {
     pub items: Vec<UdpNoiseItem>,
     pub reset: Range,
-    peer_next_reset: PerPeer<Instant>,
+    epoch: Instant,
+    peer_next_reset: Arc<RwLock<BoundedPeerMap<NoisePeer>>>,
+    /// Cached single-peer entry for lock-free client outbound traffic.
+    first_peer: Arc<OnceLock<SinglePeerNoise>>,
+    /// Number of peers currently in `peer_next_reset`.
+    peer_count: Arc<AtomicUsize>,
+    /// Set once any eviction has occurred so `first_peer` is bypassed if the
+    /// initial peer could ever have been evicted.
+    any_evicted: Arc<AtomicBool>,
     /// `<c>` of every `exp` item: one per mask, shared by its clones, like
     /// Go's per-connection counter.
     counter: Arc<AtomicU32>,
@@ -1916,7 +2179,11 @@ impl UdpNoise {
         Ok(Self {
             items,
             reset: settings.reset,
-            peer_next_reset: Arc::new(Mutex::new(BoundedPeerMap::new())),
+            epoch: Instant::now(),
+            peer_next_reset: Arc::new(RwLock::new(BoundedPeerMap::new())),
+            first_peer: Arc::new(OnceLock::new()),
+            peer_count: Arc::new(AtomicUsize::new(0)),
+            any_evicted: Arc::new(AtomicBool::new(false)),
             counter: Arc::new(AtomicU32::new(0)),
             crypto: c,
         })
@@ -1967,58 +2234,238 @@ impl UdpNoise {
         now_unix_fn: impl FnOnce() -> u32,
         rng: &mut impl FnMut(&mut [u8]),
     ) -> Vec<(Vec<u8>, Duration)> {
-        let mut map_guard = self.peer_next_reset.lock().unwrap();
-        let map = &mut *map_guard;
-        // Fast path: when `reset` is unset, noise goes out once per peer and
-        // never resets — avoid `Instant::now()`, `unix_now()`, and map churn.
-        if self.reset.to == 0 && map.entries.contains_key(&peer) {
-            return Vec::new();
-        }
-        let now = now_fn();
-        // Every send pushes the deadline out (Go: after the last write), so
-        // `reset` is an idle time. Without one the noise goes out once.
-        if self.reset.to > 0 {
-            let mut due = true;
-            let mut expired = false;
-            let mut push_order_stamp = None;
-            if let Some(record) = map.entries.get_mut(&peer) {
-                if now.saturating_duration_since(record.seen) >= map.idle_ttl {
-                    expired = true;
-                } else if now < record.value {
-                    due = false;
-                    let next_secs = u64::from(pick(rng, self.reset));
-                    record.seen = now;
-                    record.value = now + Duration::from_secs(next_secs);
-                    if now.saturating_duration_since(record.last_order_push)
-                        >= NOISE_ORDER_PUSH_INTERVAL
-                    {
-                        record.last_order_push = now;
-                        let stamp = map.next_stamp.wrapping_add(1);
-                        map.next_stamp = stamp;
-                        record.stamp = stamp;
-                        push_order_stamp = Some(stamp);
+        // Fast path when `reset` is unset: noise goes out once per peer and
+        // never resets — check lock-free single-peer cache first, then shared
+        // read lock, skipping `Instant::now()`, `unix_now()`, and write locks.
+        if self.reset.to == 0 {
+            if !self.any_evicted.load(Relaxed) {
+                if let Some(fp) = self.first_peer.get() {
+                    if fp.peer == peer {
+                        return Vec::new();
                     }
                 }
             }
-            if !due {
-                if let Some(stamp) = push_order_stamp {
-                    map.order.push_back((peer, stamp));
-                    map.maybe_compact();
-                }
+            if self
+                .peer_next_reset
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&peer)
+            {
                 return Vec::new();
             }
-            if expired {
-                map.remove_entry(&peer);
+            let now = now_fn();
+            let mut map_guard = self.peer_next_reset.write().unwrap();
+            if map_guard.entries.contains_key(&peer) {
+                return Vec::new();
             }
-            let next_secs = u64::from(pick(rng, self.reset));
-            let _ = map.insert_weighted_at(peer, now + Duration::from_secs(next_secs), 0, now);
+            let deadline = now + Duration::from_secs(3600 * 24 * 365);
+            let before_len = map_guard.entries.len();
+            let _ = map_guard.insert_weighted_at(
+                peer,
+                NoisePeer::new(now, deadline, self.epoch),
+                0,
+                now,
+            );
+            let after_len = map_guard.entries.len();
+            self.peer_count.store(after_len, Relaxed);
+            if after_len <= before_len {
+                self.any_evicted.store(true, Relaxed);
+            }
+            let _ = self.first_peer.set(SinglePeerNoise {
+                peer,
+                deadline_us: AtomicU64::new(u64::MAX),
+                seen_us: AtomicU64::new(0),
+                last_order_push_us: AtomicU64::new(0),
+            });
             drop(map_guard);
-        } else {
-            let _ =
-                map.insert_weighted_at(peer, now + Duration::from_secs(3600 * 24 * 365), 0, now);
-            drop(map_guard);
+            return self.generate_noise_packets(now_unix_fn(), rng);
         }
-        let now_unix = now_unix_fn();
+
+        let now = now_fn();
+        let ttl_us = PER_PEER_IDLE_TTL.as_micros() as u64;
+        let push_interval_us = NOISE_ORDER_PUSH_INTERVAL.as_micros() as u64;
+
+        if let Some(now_dur) = now.checked_duration_since(self.epoch) {
+            let now_us = now_dur.as_micros() as u64;
+            // Lock-free client single-peer fast path: zero locks or hash
+            // lookups for steady-state packets within the 1-second LRU push
+            // throttle window.
+            if self.peer_count.load(Relaxed) == 1 && !self.any_evicted.load(Relaxed) {
+                if let Some(fp) = self.first_peer.get() {
+                    if fp.peer == peer {
+                        let seen = fp.seen_us.load(Relaxed);
+                        let dl = fp.deadline_us.load(Relaxed);
+                        let lop = fp.last_order_push_us.load(Relaxed);
+                        if seen != u64::MAX
+                            && dl != u64::MAX
+                            && now_us >= seen
+                            && now_us.saturating_sub(seen) < ttl_us
+                            && now_us < dl
+                            && now_us.saturating_sub(lop) < push_interval_us
+                        {
+                            let next_secs = u64::from(pick(rng, self.reset));
+                            let next_dl =
+                                now_us.saturating_add(next_secs.saturating_mul(1_000_000));
+                            fp.seen_us.store(now_us, Relaxed);
+                            fp.deadline_us.store(next_dl, Relaxed);
+                            return Vec::new();
+                        }
+                    }
+                }
+            }
+
+            // Shared read-lock fast path for multi-peer servers: updates
+            // atomic timestamps in place without contending on a write lock.
+            {
+                let map = self.peer_next_reset.read().unwrap();
+                if let Some(record) = map.entries.get(&peer) {
+                    let seen = record.value.seen_us.load(Relaxed);
+                    let dl = record.value.deadline_us.load(Relaxed);
+                    let lop = record.value.last_order_push_us.load(Relaxed);
+                    if seen != u64::MAX
+                        && dl != u64::MAX
+                        && now_us >= seen
+                        && now_us.saturating_sub(seen) < ttl_us
+                        && now_us < dl
+                        && now_us.saturating_sub(lop) < push_interval_us
+                    {
+                        let next_secs = u64::from(pick(rng, self.reset));
+                        let next_dl = now_us.saturating_add(next_secs.saturating_mul(1_000_000));
+                        record.value.seen_us.store(now_us, Relaxed);
+                        record.value.deadline_us.store(next_dl, Relaxed);
+                        if let Some(fp) = self.first_peer.get() {
+                            if fp.peer == peer {
+                                fp.seen_us.store(now_us, Relaxed);
+                                fp.deadline_us.store(next_dl, Relaxed);
+                            }
+                        }
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+
+        // Write-lock path: new peer, expired peer, due noise reset, or once-per-second
+        // LRU `order` refresh.
+        let mut map_guard = self.peer_next_reset.write().unwrap();
+        let map = &mut *map_guard;
+        let now_us = now
+            .checked_duration_since(self.epoch)
+            .map_or(u64::MAX, |d| d.as_micros() as u64);
+        let mut due = true;
+        let mut expired = false;
+        let mut push_order_stamp = None;
+        if let Some(record) = map.entries.get_mut(&peer) {
+            // Reconcile any lock-free single-peer atomic updates back into `record`.
+            if let Some(fp) = self.first_peer.get() {
+                if fp.peer == peer {
+                    let fp_seen = fp.seen_us.load(Relaxed);
+                    let fp_dl = fp.deadline_us.load(Relaxed);
+                    let rec_seen = record.value.seen_us.load(Relaxed);
+                    if fp_seen != u64::MAX && (rec_seen == u64::MAX || fp_seen > rec_seen) {
+                        record.value.seen_us.store(fp_seen, Relaxed);
+                        record.value.deadline_us.store(fp_dl, Relaxed);
+                        record.seen = self.epoch + Duration::from_micros(fp_seen);
+                        record.value.deadline = self.epoch + Duration::from_micros(fp_dl);
+                    }
+                }
+            }
+            let effective_seen = {
+                let s = record.value.seen_us.load(Relaxed);
+                if s != u64::MAX {
+                    self.epoch + Duration::from_micros(s)
+                } else {
+                    record.seen
+                }
+            };
+            let effective_deadline = {
+                let d = record.value.deadline_us.load(Relaxed);
+                if d != u64::MAX {
+                    self.epoch + Duration::from_micros(d)
+                } else {
+                    record.value.deadline
+                }
+            };
+            if now.saturating_duration_since(effective_seen) >= map.idle_ttl {
+                expired = true;
+            } else if now < effective_deadline {
+                due = false;
+                let next_secs = u64::from(pick(rng, self.reset));
+                let new_deadline = now + Duration::from_secs(next_secs);
+                let new_dl_us = new_deadline
+                    .checked_duration_since(self.epoch)
+                    .map_or(u64::MAX, |d| d.as_micros() as u64);
+                record.seen = now;
+                record.value.deadline = new_deadline;
+                record.value.seen_us.store(now_us, Relaxed);
+                record.value.deadline_us.store(new_dl_us, Relaxed);
+                if now.saturating_duration_since(record.last_order_push)
+                    >= NOISE_ORDER_PUSH_INTERVAL
+                {
+                    record.last_order_push = now;
+                    record.value.last_order_push_us.store(now_us, Relaxed);
+                    let stamp = map.next_stamp.wrapping_add(1);
+                    map.next_stamp = stamp;
+                    record.stamp = stamp;
+                    push_order_stamp = Some(stamp);
+                }
+                if let Some(fp) = self.first_peer.get() {
+                    if fp.peer == peer {
+                        fp.seen_us.store(now_us, Relaxed);
+                        fp.deadline_us.store(new_dl_us, Relaxed);
+                        if push_order_stamp.is_some() {
+                            fp.last_order_push_us.store(now_us, Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        if !due {
+            if let Some(stamp) = push_order_stamp {
+                map.order.push_back((peer, stamp));
+                map.maybe_compact();
+            }
+            return Vec::new();
+        }
+        if expired {
+            map.remove_entry(&peer);
+        }
+        let next_secs = u64::from(pick(rng, self.reset));
+        let deadline = now + Duration::from_secs(next_secs);
+        let dl_us = deadline
+            .checked_duration_since(self.epoch)
+            .map_or(u64::MAX, |d| d.as_micros() as u64);
+        let before_len = map.entries.len();
+        let _ = map.insert_weighted_at(peer, NoisePeer::new(now, deadline, self.epoch), 0, now);
+        let after_len = map.entries.len();
+        self.peer_count.store(after_len, Relaxed);
+        if after_len < before_len || (after_len == before_len && !expired && before_len > 0) {
+            self.any_evicted.store(true, Relaxed);
+        }
+        if let Some(fp) = self.first_peer.get() {
+            if fp.peer == peer {
+                fp.seen_us.store(now_us, Relaxed);
+                fp.deadline_us.store(dl_us, Relaxed);
+                fp.last_order_push_us.store(now_us, Relaxed);
+            }
+        } else {
+            let _ = self.first_peer.set(SinglePeerNoise {
+                peer,
+                deadline_us: AtomicU64::new(dl_us),
+                seen_us: AtomicU64::new(now_us),
+                last_order_push_us: AtomicU64::new(now_us),
+            });
+        }
+        drop(map_guard);
+        self.generate_noise_packets(now_unix_fn(), rng)
+    }
+
+    fn generate_noise_packets(
+        &self,
+        now_unix: u32,
+        rng: &mut impl FnMut(&mut [u8]),
+    ) -> Vec<(Vec<u8>, Duration)> {
         let mut out = Vec::with_capacity(self.items.len());
         for item in &self.items {
             let bytes = if let Some(exp) = &item.exp {
@@ -2053,18 +2500,6 @@ fn pick(rng: &mut impl FnMut(&mut [u8]), range: Range) -> u32 {
     let mut b = [0u8; 4];
     rng(&mut b);
     (u64::from(range.from) + u64::from(u32::from_ne_bytes(b)) % span) as u32
-}
-
-/// Go's `RandBytesBetween` mapping of random bytes into `lo..=hi`.
-fn map_to_byte_range(buf: &mut [u8], min_b: u8, max_b: u8) {
-    if min_b == 0 && max_b == 255 {
-        return;
-    }
-    let lo = u16::from(min_b.min(max_b));
-    let span = u16::from(min_b.max(max_b)) - lo + 1;
-    for b in buf {
-        *b = (lo + u16::from(*b) % span) as u8;
-    }
 }
 
 #[cfg(test)]
@@ -2286,35 +2721,99 @@ mod noise_tests {
 
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-fn base32_encode_lower(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((data.len() * 8).div_ceil(5));
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for &b in data {
-        buf = (buf << 8) | u32::from(b);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(BASE32_ALPHABET[((buf >> bits) & 0x1f) as usize]);
+const BASE32_DECODE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        lut[(b'a' as usize) + i] = i as u8;
+        lut[(b'A' as usize) + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        lut[(b'2' as usize) + j] = (26 + j) as u8;
+        j += 1;
+    }
+    lut
+};
+
+/// Encodes `data` as lowercase unpadded RFC 4648 Base32 into `dst`, returning
+/// the number of encoded bytes written. Uses 5->8 byte block processing.
+fn base32_encode_lower_slice(data: &[u8], dst: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    let (blocks, rem) = data.as_chunks::<5>();
+    for &[b0, b1, b2, b3, b4] in blocks {
+        let v = (u64::from(b0) << 32)
+            | (u64::from(b1) << 24)
+            | (u64::from(b2) << 16)
+            | (u64::from(b3) << 8)
+            | u64::from(b4);
+        dst[pos] = BASE32_ALPHABET[((v >> 35) & 0x1f) as usize];
+        dst[pos + 1] = BASE32_ALPHABET[((v >> 30) & 0x1f) as usize];
+        dst[pos + 2] = BASE32_ALPHABET[((v >> 25) & 0x1f) as usize];
+        dst[pos + 3] = BASE32_ALPHABET[((v >> 20) & 0x1f) as usize];
+        dst[pos + 4] = BASE32_ALPHABET[((v >> 15) & 0x1f) as usize];
+        dst[pos + 5] = BASE32_ALPHABET[((v >> 10) & 0x1f) as usize];
+        dst[pos + 6] = BASE32_ALPHABET[((v >> 5) & 0x1f) as usize];
+        dst[pos + 7] = BASE32_ALPHABET[(v & 0x1f) as usize];
+        pos += 8;
+    }
+    if !rem.is_empty() {
+        let mut buf = 0u32;
+        let mut bits = 0u8;
+        for &b in rem {
+            buf = (buf << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                dst[pos] = BASE32_ALPHABET[((buf >> bits) & 0x1f) as usize];
+                pos += 1;
+            }
+        }
+        if bits > 0 {
+            dst[pos] = BASE32_ALPHABET[((buf << (5 - bits)) & 0x1f) as usize];
+            pos += 1;
         }
     }
-    if bits > 0 {
-        out.push(BASE32_ALPHABET[((buf << (5 - bits)) & 0x1f) as usize]);
-    }
-    out
+    pos
 }
 
-fn base32_decode_ci(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() * 5) / 8);
+fn base32_decode_ci_into(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    out.reserve((input.len() * 5) / 8);
+    let (blocks, rem) = input.as_chunks::<8>();
+    for &[c0, c1, c2, c3, c4, c5, c6, c7] in blocks {
+        let v0 = BASE32_DECODE_LUT[usize::from(c0)];
+        let v1 = BASE32_DECODE_LUT[usize::from(c1)];
+        let v2 = BASE32_DECODE_LUT[usize::from(c2)];
+        let v3 = BASE32_DECODE_LUT[usize::from(c3)];
+        let v4 = BASE32_DECODE_LUT[usize::from(c4)];
+        let v5 = BASE32_DECODE_LUT[usize::from(c5)];
+        let v6 = BASE32_DECODE_LUT[usize::from(c6)];
+        let v7 = BASE32_DECODE_LUT[usize::from(c7)];
+        if ((v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) & 0x80) != 0 {
+            bail!("invalid base32 char");
+        }
+        let v = (u64::from(v0) << 35)
+            | (u64::from(v1) << 30)
+            | (u64::from(v2) << 25)
+            | (u64::from(v3) << 20)
+            | (u64::from(v4) << 15)
+            | (u64::from(v5) << 10)
+            | (u64::from(v6) << 5)
+            | u64::from(v7);
+        out.extend_from_slice(&[
+            (v >> 32) as u8,
+            (v >> 24) as u8,
+            (v >> 16) as u8,
+            (v >> 8) as u8,
+            v as u8,
+        ]);
+    }
     let mut buf = 0u32;
     let mut bits = 0u8;
-    for &c in input {
-        let val = match c {
-            b'a'..=b'z' => c - b'a',
-            b'A'..=b'Z' => c - b'A',
-            b'2'..=b'7' => c - b'2' + 26,
-            _ => bail!("invalid base32 char {c}"),
-        };
+    for &c in rem {
+        let val = BASE32_DECODE_LUT[usize::from(c)];
+        ensure!(val != 0xFF, "invalid base32 char {c}");
         buf = (buf << 5) | u32::from(val);
         bits += 5;
         if bits >= 8 {
@@ -2322,7 +2821,7 @@ fn base32_decode_ci(input: &[u8]) -> Result<Vec<u8>> {
             out.push(((buf >> bits) & 0xff) as u8);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -2354,6 +2853,8 @@ pub struct XdnsSettings {
 #[derive(Clone, Debug)]
 struct XdnsDomain {
     suffix_labels: Vec<Vec<u8>>,
+    /// Pre-encoded wire suffix `[len, label..., ..., 0]`.
+    suffix_wire: Vec<u8>,
     label_limit: usize,
     qtype: u16,
 }
@@ -2365,19 +2866,35 @@ const XDNS_MAX_QNAME_BYTES: usize = 255;
 const XDNS_QUERY_STATE_MAX_BYTES: usize = 256 * 1024;
 
 /// One validated DNS question remembered for building the matching response.
+/// Stored inline with zero heap allocation.
 #[derive(Clone, Debug)]
 struct LastQuery {
     txid: u16,
     qtype: u16,
-    qname: Vec<u8>,
+    qname_len: u8,
+    qname: [u8; XDNS_MAX_QNAME_BYTES],
 }
 
 impl LastQuery {
+    fn from_slice(txid: u16, qtype: u16, slice: &[u8]) -> Self {
+        let mut qname = [0u8; XDNS_MAX_QNAME_BYTES];
+        let len = slice.len().min(XDNS_MAX_QNAME_BYTES);
+        qname[..len].copy_from_slice(&slice[..len]);
+        Self {
+            txid,
+            qtype,
+            qname_len: len as u8,
+            qname,
+        }
+    }
+
+    #[inline]
+    fn qname_bytes(&self) -> &[u8] {
+        &self.qname[..usize::from(self.qname_len)]
+    }
+
     fn weight(&self) -> usize {
-        // Struct, allocation header and the validated, bounded name bytes.
         std::mem::size_of::<Self>()
-            .saturating_add(32)
-            .saturating_add(self.qname.len())
     }
 }
 
@@ -2390,6 +2907,8 @@ pub struct XdnsCodec {
     /// matching DNS response. The map is bounded by entries, idle TTL and
     /// accounted bytes; nothing is stored before the query fully validates.
     last_query: PerPeer<LastQuery>,
+    /// Precomputed fallback query for server responses before any query arrives.
+    default_query: LastQuery,
 }
 
 impl XdnsCodec {
@@ -2437,38 +2956,69 @@ impl XdnsCodec {
             .map(|s| s.to_ascii_lowercase().into_bytes())
             .collect();
         ensure!(!suffix_labels.is_empty(), "empty xdns domain name");
+        let mut suffix_wire = Vec::with_capacity(64);
+        for label in &suffix_labels {
+            suffix_wire.push(label.len() as u8);
+            suffix_wire.extend_from_slice(label);
+        }
+        suffix_wire.push(0);
+
+        let domain = XdnsDomain {
+            suffix_labels,
+            suffix_wire,
+            label_limit,
+            qtype,
+        };
+        let mut default_qname = Vec::with_capacity(64);
+        Self::encode_qname_with(&domain, b"poll", &mut default_qname)?;
+        let default_query = LastQuery::from_slice(0x1234, qtype, &default_qname);
 
         Ok(Self {
-            domain: XdnsDomain {
-                suffix_labels,
-                label_limit,
-                qtype,
-            },
+            domain,
             is_client,
             crypto: c,
             last_query: Arc::new(Mutex::new(
                 BoundedPeerMap::new().with_byte_budget(XDNS_QUERY_STATE_MAX_BYTES),
             )),
+            default_query,
         })
     }
 
-    fn encode_qname(&self, data: &[u8]) -> Vec<u8> {
-        let encoded = base32_encode_lower(data);
-        let mut out = Vec::with_capacity(encoded.len() + 64);
-        for chunk in encoded.chunks(self.domain.label_limit) {
+    fn encode_qname_with(domain: &XdnsDomain, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let encoded_len = (data.len() * 8).div_ceil(5);
+        // Any valid DNS name fits in 255 octets, so `encoded_len` cannot exceed 255.
+        ensure!(
+            encoded_len <= XDNS_MAX_QNAME_BYTES,
+            "xdns query name too long"
+        );
+        let label_count = if encoded_len == 0 {
+            0
+        } else {
+            encoded_len.div_ceil(domain.label_limit)
+        };
+        let total_len = encoded_len + label_count + domain.suffix_wire.len();
+        ensure!(
+            total_len <= XDNS_MAX_QNAME_BYTES,
+            "xdns query name too long"
+        );
+        let mut b32 = [0u8; XDNS_MAX_QNAME_BYTES];
+        let written = base32_encode_lower_slice(data, &mut b32);
+        for chunk in b32[..written].chunks(domain.label_limit) {
             out.push(chunk.len() as u8);
             out.extend_from_slice(chunk);
         }
-        for label in &self.domain.suffix_labels {
-            out.push(label.len() as u8);
-            out.extend_from_slice(label);
-        }
-        out.push(0);
-        out
+        out.extend_from_slice(&domain.suffix_wire);
+        Ok(())
     }
 
-    fn parse_qname(wire: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, usize)> {
-        let mut labels = Vec::new();
+    /// Parses a wire DNS name into stack-allocated label byte ranges, returning
+    /// `(ranges, label_count, next_offset)` with zero heap allocations.
+    fn parse_qname_ranges(
+        wire: &[u8],
+        start: usize,
+    ) -> Result<([StdRange<usize>; 128], usize, usize)> {
+        let mut ranges: [StdRange<usize>; 128] = std::array::from_fn(|_| 0..0);
+        let mut count = 0usize;
         let mut pos = start;
         let mut name_wire_len = 0usize;
         loop {
@@ -2483,28 +3033,33 @@ impl XdnsCodec {
             ensure!(len <= 63 && pos + len <= wire.len(), "invalid dns label");
             name_wire_len += 1 + len;
             ensure!(name_wire_len < XDNS_MAX_QNAME_BYTES, "xdns name too long");
-            labels.push(wire[pos..pos + len].to_vec());
+            ensure!(count < ranges.len(), "xdns name too many labels");
+            ranges[count] = pos..(pos + len);
+            count += 1;
             pos += len;
         }
-        Ok((labels, pos))
+        Ok((ranges, count, pos))
     }
 
     pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
+        let mut pkt = Vec::with_capacity(plain.len() + 64);
+        self.seal_into(peer, plain, &mut pkt)?;
+        Ok(pkt)
+    }
+
+    /// Encodes `plain` into `pkt`, clearing it first and reusing its allocation.
+    pub fn seal_into(&self, peer: SocketAddr, plain: &[u8], pkt: &mut Vec<u8>) -> Result<()> {
+        pkt.clear();
         if self.is_client {
             let mut txid = [0u8; 2];
             self.crypto.fill(&mut txid);
-            let qname = self.encode_qname(plain);
-            ensure!(
-                qname.len() <= XDNS_MAX_QNAME_BYTES,
-                "xdns query name too long"
-            );
-            let mut pkt = Vec::with_capacity(12 + qname.len() + 4);
+            pkt.reserve(12 + XDNS_MAX_QNAME_BYTES + 4);
             pkt.extend_from_slice(&txid);
             pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-            pkt.extend_from_slice(&qname);
+            Self::encode_qname_with(&self.domain, plain, pkt)?;
             pkt.extend_from_slice(&self.domain.qtype.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes()); // Class IN
-            Ok(pkt)
+            Ok(())
         } else {
             let query = self
                 .last_query
@@ -2512,25 +3067,22 @@ impl XdnsCodec {
                 .unwrap()
                 .get(&peer)
                 .cloned()
-                .unwrap_or_else(|| LastQuery {
-                    txid: 0x1234,
-                    qtype: self.domain.qtype,
-                    qname: self.encode_qname(b"poll"),
-                });
-            let mut pkt = Vec::with_capacity(12 + query.qname.len() + 4 + plain.len() + 32);
+                .unwrap_or_else(|| self.default_query.clone());
+            let qname = query.qname_bytes();
+            let rdata_len = if plain.is_empty() {
+                1
+            } else {
+                plain.len() + plain.len().div_ceil(255)
+            };
+            ensure!(rdata_len <= u16::MAX as usize, "xdns response too large");
+            pkt.reserve(12 + qname.len() + 4 + 12 + rdata_len);
             pkt.extend_from_slice(&query.txid.to_be_bytes());
             pkt.extend_from_slice(&[0x84, 0x00]); // Response, Authoritative, NoError
             pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-                                                        // Encode payload in TXT RDATA chunks (matching xdns/resp.go TypeTXT)
-            let chunks: Vec<&[u8]> = if plain.is_empty() {
-                vec![&[][..]]
-            } else {
-                plain.chunks(255).collect()
-            };
             pkt.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
             pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT, ARCOUNT
                                                               // Question section
-            pkt.extend_from_slice(&query.qname);
+            pkt.extend_from_slice(qname);
             pkt.extend_from_slice(&query.qtype.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes());
             // Answer RR: name pointer 0xc00c, TXT(16), IN(1), TTL=60
@@ -2538,47 +3090,60 @@ impl XdnsCodec {
             pkt.extend_from_slice(&16u16.to_be_bytes());
             pkt.extend_from_slice(&1u16.to_be_bytes());
             pkt.extend_from_slice(&60u32.to_be_bytes());
-            let rdata_len: usize = chunks.iter().map(|c| 1 + c.len()).sum();
-            ensure!(rdata_len <= u16::MAX as usize, "xdns response too large");
             pkt.extend_from_slice(&(rdata_len as u16).to_be_bytes());
-            for c in chunks {
-                pkt.push(c.len() as u8);
-                pkt.extend_from_slice(c);
+            if plain.is_empty() {
+                pkt.push(0);
+            } else {
+                for c in plain.chunks(255) {
+                    pkt.push(c.len() as u8);
+                    pkt.extend_from_slice(c);
+                }
             }
-            Ok(pkt)
+            Ok(())
         }
     }
 
     pub fn open(&self, peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(wire.len());
+        self.open_into(peer, wire, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes `wire` into `out`, clearing it first and reusing its allocation.
+    pub fn open_into(&self, peer: SocketAddr, wire: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
         ensure!(wire.len() >= 12, "xdns packet too short");
         let txid = u16::from_be_bytes([wire[0], wire[1]]);
         let is_response = (wire[2] & 0x80) != 0;
-        let (labels, after_qname) = Self::parse_qname(wire, 12)?;
+        let (ranges, label_count, after_qname) = Self::parse_qname_ranges(wire, 12)?;
         ensure!(wire.len() >= after_qname + 4, "xdns truncated question");
         let qtype = u16::from_be_bytes([wire[after_qname], wire[after_qname + 1]]);
 
         if !self.is_client {
             ensure!(!is_response, "xdns server expected DNS query");
             let suf_len = self.domain.suffix_labels.len();
-            ensure!(labels.len() > suf_len, "xdns query missing subdomain data");
-            for (got, exp) in labels[labels.len() - suf_len..]
+            ensure!(label_count > suf_len, "xdns query missing subdomain data");
+            let data_labels = label_count - suf_len;
+            for (range, exp) in ranges[data_labels..label_count]
                 .iter()
                 .zip(self.domain.suffix_labels.iter())
             {
-                ensure!(got.eq_ignore_ascii_case(exp), "xdns query domain mismatch");
+                ensure!(
+                    wire[range.clone()].eq_ignore_ascii_case(exp),
+                    "xdns query domain mismatch"
+                );
             }
-            let mut b32 = Vec::new();
-            for label in &labels[..labels.len() - suf_len] {
-                b32.extend_from_slice(label);
+            let mut b32 = [0u8; XDNS_MAX_QNAME_BYTES];
+            let mut b32_len = 0usize;
+            for range in &ranges[..data_labels] {
+                let seg = &wire[range.clone()];
+                b32[b32_len..b32_len + seg.len()].copy_from_slice(seg);
+                b32_len += seg.len();
             }
             // Decode before touching the cache: malformed base32 must not
             // leave per-peer state.
-            let payload = base32_decode_ci(&b32)?;
-            let query = LastQuery {
-                txid,
-                qtype,
-                qname: wire[12..after_qname].to_vec(),
-            };
+            base32_decode_ci_into(&b32[..b32_len], out)?;
+            let query = LastQuery::from_slice(txid, qtype, &wire[12..after_qname]);
             let weight = query.weight();
             let _ = self.last_query.lock().unwrap().insert_weighted_at(
                 peer,
@@ -2586,20 +3151,19 @@ impl XdnsCodec {
                 weight,
                 Instant::now(),
             );
-            Ok(payload)
+            Ok(())
         } else {
             ensure!(is_response, "xdns client expected DNS response");
             let ancount = u16::from_be_bytes([wire[6], wire[7]]);
             ensure!(ancount >= 1, "xdns response has no answers");
             let mut pos = after_qname + 4;
-            let mut out = Vec::new();
             for _ in 0..ancount {
                 ensure!(pos < wire.len(), "xdns truncated answer");
                 // Skip name (compression pointer or labels)
                 if (wire[pos] & 0xc0) == 0xc0 {
                     pos += 2;
                 } else {
-                    let (_, next) = Self::parse_qname(wire, pos)?;
+                    let (_, _, next) = Self::parse_qname_ranges(wire, pos)?;
                     pos = next;
                 }
                 ensure!(pos + 10 <= wire.len(), "xdns truncated RR header");
@@ -2622,7 +3186,7 @@ impl XdnsCodec {
                     out.extend_from_slice(rdata);
                 }
             }
-            Ok(out)
+            Ok(())
         }
     }
 }
@@ -2650,14 +3214,20 @@ pub struct XicmpCodec {
     peer_echo: PerPeer<(u16, u16, [u8; 8])>,
 }
 
+#[inline]
 fn icmp_checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (pairs, rest) = data.as_chunks::<2>();
+    let mut sum = 0u64;
+    let (chunks8, tail) = data.as_chunks::<8>();
+    for chunk in chunks8 {
+        let w = u64::from_be_bytes(*chunk);
+        sum += (w >> 32) + (w & 0xffff_ffff);
+    }
+    let (pairs, rest) = tail.as_chunks::<2>();
     for pair in pairs {
-        sum += u32::from(u16::from_be_bytes(*pair));
+        sum += u64::from(u16::from_be_bytes(*pair));
     }
     if let Some(&rem) = rest.first() {
-        sum += u32::from(rem) << 8;
+        sum += u64::from(rem) << 8;
     }
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -2687,12 +3257,13 @@ impl XicmpCodec {
 
     pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
         let mut frame = Vec::with_capacity(16 + plain.len());
-        frame.extend_from_slice(plain);
-        self.seal_in_place(peer, &mut frame)?;
+        let mut win = PacketWindow::append_payload(&mut frame, 16, 0, plain);
+        self.seal_window(peer, &mut win)?;
+        let _ = win.finish_with_prefix(0);
         Ok(frame)
     }
 
-    fn seal_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<()> {
+    fn seal_window(&self, peer: SocketAddr, win: &mut PacketWindow<'_>) -> Result<()> {
         let (icmp_type, id, seq, cid) = if self.is_client {
             let seq = self.seq.fetch_add(1, Relaxed);
             (8u8, self.id, seq, self.client_id)
@@ -2706,45 +3277,42 @@ impl XicmpCodec {
                 .unwrap_or((self.id, 1, self.client_id));
             (0u8, id, seq, cid)
         };
-        let old_len = buf.len();
-        buf.resize(old_len + 16, 0);
-        buf.copy_within(0..old_len, 16);
-        buf[0] = icmp_type;
-        buf[1] = 0; // code
-        buf[2] = 0;
-        buf[3] = 0;
-        buf[4..6].copy_from_slice(&id.to_be_bytes());
-        buf[6..8].copy_from_slice(&seq.to_be_bytes());
-        buf[8..16].copy_from_slice(&cid);
-        let csum = icmp_checksum(buf);
-        buf[2..4].copy_from_slice(&csum.to_be_bytes());
+        let hdr = win.prepend(16);
+        hdr[0] = icmp_type;
+        hdr[1] = 0; // code
+        hdr[2] = 0;
+        hdr[3] = 0;
+        hdr[4..6].copy_from_slice(&id.to_be_bytes());
+        hdr[6..8].copy_from_slice(&seq.to_be_bytes());
+        hdr[8..16].copy_from_slice(&cid);
+        let csum = icmp_checksum(win.as_slice());
+        win.as_mut_slice()[2..4].copy_from_slice(&csum.to_be_bytes());
         Ok(())
     }
 
     pub fn open(&self, peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = wire.to_vec();
-        self.open_in_place(peer, &mut buf)?;
-        Ok(buf)
+        let range = self.open_slice(peer, wire)?;
+        Ok(wire[range].to_vec())
     }
 
-    fn open_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<()> {
-        ensure!(buf.len() >= 16, "xicmp packet too short");
+    fn open_slice(&self, peer: SocketAddr, slice: &[u8]) -> Result<StdRange<usize>> {
+        ensure!(slice.len() >= 16, "xicmp packet too short");
         let expected_type = if self.is_client { 0u8 } else { 8u8 };
-        ensure!(buf[0] == expected_type, "xicmp unexpected icmp type");
-        ensure!(buf[1] == 0, "xicmp unexpected icmp code");
-        ensure!(icmp_checksum(buf) == 0, "xicmp invalid checksum");
-        let id = u16::from_be_bytes([buf[4], buf[5]]);
-        let seq = u16::from_be_bytes([buf[6], buf[7]]);
-        let cid: [u8; 8] = buf[8..16].try_into().unwrap();
+        ensure!(slice[0] == expected_type, "xicmp unexpected icmp type");
+        ensure!(slice[1] == 0, "xicmp unexpected icmp code");
+        ensure!(icmp_checksum(slice) == 0, "xicmp invalid checksum");
+        let id = u16::from_be_bytes([slice[4], slice[5]]);
+        let seq = u16::from_be_bytes([slice[6], slice[7]]);
+        let cid: [u8; 8] = slice[8..16].try_into().unwrap();
         if self.is_client {
             ensure!(cid == self.client_id, "xicmp client_id mismatch");
         } else {
-            self.peer_echo.lock().unwrap().insert(peer, (id, seq, cid));
+            self.peer_echo
+                .lock()
+                .unwrap()
+                .upsert_throttled(peer, (id, seq, cid), Instant::now());
         }
-        let new_len = buf.len() - 16;
-        buf.copy_within(16.., 0);
-        buf.truncate(new_len);
-        Ok(())
+        Ok(16..slice.len())
     }
 }
 
@@ -2880,13 +3448,75 @@ impl UdpLayers {
         self.layers.is_empty()
     }
 
+    /// Returns the total `(headroom, tailroom)` bytes needed to seal a payload
+    /// through all layers from index `start` onward without intermediate shifts.
+    pub fn seal_room_from(&self, start: usize) -> (usize, usize) {
+        let mut head = 0usize;
+        let mut tail = 0usize;
+        for layer in self.layers.iter().skip(start) {
+            match layer {
+                UdpLayer::Filter(_) | UdpLayer::Realm(_) | UdpLayer::Noise(_) => {}
+                UdpLayer::MkcpOriginal => head += 6,
+                UdpLayer::MkcpAes128Gcm(_) => {
+                    head += 12;
+                    tail += 16;
+                }
+                UdpLayer::MkcpHeader(hdr) => head += hdr.size(),
+                UdpLayer::HeaderCustom(custom) => {
+                    if !custom.standalone {
+                        head += custom.send_len;
+                    }
+                }
+                UdpLayer::Xicmp(_) => head += 16,
+                UdpLayer::Xmc(_) => head += XmcConfig::MAX_UDP_HEADROOM,
+                UdpLayer::Sudoku(_) | UdpLayer::Xdns(_) => {}
+            }
+        }
+        (head, tail)
+    }
+
+    /// Exact deterministic byte overhead added per datagram when every layer
+    /// adds a fixed number of bytes and never emits extra leading datagrams
+    /// (enables UDP GSO batching in callers).
+    pub fn fixed_overhead(&self) -> Option<usize> {
+        let mut overhead = 0usize;
+        for layer in &self.layers {
+            match layer {
+                UdpLayer::Filter(_) | UdpLayer::Realm(_) => {}
+                UdpLayer::MkcpOriginal => overhead += 6,
+                UdpLayer::MkcpAes128Gcm(_) => overhead += 12 + 16,
+                UdpLayer::MkcpHeader(hdr) => overhead += hdr.size(),
+                UdpLayer::HeaderCustom(custom) if !custom.standalone => {
+                    overhead += custom.send_len;
+                }
+                UdpLayer::Xicmp(_) => overhead += 16,
+                UdpLayer::Noise(_)
+                | UdpLayer::HeaderCustom(_)
+                | UdpLayer::Sudoku(_)
+                | UdpLayer::Xdns(_)
+                | UdpLayer::Xmc(_) => return None,
+            }
+        }
+        Some(overhead)
+    }
+
+    /// True iff every configured layer can decode strictly in-place inside a
+    /// mutable receive slice without needing a separate `Vec<u8>` scratch
+    /// buffer (every layer except `sudoku` and `xdns`).
+    pub fn can_open_in_slice(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|layer| !matches!(layer, UdpLayer::Sudoku(_) | UdpLayer::Xdns(_)))
+    }
+
     /// Encodes one datagram for `peer`. Returns the datagrams to send first
     /// and the datagram. The first are the noise datagrams (as they are,
     /// outside any obfuscation) and the handshake requests of a standalone
     /// `header-custom` client (already through the layers below it).
     pub fn seal(&self, peer: SocketAddr, payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
         let mut first = Vec::new();
-        let mut out = Vec::with_capacity(payload.len() + 64);
+        let (head, tail) = self.seal_room_from(0);
+        let mut out = Vec::with_capacity(head + payload.len() + tail);
         self.seal_into(peer, payload, &mut first, &mut out)?;
         Ok((first, out))
     }
@@ -2902,31 +3532,54 @@ impl UdpLayers {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         out.clear();
-        out.extend_from_slice(payload);
-        self.seal_from_in_place(peer, 0, out, first)
+        let _ = self.seal_append_with_prefix(peer, payload, 0, first, out)?;
+        Ok(())
     }
 
-    /// Runs `buf` in place through the layers from index `start` on; datagrams
+    /// Appends one sealed datagram to `out`, leaving `extra_prefix` untouched
+    /// zero bytes immediately ahead of the sealed bytes (e.g. for an outer
+    /// Salamander salt in a GSO batch), returning the sealed byte range inside
+    /// `out`. Performs a single payload copy with zero per-layer `copy_within`.
+    pub fn seal_append_with_prefix(
+        &self,
+        peer: SocketAddr,
+        payload: &[u8],
+        extra_prefix: usize,
+        first: &mut Vec<Vec<u8>>,
+        out: &mut Vec<u8>,
+    ) -> Result<StdRange<usize>> {
+        let (head, tail) = self.seal_room_from(0);
+        let mut win = PacketWindow::append_payload(out, extra_prefix + head, tail, payload);
+        self.seal_from_window(peer, 0, &mut win, first)?;
+        Ok(win.finish_with_prefix(extra_prefix))
+    }
+
+    /// Runs `win` in place through the layers from index `start` on; datagrams
     /// that go out ahead of it are appended to `first`.
-    fn seal_from_in_place(
+    fn seal_from_window(
         &self,
         peer: SocketAddr,
         start: usize,
-        buf: &mut Vec<u8>,
+        win: &mut PacketWindow<'_>,
         first: &mut Vec<Vec<u8>>,
     ) -> Result<()> {
         for (index, layer) in self.layers.iter().enumerate().skip(start) {
             match layer {
                 UdpLayer::Filter(_) | UdpLayer::Realm(_) => {}
                 UdpLayer::Noise(noise) => noise.take_noise_packets_into(peer, first),
-                UdpLayer::MkcpOriginal => mkcp_original_seal_in_place(buf)?,
-                UdpLayer::MkcpAes128Gcm(aead) => aead.seal_in_place(buf)?,
-                UdpLayer::MkcpHeader(hdr) => hdr.seal_in_place(buf),
+                UdpLayer::MkcpOriginal => mkcp_original_seal_window(win)?,
+                UdpLayer::MkcpAes128Gcm(aead) => aead.seal_window(win)?,
+                UdpLayer::MkcpHeader(hdr) => hdr.seal_window(win),
                 UdpLayer::HeaderCustom(custom) => {
-                    let before = custom.seal_in_place(peer, buf)?;
-                    for mut request in before {
-                        self.seal_from_in_place(peer, index + 1, &mut request, first)?;
-                        first.push(request);
+                    let before = custom.seal_window(peer, win)?;
+                    for request in before {
+                        let (h, t) = self.seal_room_from(index + 1);
+                        let mut sealed_req = Vec::with_capacity(h + request.len() + t);
+                        let mut req_win =
+                            PacketWindow::append_payload(&mut sealed_req, h, t, &request);
+                        self.seal_from_window(peer, index + 1, &mut req_win, first)?;
+                        let _ = req_win.finish_with_prefix(0);
+                        first.push(sealed_req);
                     }
                 }
                 UdpLayer::Sudoku(s) => {
@@ -2934,13 +3587,28 @@ impl UdpLayers {
                         static SUDOKU_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
                     }
                     SUDOKU_SCRATCH.with_borrow_mut(|scratch| {
-                        s.encode_udp_into(buf, scratch);
-                        std::mem::swap(buf, scratch);
+                        s.encode_udp_into(win.as_slice(), scratch);
+                        win.replace_from_vec(scratch);
                     });
                 }
-                UdpLayer::Xdns(xdns) => *buf = xdns.seal(peer, buf)?,
-                UdpLayer::Xicmp(xicmp) => xicmp.seal_in_place(peer, buf)?,
-                UdpLayer::Xmc(xmc) => xmc.encode_udp_in_place(buf)?,
+                UdpLayer::Xdns(xdns) => {
+                    thread_local! {
+                        static XDNS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+                    }
+                    XDNS_SCRATCH.with_borrow_mut(|scratch| -> Result<()> {
+                        xdns.seal_into(peer, win.as_slice(), scratch)?;
+                        win.replace_from_vec(scratch);
+                        Ok(())
+                    })?;
+                }
+                UdpLayer::Xicmp(xicmp) => xicmp.seal_window(peer, win)?,
+                UdpLayer::Xmc(xmc) => {
+                    let payload_len = win.len();
+                    let mut header = [0u8; 22];
+                    let (mut iv, hlen) = xmc.build_udp_header(payload_len, &mut header);
+                    win.prepend(hlen).copy_from_slice(&header[..hlen]);
+                    xmc.encrypt_udp_body(&mut iv, &mut win.as_mut_slice()[16..]);
+                }
             }
         }
         Ok(())
@@ -2976,6 +3644,83 @@ impl UdpLayers {
         })
     }
 
+    /// Decodes `wire` directly in place inside a raw mutable slice when
+    /// [`Self::can_open_in_slice`] is true, returning:
+    /// - `None` if the datagram must be dropped,
+    /// - `Some(None)` if it was consumed by a layer (e.g. standalone handshake),
+    /// - `Some(Some(range))` with the decoded payload range inside `wire`.
+    ///
+    /// Caller must have already checked `permits` (or pass through `open_into`).
+    pub fn open_slice_in_place(
+        &self,
+        peer: SocketAddr,
+        wire: &mut [u8],
+        replies: &mut Vec<Vec<u8>>,
+    ) -> Option<Option<StdRange<usize>>> {
+        let mut head = 0usize;
+        let mut tail = wire.len();
+        for (index, layer) in self.layers.iter().enumerate().rev() {
+            let slice = &mut wire[head..tail];
+            match layer {
+                UdpLayer::Filter(_) | UdpLayer::Noise(_) => {}
+                UdpLayer::Realm(cfg) => {
+                    if cfg.decode_udp_punch(slice).is_some() {
+                        return None;
+                    }
+                }
+                UdpLayer::MkcpOriginal => {
+                    let r = mkcp_original_open_slice(slice).ok()?;
+                    tail = head + r.end;
+                    head += r.start;
+                }
+                UdpLayer::MkcpAes128Gcm(aead) => {
+                    let r = aead.open_slice(slice).ok()?;
+                    tail = head + r.end;
+                    head += r.start;
+                }
+                UdpLayer::MkcpHeader(hdr) => {
+                    let r = hdr.open_slice(slice).ok()?;
+                    tail = head + r.end;
+                    head += r.start;
+                }
+                UdpLayer::HeaderCustom(custom) => {
+                    let (maybe_range, layer_replies) = custom.open_slice(peer, slice).ok()?;
+                    for reply in layer_replies {
+                        let (h, t) = self.seal_room_from(index + 1);
+                        let mut sealed_reply = Vec::with_capacity(h + reply.len() + t);
+                        let mut reply_win =
+                            PacketWindow::append_payload(&mut sealed_reply, h, t, &reply);
+                        self.seal_from_window(peer, index + 1, &mut reply_win, replies)
+                            .ok()?;
+                        let _ = reply_win.finish_with_prefix(0);
+                        replies.push(sealed_reply);
+                    }
+                    match maybe_range {
+                        Some(r) => {
+                            tail = head + r.end;
+                            head += r.start;
+                        }
+                        None => return Some(None),
+                    }
+                }
+                UdpLayer::Xicmp(xicmp) => {
+                    let r = xicmp.open_slice(peer, slice).ok()?;
+                    tail = head + r.end;
+                    head += r.start;
+                }
+                UdpLayer::Xmc(xmc) => {
+                    let r = xmc.decode_udp_slice_in_place(slice).ok()?;
+                    tail = head + r.end;
+                    head += r.start;
+                }
+                UdpLayer::Sudoku(_) | UdpLayer::Xdns(_) => {
+                    return None;
+                }
+            }
+        }
+        Some(Some(head..tail))
+    }
+
     /// Like [`Self::open_with_replies`], writing the decoded payload into `out`
     /// (reusing its allocation) and appending any handshake replies to
     /// `replies`.
@@ -3005,27 +3750,62 @@ impl UdpLayers {
         replies: &mut Vec<Vec<u8>>,
         buf: &mut Vec<u8>,
     ) -> Option<bool> {
+        if self.can_open_in_slice() {
+            let range = match self.open_slice_in_place(peer, buf, replies)? {
+                Some(r) => r,
+                None => return Some(false),
+            };
+            let len = range.len();
+            if range.start > 0 {
+                buf.copy_within(range, 0);
+            }
+            buf.truncate(len);
+            return Some(true);
+        }
+        let mut win = PacketWindow::from_vec(buf);
         for (index, layer) in self.layers.iter().enumerate().rev() {
             match layer {
                 UdpLayer::Filter(_) | UdpLayer::Noise(_) => {}
                 // Punch control packets are dropped; datagrams pass.
                 UdpLayer::Realm(cfg) => {
-                    if cfg.decode_udp_punch(buf).is_some() {
+                    if cfg.decode_udp_punch(win.as_slice()).is_some() {
                         return None;
                     }
                 }
-                UdpLayer::MkcpOriginal => mkcp_original_open_in_place(buf).ok()?,
-                UdpLayer::MkcpAes128Gcm(aead) => aead.open_in_place(buf).ok()?,
-                UdpLayer::MkcpHeader(hdr) => hdr.open_in_place(buf).ok()?,
+                UdpLayer::MkcpOriginal => {
+                    let r = mkcp_original_open_slice(win.as_mut_slice()).ok()?;
+                    win.consume_head(r.start);
+                    win.truncate_len(r.len());
+                }
+                UdpLayer::MkcpAes128Gcm(aead) => {
+                    let r = aead.open_slice(win.as_mut_slice()).ok()?;
+                    win.consume_head(r.start);
+                    win.truncate_len(r.len());
+                }
+                UdpLayer::MkcpHeader(hdr) => {
+                    let r = hdr.open_slice(win.as_slice()).ok()?;
+                    win.consume_head(r.start);
+                    win.truncate_len(r.len());
+                }
                 UdpLayer::HeaderCustom(custom) => {
-                    let (has_payload, layer_replies) = custom.open_in_place(peer, buf).ok()?;
-                    for mut reply in layer_replies {
-                        self.seal_from_in_place(peer, index + 1, &mut reply, replies)
+                    let (maybe_range, layer_replies) =
+                        custom.open_slice(peer, win.as_slice()).ok()?;
+                    for reply in layer_replies {
+                        let (h, t) = self.seal_room_from(index + 1);
+                        let mut sealed_reply = Vec::with_capacity(h + reply.len() + t);
+                        let mut reply_win =
+                            PacketWindow::append_payload(&mut sealed_reply, h, t, &reply);
+                        self.seal_from_window(peer, index + 1, &mut reply_win, replies)
                             .ok()?;
-                        replies.push(reply);
+                        let _ = reply_win.finish_with_prefix(0);
+                        replies.push(sealed_reply);
                     }
-                    if !has_payload {
-                        return Some(false);
+                    match maybe_range {
+                        Some(r) => {
+                            win.consume_head(r.start);
+                            win.truncate_len(r.len());
+                        }
+                        None => return Some(false),
                     }
                 }
                 UdpLayer::Sudoku(s) => {
@@ -3033,16 +3813,34 @@ impl UdpLayers {
                         static SUDOKU_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
                     }
                     SUDOKU_SCRATCH.with_borrow_mut(|scratch| {
-                        s.decode_udp_into(buf, scratch).ok()?;
-                        std::mem::swap(buf, scratch);
+                        s.decode_udp_into(win.as_slice(), scratch).ok()?;
+                        win.replace_from_vec(scratch);
                         Some(())
                     })?;
                 }
-                UdpLayer::Xdns(xdns) => *buf = xdns.open(peer, buf).ok()?,
-                UdpLayer::Xicmp(xicmp) => xicmp.open_in_place(peer, buf).ok()?,
-                UdpLayer::Xmc(xmc) => xmc.decode_udp_in_place(buf).ok()?,
+                UdpLayer::Xdns(xdns) => {
+                    thread_local! {
+                        static XDNS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+                    }
+                    XDNS_SCRATCH.with_borrow_mut(|scratch| {
+                        xdns.open_into(peer, win.as_slice(), scratch).ok()?;
+                        win.replace_from_vec(scratch);
+                        Some(())
+                    })?;
+                }
+                UdpLayer::Xicmp(xicmp) => {
+                    let r = xicmp.open_slice(peer, win.as_slice()).ok()?;
+                    win.consume_head(r.start);
+                    win.truncate_len(r.len());
+                }
+                UdpLayer::Xmc(xmc) => {
+                    let r = xmc.decode_udp_slice_in_place(win.as_mut_slice()).ok()?;
+                    win.consume_head(r.start);
+                    win.truncate_len(r.len());
+                }
             }
         }
+        let _ = win.finish_with_prefix(0);
         Some(true)
     }
 }
@@ -3387,9 +4185,9 @@ mod tests {
             last = Some((peer, query));
         }
         let (peer, query) = last.unwrap();
-        let after = XdnsCodec::parse_qname(&query, 12).unwrap().1;
+        let (_, _, after) = XdnsCodec::parse_qname_ranges(&query, 12).unwrap();
         assert!(after - 12 <= XDNS_MAX_QNAME_BYTES);
-        let entry_weight = std::mem::size_of::<LastQuery>() + 32 + (after - 12);
+        let entry_weight = std::mem::size_of::<LastQuery>();
         {
             let cache = codec.last_query.lock().unwrap();
             assert!(cache.len() > 0);
@@ -4093,19 +4891,19 @@ mod tests {
         let t0 = Instant::now();
         let mut rng = |b: &mut [u8]| b.fill(0);
         assert_eq!(n.take_at_lazy(p, || t0, || 0, &mut rng).len(), 1);
-        assert_eq!(n.peer_next_reset.lock().unwrap().order.len(), 1);
+        assert_eq!(n.peer_next_reset.read().unwrap().order.len(), 1);
 
         // 200 packets within 500 ms update in place without pushing to `order`.
         for ms in 1..=200u64 {
             let t = t0 + Duration::from_millis(ms * 2);
             assert!(n.take_at_lazy(p, || t, || 0, &mut rng).is_empty());
         }
-        assert_eq!(n.peer_next_reset.lock().unwrap().order.len(), 1);
+        assert_eq!(n.peer_next_reset.read().unwrap().order.len(), 1);
 
         // Once >= 1 s has elapsed, `order` is refreshed for LRU recency.
         let t1 = t0 + Duration::from_millis(1200);
         assert!(n.take_at_lazy(p, || t1, || 0, &mut rng).is_empty());
-        assert_eq!(n.peer_next_reset.lock().unwrap().order.len(), 2);
+        assert_eq!(n.peer_next_reset.read().unwrap().order.len(), 2);
 
         // Idle reset still fires 10 s after the last activity (`t1`).
         assert!(n
@@ -4116,5 +4914,58 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn xorfwd_xorbkd_and_icmp_checksum_match_reference_across_all_lengths() {
+        let ref_xorfwd = |x: &mut [u8]| {
+            for i in 4..x.len() {
+                x[i] ^= x[i - 4];
+            }
+        };
+        let ref_xorbkd = |x: &mut [u8]| {
+            for i in (4..x.len()).rev() {
+                x[i] ^= x[i - 4];
+            }
+        };
+        let ref_icmp_csum = |data: &[u8]| -> u16 {
+            let mut sum = 0u32;
+            let (pairs, rest) = data.as_chunks::<2>();
+            for pair in pairs {
+                sum += u32::from(u16::from_be_bytes(*pair));
+            }
+            if let Some(&rem) = rest.first() {
+                sum += u32::from(rem) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        };
+
+        for len in (0..=80usize).chain([127, 128, 129, 1400, 1403, 4097]) {
+            let orig: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131)) ^ (i >> 3) ^ 0x5a) as u8)
+                .collect();
+
+            let mut fwd = orig.clone();
+            let mut fwd_ref = orig.clone();
+            xorfwd(&mut fwd);
+            ref_xorfwd(&mut fwd_ref);
+            assert_eq!(fwd, fwd_ref, "xorfwd mismatch at len={len}");
+
+            let mut bkd = fwd.clone();
+            let mut bkd_ref = fwd.clone();
+            xorbkd(&mut bkd);
+            ref_xorbkd(&mut bkd_ref);
+            assert_eq!(bkd, bkd_ref, "xorbkd mismatch at len={len}");
+            assert_eq!(bkd, orig, "roundtrip mismatch at len={len}");
+
+            assert_eq!(
+                icmp_checksum(&orig),
+                ref_icmp_csum(&orig),
+                "icmp_checksum mismatch at len={len}"
+            );
+        }
     }
 }
