@@ -278,6 +278,9 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
         );
     }
 
+    let in_container = is_in_container();
+    evaluate_container_env(in_container, opts.lang, &mut report);
+
     // Run independent async config network, system, firewall, and web-server checks
     // concurrently, then merge findings in deterministic section order.
     let config_net_fut = async {
@@ -289,7 +292,7 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     };
     let ntp_fut = async {
         let mut sub = DoctorReport::new();
-        check_ntp_sync(io_timeout, opts.lang, &mut sub).await;
+        check_ntp_sync(io_timeout, in_container, opts.lang, &mut sub).await;
         sub
     };
     let dns_fut = async {
@@ -299,20 +302,33 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
         }
         sub
     };
+    let outbound_fut = async {
+        let mut sub = DoctorReport::new();
+        if !opts.offline {
+            check_outbound_ports(io_timeout, opts.lang, &mut sub).await;
+        }
+        sub
+    };
     let fw_fut = async {
         let mut sub = DoctorReport::new();
-        let fw_active = check_firewall(io_timeout, opts.lang, &mut sub).await;
+        let fw_active = check_firewall(io_timeout, in_container, opts.lang, &mut sub).await;
         check_listening_exposure(&config_meta, fw_active, opts.lang, &mut sub);
         sub
     };
     let web_fut = async {
         let mut sub = DoctorReport::new();
-        check_web_servers(&config_meta, io_timeout, opts.lang, &mut sub).await;
+        check_web_servers(&config_meta, io_timeout, in_container, opts.lang, &mut sub).await;
         sub
     };
 
-    let (config_net_report, ntp_report, dns_report, fw_report, web_report) =
-        tokio::join!(config_net_fut, ntp_fut, dns_fut, fw_fut, web_fut);
+    let (config_net_report, ntp_report, dns_report, outbound_report, fw_report, web_report) = tokio::join!(
+        config_net_fut,
+        ntp_fut,
+        dns_fut,
+        outbound_fut,
+        fw_fut,
+        web_fut
+    );
 
     // 1b. Config network diagnostics (REALITY & fallback targets)
     report.merge(config_net_report);
@@ -325,6 +341,7 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     check_mtu_pmtu(opts.lang, &mut report);
     report.merge(ntp_report);
     report.merge(dns_report);
+    report.merge(outbound_report);
 
     // 3. Firewall diagnostics
     report.merge(fw_report);
@@ -1443,6 +1460,48 @@ async fn check_fallback_target(
 // System / OS diagnostics
 // ---------------------------------------------------------------------------
 
+fn detect_container_from_signals(
+    dockerenv: bool,
+    containerenv: bool,
+    cgroup: Option<&str>,
+) -> bool {
+    if dockerenv || containerenv {
+        return true;
+    }
+    if let Some(cg) = cgroup {
+        let lower = cg.to_ascii_lowercase();
+        if lower.contains("docker")
+            || lower.contains("containerd")
+            || lower.contains("kubepods")
+            || lower.contains("lxc")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_in_container() -> bool {
+    let dockerenv = Path::new("/.dockerenv").exists();
+    let containerenv = Path::new("/run/.containerenv").exists();
+    let cgroup = std::fs::read_to_string("/proc/1/cgroup").ok();
+    detect_container_from_signals(dockerenv, containerenv, cgroup.as_deref())
+}
+
+fn evaluate_container_env(in_container: bool, lang: Lang, report: &mut DoctorReport) {
+    if in_container {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.container_env",
+            lang.pick(
+                "running inside a container; host-only checks (firewall, web servers, NTP daemon) are adapted",
+                "запуск внутри контейнера; хостовые проверки (файрвол, веб-серверы, NTP-демон) адаптированы",
+            ),
+        );
+    }
+}
+
 #[derive(Debug, Default)]
 struct SysctlSnapshot {
     tcp_congestion_control: Option<String>,
@@ -1797,13 +1856,16 @@ fn evaluate_io_uring(
                 );
                 return;
             }
+            let disabled_str = match io_uring_disabled {
+                Some(v) => v.to_string(),
+                None => "unreadable".to_owned(),
+            };
             report.push(
                 Severity::Info,
                 "system",
                 "system.io_uring_available",
                 format!(
-                    "io_uring available (kernel {rel}, kernel.io_uring_disabled={})",
-                    io_uring_disabled.unwrap_or(0)
+                    "io_uring available (kernel {rel}, kernel.io_uring_disabled={disabled_str})"
                 ),
             );
             return;
@@ -1929,7 +1991,12 @@ fn evaluate_mtu_pmtu(
     }
 }
 
-async fn check_ntp_sync(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
+async fn check_ntp_sync(
+    io_timeout: Duration,
+    in_container: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
     let (timedatectl_out, chronyc_out) = tokio::join!(
         run_cmd_capture(
             "timedatectl",
@@ -1977,15 +2044,27 @@ async fn check_ntp_sync(io_timeout: Duration, lang: Lang, report: &mut DoctorRep
             return;
         }
     }
-    report.push(
-        Severity::Info,
-        "system",
-        "system.ntp_unknown",
-        lang.pick(
-            "NTP synchronization status unavailable",
-            "статус синхронизации NTP недоступен",
-        ),
-    );
+    if in_container {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.ntp_container",
+            lang.pick(
+                "NTP daemon tools unavailable inside container (clock is shared with host)",
+                "инструменты NTP недоступны внутри контейнера (часы общие с хостом)",
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.ntp_unknown",
+            lang.pick(
+                "NTP synchronization status unavailable",
+                "статус синхронизации NTP недоступен",
+            ),
+        );
+    }
 }
 
 async fn check_dns_resolution(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
@@ -2040,6 +2119,339 @@ async fn check_dns_resolution(io_timeout: Duration, lang: Lang, report: &mut Doc
                 "system",
                 "system.dns_timeout",
                 lang.pick("system DNS resolution timed out", "таймаут системного DNS"),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound port & reachability matrix probe
+// ---------------------------------------------------------------------------
+
+const OUTBOUND_PORT_PROBE_TIMEOUT_MS: u64 = 2500;
+
+#[derive(Debug, Clone)]
+struct PortProbeResult {
+    port: u16,
+    label: &'static str,
+    is_uncommon: bool,
+    reachable_targets: Vec<String>,
+    total_targets: usize,
+}
+
+#[derive(Debug, Clone)]
+struct OutboundPortMatrix {
+    ports: Vec<PortProbeResult>,
+    rf_443_reachable: bool,
+    global_443_reachable: bool,
+}
+
+fn pick_random_high_ports() -> [u16; 2] {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mix1 = nanos
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mix2 = mix1
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let p1 = 10000 + ((mix1 >> 16) % 50000) as u16;
+    let mut p2 = 10000 + ((mix2 >> 16) % 50000) as u16;
+    if p2 == p1 {
+        p2 = if p1 < 59999 { p1 + 1 } else { 10000 };
+    }
+    [p1, p2]
+}
+
+async fn check_outbound_ports(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
+    let probe_timeout = io_timeout.min(Duration::from_millis(OUTBOUND_PORT_PROBE_TIMEOUT_MS));
+
+    let rf_443_targets: &[&str] = &["ya.ru", "vk.com"];
+    let global_443_targets: &[&str] =
+        &["cloudflare.com", "google.com", "github.com", "discord.com"];
+
+    let [rand_p1, rand_p2] = pick_random_high_ports();
+
+    let port_specs: Vec<(u16, &'static str, bool, Vec<&'static str>)> = vec![
+        (
+            443,
+            "HTTPS",
+            false,
+            vec![
+                "cloudflare.com",
+                "google.com",
+                "github.com",
+                "discord.com",
+                "ya.ru",
+                "vk.com",
+            ],
+        ),
+        (
+            80,
+            "HTTP",
+            false,
+            vec!["cloudflare.com", "google.com", "ya.ru", "portquiz.net"],
+        ),
+        (
+            53,
+            "DNS TCP",
+            false,
+            vec!["1.1.1.1", "8.8.8.8", "77.88.8.8"],
+        ),
+        (
+            8080,
+            "alt HTTP",
+            true,
+            vec!["cloudflare.com", "1.1.1.1", "portquiz.net"],
+        ),
+        (
+            8443,
+            "alt HTTPS",
+            true,
+            vec!["cloudflare.com", "1.1.1.1", "portquiz.net"],
+        ),
+        (
+            8880,
+            "CF alt HTTP",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2052,
+            "CF alt HTTP",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2053,
+            "CF alt TLS",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2082,
+            "CF alt HTTP",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2083,
+            "CF alt TLS",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2086,
+            "CF alt HTTP",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2087,
+            "CF alt TLS",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2095,
+            "CF alt HTTP",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (
+            2096,
+            "CF alt TLS",
+            true,
+            vec!["cloudflare.com", "1.0.0.1", "portquiz.net"],
+        ),
+        (rand_p1, "random high", true, vec!["portquiz.net"]),
+        (rand_p2, "random high", true, vec!["portquiz.net"]),
+    ];
+
+    let port_futs = port_specs
+        .into_iter()
+        .map(|(port, label, is_uncommon, targets)| async move {
+            let total_targets = targets.len();
+            let target_futs = targets.into_iter().map(|host| async move {
+                let addr = format!("{host}:{port}");
+                let ok = matches!(
+                    timeout(probe_timeout, TcpStream::connect(&addr)).await,
+                    Ok(Ok(_))
+                );
+                (host, ok)
+            });
+            let results = join_all(target_futs).await;
+            let reachable_targets: Vec<String> = results
+                .into_iter()
+                .filter_map(|(h, ok)| ok.then(|| h.to_owned()))
+                .collect();
+            PortProbeResult {
+                port,
+                label,
+                is_uncommon,
+                reachable_targets,
+                total_targets,
+            }
+        });
+
+    let ports = join_all(port_futs).await;
+
+    let (rf_443_reachable, global_443_reachable) = ports
+        .iter()
+        .find(|p| p.port == 443)
+        .map(|p| {
+            let rf = p
+                .reachable_targets
+                .iter()
+                .any(|t| rf_443_targets.contains(&t.as_str()));
+            let global = p
+                .reachable_targets
+                .iter()
+                .any(|t| global_443_targets.contains(&t.as_str()));
+            (rf, global)
+        })
+        .unwrap_or((false, false));
+
+    let matrix = OutboundPortMatrix {
+        ports,
+        rf_443_reachable,
+        global_443_reachable,
+    };
+    evaluate_outbound_ports(&matrix, lang, report);
+}
+
+fn evaluate_outbound_ports(matrix: &OutboundPortMatrix, lang: Lang, report: &mut DoctorReport) {
+    let mut uncommon_total = 0usize;
+    let mut uncommon_open = 0usize;
+    for p in &matrix.ports {
+        if p.is_uncommon {
+            uncommon_total += 1;
+        }
+        if !p.reachable_targets.is_empty() {
+            if p.is_uncommon {
+                uncommon_open += 1;
+            }
+            report.push(
+                Severity::Info,
+                "network",
+                format!("network.port_{}_open", p.port),
+                format!(
+                    "port {}/tcp ({}) {}: {}/{} ({})",
+                    p.port,
+                    p.label,
+                    lang.pick("open", "открыт"),
+                    p.reachable_targets.len(),
+                    p.total_targets,
+                    p.reachable_targets.join(", ")
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Warning,
+                "network",
+                format!("network.port_{}_blocked", p.port),
+                format!(
+                    "port {}/tcp ({}) {}: 0/{}",
+                    p.port,
+                    p.label,
+                    lang.pick(
+                        "blocked/filtered (all targets failed)",
+                        "заблокирован/фильтруется (все цели недоступны)"
+                    ),
+                    p.total_targets
+                ),
+            );
+        }
+    }
+
+    if uncommon_total > 0 && (matrix.rf_443_reachable || matrix.global_443_reachable) {
+        if uncommon_open == 0 {
+            report.push(
+                Severity::Warning,
+                "network",
+                "network.egress_uncommon_blocked",
+                format!(
+                    "{} (0/{uncommon_total})",
+                    lang.pick(
+                        "egress firewall likely blocking non-standard/high TCP ports",
+                        "исходящий файрвол, вероятно, блокирует нестандартные/высокие TCP-порты"
+                    )
+                ),
+            );
+        } else if uncommon_open < uncommon_total {
+            report.push(
+                Severity::Info,
+                "network",
+                "network.egress_uncommon_partial",
+                format!(
+                    "{} ({uncommon_open}/{uncommon_total})",
+                    lang.pick(
+                        "non-standard/high TCP ports partially open",
+                        "нестандартные/высокие TCP-порты частично открыты"
+                    )
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Info,
+                "network",
+                "network.egress_uncommon_open",
+                format!(
+                    "{} ({uncommon_open}/{uncommon_total})",
+                    lang.pick(
+                        "all tested non-standard/high TCP ports open (no restrictive egress firewall)",
+                        "все проверенные нестандартные/высокие TCP-порты открыты (ограничивающего исходящего файрвола нет)"
+                    )
+                ),
+            );
+        }
+    }
+
+    match (matrix.rf_443_reachable, matrix.global_443_reachable) {
+        (true, true) => {
+            report.push(
+                Severity::Info,
+                "network",
+                "network.reachability_unrestricted",
+                lang.pick(
+                    "outbound reachability: unrestricted (both RF and global HTTPS targets reachable)",
+                    "исходящая доступность: без ограничений (доступны и РФ, и глобальные HTTPS-цели)",
+                ),
+            );
+        }
+        (true, false) => {
+            report.push(
+                Severity::Warning,
+                "network",
+                "network.reachability_rf_only",
+                lang.pick(
+                    "outbound reachability: RF-restricted / DPI network (RF targets reachable, global HTTPS targets blocked)",
+                    "исходящая доступность: сеть с ограничениями РФ / DPI (цели РФ доступны, глобальные HTTPS-цели заблокированы)",
+                ),
+            );
+        }
+        (false, true) => {
+            report.push(
+                Severity::Info,
+                "network",
+                "network.reachability_global_only",
+                lang.pick(
+                    "outbound reachability: global HTTPS reachable (RF targets unreachable)",
+                    "исходящая доступность: глобальный HTTPS доступен (цели РФ недоступны)",
+                ),
+            );
+        }
+        (false, false) => {
+            report.push(
+                Severity::Error,
+                "network",
+                "network.reachability_offline",
+                lang.pick(
+                    "outbound reachability: no outbound HTTPS connectivity (both RF and global targets failed)",
+                    "исходящая доступность: нет исходящего HTTPS-соединения (недоступны ни РФ, ни глобальные цели)",
+                ),
             );
         }
     }
@@ -2117,23 +2529,45 @@ async fn detect_firewall(io_timeout: Duration) -> FirewallState {
     st
 }
 
-async fn check_firewall(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) -> bool {
+async fn check_firewall(
+    io_timeout: Duration,
+    in_container: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) -> bool {
     let st = detect_firewall(io_timeout).await;
-    evaluate_firewall(&st, lang, report);
+    evaluate_firewall(&st, in_container, lang, report);
     st.any_active()
 }
 
-fn evaluate_firewall(st: &FirewallState, lang: Lang, report: &mut DoctorReport) {
+fn evaluate_firewall(
+    st: &FirewallState,
+    in_container: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
     if !st.any_active() {
-        report.push(
-            Severity::Warning,
-            "firewall",
-            "firewall.none_active",
-            lang.pick(
-                "no active firewall detected (ufw/nftables/iptables/firewalld)",
-                "активный файрвол не обнаружен (ufw/nftables/iptables/firewalld)",
-            ),
-        );
+        if in_container {
+            report.push(
+                Severity::Info,
+                "firewall",
+                "firewall.container_skipped",
+                lang.pick(
+                    "no firewall detected inside container (managed on host)",
+                    "файрвол внутри контейнера не обнаружен (управляется на хосте)",
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Warning,
+                "firewall",
+                "firewall.none_active",
+                lang.pick(
+                    "no active firewall detected (ufw/nftables/iptables/firewalld)",
+                    "активный файрвол не обнаружен (ufw/nftables/iptables/firewalld)",
+                ),
+            );
+        }
     } else {
         report.push(
             Severity::Info,
@@ -2182,6 +2616,7 @@ fn check_listening_exposure(
 async fn check_web_servers(
     meta: &ConfigMeta,
     io_timeout: Duration,
+    in_container: bool,
     lang: Lang,
     report: &mut DoctorReport,
 ) {
@@ -2190,15 +2625,27 @@ async fn check_web_servers(
         detect_listening_web_ports(io_timeout),
     );
     if detected.is_empty() {
-        report.push(
-            Severity::Info,
-            "webserver",
-            "webserver.none_detected",
-            lang.pick(
-                "no local web-server process detected (nginx/caddy/apache/haproxy)",
-                "локальные процессы веб-серверов не обнаружены (nginx/caddy/apache/haproxy)",
-            ),
-        );
+        if in_container {
+            report.push(
+                Severity::Info,
+                "webserver",
+                "webserver.container_skipped",
+                lang.pick(
+                    "no web-server process detected inside container (host web servers are not visible)",
+                    "процессы веб-серверов внутри контейнера не обнаружены (веб-серверы хоста не видны)",
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Info,
+                "webserver",
+                "webserver.none_detected",
+                lang.pick(
+                    "no local web-server process detected (nginx/caddy/apache/haproxy)",
+                    "локальные процессы веб-серверов не обнаружены (nginx/caddy/apache/haproxy)",
+                ),
+            );
+        }
     } else {
         report.push(
             Severity::Info,
@@ -2771,10 +3218,24 @@ mod tests {
     #[test]
     fn doctor_firewall_warns_when_none_active() {
         let mut report = DoctorReport::new();
-        evaluate_firewall(&FirewallState::default(), Lang::En, &mut report);
+        evaluate_firewall(&FirewallState::default(), false, Lang::En, &mut report);
         assert_eq!(report.warnings, 1);
         assert_eq!(report.findings[0].severity, Severity::Warning);
         assert_eq!(report.findings[0].code, "firewall.none_active");
+
+        let mut container_report = DoctorReport::new();
+        evaluate_firewall(
+            &FirewallState::default(),
+            true,
+            Lang::En,
+            &mut container_report,
+        );
+        assert_eq!(container_report.warnings, 0);
+        assert_eq!(container_report.findings[0].severity, Severity::Info);
+        assert_eq!(
+            container_report.findings[0].code,
+            "firewall.container_skipped"
+        );
 
         let mut active_report = DoctorReport::new();
         evaluate_firewall(
@@ -2782,6 +3243,7 @@ mod tests {
                 ufw_active: true,
                 ..Default::default()
             },
+            false,
             Lang::En,
             &mut active_report,
         );
@@ -2827,7 +3289,7 @@ mod tests {
     #[test]
     fn doctor_ru_lang_and_json_output() {
         let mut report = DoctorReport::new();
-        evaluate_firewall(&FirewallState::default(), Lang::Ru, &mut report);
+        evaluate_firewall(&FirewallState::default(), false, Lang::Ru, &mut report);
         let ru_text = report.format_text(Lang::Ru);
         assert!(ru_text.contains("[Warning] [doctor/firewall] firewall.none_active:"));
         assert!(has_cyrillic(&ru_text));
@@ -3121,5 +3583,163 @@ mod tests {
         evaluate_mtu_pmtu(&ok_ifaces, Some(0), Lang::En, &mut r_ok);
         assert!(r_ok.findings.iter().any(|f| f.code == "system.mtu_ok"));
         assert_eq!(r_ok.warnings, 0);
+    }
+
+    #[test]
+    fn evaluate_container_env_and_signals() {
+        assert!(detect_container_from_signals(true, false, None));
+        assert!(detect_container_from_signals(false, true, None));
+        assert!(detect_container_from_signals(
+            false,
+            false,
+            Some("0::/system.slice/docker-abc.scope")
+        ));
+        assert!(detect_container_from_signals(
+            false,
+            false,
+            Some("12:pids:/kubepods/burstable/pod123")
+        ));
+        assert!(detect_container_from_signals(
+            false,
+            false,
+            Some("0::/lxc.payload.ct1")
+        ));
+        assert!(!detect_container_from_signals(
+            false,
+            false,
+            Some("0::/init.scope")
+        ));
+        assert!(!detect_container_from_signals(false, false, None));
+
+        let mut r_host = DoctorReport::new();
+        evaluate_container_env(false, Lang::En, &mut r_host);
+        assert!(r_host.findings.is_empty());
+
+        let mut r_cont = DoctorReport::new();
+        evaluate_container_env(true, Lang::En, &mut r_cont);
+        assert_eq!(r_cont.infos, 1);
+        assert_eq!(r_cont.findings[0].code, "system.container_env");
+        assert!(!has_cyrillic(&r_cont.findings[0].message));
+
+        let mut r_cont_ru = DoctorReport::new();
+        evaluate_container_env(true, Lang::Ru, &mut r_cont_ru);
+        assert_eq!(r_cont_ru.infos, 1);
+        assert!(has_cyrillic(&r_cont_ru.findings[0].message));
+    }
+
+    #[test]
+    fn evaluate_outbound_ports_unrestricted_rf_only_and_offline() {
+        // 1. All open, unrestricted
+        let unrestricted = OutboundPortMatrix {
+            ports: vec![
+                PortProbeResult {
+                    port: 443,
+                    label: "HTTPS",
+                    is_uncommon: false,
+                    reachable_targets: vec!["cloudflare.com".into(), "ya.ru".into()],
+                    total_targets: 6,
+                },
+                PortProbeResult {
+                    port: 8443,
+                    label: "alt HTTPS",
+                    is_uncommon: true,
+                    reachable_targets: vec!["1.1.1.1".into()],
+                    total_targets: 3,
+                },
+            ],
+            rf_443_reachable: true,
+            global_443_reachable: true,
+        };
+        let mut r_open = DoctorReport::new();
+        evaluate_outbound_ports(&unrestricted, Lang::En, &mut r_open);
+        assert_eq!(r_open.errors, 0);
+        assert_eq!(r_open.warnings, 0);
+        assert!(
+            r_open
+                .findings
+                .iter()
+                .any(|f| f.code == "network.port_443_open")
+        );
+        assert!(
+            r_open
+                .findings
+                .iter()
+                .any(|f| f.code == "network.port_8443_open")
+        );
+        assert!(
+            r_open
+                .findings
+                .iter()
+                .any(|f| f.code == "network.egress_uncommon_open")
+        );
+        assert!(
+            r_open
+                .findings
+                .iter()
+                .any(|f| f.code == "network.reachability_unrestricted")
+        );
+
+        // 2. RF-only + uncommon ports blocked by egress firewall
+        let rf_only = OutboundPortMatrix {
+            ports: vec![
+                PortProbeResult {
+                    port: 443,
+                    label: "HTTPS",
+                    is_uncommon: false,
+                    reachable_targets: vec!["ya.ru".into()],
+                    total_targets: 6,
+                },
+                PortProbeResult {
+                    port: 2053,
+                    label: "CF alt TLS",
+                    is_uncommon: true,
+                    reachable_targets: vec![],
+                    total_targets: 3,
+                },
+            ],
+            rf_443_reachable: true,
+            global_443_reachable: false,
+        };
+        let mut r_rf = DoctorReport::new();
+        evaluate_outbound_ports(&rf_only, Lang::Ru, &mut r_rf);
+        assert_eq!(r_rf.errors, 0);
+        assert_eq!(r_rf.warnings, 3); // port 2053 blocked + egress_uncommon_blocked + rf_only
+        assert!(
+            r_rf.findings
+                .iter()
+                .any(|f| f.code == "network.port_2053_blocked" && f.severity == Severity::Warning)
+        );
+        assert!(r_rf.findings.iter().any(|f| {
+            f.code == "network.egress_uncommon_blocked" && f.severity == Severity::Warning
+        }));
+        assert!(
+            r_rf.findings.iter().any(
+                |f| f.code == "network.reachability_rf_only" && f.severity == Severity::Warning
+            )
+        );
+        assert!(has_cyrillic(&r_rf.format_text(Lang::Ru)));
+
+        // 3. Offline (nothing reachable)
+        let offline = OutboundPortMatrix {
+            ports: vec![PortProbeResult {
+                port: 443,
+                label: "HTTPS",
+                is_uncommon: false,
+                reachable_targets: vec![],
+                total_targets: 6,
+            }],
+            rf_443_reachable: false,
+            global_443_reachable: false,
+        };
+        let mut r_off = DoctorReport::new();
+        evaluate_outbound_ports(&offline, Lang::En, &mut r_off);
+        assert_eq!(r_off.errors, 1);
+        assert_eq!(r_off.warnings, 1);
+        assert!(
+            r_off
+                .findings
+                .iter()
+                .any(|f| f.code == "network.reachability_offline" && f.severity == Severity::Error)
+        );
     }
 }
