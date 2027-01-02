@@ -17,7 +17,11 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::{Buf, Bytes, BytesMut};
 use h2::{RecvStream, SendStream, server::SendResponse};
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, REFERER};
+use http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
+    CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, ORIGIN, REFERER,
+};
 use http::request::Parts;
 use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
@@ -33,6 +37,12 @@ use crate::bdp;
 use crate::xhttp_config::{Config, Place};
 
 const CHUNK: usize = 64 * 1024;
+/// Ping-pong slab reservation for `Stream::outgoing` (`>= 2 * CHUNK`), letting
+/// `BytesMut::reserve` reclaim the slab in-place once the prior chunk is flushed.
+const OUTGOING_SLAB: usize = 2 * CHUNK;
+/// Per-session credit quantum borrowed from / returned to the global budget.
+const LOCAL_CREDIT_QUANTUM: usize = 256 * 1024;
+const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 const IDLE: Duration = Duration::from_secs(120);
 /// A session without a download request is forgotten after this.
 const SESSION_TTL: Duration = Duration::from_secs(30);
@@ -142,8 +152,14 @@ type ProcessBudget = ByteBudget;
 /// process-wide budget, guarding `Notify::notify_waiters()` behind an atomic
 /// waiter count so uncontended releases never touch `Notify`'s internal state
 /// and per-session stalls never wake unrelated sessions.
+///
+/// Cache-line padded (`align(128)`) with `bytes` isolated on its own cache line
+/// so read-only checks of `limit` / `waiters` never false-share with atomic
+/// updates to `bytes` on either 64-byte (x86_64) or 128-byte (ARM64) CPUs.
+#[repr(C, align(128))]
 struct ByteBudget {
     bytes: AtomicUsize,
+    _pad_bytes: [u8; 128 - std::mem::size_of::<AtomicUsize>()],
     limit: usize,
     waiters: AtomicUsize,
     freed: tokio::sync::Notify,
@@ -157,6 +173,7 @@ impl ByteBudget {
     fn with_limit(limit: usize) -> Self {
         Self {
             bytes: AtomicUsize::new(0),
+            _pad_bytes: [0; 128 - std::mem::size_of::<AtomicUsize>()],
             limit,
             waiters: AtomicUsize::new(0),
             freed: tokio::sync::Notify::new(),
@@ -179,16 +196,134 @@ impl ByteBudget {
             .is_ok()
     }
 
-    fn release(&self, amount: usize) {
+    /// Releases `amount` bytes and returns `true` when the counter drained to 0.
+    fn release(&self, amount: usize) -> bool {
         if amount == 0 {
-            return;
+            return false;
         }
         // `SeqCst` pairs with the waiter's `SeqCst` increment of `waiters` and
         // `SeqCst` re-check of `bytes`, preventing Store-Load reordering on ARM64
         // so a waiter cannot sleep past a release.
-        self.bytes.fetch_sub(amount, SeqCst);
+        let prev = self.bytes.fetch_sub(amount, SeqCst);
         if self.waiters.load(SeqCst) > 0 {
             self.freed.notify_waiters();
+        }
+        prev == amount
+    }
+}
+
+/// Per-session local credit cache backed by the shared [`ProcessBudget`].
+/// Borrows and returns [`LOCAL_CREDIT_QUANTUM`] (256 KiB) quanta from `global`,
+/// falling back to exact amounts when remaining global capacity is smaller than
+/// a quantum so small/near-full budgets never falsely fail. Unused local credit
+/// is returned on session drain, global contention, or session drop.
+struct SessionCredit {
+    global: Arc<ProcessBudget>,
+    local: AtomicUsize,
+}
+
+impl SessionCredit {
+    fn new(global: Arc<ProcessBudget>) -> Self {
+        Self {
+            global,
+            local: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn local_available(&self) -> usize {
+        self.local.load(Acquire)
+    }
+
+    fn try_reserve(&self, amount: usize) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        // Fast path: satisfy completely from session-local credit without any
+        // global atomic RMW.
+        if self
+            .local
+            .try_update(AcqRel, Relaxed, |avail| avail.checked_sub(amount))
+            .is_ok()
+        {
+            return true;
+        }
+        // Slow path: combine any partial local credit with a global borrow.
+        let taken = self.local.swap(0, AcqRel);
+        if taken >= amount {
+            let excess = taken - amount;
+            if excess > 0 {
+                self.local.fetch_add(excess, AcqRel);
+            }
+            return true;
+        }
+        let need = amount - taken;
+        // Borrow a 256 KiB quantum when the global budget is large enough and
+        // uncontended; fall back to exact `need` when remaining global budget
+        // is smaller than a quantum (or under global contention).
+        if self.global.limit >= LOCAL_CREDIT_QUANTUM
+            && need < LOCAL_CREDIT_QUANTUM
+            && self.global.waiters.load(Relaxed) == 0
+            && self
+                .global
+                .try_reserve(LOCAL_CREDIT_QUANTUM, self.global.limit)
+        {
+            self.local.fetch_add(LOCAL_CREDIT_QUANTUM - need, AcqRel);
+            return true;
+        }
+        if self.global.try_reserve(need, self.global.limit) {
+            return true;
+        }
+        // Failed to reserve `need`; return any `taken` local credit back to
+        // `global` so stalled sessions never hoard credit.
+        if taken > 0 {
+            self.global.release(taken);
+        }
+        false
+    }
+
+    fn release(&self, amount: usize, session_drained: bool) {
+        if amount == 0 {
+            return;
+        }
+        if self.global.limit < LOCAL_CREDIT_QUANTUM
+            || session_drained
+            || self.global.waiters.load(SeqCst) > 0
+        {
+            let cached = self.local.swap(0, AcqRel);
+            self.global.release(amount + cached);
+            return;
+        }
+        let prev = self.local.fetch_add(amount, SeqCst);
+        let now = prev + amount;
+        // Re-check global waiters after `SeqCst` update so a waiter that
+        // registered concurrently is never starved behind locally cached credit.
+        if self.global.waiters.load(SeqCst) > 0 {
+            self.drain_local();
+            return;
+        }
+        if now >= 2 * LOCAL_CREDIT_QUANTUM
+            && let Ok(before) = self.local.try_update(AcqRel, Relaxed, |avail| {
+                (avail >= 2 * LOCAL_CREDIT_QUANTUM).then_some(LOCAL_CREDIT_QUANTUM)
+            })
+        {
+            self.global.release(before - LOCAL_CREDIT_QUANTUM);
+        }
+    }
+
+    fn drain_local(&self) {
+        let cached = self.local.swap(0, AcqRel);
+        if cached > 0 {
+            self.global.release(cached);
+        }
+    }
+}
+
+impl Drop for SessionCredit {
+    fn drop(&mut self) {
+        let cached = *self.local.get_mut();
+        if cached > 0 {
+            self.global.release(cached);
         }
     }
 }
@@ -218,14 +353,14 @@ enum ReserveOutcome {
 
 fn try_reserve_pair(
     session: &ByteBudget,
-    global: &ProcessBudget,
+    credit: &SessionCredit,
     amount: usize,
     session_limit: usize,
 ) -> ReserveOutcome {
     if !session.try_reserve(amount, session_limit) {
         return ReserveOutcome::SessionFull;
     }
-    if global.try_reserve(amount, global.limit) {
+    if credit.try_reserve(amount) {
         return ReserveOutcome::Reserved;
     }
     session.release(amount);
@@ -240,7 +375,7 @@ fn try_reserve_pair(
 struct BudgetedBytes {
     bytes: Bytes,
     len: usize,
-    global: Arc<ProcessBudget>,
+    credit: Arc<SessionCredit>,
     session: Arc<ByteBudget>,
 }
 
@@ -249,7 +384,7 @@ impl BudgetedBytes {
         Self {
             bytes: Bytes::new(),
             len: 0,
-            global: session.global_budget.clone(),
+            credit: session.credit.clone(),
             session: session.buffered_bytes.clone(),
         }
     }
@@ -259,8 +394,8 @@ impl BudgetedBytes {
         let excess = self.len.saturating_sub(actual);
         self.len = actual;
         if excess > 0 {
-            self.session.release(excess);
-            self.global.release(excess);
+            let drained = self.session.release(excess);
+            self.credit.release(excess, drained);
         }
     }
 }
@@ -281,7 +416,7 @@ async fn reserve_budget(
     loop {
         let wait_session = match try_reserve_pair(
             &reservation.session,
-            &reservation.global,
+            &reservation.credit,
             amount,
             session_limit,
         ) {
@@ -295,7 +430,7 @@ async fn reserve_budget(
         let wait_on = if wait_session {
             &reservation.session
         } else {
-            &reservation.global
+            &reservation.credit.global
         };
         // Register the `Notify` waiter BEFORE incrementing `waiters` (SeqCst)
         // and re-checking `bytes` (SeqCst), so any concurrent `release()` either
@@ -307,7 +442,7 @@ async fn reserve_budget(
             let _guard = WaiterGuard::new(wait_on);
             match try_reserve_pair(
                 &reservation.session,
-                &reservation.global,
+                &reservation.credit,
                 amount,
                 session_limit,
             ) {
@@ -338,8 +473,8 @@ async fn reserve_budget(
 impl Drop for BudgetedBytes {
     fn drop(&mut self) {
         if self.len > 0 {
-            self.session.release(self.len);
-            self.global.release(self.len);
+            let drained = self.session.release(self.len);
+            self.credit.release(self.len, drained);
         }
     }
 }
@@ -369,7 +504,13 @@ struct Session {
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
     buffered_bytes: Arc<ByteBudget>,
-    global_budget: Arc<ProcessBudget>,
+    credit: Arc<SessionCredit>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.credit.drain_local();
+    }
 }
 
 impl Settings {
@@ -404,7 +545,7 @@ impl Settings {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(ByteBudget::new()),
-            global_budget: self.store.budget.clone(),
+            credit: Arc::new(SessionCredit::new(self.store.budget.clone())),
         });
         sessions.insert(id.to_owned(), session.clone());
         drop(sessions);
@@ -562,9 +703,7 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
         return Refuse(StatusCode::NOT_FOUND);
     }
     if request.method == Method::OPTIONS
-        && request
-            .headers
-            .contains_key("access-control-request-method")
+        && request.headers.contains_key(ACCESS_CONTROL_REQUEST_METHOD)
     {
         return Preflight;
     }
@@ -606,7 +745,7 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
 fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::response::Builder {
     let origin = request.headers.get(ORIGIN).cloned();
     let mut response = Response::builder().status(status).header(
-        "access-control-allow-origin",
+        ACCESS_CONTROL_ALLOW_ORIGIN,
         origin.unwrap_or_else(|| HeaderValue::from_static("*")),
     );
     if [
@@ -617,10 +756,13 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
     ]
     .contains(&Place::Cookie)
     {
-        response = response.header("access-control-allow-credentials", "true");
+        response = response.header(
+            ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
     }
     if request.method == Method::OPTIONS {
-        let asked = |name: &str| {
+        let asked = |name: &HeaderName| {
             request
                 .headers
                 .get(name)
@@ -629,12 +771,12 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
         };
         response = response
             .header(
-                "access-control-allow-methods",
-                asked("access-control-request-method"),
+                ACCESS_CONTROL_ALLOW_METHODS,
+                asked(&ACCESS_CONTROL_REQUEST_METHOD),
             )
             .header(
-                "access-control-allow-headers",
-                asked("access-control-request-headers"),
+                ACCESS_CONTROL_ALLOW_HEADERS,
+                asked(&ACCESS_CONTROL_REQUEST_HEADERS),
             );
     }
     if let Some((name, value)) = config.response_padding_header() {
@@ -646,8 +788,8 @@ fn base_headers(config: &Config, request: &Parts, status: StatusCode) -> http::r
 /// Keeps proxies from buffering or caching a streamed response.
 fn unbuffered(response: http::response::Builder) -> http::response::Builder {
     response
-        .header(CACHE_CONTROL, "no-store")
-        .header("x-accel-buffering", "no")
+        .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .header(X_ACCEL_BUFFERING, HeaderValue::from_static("no"))
 }
 
 fn download_headers(config: &Config, response: http::response::Builder) -> http::response::Builder {
@@ -655,7 +797,7 @@ fn download_headers(config: &Config, response: http::response::Builder) -> http:
     if config.no_sse_header {
         response
     } else {
-        response.header(CONTENT_TYPE, "text/event-stream")
+        response.header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
     }
 }
 
@@ -911,6 +1053,13 @@ impl AsyncRead for Stream {
     }
 }
 
+#[inline]
+fn ensure_outgoing_slab(outgoing: &mut BytesMut, needed: usize) {
+    if outgoing.capacity() < needed {
+        outgoing.reserve(OUTGOING_SLAB.max(needed));
+    }
+}
+
 impl AsyncWrite for Stream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -939,6 +1088,7 @@ impl AsyncWrite for Stream {
                     }
                 }
                 let length = buffer.len().min(CHUNK);
+                ensure_outgoing_slab(&mut stream.outgoing, length);
                 stream.outgoing.extend_from_slice(&buffer[..length]);
                 sender
                     .send_item(stream.outgoing.split().freeze())
@@ -948,21 +1098,28 @@ impl AsyncWrite for Stream {
             Sink::H2(send) => send,
         };
         let requested = buffer.len().min(CHUNK);
-        send.reserve_capacity(requested);
-        while send.capacity() == 0 {
+        let mut cap = send.capacity();
+        if cap < requested {
+            send.reserve_capacity(requested);
+            cap = send.capacity();
+        }
+        while cap == 0 {
             stream.writing = true;
             match send.poll_capacity(cx) {
-                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Ok(n))) => cap = n,
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(io::Error::other(error))),
                 Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 Poll::Pending => {
-                    stream.outgoing = BytesMut::new();
+                    if stream.outgoing.capacity() != 0 {
+                        stream.outgoing = BytesMut::new();
+                    }
                     return Poll::Pending;
                 }
             }
         }
         stream.writing = false;
-        let length = send.capacity().min(requested);
+        let length = cap.min(requested);
+        ensure_outgoing_slab(&mut stream.outgoing, length);
         stream.outgoing.extend_from_slice(&buffer[..length]);
         send.send_data(stream.outgoing.split().freeze(), false)
             .map_err(io::Error::other)?;
@@ -1405,7 +1562,7 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             .await?;
             let mut response = status(code);
             if uncached {
-                response = response.header(CACHE_CONTROL, "no-store");
+                response = response.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
             reply.send_response(response.body(())?, true)?;
             Ok(())
@@ -1566,7 +1723,7 @@ where
                 receive_packet(config, &parts.headers, declared, body, &session, seq).await?;
             let mut response = status(code);
             if uncached {
-                response = response.header(CACHE_CONTROL, "no-store");
+                response = response.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
             Ok(response.body(Reply::empty())?)
         }
@@ -1917,12 +2074,13 @@ mod window_tests {
             stream: None,
         };
         let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
+        let credit = Arc::new(SessionCredit::new(global));
         let session = Arc::new(ByteBudget::new());
         for seq in 0..3u64 {
             let data = BudgetedBytes {
                 bytes: Bytes::from(vec![seq as u8; 1000]),
                 len: 0,
-                global: global.clone(),
+                credit: credit.clone(),
                 session: session.clone(),
             };
             packets.send(Packet::Data(seq, data)).await.unwrap();
@@ -1955,7 +2113,7 @@ mod window_tests {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(ByteBudget::new()),
-            global_budget: budget.clone(),
+            credit: Arc::new(SessionCredit::new(budget.clone())),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let mut reserved = BudgetedBytes::reservation(&session);
@@ -1963,12 +2121,16 @@ mod window_tests {
         assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
         assert_eq!(reserved.len, 250);
         assert_eq!(session.buffered_bytes.used(), 250);
-        assert_eq!(budget.used(), 250);
+        // Large global budget borrows a single 256 KiB quantum for the session.
+        assert_eq!(budget.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(budget.used() - session.credit.local_available(), 250);
         reserved.release_excess(120);
         assert_eq!(session.buffered_bytes.used(), 120);
-        assert_eq!(budget.used(), 120);
+        assert_eq!(budget.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(budget.used() - session.credit.local_available(), 120);
         drop(reserved);
         assert_eq!(session.buffered_bytes.used(), 0);
+        assert_eq!(session.credit.local_available(), 0);
         assert_eq!(budget.used(), 0);
 
         // A full global budget refuses new reservations without charging the
@@ -2003,7 +2165,7 @@ mod window_tests {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(ByteBudget::new()),
-            global_budget: global.clone(),
+            credit: Arc::new(SessionCredit::new(global.clone())),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut held = BudgetedBytes::reservation(&session);
@@ -2086,6 +2248,7 @@ mod window_tests {
         );
 
         let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
+        let credit = Arc::new(SessionCredit::new(global));
         let sess = Arc::new(ByteBudget::new());
         packets
             .send(Packet::Data(
@@ -2093,7 +2256,7 @@ mod window_tests {
                 BudgetedBytes {
                     bytes: Bytes::from_static(b"hello"),
                     len: 0,
-                    global: global.clone(),
+                    credit: credit.clone(),
                     session: sess.clone(),
                 },
             ))
@@ -2112,7 +2275,7 @@ mod window_tests {
                 BudgetedBytes {
                     bytes: Bytes::from_static(b"world"),
                     len: 0,
-                    global,
+                    credit,
                     session: sess,
                 },
             ))
@@ -2441,5 +2604,80 @@ mod window_tests {
         assert_eq!(budget.used(), 1024);
         drop(fresh);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn byte_budget_is_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<ByteBudget>(), 128);
+        assert!(std::mem::offset_of!(ByteBudget, waiters) >= 128);
+    }
+
+    #[tokio::test]
+    async fn session_credit_quantum_borrowing_and_small_remaining_fallback() {
+        // 1. Large global budget: 16 x 16 KiB reservations are served from a
+        //    single 256 KiB quantum; releasing excess above 2 quanta returns a
+        //    quantum, and draining returns all remaining local credit.
+        let global = Arc::new(ProcessBudget::with_limit(4 * LOCAL_CREDIT_QUANTUM));
+        let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let settings = Arc::new(Settings::with_budget(config, global.clone()));
+        let sess = settings.session("quantum-session").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        let mut batch1 = Vec::new();
+        for _ in 0..16 {
+            let mut r = BudgetedBytes::reservation(&sess);
+            assert!(reserve_budget(&mut r, 16 * 1024, 4 * LOCAL_CREDIT_QUANTUM, deadline).await);
+            batch1.push(r);
+        }
+        assert_eq!(sess.buffered_bytes.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(global.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(sess.credit.local_available(), 0);
+
+        // Borrow two more quanta (total 3 quanta active).
+        let mut batch2 = BudgetedBytes::reservation(&sess);
+        assert!(
+            reserve_budget(
+                &mut batch2,
+                2 * LOCAL_CREDIT_QUANTUM,
+                4 * LOCAL_CREDIT_QUANTUM,
+                deadline
+            )
+            .await
+        );
+        assert_eq!(global.used(), 3 * LOCAL_CREDIT_QUANTUM);
+
+        // Releasing 2 quanta while batch1 is still active trims local credit
+        // back to 1 quantum and returns 1 quantum to global.
+        drop(batch2);
+        assert_eq!(sess.buffered_bytes.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(sess.credit.local_available(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(global.used(), 2 * LOCAL_CREDIT_QUANTUM);
+
+        // Draining the last reservation returns all unused local credit to global.
+        drop(batch1);
+        assert_eq!(sess.buffered_bytes.used(), 0);
+        assert_eq!(sess.credit.local_available(), 0);
+        assert_eq!(global.used(), 0);
+
+        // 2. Remaining global budget < 256 KiB: session B falls back to exact
+        //    amount instead of falsely failing on a full quantum borrow.
+        let tight = Arc::new(ProcessBudget::with_limit(LOCAL_CREDIT_QUANTUM + 32 * 1024));
+        let cfg_tight = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let st_tight = Arc::new(Settings::with_budget(cfg_tight, tight.clone()));
+        let sess_a = st_tight.session("a").unwrap();
+        let sess_b = st_tight.session("b").unwrap();
+
+        let mut hold_a = BudgetedBytes::reservation(&sess_a);
+        assert!(reserve_budget(&mut hold_a, 1024, LOCAL_CREDIT_QUANTUM, deadline).await);
+        assert_eq!(tight.used(), LOCAL_CREDIT_QUANTUM);
+
+        // Only 32 KiB remains in `tight` (< 256 KiB); session B must still succeed!
+        let mut hold_b = BudgetedBytes::reservation(&sess_b);
+        assert!(reserve_budget(&mut hold_b, 32 * 1024, LOCAL_CREDIT_QUANTUM, deadline).await);
+        assert_eq!(tight.used(), LOCAL_CREDIT_QUANTUM + 32 * 1024);
+
+        drop(hold_b);
+        drop(hold_a);
+        assert_eq!(tight.used(), 0);
     }
 }

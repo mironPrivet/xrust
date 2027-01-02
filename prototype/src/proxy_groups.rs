@@ -308,6 +308,11 @@ struct UrlTestState {
     cached_pick: Option<Arc<str>>,
 }
 
+/// Cache-line-padded `AtomicUsize` to isolate write-heavy cursors from
+/// read-mostly sibling fields across 128-byte adjacent-line prefetch pairs.
+#[repr(align(128))]
+struct PaddedUsize(AtomicUsize);
+
 struct GroupState {
     config: ProxyGroupConfig,
     /// Prebuilt expanded candidate members (`config.proxies` + `use_providers`).
@@ -321,7 +326,7 @@ struct GroupState {
     /// Cached `LoadBalance` versioned alive/untested pool.
     lb_pool: RwLock<(u64, Arc<[Arc<str>]>)>,
     /// Round-robin cursor for `LoadBalance`.
-    rr_cursor: AtomicUsize,
+    rr_cursor: PaddedUsize,
 }
 
 /// Manages proxy groups, subscription providers, latency measurements, and
@@ -365,7 +370,7 @@ impl ProxyGroupManager {
                 }),
                 fallback_cache: RwLock::new((0, None)),
                 lb_pool: RwLock::new((0, Arc::from([] as [Arc<str>; 0]))),
-                rr_cursor: AtomicUsize::new(0),
+                rr_cursor: PaddedUsize(AtomicUsize::new(0)),
             };
             if let Some(&idx) = group_index.get(state.config.name.as_str()) {
                 dense_groups[idx] = state;
@@ -647,7 +652,7 @@ impl ProxyGroupManager {
                         return if lb.1.is_empty() {
                             None
                         } else {
-                            let idx = state.rr_cursor.load(Ordering::Relaxed) % lb.1.len();
+                            let idx = state.rr_cursor.0.load(Ordering::Relaxed) % lb.1.len();
                             Some(Arc::clone(&lb.1[idx]))
                         };
                     }
@@ -656,7 +661,7 @@ impl ProxyGroupManager {
                 if pool.is_empty() {
                     None
                 } else {
-                    let idx = state.rr_cursor.load(Ordering::Relaxed) % pool.len();
+                    let idx = state.rr_cursor.0.load(Ordering::Relaxed) % pool.len();
                     Some(Arc::clone(&pool[idx]))
                 }
             }
@@ -797,7 +802,7 @@ impl ProxyGroupManager {
                 if lb.1.is_empty() {
                     return None;
                 }
-                let idx = state.rr_cursor.fetch_add(1, Ordering::Relaxed) % lb.1.len();
+                let idx = state.rr_cursor.0.fetch_add(1, Ordering::Relaxed) % lb.1.len();
                 return Some(Arc::clone(&lb.1[idx]));
             }
         }
@@ -819,7 +824,7 @@ impl ProxyGroupManager {
         if active.is_empty() {
             return None;
         }
-        let idx = state.rr_cursor.fetch_add(1, Ordering::Relaxed) % active.len();
+        let idx = state.rr_cursor.0.fetch_add(1, Ordering::Relaxed) % active.len();
         Some(Arc::clone(&active[idx]))
     }
 
@@ -1173,5 +1178,35 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
         // Refresh clearing all candidates -> resets selected to None.
         mgr.update_provider_nodes("sub", Vec::new()).unwrap();
         assert_eq!(mgr.resolve_arc("PROV_ONLY"), None);
+    }
+
+    #[test]
+    fn load_balance_rr_cursor_is_cache_line_padded() {
+        assert_eq!(std::mem::align_of::<PaddedUsize>(), 128);
+        assert_eq!(std::mem::size_of::<PaddedUsize>(), 128);
+        let mgr = ProxyGroupManager::new(
+            vec![make_group(
+                "LB",
+                ProxyGroupType::LoadBalance,
+                &["a", "b"],
+                0,
+            )],
+            vec![],
+        );
+        let state = &mgr.groups[0];
+        let pool_addr = std::ptr::addr_of!(state.lb_pool) as usize;
+        let pool_end = pool_addr + std::mem::size_of_val(&state.lb_pool) - 1;
+        let cursor_addr = std::ptr::addr_of!(state.rr_cursor) as usize;
+        assert_eq!(cursor_addr % 128, 0);
+        assert_ne!(
+            cursor_addr / 128,
+            pool_addr / 128,
+            "rr_cursor must not share a 128-byte cache line with lb_pool"
+        );
+        assert_ne!(
+            cursor_addr / 128,
+            pool_end / 128,
+            "rr_cursor must not share a 128-byte cache line with lb_pool"
+        );
     }
 }

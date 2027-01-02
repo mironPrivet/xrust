@@ -67,6 +67,8 @@ impl ChromeH2Profile {
     pub const MAX_HEADER_LIST_SIZE: u32 = 262_144;
     /// Chrome `SETTINGS_ENABLE_PUSH` (disabled).
     pub const ENABLE_PUSH: bool = false;
+    /// Local-only per-stream H2 send buffer ceiling (256 KiB; no wire SETTINGS change).
+    pub const MAX_SEND_BUFFER_SIZE: usize = 256 * 1024;
 
     /// Builds an `h2::client::Builder` configured with Chrome's exact HTTP/2 SETTINGS.
     pub fn client_builder() -> h2::client::Builder {
@@ -75,7 +77,8 @@ impl ChromeH2Profile {
             .initial_window_size(Self::INITIAL_WINDOW_SIZE)
             .initial_connection_window_size(Self::INITIAL_CONNECTION_WINDOW_SIZE)
             .max_header_list_size(Self::MAX_HEADER_LIST_SIZE)
-            .enable_push(Self::ENABLE_PUSH);
+            .enable_push(Self::ENABLE_PUSH)
+            .max_send_buffer_size(Self::MAX_SEND_BUFFER_SIZE);
         builder
     }
 
@@ -85,7 +88,8 @@ impl ChromeH2Profile {
         builder
             .initial_window_size(Self::INITIAL_WINDOW_SIZE)
             .initial_connection_window_size(Self::INITIAL_CONNECTION_WINDOW_SIZE)
-            .max_header_list_size(Self::MAX_HEADER_LIST_SIZE);
+            .max_header_list_size(Self::MAX_HEADER_LIST_SIZE)
+            .max_send_buffer_size(Self::MAX_SEND_BUFFER_SIZE);
         builder
     }
 }
@@ -122,7 +126,8 @@ const MIN_PADDING_HEADER_LEN: usize = 16;
 const MAX_PADDING_HEADER_LEN: usize = 48;
 const MAX_ACCEPTED_PADDING_HEADER_LEN: usize = 64;
 const MAX_H3_WRITE_CHUNK: usize = 64 * 1024;
-const H2_OUTGOING_SLAB_CAP: usize = 32 * 1024;
+const H2_OUTGOING_SLAB_CAP: usize = 128 * 1024;
+const H3_OUTGOING_SLAB_CAP: usize = 128 * 1024;
 
 fn default_true() -> bool {
     true
@@ -706,6 +711,44 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
         Poll::Ready(Ok(to_consume))
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+
+        // Drain any previously encoded bytes first.
+        while !this.write_buf.is_empty() {
+            let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.write_buf))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to flush NaiveProxy padded frame",
+                )));
+            }
+            this.write_buf.advance(n);
+        }
+        if !this.codec.needs_send_padding() {
+            if this.write_buf.capacity() > 0 {
+                this.write_buf = BytesMut::new();
+            }
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        }
+
+        let buf = bufs
+            .iter()
+            .find(|b| !b.is_empty())
+            .map_or(&[][..], |b| &b[..]);
+        self.poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        !self.codec.needs_send_padding()
+            && self.write_buf.is_empty()
+            && self.inner.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
         while !this.write_buf.is_empty() {
@@ -849,26 +892,41 @@ impl AsyncWrite for H2BidiStream {
             return Poll::Ready(Ok(0));
         }
 
-        this.send.reserve_capacity(buf.len());
-        match ready!(this.send.poll_capacity(cx)) {
-            Some(Ok(cap)) => {
-                let n = cap.min(buf.len());
-                if this.outgoing.capacity() < n {
-                    this.outgoing.reserve(n.max(H2_OUTGOING_SLAB_CAP));
+        let cap = {
+            let current = this.send.capacity();
+            if current > 0 {
+                current
+            } else {
+                this.send.reserve_capacity(buf.len());
+                let after = this.send.capacity();
+                if after > 0 {
+                    after
+                } else {
+                    match ready!(this.send.poll_capacity(cx)) {
+                        Some(Ok(cap)) => cap,
+                        Some(Err(e)) => {
+                            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                        }
+                        None => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "h2 send stream closed",
+                            )));
+                        }
+                    }
                 }
-                this.outgoing.extend_from_slice(&buf[..n]);
-                let data = this.outgoing.split().freeze();
-                this.send
-                    .send_data(data, false)
-                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-                Poll::Ready(Ok(n))
             }
-            Some(Err(e)) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),
-            None => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2 send stream closed",
-            ))),
+        };
+        let n = cap.min(buf.len());
+        if this.outgoing.capacity() < n {
+            this.outgoing.reserve(n.max(H2_OUTGOING_SLAB_CAP));
         }
+        this.outgoing.extend_from_slice(&buf[..n]);
+        let data = this.outgoing.split().freeze();
+        this.send
+            .send_data(data, false)
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -956,6 +1014,9 @@ enum H3SendState {
 pub struct H3BidiStream {
     recv: H3Recv,
     recv_buf: Bytes,
+    outgoing: BytesMut,
+    pending_err: Option<io::Error>,
+    recv_eof: bool,
     send_state: H3SendState,
     send_fut: ReusableBoxFuture<'static, (H3Send, Result<(), h3::error::StreamError>)>,
 }
@@ -969,6 +1030,9 @@ impl H3BidiStream {
         Self {
             recv: H3Recv::Server(recv),
             recv_buf: Bytes::new(),
+            outgoing: BytesMut::new(),
+            pending_err: None,
+            recv_eof: false,
             send_state: H3SendState::Idle(H3Send::Server(send)),
             send_fut: ReusableBoxFuture::new(std::future::pending()),
         }
@@ -982,6 +1046,9 @@ impl H3BidiStream {
         Self {
             recv: H3Recv::Client(recv),
             recv_buf: Bytes::new(),
+            outgoing: BytesMut::new(),
+            pending_err: None,
+            recv_eof: false,
             send_state: H3SendState::Idle(H3Send::Client(send)),
             send_fut: ReusableBoxFuture::new(std::future::pending()),
         }
@@ -1000,32 +1067,65 @@ impl AsyncRead for H3BidiStream {
             return Poll::Ready(Ok(()));
         }
 
+        if let Some(err) = this.pending_err.take() {
+            return Poll::Ready(Err(err));
+        }
+
+        let mut bytes_read = 0usize;
+
         if !this.recv_buf.is_empty() {
             let to_copy = buf.remaining().min(this.recv_buf.len());
             buf.put_slice(&this.recv_buf.split_to(to_copy));
+            bytes_read += to_copy;
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        if this.recv_eof {
             return Poll::Ready(Ok(()));
         }
 
-        loop {
-            match ready!(this.recv.poll_recv_data(cx)) {
-                Ok(Some(chunk)) => {
+        while buf.remaining() > 0 {
+            match this.recv.poll_recv_data(cx) {
+                Poll::Ready(Ok(Some(chunk))) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     let to_copy = buf.remaining().min(chunk.len());
                     buf.put_slice(&chunk[..to_copy]);
+                    bytes_read += to_copy;
                     if to_copy < chunk.len() {
                         this.recv_buf = chunk.slice(to_copy..);
+                        break;
                     }
+                }
+                Poll::Ready(Ok(None)) => {
+                    this.recv_eof = true;
                     return Poll::Ready(Ok(()));
                 }
-                Ok(None) => return Poll::Ready(Ok(())),
-                Err(e) if e.is_h3_no_error() => return Poll::Ready(Ok(())),
-                Err(e) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                Poll::Ready(Err(e)) if e.is_h3_no_error() => {
+                    this.recv_eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(e)) => {
+                    let err = io::Error::new(io::ErrorKind::BrokenPipe, e);
+                    if bytes_read > 0 {
+                        this.pending_err = Some(err);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => {
+                    if bytes_read > 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
                 }
             }
         }
+
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1045,6 +1145,7 @@ impl AsyncWrite for H3BidiStream {
                     Ok(()) => this.send_state = H3SendState::Idle(send),
                     Err(e) => {
                         this.send_state = H3SendState::Closed;
+                        this.outgoing = BytesMut::new();
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                     }
                 }
@@ -1063,7 +1164,11 @@ impl AsyncWrite for H3BidiStream {
         }
 
         let n = buf.len().min(MAX_H3_WRITE_CHUNK);
-        let data = Bytes::copy_from_slice(&buf[..n]);
+        if this.outgoing.capacity() < n {
+            this.outgoing.reserve(n.max(H3_OUTGOING_SLAB_CAP));
+        }
+        this.outgoing.extend_from_slice(&buf[..n]);
+        let data = this.outgoing.split().freeze();
         let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
             H3SendState::Idle(send) => send,
             _ => unreachable!(),
@@ -1079,6 +1184,7 @@ impl AsyncWrite for H3BidiStream {
             }
             Poll::Ready((_, Err(e))) => {
                 this.send_state = H3SendState::Closed;
+                this.outgoing = BytesMut::new();
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
             }
             Poll::Pending => {
@@ -1100,6 +1206,7 @@ impl AsyncWrite for H3BidiStream {
                     }
                     Err(e) => {
                         this.send_state = H3SendState::Closed;
+                        this.outgoing = BytesMut::new();
                         Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
                     }
                 }
@@ -1107,6 +1214,7 @@ impl AsyncWrite for H3BidiStream {
             H3SendState::Finishing => {
                 let (_send, res) = ready!(this.send_fut.poll(cx));
                 this.send_state = H3SendState::Closed;
+                this.outgoing = BytesMut::new();
                 match res {
                     Ok(()) => Poll::Ready(Ok(())),
                     Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),
@@ -1126,6 +1234,7 @@ impl AsyncWrite for H3BidiStream {
                         Ok(()) => this.send_state = H3SendState::Idle(send),
                         Err(e) => {
                             this.send_state = H3SendState::Closed;
+                            this.outgoing = BytesMut::new();
                             return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                         }
                     }
@@ -1135,18 +1244,23 @@ impl AsyncWrite for H3BidiStream {
                         H3SendState::Idle(send) => send,
                         _ => unreachable!(),
                     };
+                    this.outgoing = BytesMut::new();
                     this.send_fut.set(drive_h3_send(send, None));
                     this.send_state = H3SendState::Finishing;
                 }
                 H3SendState::Finishing => {
                     let (_send, res) = ready!(this.send_fut.poll(cx));
                     this.send_state = H3SendState::Closed;
+                    this.outgoing = BytesMut::new();
                     return match res {
                         Ok(()) => Poll::Ready(Ok(())),
                         Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),
                     };
                 }
-                H3SendState::Closed => return Poll::Ready(Ok(())),
+                H3SendState::Closed => {
+                    this.outgoing = BytesMut::new();
+                    return Poll::Ready(Ok(()));
+                }
             }
         }
     }
@@ -1800,6 +1914,7 @@ mod tests {
         assert_eq!(ChromeH2Profile::INITIAL_CONNECTION_WINDOW_SIZE, 15_663_105);
         assert_eq!(ChromeH2Profile::MAX_HEADER_LIST_SIZE, 262_144);
         assert!(!ChromeH2Profile::ENABLE_PUSH);
+        assert_eq!(ChromeH2Profile::MAX_SEND_BUFFER_SIZE, 256 * 1024);
 
         let _client_builder = ChromeH2Profile::client_builder();
         let _server_builder = ChromeH2Profile::server_builder();
@@ -1985,5 +2100,81 @@ mod tests {
         let mut all_wire = Vec::new();
         b_r.read_to_end(&mut all_wire).await.unwrap();
         assert!(all_wire.ends_with(b"post8"));
+    }
+
+    #[tokio::test]
+    async fn padded_stream_forwards_vectored_writes_after_frame_8() {
+        #[derive(Default)]
+        struct VectoredSink {
+            bytes: Vec<u8>,
+            vectored_calls: usize,
+        }
+
+        impl AsyncWrite for VectoredSink {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.bytes.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls += 1;
+                let mut total = 0;
+                for b in bufs {
+                    self.bytes.extend_from_slice(b);
+                    total += b.len();
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut padded = NaivePaddedStream::new(VectoredSink::default(), true);
+        assert!(!padded.is_write_vectored());
+
+        // First 8 writes fall back to single-buffer padded writes.
+        for i in 0..MAX_PADDED_FRAMES {
+            let part = format!("f{i}");
+            let slices = [io::IoSlice::new(b""), io::IoSlice::new(part.as_bytes())];
+            let n = padded.write_vectored(&slices).await.unwrap();
+            assert_eq!(n, part.len());
+        }
+        assert_eq!(padded.get_ref().vectored_calls, 0);
+        assert!(padded.is_write_vectored());
+
+        // Once the initial 8 frames complete, vectored writes forward directly.
+        let slices = [
+            io::IoSlice::new(b"hello-"),
+            io::IoSlice::new(b"vectored-"),
+            io::IoSlice::new(b"tail"),
+        ];
+        let n = padded.write_vectored(&slices).await.unwrap();
+        assert_eq!(n, b"hello-vectored-tail".len());
+        assert_eq!(padded.get_ref().vectored_calls, 1);
+
+        // Verify the entire wire stream decodes cleanly back to the original payloads.
+        let mut wire = BytesMut::from(padded.into_inner().bytes.as_slice());
+        let mut dec = NaivePaddingCodec::new(true);
+        let mut plain = BytesMut::new();
+        dec.decode(&mut wire, &mut plain).unwrap();
+        assert_eq!(plain.as_ref(), b"f0f1f2f3f4f5f6f7hello-vectored-tail");
     }
 }

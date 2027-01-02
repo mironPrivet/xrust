@@ -8,6 +8,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -116,16 +117,62 @@ struct Config {
     reduce_on_increase: bool,
 }
 
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+const MAX_FAST_RATE_BYTES: u64 = u64::MAX / NANOS_PER_SEC;
+const PACKETS_SHRINK_THRESHOLD: usize = 8192;
+const PACKETS_SHRINK_LEN_LIMIT: usize = 1024;
+const PACKETS_SHRINK_TARGET: usize = 4096;
+
 /// Bytes per second.
+#[inline]
 fn rate(bytes: u64, over: Duration) -> u64 {
-    match over.as_nanos() {
-        0 => u64::MAX,
-        nanos => (u128::from(bytes) * 1_000_000_000 / nanos).min(u128::from(u64::MAX)) as u64,
+    let nanos = over.as_nanos();
+    if nanos == 0 {
+        return u64::MAX;
     }
+    if bytes <= MAX_FAST_RATE_BYTES {
+        if nanos <= u128::from(u64::MAX) {
+            return (bytes * NANOS_PER_SEC) / (nanos as u64);
+        }
+        return 0;
+    }
+    (u128::from(bytes) * u128::from(NANOS_PER_SEC) / nanos).min(u128::from(u64::MAX)) as u64
 }
 
+#[inline]
 fn bytes_in(rate: u64, time: Duration) -> u64 {
-    (u128::from(rate) * time.as_nanos() / 1_000_000_000).min(u128::from(u64::MAX)) as u64
+    let nanos = time.as_nanos();
+    if let Ok(nanos64) = u64::try_from(nanos)
+        && let Some(prod) = rate.checked_mul(nanos64)
+    {
+        return prod / NANOS_PER_SEC;
+    }
+    (u128::from(rate).saturating_mul(nanos) / u128::from(NANOS_PER_SEC)).min(u128::from(u64::MAX))
+        as u64
+}
+
+/// Lightweight SplitMix64 PRNG for non-cryptographic BBR phase jitter.
+#[derive(Clone, Copy)]
+struct FastRng(u64);
+
+impl FastRng {
+    fn seeded() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let addr = (&n as *const u64 as usize) as u64;
+        let mut rng = Self(n ^ addr.rotate_left(17));
+        rng.next_u64();
+        rng
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
 }
 
 trait Ranked: Copy + Default {
@@ -304,6 +351,9 @@ impl Packets {
         // A huge gap (ack-only packets use numbers too) would allocate a slot for each.
         if index > 4 * MAX_WINDOW_PACKETS as usize {
             self.slots.clear();
+            if self.slots.capacity() > PACKETS_SHRINK_THRESHOLD {
+                self.slots.shrink_to(PACKETS_SHRINK_TARGET);
+            }
             self.first = number;
             index = 0;
         }
@@ -320,9 +370,19 @@ impl Packets {
 
     /// Forgets everything below `number`.
     fn remove_up_to(&mut self, number: u64) {
-        while self.first < number && !self.slots.is_empty() {
-            self.slots.pop_front();
-            self.first += 1;
+        let Some(diff) = number.checked_sub(self.first) else {
+            return;
+        };
+        let count = usize::try_from(diff).map_or(self.slots.len(), |d| d.min(self.slots.len()));
+        if count == 0 {
+            return;
+        }
+        self.slots.drain(..count);
+        self.first += count as u64;
+        if self.slots.capacity() > PACKETS_SHRINK_THRESHOLD
+            && self.slots.len() < PACKETS_SHRINK_LEN_LIMIT
+        {
+            self.slots.shrink_to(PACKETS_SHRINK_TARGET);
         }
     }
 }
@@ -388,18 +448,22 @@ impl Sampler {
         }
     }
 
-    fn recent_ack(&mut self, now: Instant) {
+    fn record_recent_ack(recent: &mut [Option<AckPoint>; 2], now: Instant, total_acked: u64) {
         let point = AckPoint {
             at: now,
-            total_acked: self.total_acked,
+            total_acked,
         };
-        match self.recent[1] {
+        match recent[1] {
             Some(last) if now > last.at => {
-                self.recent[0] = Some(last);
-                self.recent[1] = Some(point);
+                recent[0] = Some(last);
+                recent[1] = Some(point);
             }
-            _ => self.recent[1] = Some(point),
+            _ => recent[1] = Some(point),
         }
+    }
+
+    fn recent_ack(&mut self, now: Instant) {
+        Self::record_recent_ack(&mut self.recent, now, self.total_acked);
     }
 
     fn less_recent_ack(&self) -> Option<AckPoint> {
@@ -446,29 +510,31 @@ impl Sampler {
     }
 
     /// The point a rate sample starts from: the last one not past `total_acked`.
-    fn choose_start(&mut self, total_acked: u64) -> Option<AckPoint> {
-        if self.candidates.is_empty() {
+    fn choose_start_from(
+        candidates: &mut VecDeque<AckPoint>,
+        total_acked: u64,
+    ) -> Option<AckPoint> {
+        if candidates.is_empty() {
             return None;
         }
-        let past = self
-            .candidates
+        let past = candidates
             .iter()
             .skip(1)
             .position(|p| p.total_acked > total_acked);
-        let index = past.unwrap_or(self.candidates.len() - 1);
-        self.candidates.drain(..index);
-        self.candidates.front().copied()
+        let index = past.unwrap_or(candidates.len() - 1);
+        candidates.drain(..index);
+        candidates.front().copied()
     }
 
     /// The bandwidth, RTT and send state an acknowledged packet witnesses.
     fn acked(&mut self, now: Instant, number: u64) -> Option<(u64, Duration, SendState)> {
-        let packet = *self.packets.get(number)?;
+        let packet = self.packets.get(number)?;
         self.total_acked += packet.size;
         self.total_sent_at_last_acked = packet.state.total_sent;
         self.last_acked_sent = Some(packet.sent);
         self.last_acked_at = now;
         if self.avoid_overestimate {
-            self.recent_ack(now);
+            Self::record_recent_ack(&mut self.recent, now, self.total_acked);
         }
         if self.app_limited && self.end_of_app_limited.is_none_or(|end| number > end) {
             self.app_limited = false;
@@ -485,7 +551,7 @@ impl Sampler {
             _ => u64::MAX,
         };
         let start = match self.avoid_overestimate {
-            true => self.choose_start(packet.state.total_acked),
+            true => Self::choose_start_from(&mut self.candidates, packet.state.total_acked),
             false => None,
         }
         .unwrap_or(AckPoint {
@@ -615,6 +681,10 @@ pub struct Bbr {
     /// quinn's view of the path, for the pacer.
     srtt: Duration,
     transport_min_rtt: Option<Duration>,
+    /// Cached result of `compute_pacing_window()`, kept exact across all state updates.
+    cached_pacing_window: u64,
+    /// Lightweight PRNG for ProbeBandwidth phase jitter.
+    rng: FastRng,
     /// What happened since the last event, in the order quinn reported it.
     acked: Vec<u64>,
     lost: Vec<(u64, u64)>,
@@ -626,7 +696,7 @@ impl Bbr {
         let config = profile.config();
         let mtu = u64::from(mtu).min(SEED_DATAGRAM);
         let window = INITIAL_WINDOW_PACKETS * mtu;
-        Self {
+        let mut bbr = Self {
             config,
             mode: Mode::Startup,
             sampler: Sampler::new(now, config),
@@ -660,10 +730,24 @@ impl Bbr {
             in_flight: 0,
             srtt: INITIAL_RTT,
             transport_min_rtt: None,
+            cached_pacing_window: 0,
+            rng: FastRng::seeded(),
             acked: Vec::new(),
             lost: Vec::new(),
             acked_bytes: 0,
-        }
+        };
+        bbr.refresh_pacing_window();
+        bbr
+    }
+
+    #[inline]
+    fn compute_pacing_window(&self) -> u64 {
+        (bytes_in(self.send_rate(), self.srtt) / 5 * 4).max(self.mtu)
+    }
+
+    #[inline]
+    fn refresh_pacing_window(&mut self) {
+        self.cached_pacing_window = self.compute_pacing_window();
     }
 
     fn initial(&self) -> u64 {
@@ -724,9 +808,7 @@ impl Bbr {
         self.mode = Mode::ProbeBandwidth;
         self.window_gain = self.config.window_gain;
         // Any phase but the draining one, which only follows the probing one.
-        let mut random = [0u8; 1];
-        let _ = aws_lc_rs::rand::fill(&mut random);
-        self.cycle = usize::from(random[0]) % (PACING_GAINS.len() - 1);
+        self.cycle = (self.rng.next_u64() as usize) % (PACING_GAINS.len() - 1);
         if self.cycle >= 1 {
             self.cycle += 1;
         }
@@ -1015,6 +1097,27 @@ impl Bbr {
         (self.acked, self.lost) = (acked, lost);
         self.acked.clear();
         self.lost.clear();
+        self.refresh_pacing_window();
+    }
+
+    fn update_rtt_and_event(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        srtt: Duration,
+        min_rtt: Duration,
+    ) {
+        let new_min_rtt = Some(min_rtt);
+        let rtt_changed = self.srtt != srtt || self.transport_min_rtt != new_min_rtt;
+        self.srtt = srtt;
+        self.transport_min_rtt = new_min_rtt;
+        if self.acked.is_empty() && self.lost.is_empty() {
+            if rtt_changed {
+                self.refresh_pacing_window();
+            }
+            return;
+        }
+        self.event(now, in_flight);
     }
 }
 
@@ -1037,9 +1140,7 @@ impl Controller for Bbr {
     }
 
     fn on_event_end(&mut self, now: Instant, in_flight: u64, rtt: &RttEstimator) {
-        self.srtt = rtt.get();
-        self.transport_min_rtt = Some(rtt.min());
-        self.event(now, in_flight);
+        self.update_rtt_and_event(now, in_flight, rtt.get(), rtt.min());
     }
 
     fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
@@ -1061,6 +1162,7 @@ impl Controller for Bbr {
             .recovery_window
             .max(self.min_window())
             .min(self.max_window());
+        self.refresh_pacing_window();
     }
 
     fn window(&self) -> u64 {
@@ -1068,8 +1170,9 @@ impl Controller for Bbr {
     }
 
     /// quinn paces 1.25 of this per smoothed round trip.
+    #[inline]
     fn pacing_window(&self) -> u64 {
-        (bytes_in(self.send_rate(), self.srtt) / 5 * 4).max(self.mtu)
+        self.cached_pacing_window
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -1245,5 +1348,232 @@ mod tests {
         assert_eq!(Profile::parse("").unwrap(), Profile::Standard);
         assert_eq!(Profile::parse("Aggressive").unwrap(), Profile::Aggressive);
         assert!(Profile::parse("fast").is_err());
+    }
+
+    #[test]
+    fn rate_fast_path_matches_u128_reference() {
+        fn rate_u128(bytes: u64, over: Duration) -> u64 {
+            match over.as_nanos() {
+                0 => u64::MAX,
+                nanos => {
+                    (u128::from(bytes) * 1_000_000_000 / nanos).min(u128::from(u64::MAX)) as u64
+                }
+            }
+        }
+        fn bytes_in_u128(rate: u64, time: Duration) -> u64 {
+            (u128::from(rate).saturating_mul(time.as_nanos()) / 1_000_000_000)
+                .min(u128::from(u64::MAX)) as u64
+        }
+
+        let bytes_cases = [
+            0u64,
+            1,
+            2,
+            1200,
+            65_536,
+            1_000_000,
+            12_500_000,
+            MAX_FAST_RATE_BYTES - 2,
+            MAX_FAST_RATE_BYTES - 1,
+            MAX_FAST_RATE_BYTES,
+            MAX_FAST_RATE_BYTES + 1,
+            MAX_FAST_RATE_BYTES + 2,
+            u64::MAX / 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let duration_cases = [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_nanos(2),
+            Duration::from_nanos(7),
+            Duration::from_micros(1),
+            Duration::from_micros(200),
+            Duration::from_millis(60),
+            Duration::from_nanos(999_999_999),
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            Duration::from_nanos(u64::MAX),
+            Duration::from_secs(u64::MAX / 1_000_000_000 + 1),
+            Duration::from_secs(u64::MAX / 2),
+        ];
+
+        for &bytes in &bytes_cases {
+            for &over in &duration_cases {
+                assert_eq!(
+                    rate(bytes, over),
+                    rate_u128(bytes, over),
+                    "rate mismatch for bytes={bytes}, over={over:?}"
+                );
+                assert_eq!(
+                    bytes_in(bytes, over),
+                    bytes_in_u128(bytes, over),
+                    "bytes_in mismatch for rate={bytes}, over={over:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_pacing_window_matches_uncached_across_transitions() {
+        let start = Instant::now();
+        for profile in [
+            Profile::Conservative,
+            Profile::Standard,
+            Profile::Aggressive,
+        ] {
+            let mut bbr = Bbr::new(start, 1200, profile);
+            assert_eq!(bbr.pacing_window(), bbr.compute_pacing_window());
+
+            // No-op MTU update (smaller/equal) and growing MTU update.
+            bbr.on_mtu_update(1100);
+            assert_eq!(bbr.pacing_window(), bbr.compute_pacing_window());
+            bbr.on_mtu_update(1350);
+            assert_eq!(bbr.pacing_window(), bbr.compute_pacing_window());
+
+            // RTT update with no acked/lost packets (same path as `on_event_end`).
+            bbr.update_rtt_and_event(
+                start + Duration::from_millis(40),
+                0,
+                Duration::from_millis(40),
+                Duration::from_millis(35),
+            );
+            assert_eq!(bbr.pacing_window(), bbr.compute_pacing_window());
+
+            // Drive through Startup -> Drain -> ProbeBandwidth -> Recovery -> ProbeRtt -> ProbeBandwidth.
+            let rate_bps = 12_500_000u64;
+            let link_rtt = Duration::from_millis(50);
+            let mtu = 1200u64;
+            let mut bbr = Bbr::new(start, mtu as u16, profile);
+            assert_eq!(bbr.pacing_window(), bbr.compute_pacing_window());
+            let step = Duration::from_millis(1);
+            let (mut now, mut number, mut in_flight) = (start, 0u64, 0u64);
+            let mut link_free = start;
+            let mut budget = 0u64;
+            let mut flights: VecDeque<(Instant, u64, bool)> = VecDeque::new();
+            let mut saw_probe_bw = false;
+            let mut saw_probe_rtt = false;
+            let mut saw_recovery = false;
+            let mut mtu_bumped = false;
+
+            while now < start + Duration::from_secs(12) {
+                if !mtu_bumped && now >= start + Duration::from_secs(2) {
+                    bbr.on_mtu_update(1400);
+                    assert_eq!(bbr.pacing_window(), bbr.compute_pacing_window());
+                    mtu_bumped = true;
+                }
+                if flights.front().is_some_and(|f| f.0 <= now) {
+                    while flights.front().is_some_and(|f| f.0 <= now) {
+                        let (_, num, lost) = flights.pop_front().unwrap();
+                        in_flight -= mtu;
+                        if lost {
+                            bbr.on_packet_lost(num, mtu);
+                        } else {
+                            bbr.on_packet_acked(num, mtu);
+                        }
+                    }
+                    bbr.update_rtt_and_event(now, in_flight, link_rtt, link_rtt);
+                    assert_eq!(
+                        bbr.pacing_window(),
+                        bbr.compute_pacing_window(),
+                        "{profile:?} stale cached_pacing_window in mode={:?} recovery={:?}",
+                        bbr.mode,
+                        bbr.recovery
+                    );
+                    saw_probe_bw |= bbr.mode == Mode::ProbeBandwidth;
+                    saw_probe_rtt |= bbr.mode == Mode::ProbeRtt;
+                    saw_recovery |= bbr.recovery != Recovery::Out;
+                }
+                budget = (budget + bytes_in(bbr.send_rate(), step)).min(64 * mtu);
+                while budget >= mtu && in_flight + mtu <= bbr.congestion_window() {
+                    budget -= mtu;
+                    bbr.on_packet_sent(now, number, mtu, in_flight);
+                    in_flight += mtu;
+                    link_free =
+                        link_free.max(now) + Duration::from_nanos(mtu * 1_000_000_000 / rate_bps);
+                    let drop = number > 0 && number % 100 == 0;
+                    flights.push_back((link_free + link_rtt, number, drop));
+                    number += 1;
+                }
+                now += step;
+            }
+            assert!(saw_probe_bw, "{profile:?} never entered ProbeBandwidth");
+            assert!(saw_probe_rtt, "{profile:?} never entered ProbeRtt");
+            assert!(saw_recovery, "{profile:?} never entered Recovery");
+        }
+    }
+
+    #[test]
+    fn probe_bandwidth_prng_skips_drain_and_covers_valid_phases() {
+        let now = Instant::now();
+        let mut bbr = Bbr::new(now, 1200, Profile::Standard);
+        let mut seen = [false; PACING_GAINS.len()];
+        for i in 0..256u64 {
+            bbr.enter_probe_bandwidth(now + Duration::from_millis(i));
+            assert_ne!(bbr.cycle, 1, "must never pick drain phase 1");
+            assert!(bbr.cycle < PACING_GAINS.len());
+            assert_eq!(bbr.pacing_gain, PACING_GAINS[bbr.cycle]);
+            seen[bbr.cycle] = true;
+        }
+        assert!(!seen[1]);
+        for (phase, &hit) in seen.iter().enumerate() {
+            if phase != 1 {
+                assert!(hit, "valid phase {phase} was never selected");
+            }
+        }
+    }
+
+    #[test]
+    fn packets_drain_and_shrink_behavior() {
+        let now = Instant::now();
+        let mk_packet = |size: u64| Packet {
+            sent: now,
+            size,
+            total_sent_at_last_acked: 0,
+            last_acked_sent: None,
+            last_acked_at: now,
+            state: SendState {
+                app_limited: false,
+                total_sent: size,
+                total_acked: 0,
+                in_flight: size,
+            },
+        };
+
+        let mut packets = Packets::default();
+        // Empty remove_up_to is a no-op.
+        packets.remove_up_to(10);
+        assert!(packets.slots.is_empty());
+
+        // Insert 10_000 packets starting at packet number 100.
+        for n in 100..10_100u64 {
+            packets.insert(n, mk_packet(n));
+        }
+        assert!(packets.slots.capacity() > PACKETS_SHRINK_THRESHOLD);
+
+        // Removing below `first` is a no-op.
+        packets.remove_up_to(50);
+        packets.remove_up_to(100);
+        assert_eq!(packets.first, 100);
+        assert_eq!(packets.slots.len(), 10_000);
+
+        // Drain 9_600 packets, leaving 400 (< PACKETS_SHRINK_LEN_LIMIT) -> triggers shrink.
+        packets.remove_up_to(9_700);
+        assert_eq!(packets.first, 9_700);
+        assert_eq!(packets.slots.len(), 400);
+        assert!(
+            packets.slots.capacity() <= PACKETS_SHRINK_THRESHOLD,
+            "expected capacity to shrink, got {}",
+            packets.slots.capacity()
+        );
+        assert!(packets.get(9_699).is_none());
+        for n in 9_700..10_100u64 {
+            assert_eq!(packets.get(n).unwrap().size, n);
+        }
+
+        // Over-draining past the end empties the deque and advances `first` by `len`.
+        packets.remove_up_to(50_000);
+        assert!(packets.slots.is_empty());
+        assert_eq!(packets.first, 10_100);
     }
 }

@@ -236,21 +236,151 @@ fn parent_node(key: [u32; 8], left: [u32; 8], right: [u32; 8], mode: u8) -> Node
     }
 }
 
+#[inline(always)]
+fn g4(
+    state: &mut [[u32; 4]; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    x: [u32; 4],
+    y: [u32; 4],
+) {
+    for lane in 0..4 {
+        state[a][lane] = state[a][lane]
+            .wrapping_add(state[b][lane])
+            .wrapping_add(x[lane]);
+        state[d][lane] = (state[d][lane] ^ state[a][lane]).rotate_right(16);
+        state[c][lane] = state[c][lane].wrapping_add(state[d][lane]);
+        state[b][lane] = (state[b][lane] ^ state[c][lane]).rotate_right(12);
+        state[a][lane] = state[a][lane]
+            .wrapping_add(state[b][lane])
+            .wrapping_add(y[lane]);
+        state[d][lane] = (state[d][lane] ^ state[a][lane]).rotate_right(8);
+        state[c][lane] = state[c][lane].wrapping_add(state[d][lane]);
+        state[b][lane] = (state[b][lane] ^ state[c][lane]).rotate_right(7);
+    }
+}
+
+#[inline(always)]
+fn round4<const R: usize>(state: &mut [[u32; 4]; 16], msg: &[[u32; 4]; 16]) {
+    let s = MSG_SCHEDULE[R];
+    g4(state, 0, 4, 8, 12, msg[s[0]], msg[s[1]]);
+    g4(state, 1, 5, 9, 13, msg[s[2]], msg[s[3]]);
+    g4(state, 2, 6, 10, 14, msg[s[4]], msg[s[5]]);
+    g4(state, 3, 7, 11, 15, msg[s[6]], msg[s[7]]);
+    g4(state, 0, 5, 10, 15, msg[s[8]], msg[s[9]]);
+    g4(state, 1, 6, 11, 12, msg[s[10]], msg[s[11]]);
+    g4(state, 2, 7, 8, 13, msg[s[12]], msg[s[13]]);
+    g4(state, 3, 4, 9, 14, msg[s[14]], msg[s[15]]);
+}
+
+/// 4-way transposed compression of four consecutive full `CHUNK_LEN`-byte
+/// chunks starting at `counter`, auto-vectorizing cleanly to 128-bit SIMD
+/// (SSE2/NEON) in 100% safe Rust.
+fn compress_4chunks(
+    key: [u32; 8],
+    chunks: &[[u8; CHUNK_LEN]; 4],
+    counter: u64,
+    mode: u8,
+) -> [[u32; 8]; 4] {
+    let mut cvs = [[0u32; 4]; 8];
+    for w in 0..8 {
+        cvs[w] = [key[w]; 4];
+    }
+    let counters_lo = [
+        counter as u32,
+        (counter + 1) as u32,
+        (counter + 2) as u32,
+        (counter + 3) as u32,
+    ];
+    let counters_hi = [
+        (counter >> 32) as u32,
+        ((counter + 1) >> 32) as u32,
+        ((counter + 2) >> 32) as u32,
+        ((counter + 3) >> 32) as u32,
+    ];
+    let b0 = chunks[0].as_chunks::<BLOCK_LEN>().0;
+    let b1 = chunks[1].as_chunks::<BLOCK_LEN>().0;
+    let b2 = chunks[2].as_chunks::<BLOCK_LEN>().0;
+    let b3 = chunks[3].as_chunks::<BLOCK_LEN>().0;
+    let last = b0.len() - 1;
+    for blk in 0..=last {
+        let mut flags = mode;
+        if blk == 0 {
+            flags |= CHUNK_START;
+        }
+        if blk == last {
+            flags |= CHUNK_END;
+        }
+        let w0 = block_to_words(&b0[blk]);
+        let w1 = block_to_words(&b1[blk]);
+        let w2 = block_to_words(&b2[blk]);
+        let w3 = block_to_words(&b3[blk]);
+        let mut msg = [[0u32; 4]; 16];
+        for i in 0..16 {
+            msg[i] = [w0[i], w1[i], w2[i], w3[i]];
+        }
+        let mut state = [
+            cvs[0],
+            cvs[1],
+            cvs[2],
+            cvs[3],
+            cvs[4],
+            cvs[5],
+            cvs[6],
+            cvs[7],
+            [IV[0]; 4],
+            [IV[1]; 4],
+            [IV[2]; 4],
+            [IV[3]; 4],
+            counters_lo,
+            counters_hi,
+            [BLOCK_LEN as u32; 4],
+            [u32::from(flags); 4],
+        ];
+        round4::<0>(&mut state, &msg);
+        round4::<1>(&mut state, &msg);
+        round4::<2>(&mut state, &msg);
+        round4::<3>(&mut state, &msg);
+        round4::<4>(&mut state, &msg);
+        round4::<5>(&mut state, &msg);
+        round4::<6>(&mut state, &msg);
+        for w in 0..8 {
+            for lane in 0..4 {
+                cvs[w][lane] = state[w][lane] ^ state[w + 8][lane];
+            }
+        }
+    }
+    let mut out = [[0u32; 8]; 4];
+    for lane in 0..4 {
+        for w in 0..8 {
+            out[lane][w] = cvs[w][lane];
+        }
+    }
+    out
+}
+
 /// The 32-byte BLAKE3 root of `input` under `key` with `mode` flags set on
 /// every node.
 fn hash(key: [u32; 8], input: &[u8], mode: u8) -> [u8; 32] {
+    // Fast path: single-chunk inputs (up to 1024 bytes) avoid zero-initializing
+    // the 1,728-byte Merkle stack.
+    if input.len() <= CHUNK_LEN {
+        return chunk_node(key, input, 0, mode).root_bytes();
+    }
     // Completed subtrees, as chaining values; the newest chunk node is kept
     // apart because it may turn out to be the root. BLAKE3 supports up to
     // 2^54 chunks (2^64 bytes), so at most 54 subtree CVs are ever live.
     let mut stack = [[0u32; 8]; 54];
     let mut stack_len = 0usize;
-    let chunk_count = input.len().div_ceil(CHUNK_LEN).max(1);
+    let chunk_count = input.len().div_ceil(CHUNK_LEN);
     let (full_chunks, _) = input[..(chunk_count - 1) * CHUNK_LEN].as_chunks::<CHUNK_LEN>();
-    for (i, chunk) in full_chunks.iter().enumerate() {
-        let mut cv = chunk_chaining_value(key, chunk, i as u64, mode);
+
+    let mut push_cv = |mut cv: [u32; 8], chunk_idx: u64| {
         // Lazy merge: after chunk n (1-based), fold while n is even, which
         // gives the reference tree shape.
-        let mut total = i as u64 + 1;
+        let mut total = chunk_idx + 1;
         while total.is_multiple_of(2) {
             stack_len -= 1;
             let left = stack[stack_len];
@@ -259,6 +389,21 @@ fn hash(key: [u32; 8], input: &[u8], mode: u8) -> [u8; 32] {
         }
         stack[stack_len] = cv;
         stack_len += 1;
+    };
+
+    let (groups4, rem_chunks) = full_chunks.as_chunks::<4>();
+    let mut chunk_idx = 0u64;
+    for group in groups4 {
+        let cvs = compress_4chunks(key, group, chunk_idx, mode);
+        for cv in cvs {
+            push_cv(cv, chunk_idx);
+            chunk_idx += 1;
+        }
+    }
+    for chunk in rem_chunks {
+        let cv = chunk_chaining_value(key, chunk, chunk_idx, mode);
+        push_cv(cv, chunk_idx);
+        chunk_idx += 1;
     }
     let last = chunk_count - 1;
     let mut node = chunk_node(key, &input[last * CHUNK_LEN..], last as u64, mode);
@@ -302,9 +447,13 @@ mod tests {
             2049,
             3000,
             4096,
+            4097,           // 4 full chunks + 1 byte tail (exercises compress_4chunks + partial)
+            5120,           // 5 full chunks (exercises compress_4chunks + 1 remainder)
             7168,           // 7 chunks: popcount 3
             8192,           // 8 chunks: a perfect tree
+            9216,           // 9 chunks
             15360,          // 15 chunks: popcount 4
+            16384,          // 16 chunks
             16645,          // VLESS rekey context: 5-byte header + a max-size record
             65 * 1024 + 13, // 66 chunks: deeper Merkle stack + partial tail
             131_072,        // 128 chunks: exact depth-7 perfect binary tree

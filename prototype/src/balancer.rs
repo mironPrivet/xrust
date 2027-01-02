@@ -178,6 +178,226 @@ pub struct OutboundHealth {
 
 const TS_NONE: i64 = i64::MIN;
 
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_observer_id() -> u64 {
+    NEXT_OBSERVER_ID.fetch_add(1, Relaxed)
+}
+
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+impl PaddedAtomicUsize {
+    const fn new(value: usize) -> Self {
+        Self(AtomicUsize::new(value))
+    }
+
+    #[inline]
+    fn fetch_add(&self, value: usize, ordering: Ordering) -> usize {
+        self.0.fetch_add(value, ordering)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LazyNow(Option<Instant>);
+
+impl LazyNow {
+    #[inline]
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    const fn from_instant(now: Instant) -> Self {
+        Self(Some(now))
+    }
+
+    #[inline]
+    fn get(&mut self) -> Instant {
+        *self.0.get_or_insert_with(Instant::now)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheMeta {
+    has_active_spike: bool,
+    expires_at: Option<Instant>,
+}
+
+impl CacheMeta {
+    #[inline]
+    fn fold_expiry(&mut self, exp: Option<Instant>) {
+        if let Some(t) = exp {
+            self.expires_at = Some(match self.expires_at {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        }
+    }
+}
+
+#[inline]
+fn nth_set_bit(mut mask: u64, mut n: usize) -> usize {
+    debug_assert!(n < mask.count_ones() as usize);
+    while n > 0 {
+        mask &= mask - 1;
+        n -= 1;
+    }
+    mask.trailing_zeros() as usize
+}
+
+enum PoolIndices {
+    Inline { buf: [usize; 64], len: usize },
+    Heap(Vec<usize>),
+}
+
+impl PoolIndices {
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn to_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for &idx in self.as_slice() {
+            debug_assert!(idx < 64);
+            mask |= 1u64 << idx;
+        }
+        mask
+    }
+
+    #[inline]
+    fn into_boxed_slice(self) -> Box<[usize]> {
+        match self {
+            Self::Inline { buf, len } => buf[..len].into(),
+            Self::Heap(v) => v.into_boxed_slice(),
+        }
+    }
+}
+
+/// Lock-free seqlock cache of precomputed balancer pick pools for `tags.len() <= 64`.
+#[repr(align(128))]
+struct PickCacheSlot {
+    /// `0` = empty, odd = write in progress, even >= 2 = valid snapshot.
+    seq: AtomicU64,
+    obs_id_a: AtomicU64,
+    obs_id_b: AtomicU64,
+    obs_version: AtomicU64,
+    /// Signed ns offset from `Balancer::cache_epoch` (`TS_NONE` = no sample expiry).
+    expires_at_ns: AtomicI64,
+    /// Bitmask of selected indices in `0..tags.len()`.
+    pool_mask: AtomicU64,
+    /// Serializes cache refreshes (only acquired on cache miss).
+    write_lock: Mutex<()>,
+}
+
+impl PickCacheSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            obs_id_a: AtomicU64::new(0),
+            obs_id_b: AtomicU64::new(0),
+            obs_version: AtomicU64::new(0),
+            expires_at_ns: AtomicI64::new(TS_NONE),
+            pool_mask: AtomicU64::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn try_load(
+        &self,
+        obs_key: (u64, u64),
+        obs_version: u64,
+        epoch: Instant,
+        now: &mut LazyNow,
+    ) -> Option<u64> {
+        let mut spins = 0u32;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if s1 & 1 != 0 {
+                spins += 1;
+                if spins >= 4 {
+                    return None;
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            let id_a = self.obs_id_a.load(Relaxed);
+            let id_b = self.obs_id_b.load(Relaxed);
+            let ver = self.obs_version.load(Relaxed);
+            let exp_ns = self.expires_at_ns.load(Relaxed);
+            let mask = self.pool_mask.load(Relaxed);
+
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Relaxed);
+            if s1 == s2 {
+                if id_a != obs_key.0 || id_b != obs_key.1 || ver != obs_version {
+                    return None;
+                }
+                if exp_ns != TS_NONE && instant_to_offset_ns(epoch, now.get()) > exp_ns {
+                    return None;
+                }
+                return Some(mask);
+            }
+            spins += 1;
+            if spins >= 4 {
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn store(&self, obs_key: (u64, u64), obs_version: u64, expires_at_ns: i64, pool_mask: u64) {
+        let Ok(_guard) = self.write_lock.try_lock() else {
+            return;
+        };
+        let s = self.seq.load(Relaxed);
+        if s >= 2
+            && self.obs_id_a.load(Relaxed) == obs_key.0
+            && self.obs_id_b.load(Relaxed) == obs_key.1
+        {
+            let cur_ver = self.obs_version.load(Relaxed);
+            if cur_ver > obs_version {
+                return;
+            }
+            if cur_ver == obs_version {
+                let cur_exp = self.expires_at_ns.load(Relaxed);
+                if cur_exp == TS_NONE || (expires_at_ns != TS_NONE && expires_at_ns <= cur_exp) {
+                    return;
+                }
+            }
+        }
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+
+        self.obs_id_a.store(obs_key.0, Relaxed);
+        self.obs_id_b.store(obs_key.1, Relaxed);
+        self.obs_version.store(obs_version, Relaxed);
+        self.expires_at_ns.store(expires_at_ns, Relaxed);
+        self.pool_mask.store(pool_mask, Relaxed);
+
+        let next = s.wrapping_add(2);
+        self.seq
+            .store(if next == 0 { 2 } else { next }, Ordering::Release);
+    }
+}
+
+struct LargePickCache {
+    obs_key: (u64, u64),
+    obs_version: u64,
+    expires_at: Option<Instant>,
+    pool: Box<[usize]>,
+}
+
 #[inline]
 fn instant_to_offset_ns(epoch: Instant, t: Instant) -> i64 {
     if let Some(d) = t.checked_duration_since(epoch) {
@@ -309,6 +529,7 @@ pub(crate) struct ReactiveTracker {
     has_extra: AtomicBool,
     extra: RwLock<HashMap<Box<str>, Arc<ReactiveSlot>>>,
     evicted_count: AtomicUsize,
+    version: AtomicU64,
     wake: Arc<tokio::sync::Notify>,
 }
 
@@ -326,6 +547,7 @@ impl ReactiveTracker {
             has_extra: AtomicBool::new(false),
             extra: RwLock::default(),
             evicted_count: AtomicUsize::new(0),
+            version: AtomicU64::new(0),
             wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -344,8 +566,14 @@ impl ReactiveTracker {
             has_extra: AtomicBool::new(false),
             extra: RwLock::default(),
             evicted_count: AtomicUsize::new(0),
+            version: AtomicU64::new(0),
             wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    #[inline]
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     fn wake_handle(&self) -> Arc<tokio::sync::Notify> {
@@ -413,6 +641,7 @@ impl ReactiveTracker {
             cold.probe_requested = false;
             let backoff = recovery_backoff(cold.consecutive_failures, max_interval);
             cold.next_recovery_probe_at = Some(now + backoff);
+            self.version.fetch_add(1, Ordering::Release);
         }
         self.wake.notify_one();
     }
@@ -440,6 +669,7 @@ impl ReactiveTracker {
                         Some(prev) => ewma_duration(prev, rtt, 0.5),
                         None => rtt,
                     });
+                    self.version.fetch_add(1, Ordering::Release);
                 } else {
                     // Schedule the confirmation probe quickly.
                     cold.next_recovery_probe_at = Some(now + RECOVERY_INITIAL_BACKOFF);
@@ -459,6 +689,7 @@ impl ReactiveTracker {
                     // Nudge baseline only slightly (5%) so a sustained shift eventually adapts
                     // while sudden spikes remain penalized immediately.
                     cold.probe_baseline = Some(ewma_duration(base, rtt, 0.05));
+                    self.version.fetch_add(1, Ordering::Release);
                 } else {
                     cold.probe_baseline = Some(ewma_duration(base, rtt, EWMA_BASELINE_ALPHA));
                     if slot.spike_penalty_ns.load(Relaxed) != 0 {
@@ -467,6 +698,7 @@ impl ReactiveTracker {
                             slot.spike_penalty_ns.store(0, Ordering::Release);
                             slot.spike_at_ns.store(TS_NONE, Ordering::Release);
                             cold.post_spike_healthy = 0;
+                            self.version.fetch_add(1, Ordering::Release);
                         }
                     }
                 }
@@ -530,6 +762,7 @@ impl ReactiveTracker {
                     .store(new_penalty_ns, Ordering::Release);
                 cold.post_spike_healthy = 0;
                 cold.probe_requested = true;
+                self.version.fetch_add(1, Ordering::Release);
                 notify = true;
             }
         }
@@ -545,7 +778,7 @@ impl ReactiveTracker {
     }
 
     #[inline]
-    fn spike_penalty_for_slot(&self, slot: &ReactiveSlot, now: Instant) -> Duration {
+    fn spike_penalty_for_slot_lazy(&self, slot: &ReactiveSlot, now: &mut LazyNow) -> Duration {
         let penalty_ns = slot.spike_penalty_ns.load(Ordering::Acquire);
         if penalty_ns == 0 {
             return Duration::ZERO;
@@ -555,7 +788,7 @@ impl ReactiveTracker {
             return Duration::ZERO;
         }
         let spike_at = offset_ns_to_instant(self.epoch, at_ns);
-        let age = now.saturating_duration_since(spike_at);
+        let age = now.get().saturating_duration_since(spike_at);
         if age >= SPIKE_DECAY_WINDOW {
             return Duration::ZERO;
         }
@@ -573,7 +806,8 @@ impl ReactiveTracker {
         let Some(slot) = self.slot_for(tag) else {
             return Duration::ZERO;
         };
-        self.spike_penalty_for_slot(&slot, now)
+        let mut lazy = LazyNow::from_instant(now);
+        self.spike_penalty_for_slot_lazy(&slot, &mut lazy)
     }
 
     #[inline]
@@ -662,20 +896,54 @@ impl Observer {
         }
     }
 
+    #[inline]
+    fn cache_key(&self) -> (u64, u64) {
+        match self {
+            Self::Observatory(observatory) => (observatory.id, 0),
+            Self::Burst(burst) => (0, burst.id),
+            Self::Both {
+                observatory, burst, ..
+            } => (observatory.id, burst.id),
+        }
+    }
+
+    #[inline]
+    fn version(&self) -> u64 {
+        match self {
+            Self::Observatory(observatory) => observatory.version(),
+            Self::Burst(burst) => burst.version(),
+            Self::Both {
+                observatory, burst, ..
+            } => observatory.version().wrapping_add(burst.version()),
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn status(&self, tag: &str) -> Option<OutboundHealth> {
         self.status_at(tag, Instant::now())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn status_at(&self, tag: &str, now: Instant) -> Option<OutboundHealth> {
+        let mut lazy = LazyNow::from_instant(now);
+        let mut meta = CacheMeta::default();
+        self.status_lazy(tag, &mut lazy, &mut meta)
+    }
+
+    fn status_lazy(
+        &self,
+        tag: &str,
+        now: &mut LazyNow,
+        meta: &mut CacheMeta,
+    ) -> Option<OutboundHealth> {
         match self {
-            Self::Observatory(observatory) => observatory.status_at(tag, now),
-            Self::Burst(burst) => burst.status_at(tag, now),
+            Self::Observatory(observatory) => observatory.status_lazy(tag, now, meta),
+            Self::Burst(burst) => burst.status_lazy(tag, now, meta),
             Self::Both {
                 observatory, burst, ..
             } => observatory
-                .status_at(tag, now)
-                .or_else(|| burst.status_at(tag, now)),
+                .status_lazy(tag, now, meta)
+                .or_else(|| burst.status_lazy(tag, now, meta)),
         }
     }
 
@@ -784,16 +1052,29 @@ impl Observer {
         self.spike_penalty_at(tag, Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn candidate_flags_at(
         &self,
         tag: &str,
         now: Instant,
         check_dead: bool,
     ) -> CandidateFlags {
+        let mut lazy = LazyNow::from_instant(now);
+        let mut meta = CacheMeta::default();
+        self.candidate_flags_lazy(tag, &mut lazy, check_dead, &mut meta)
+    }
+
+    fn candidate_flags_lazy(
+        &self,
+        tag: &str,
+        now: &mut LazyNow,
+        check_dead: bool,
+        meta: &mut CacheMeta,
+    ) -> CandidateFlags {
         match self {
             Self::Observatory(observatory) => {
                 let (alive, evicted, spiking, _) =
-                    observatory.candidate_state_at(tag, now, check_dead);
+                    observatory.candidate_state_lazy(tag, now, check_dead, meta);
                 CandidateFlags {
                     dead: alive == Some(false),
                     evicted,
@@ -801,7 +1082,8 @@ impl Observer {
                 }
             }
             Self::Burst(burst) => {
-                let (alive, evicted, spiking, _) = burst.candidate_state_at(tag, now, check_dead);
+                let (alive, evicted, spiking, _) =
+                    burst.candidate_state_lazy(tag, now, check_dead, meta);
                 CandidateFlags {
                     dead: alive == Some(false),
                     evicted,
@@ -811,15 +1093,22 @@ impl Observer {
             Self::Both {
                 observatory, burst, ..
             } => {
+                let mut obs_meta = CacheMeta::default();
                 let (obs_alive, obs_evicted, obs_spiking, in_obs) =
-                    observatory.candidate_state_at(tag, now, check_dead);
+                    observatory.candidate_state_lazy(tag, now, check_dead, &mut obs_meta);
                 let need_burst_status = check_dead && obs_alive.is_none();
+                let mut burst_meta = CacheMeta::default();
                 let (burst_alive, burst_evicted, burst_spiking, in_burst) =
-                    burst.candidate_state_at(tag, now, need_burst_status);
+                    burst.candidate_state_lazy(tag, now, need_burst_status, &mut burst_meta);
+                let spiking = (in_obs && obs_spiking) || (in_burst && burst_spiking);
+                if spiking {
+                    meta.has_active_spike = true;
+                }
+                meta.fold_expiry(burst_meta.expires_at);
                 CandidateFlags {
                     dead: obs_alive.or(burst_alive) == Some(false),
                     evicted: (in_obs && obs_evicted) || (in_burst && burst_evicted),
-                    spiking: (in_obs && obs_spiking) || (in_burst && burst_spiking),
+                    spiking,
                 }
             }
         }
@@ -831,9 +1120,15 @@ pub struct Balancer {
     tags: Box<[Arc<str>]>,
     strategy: Strategy,
     fallback: Option<Arc<str>>,
-    next: AtomicUsize,
+    /// Cache-line padded round-robin counter to avoid false sharing under concurrent picks.
+    next: PaddedAtomicUsize,
     has_override: AtomicBool,
     override_target: RwLock<Option<Arc<str>>>,
+    cache_epoch: Instant,
+    /// Version-stamped lock-free pick pool cache for `tags.len() <= 64`.
+    pick_cache: PickCacheSlot,
+    /// Version-stamped pick pool cache for large balancers (`tags.len() > 64`).
+    large_cache: Option<Box<RwLock<Option<LargePickCache>>>>,
 }
 
 fn selected<'a>(tags: impl Iterator<Item = &'a String>, selector: &[String]) -> Vec<String> {
@@ -1004,21 +1299,42 @@ impl LeastLoad {
         observer: Option<&Observer>,
         hints: Option<&HintCache>,
     ) -> Option<&'a str> {
-        let now = Instant::now();
-        let hints_guard = hints.and_then(|h| h.read_at(now.into_std()));
-        self.pick_excluding_at(tags, observer, hints_guard.as_ref(), &[], now)
-            .map(String::as_str)
+        let mut now = LazyNow::new();
+        let hints_guard = hints
+            .filter(|h| h.has_entries())
+            .and_then(|h| h.read_at(now.get().into_std()));
+        let mut meta = CacheMeta::default();
+        let pool = self.select_pool_lazy(
+            tags,
+            observer,
+            hints_guard.as_ref(),
+            &[],
+            &mut now,
+            &mut meta,
+        );
+        let slice = pool.as_slice();
+        match slice.len() {
+            0 => None,
+            1 => Some(tags[slice[0]].as_str()),
+            len => Some(tags[slice[fast_rand_usize() % len]].as_str()),
+        }
     }
 
-    fn pick_excluding_at<'a, T: AsRef<str>>(
+    fn select_pool_lazy<'a, T: AsRef<str>>(
         &self,
         tags: &'a [T],
         observer: Option<&Observer>,
         hints_guard: Option<&HintCacheReadGuard<'_>>,
         excluded: &[String],
-        now: Instant,
-    ) -> Option<&'a T> {
-        let observer = observer?;
+        now: &mut LazyNow,
+        meta: &mut CacheMeta,
+    ) -> PoolIndices {
+        let Some(observer) = observer else {
+            return PoolIndices::Inline {
+                buf: [0; 64],
+                len: 0,
+            };
+        };
         #[derive(Clone, Copy)]
         struct Node<'a> {
             tag: &'a str,
@@ -1045,7 +1361,7 @@ impl LeastLoad {
             if excluded.iter().any(|e| e.as_str() == tag) {
                 continue;
             }
-            let Some(health) = observer.status_at(tag, now) else {
+            let Some(health) = observer.status_lazy(tag, now, meta) else {
                 continue;
             };
             if !health.alive {
@@ -1112,7 +1428,10 @@ impl LeastLoad {
         };
 
         if nodes.is_empty() {
-            return None;
+            return PoolIndices::Inline {
+                buf: [0; 64],
+                len: 0,
+            };
         }
         nodes.sort_unstable_by(|a, b| {
             a.rtt_deviation_cost
@@ -1125,14 +1444,18 @@ impl LeastLoad {
 
         let count = self.select_least_load_count_by(nodes, |n| n.rtt_deviation_cost);
         let selected = &nodes[..count];
-        if selected.is_empty() {
-            return None;
+        if selected.len() <= STACK_CAP {
+            let mut out = [0usize; STACK_CAP];
+            for (i, node) in selected.iter().enumerate() {
+                out[i] = node.tag_idx;
+            }
+            PoolIndices::Inline {
+                buf: out,
+                len: selected.len(),
+            }
+        } else {
+            PoolIndices::Heap(selected.iter().map(|node| node.tag_idx).collect())
         }
-        if selected.len() == 1 {
-            return Some(&tags[selected[0].tag_idx]);
-        }
-        let idx = fast_rand_usize() % selected.len();
-        Some(&tags[selected[idx].tag_idx])
     }
 }
 
@@ -1170,15 +1493,19 @@ impl Balancer {
         if let Strategy::LeastLoad(ref mut ll) = strategy {
             ll.precompute_tags(&tags);
         }
+        let large_cache = (tags.len() > 64).then(|| Box::new(RwLock::new(None)));
         Ok((
             config.tag,
             Self {
                 tags,
                 strategy,
                 fallback,
-                next: AtomicUsize::new(0),
+                next: PaddedAtomicUsize::new(0),
                 has_override: AtomicBool::new(false),
                 override_target: RwLock::new(None),
+                cache_epoch: Instant::now(),
+                pick_cache: PickCacheSlot::new(),
+                large_cache,
             },
         ))
     }
@@ -1278,40 +1605,88 @@ impl Balancer {
         self.pick_inner_excluding(observer, hints, &[])
     }
 
-    fn pick_inner_excluding(
+    #[inline]
+    fn pick_from_slice(&self, pool: &[usize]) -> Option<&Arc<str>> {
+        match pool.len() {
+            0 => None,
+            1 => {
+                if matches!(self.strategy, Strategy::RoundRobin) {
+                    let _ = self.next.fetch_add(1, Relaxed);
+                }
+                Some(&self.tags[pool[0]])
+            }
+            len => {
+                let index = match &self.strategy {
+                    Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
+                    _ => fast_rand_usize(),
+                };
+                Some(&self.tags[pool[index % len]])
+            }
+        }
+    }
+
+    #[inline]
+    fn pick_from_mask(&self, mask: u64) -> Option<&Arc<str>> {
+        if mask == 0 {
+            return None;
+        }
+        let count = mask.count_ones() as usize;
+        if count == 1 {
+            if matches!(self.strategy, Strategy::RoundRobin) {
+                let _ = self.next.fetch_add(1, Relaxed);
+            }
+            return Some(&self.tags[mask.trailing_zeros() as usize]);
+        }
+        let pick = match &self.strategy {
+            Strategy::RoundRobin => self.next.fetch_add(1, Relaxed) % count,
+            _ => fast_rand_usize() % count,
+        };
+        Some(&self.tags[nth_set_bit(mask, pick)])
+    }
+
+    fn compute_pool(
         &self,
         observer: Option<&Observer>,
-        hints: Option<&HintCache>,
+        hints_guard: Option<&HintCacheReadGuard<'_>>,
         excluded: &[String],
-    ) -> Option<&Arc<str>> {
-        let now = Instant::now();
-        let hints_guard = hints.and_then(|h| h.read_at(now.into_std()));
+        now: &mut LazyNow,
+        meta: &mut CacheMeta,
+    ) -> PoolIndices {
         let is_excluded = |tag: &str| excluded.iter().any(|e| e.as_str() == tag);
-        let status = |tag: &str| observer.and_then(|observer| observer.status_at(tag, now));
-        let picked = match &self.strategy {
-            Strategy::LeastPing => self
-                .tags
-                .iter()
-                .filter(|tag| !is_excluded(tag.as_ref()))
-                .filter_map(|tag| {
-                    let health = status(tag.as_ref())?;
-                    if !health.alive {
-                        return None;
+        match &self.strategy {
+            Strategy::LeastPing => {
+                let mut best: Option<(Duration, usize)> = None;
+                if let Some(obs) = observer {
+                    for (idx, tag) in self.tags.iter().enumerate() {
+                        let tag_str = tag.as_ref();
+                        if is_excluded(tag_str) {
+                            continue;
+                        }
+                        let Some(health) = obs.status_lazy(tag_str, now, meta) else {
+                            continue;
+                        };
+                        if !health.alive {
+                            continue;
+                        }
+                        let effective = hints_guard
+                            .map_or(health.delay, |h| h.effective_delay(tag_str, health.delay));
+                        if best.is_none_or(|(best_delay, _)| effective < best_delay) {
+                            best = Some((effective, idx));
+                        }
                     }
-                    let effective = hints_guard.as_ref().map_or(health.delay, |h| {
-                        h.effective_delay(tag.as_ref(), health.delay)
-                    });
-                    Some((effective, tag))
-                })
-                .min_by_key(|(delay, _)| *delay)
-                .map(|(_, tag)| tag),
-            Strategy::LeastLoad(settings) => settings.pick_excluding_at(
-                &self.tags,
-                observer,
-                hints_guard.as_ref(),
-                excluded,
-                now,
-            ),
+                }
+                let mut buf = [0usize; 64];
+                let len = if let Some((_, idx)) = best {
+                    buf[0] = idx;
+                    1
+                } else {
+                    0
+                };
+                PoolIndices::Inline { buf, len }
+            }
+            Strategy::LeastLoad(settings) => {
+                settings.select_pool_lazy(&self.tags, observer, hints_guard, excluded, now, meta)
+            }
             Strategy::Random | Strategy::RoundRobin => {
                 // Single-pass lexicographic 3-bit tier selection matching the 3 sequential
                 // preferences: (!evicted, !spiking, !overloaded).
@@ -1329,7 +1704,7 @@ impl Balancer {
                     }
                     let (dead, evicted, spiking) = match observer {
                         Some(obs) => {
-                            let flags = obs.candidate_flags_at(tag, now, check_dead);
+                            let flags = obs.candidate_flags_lazy(tag, now, check_dead, meta);
                             (flags.dead, flags.evicted, flags.spiking)
                         }
                         None => (false, false, false),
@@ -1346,10 +1721,7 @@ impl Balancer {
                     if es_bits > best_tier {
                         continue;
                     }
-                    let o_bit = hints_guard
-                        .as_ref()
-                        .is_some_and(|h| h.is_overloaded_or_draining(tag))
-                        as u8;
+                    let o_bit = hints_guard.is_some_and(|h| h.is_overloaded_or_draining(tag)) as u8;
                     let tier = es_bits | o_bit;
                     if tier < best_tier {
                         best_tier = tier;
@@ -1369,23 +1741,163 @@ impl Balancer {
                         }
                     }
                 }
-                let pool: &[usize] = if use_stack {
-                    &stack_buf[..stack_len]
+                if use_stack {
+                    PoolIndices::Inline {
+                        buf: stack_buf,
+                        len: stack_len,
+                    }
                 } else {
-                    &heap_buf
-                };
-                if pool.is_empty() {
-                    None
-                } else {
-                    let index = match &self.strategy {
-                        Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
-                        _ => fast_rand_usize(),
-                    };
-                    pool.get(index % pool.len()).map(|&i| &self.tags[i])
+                    PoolIndices::Heap(heap_buf)
                 }
             }
+        }
+    }
+
+    fn pick_inner_excluding(
+        &self,
+        observer: Option<&Observer>,
+        hints: Option<&HintCache>,
+        excluded: &[String],
+    ) -> Option<&Arc<str>> {
+        let is_excluded = |tag: &str| excluded.iter().any(|e| e.as_str() == tag);
+        if self.tags.is_empty() {
+            return self
+                .fallback
+                .as_ref()
+                .filter(|fb| !is_excluded(fb.as_ref()));
+        }
+
+        let has_hints = hints.is_some_and(|h| h.has_entries());
+
+        // Fast path: no observer and no active hints — zero `Instant::now()` calls.
+        if observer.is_none() && !has_hints {
+            return match &self.strategy {
+                Strategy::LeastPing | Strategy::LeastLoad(_) => self
+                    .fallback
+                    .as_ref()
+                    .filter(|fb| !is_excluded(fb.as_ref())),
+                Strategy::Random | Strategy::RoundRobin => {
+                    if excluded.is_empty() {
+                        let len = self.tags.len();
+                        if len == 1 {
+                            if matches!(self.strategy, Strategy::RoundRobin) {
+                                let _ = self.next.fetch_add(1, Relaxed);
+                            }
+                            return Some(&self.tags[0]);
+                        }
+                        let index = match &self.strategy {
+                            Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
+                            _ => fast_rand_usize(),
+                        };
+                        return Some(&self.tags[index % len]);
+                    }
+                    let mut now = LazyNow::new();
+                    let mut meta = CacheMeta::default();
+                    let pool = self.compute_pool(None, None, excluded, &mut now, &mut meta);
+                    self.pick_from_slice(pool.as_slice()).or_else(|| {
+                        self.fallback
+                            .as_ref()
+                            .filter(|fb| !is_excluded(fb.as_ref()))
+                    })
+                }
+            };
+        }
+
+        let mut now = LazyNow::new();
+
+        // Version-stamped O(1) pick pool cache when no exclusions and no active hints.
+        if excluded.is_empty()
+            && !has_hints
+            && let Some(obs) = observer
+        {
+            let obs_key = obs.cache_key();
+            let obs_ver = obs.version();
+
+            if self.tags.len() <= 64 {
+                if let Some(mask) =
+                    self.pick_cache
+                        .try_load(obs_key, obs_ver, self.cache_epoch, &mut now)
+                {
+                    return self.pick_from_mask(mask).or(self.fallback.as_ref());
+                }
+                let mut meta = CacheMeta::default();
+                let pool = self.compute_pool(Some(obs), None, &[], &mut now, &mut meta);
+                if !meta.has_active_spike && obs.version() == obs_ver {
+                    let exp_ns = meta
+                        .expires_at
+                        .map_or(TS_NONE, |t| instant_to_offset_ns(self.cache_epoch, t));
+                    self.pick_cache
+                        .store(obs_key, obs_ver, exp_ns, pool.to_mask());
+                }
+                return self
+                    .pick_from_slice(pool.as_slice())
+                    .or(self.fallback.as_ref());
+            } else if let Some(large) = self.large_cache.as_deref() {
+                let cached_pick = {
+                    let guard = large.read().unwrap();
+                    if let Some(cached) = guard.as_ref()
+                        && cached.obs_key == obs_key
+                        && cached.obs_version == obs_ver
+                        && cached.expires_at.is_none_or(|exp| now.get() <= exp)
+                    {
+                        Some(self.pick_from_slice(&cached.pool))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(picked) = cached_pick {
+                    return picked.or(self.fallback.as_ref());
+                }
+                let mut meta = CacheMeta::default();
+                let pool = self.compute_pool(Some(obs), None, &[], &mut now, &mut meta);
+                let picked = self.pick_from_slice(pool.as_slice());
+                if !meta.has_active_spike
+                    && obs.version() == obs_ver
+                    && let Ok(mut guard) = large.try_write()
+                {
+                    let should_update = match guard.as_ref() {
+                        Some(cur) if cur.obs_key == obs_key => {
+                            if cur.obs_version > obs_ver {
+                                false
+                            } else if cur.obs_version == obs_ver {
+                                match (cur.expires_at, meta.expires_at) {
+                                    (None, _) => false,
+                                    (Some(_), None) => true,
+                                    (Some(cur_exp), Some(new_exp)) => new_exp > cur_exp,
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                        _ => true,
+                    };
+                    if should_update {
+                        *guard = Some(LargePickCache {
+                            obs_key,
+                            obs_version: obs_ver,
+                            expires_at: meta.expires_at,
+                            pool: pool.into_boxed_slice(),
+                        });
+                    }
+                }
+                return picked.or(self.fallback.as_ref());
+            }
+        }
+
+        let hints_guard = if has_hints {
+            hints.and_then(|h| h.read_at(now.get().into_std()))
+        } else {
+            None
         };
-        picked.or_else(|| {
+        let mut meta = CacheMeta::default();
+        let pool = self.compute_pool(
+            observer,
+            hints_guard.as_ref(),
+            excluded,
+            &mut now,
+            &mut meta,
+        );
+        self.pick_from_slice(pool.as_slice()).or_else(|| {
             self.fallback
                 .as_ref()
                 .filter(|fb| !is_excluded(fb.as_ref()))
@@ -1430,6 +1942,8 @@ fn decode_obs_status(raw: u64) -> Option<Option<Duration>> {
 }
 
 pub struct Observatory {
+    id: u64,
+    version: AtomicU64,
     tags: Vec<String>,
     url: String,
     interval: Duration,
@@ -1716,7 +2230,11 @@ impl BurstSlot {
     }
 
     #[inline]
-    fn stats_at(&self, epoch: Instant, now: Instant) -> Option<OutboundHealth> {
+    fn stats_with_expiry_lazy(
+        &self,
+        epoch: Instant,
+        now: &mut LazyNow,
+    ) -> Option<(OutboundHealth, Option<Instant>)> {
         let (health, valid_until_ns) = loop {
             let s1 = self.snap.seq.load(Ordering::Acquire);
             if s1 == 0 {
@@ -1753,28 +2271,33 @@ impl BurstSlot {
         };
 
         if valid_until_ns == TS_NONE {
-            return Some(health);
+            return Some((health, None));
         }
-        let now_ns = instant_to_offset_ns(epoch, now);
+        let cur_now = now.get();
+        let now_ns = instant_to_offset_ns(epoch, cur_now);
         if now_ns <= valid_until_ns {
-            return Some(health);
+            return Some((health, Some(offset_ns_to_instant(epoch, valid_until_ns))));
         }
 
-        self.refresh_at(epoch, now)
+        self.refresh_with_expiry_at(epoch, cur_now)
     }
 
     #[cold]
-    fn refresh_at(&self, epoch: Instant, now: Instant) -> Option<OutboundHealth> {
+    fn refresh_with_expiry_at(
+        &self,
+        epoch: Instant,
+        now: Instant,
+    ) -> Option<(OutboundHealth, Option<Instant>)> {
         let mut guard = self.rtts.lock().unwrap();
         let rtts = guard.as_mut()?;
         if rtts.valid_until.is_none_or(|t| now <= t) {
-            return Some(rtts.cached_health);
+            return Some((rtts.cached_health, rtts.valid_until));
         }
         let (health, valid_until) = rtts.compute_stats(now);
         rtts.cached_health = health;
         rtts.valid_until = valid_until;
         self.publish_locked(epoch, health, valid_until);
-        Some(health)
+        Some((health, valid_until))
     }
 }
 
@@ -1796,6 +2319,8 @@ impl Deref for BurstSlotRef<'_> {
 }
 
 pub struct BurstObservatory {
+    id: u64,
+    version: AtomicU64,
     tags: Vec<String>,
     destination: String,
     connectivity: String,
@@ -1869,6 +2394,8 @@ impl BurstObservatory {
             .collect();
         let reactive = ReactiveTracker::for_tags(&tags);
         Ok(Self {
+            id: next_observer_id(),
+            version: AtomicU64::new(1),
             tags,
             destination,
             connectivity,
@@ -1883,6 +2410,13 @@ impl BurstObservatory {
             extra: RwLock::default(),
             reactive,
         })
+    }
+
+    #[inline]
+    fn version(&self) -> u64 {
+        self.version
+            .load(Ordering::Acquire)
+            .wrapping_add(self.reactive.version())
     }
 
     #[inline]
@@ -1930,11 +2464,12 @@ impl BurstObservatory {
         self.reactive.spike_penalty_at(tag, now)
     }
 
-    fn candidate_state_at(
+    fn candidate_state_lazy(
         &self,
         tag: &str,
-        now: Instant,
+        now: &mut LazyNow,
         check_status: bool,
+        meta: &mut CacheMeta,
     ) -> (Option<bool>, bool, bool, bool) {
         let slot_idx = self
             .slots
@@ -1947,47 +2482,75 @@ impl BurstObservatory {
             .is_some_and(|s| s.evicted.load(Ordering::Acquire));
         let spiking = reactive_slot
             .as_ref()
-            .is_some_and(|s| !self.reactive.spike_penalty_for_slot(s, now).is_zero());
+            .is_some_and(|s| !self.reactive.spike_penalty_for_slot_lazy(s, now).is_zero());
+        if spiking {
+            meta.has_active_spike = true;
+        }
         let alive = if !check_status {
             None
         } else if evicted {
             Some(false)
         } else if let Some(idx) = slot_idx {
-            self.slots[idx].1.stats_at(self.epoch, now).map(|h| h.alive)
+            self.slots[idx]
+                .1
+                .stats_with_expiry_lazy(self.epoch, now)
+                .map(|(h, exp)| {
+                    meta.fold_expiry(exp);
+                    h.alive
+                })
         } else if self.has_extra.load(Ordering::Acquire) {
             self.extra
                 .read()
                 .unwrap()
                 .get(tag)
                 .cloned()
-                .and_then(|slot| slot.stats_at(self.epoch, now))
-                .map(|h| h.alive)
+                .and_then(|slot| slot.stats_with_expiry_lazy(self.epoch, now))
+                .map(|(h, exp)| {
+                    meta.fold_expiry(exp);
+                    h.alive
+                })
         } else {
             None
         };
         (alive, evicted, spiking, in_tags)
     }
 
+    #[cfg(test)]
     fn status_at(&self, tag: &str, now: Instant) -> Option<OutboundHealth> {
+        let mut lazy = LazyNow::from_instant(now);
+        let mut meta = CacheMeta::default();
+        self.status_lazy(tag, &mut lazy, &mut meta)
+    }
+
+    fn status_lazy(
+        &self,
+        tag: &str,
+        now: &mut LazyNow,
+        meta: &mut CacheMeta,
+    ) -> Option<OutboundHealth> {
         let (slot_idx, burst_slot) = self.slot_for(tag);
         let reactive_slot = self.reactive.slot_at_hint(tag, slot_idx);
         let evicted = reactive_slot
             .as_ref()
             .is_some_and(|s| s.evicted.load(Ordering::Acquire));
-        let base = burst_slot.and_then(|slot| slot.stats_at(self.epoch, now));
+        let base = burst_slot.and_then(|slot| slot.stats_with_expiry_lazy(self.epoch, now));
         match base {
-            Some(mut health) => {
+            Some((mut health, exp)) => {
                 if evicted {
                     health.alive = false;
-                } else if health.alive
-                    && let Some(rslot) = reactive_slot.as_ref()
-                {
-                    let penalty = self.reactive.spike_penalty_for_slot(rslot, now);
-                    if !penalty.is_zero() {
-                        health.delay = health.delay.saturating_add(penalty);
-                        if let Some(hp) = &mut health.health_ping {
-                            hp.average = hp.average.saturating_add(penalty);
-                            hp.deviation = hp.deviation.saturating_add(penalty);
+                } else {
+                    meta.fold_expiry(exp);
+                    if health.alive
+                        && let Some(rslot) = reactive_slot.as_ref()
+                    {
+                        let penalty = self.reactive.spike_penalty_for_slot_lazy(rslot, now);
+                        if !penalty.is_zero() {
+                            meta.has_active_spike = true;
+                            health.delay = health.delay.saturating_add(penalty);
+                            if let Some(hp) = &mut health.health_ping {
+                                hp.average = hp.average.saturating_add(penalty);
+                                hp.deviation = hp.deviation.saturating_add(penalty);
+                            }
                         }
                     }
                 }
@@ -2010,6 +2573,7 @@ impl BurstObservatory {
         }
         let slot = self.get_or_insert_slot(&tag);
         slot.put(self.epoch, now, sample, self.sampling, self.validity);
+        self.version.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -2107,6 +2671,8 @@ impl Observatory {
             .collect();
         let reactive = ReactiveTracker::for_tags(&tags);
         Self {
+            id: next_observer_id(),
+            version: AtomicU64::new(1),
             tags,
             url: if config.probe_url.is_empty() {
                 PROBE_URL.into()
@@ -2124,15 +2690,24 @@ impl Observatory {
         }
     }
 
+    #[inline]
+    fn version(&self) -> u64 {
+        self.version
+            .load(Ordering::Acquire)
+            .wrapping_add(self.reactive.version())
+    }
+
     fn set_status(&self, tag: &str, delay: Option<Duration>) {
         if let Ok(idx) = self.slots.binary_search_by(|(t, _)| t.as_ref().cmp(tag)) {
             self.slots[idx]
                 .1
                 .store(encode_obs_status(delay), Ordering::Release);
+            self.version.fetch_add(1, Ordering::Release);
             return;
         }
         self.extra.write().unwrap().insert(tag.to_owned(), delay);
         self.has_extra.store(true, Ordering::Release);
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     #[inline]
@@ -2140,11 +2715,12 @@ impl Observatory {
         self.reactive.spike_penalty_at(tag, now)
     }
 
-    fn candidate_state_at(
+    fn candidate_state_lazy(
         &self,
         tag: &str,
-        now: Instant,
+        now: &mut LazyNow,
         check_status: bool,
+        meta: &mut CacheMeta,
     ) -> (Option<bool>, bool, bool, bool) {
         let slot_idx = self
             .slots
@@ -2157,7 +2733,10 @@ impl Observatory {
             .is_some_and(|s| s.evicted.load(Ordering::Acquire));
         let spiking = reactive_slot
             .as_ref()
-            .is_some_and(|s| !self.reactive.spike_penalty_for_slot(s, now).is_zero());
+            .is_some_and(|s| !self.reactive.spike_penalty_for_slot_lazy(s, now).is_zero());
+        if spiking {
+            meta.has_active_spike = true;
+        }
         let alive = if !check_status {
             None
         } else if evicted {
@@ -2175,7 +2754,12 @@ impl Observatory {
         (alive, evicted, spiking, in_tags)
     }
 
-    fn status_at(&self, tag: &str, now: Instant) -> Option<OutboundHealth> {
+    fn status_lazy(
+        &self,
+        tag: &str,
+        now: &mut LazyNow,
+        meta: &mut CacheMeta,
+    ) -> Option<OutboundHealth> {
         let slot_idx = self
             .slots
             .binary_search_by(|(t, _)| t.as_ref().cmp(tag))
@@ -2201,8 +2785,11 @@ impl Observatory {
         raw.map(|delay| match delay {
             Some(delay) => {
                 let penalty = reactive_slot.as_ref().map_or(Duration::ZERO, |s| {
-                    self.reactive.spike_penalty_for_slot(s, now)
+                    self.reactive.spike_penalty_for_slot_lazy(s, now)
                 });
+                if !penalty.is_zero() {
+                    meta.has_active_spike = true;
+                }
                 OutboundHealth {
                     alive: true,
                     delay: delay.saturating_add(penalty),
@@ -4008,5 +4595,122 @@ mod tests {
         );
         let f2_no_dead = obs.candidate_flags_at("x-2", now, false);
         assert!(!f2_no_dead.dead);
+    }
+
+    #[test]
+    fn balancer_padding_versioned_pick_cache_and_invalidation() {
+        assert_eq!(std::mem::align_of::<PaddedAtomicUsize>(), 128);
+        assert_eq!(std::mem::size_of::<PaddedAtomicUsize>(), 128);
+        assert_eq!(std::mem::align_of::<PickCacheSlot>(), 128);
+
+        // 1. No-observer fast path for Random and RoundRobin.
+        let rr_no_obs = balancer("roundRobin", "other");
+        assert_eq!(rr_no_obs.pick(None, None).as_deref(), Some("x-1"));
+        assert_eq!(rr_no_obs.pick(None, None).as_deref(), Some("x-2"));
+        assert_eq!(rr_no_obs.pick(None, None).as_deref(), Some("x-1"));
+        assert_eq!(
+            rr_no_obs
+                .pick_excluding(None, None, &["x-1".into()])
+                .as_deref(),
+            Some("x-2")
+        );
+
+        // 2. Version-stamped lock-free cache populates on first pick and invalidates on updates.
+        let obs1 = observed(&[("x-1", Some(80)), ("x-2", Some(20))]);
+        let lp = balancer("leastPing", "other");
+        assert_eq!(lp.pick_cache.seq.load(Relaxed), 0);
+        assert_eq!(lp.pick(Some(&obs1), None).as_deref(), Some("x-2"));
+        let seq_after_first = lp.pick_cache.seq.load(Relaxed);
+        assert!(seq_after_first >= 2 && seq_after_first % 2 == 0);
+        // Repeated picks hit the cache without rewriting the seqlock.
+        assert_eq!(lp.pick(Some(&obs1), None).as_deref(), Some("x-2"));
+        assert_eq!(lp.pick_cache.seq.load(Relaxed), seq_after_first);
+
+        // Updating status in the same Observatory bumps version and invalidates the cache.
+        let Observer::Observatory(ref inner) = obs1 else {
+            unreachable!()
+        };
+        inner.set_status("x-1", Some(Duration::from_millis(10)));
+        assert_eq!(lp.pick(Some(&obs1), None).as_deref(), Some("x-1"));
+        assert!(lp.pick_cache.seq.load(Relaxed) > seq_after_first);
+
+        // Eviction via reactive failure bumps version and invalidates cache immediately.
+        obs1.record_dial_failure("x-1");
+        assert_eq!(lp.pick(Some(&obs1), None).as_deref(), Some("x-2"));
+
+        // Swapping to a distinct Observer instance invalidates cache even with matching version.
+        let obs2 = observed(&[("x-1", Some(5)), ("x-2", Some(50))]);
+        assert_eq!(lp.pick(Some(&obs2), None).as_deref(), Some("x-1"));
+
+        // 3. Large balancer (>64 tags) uses `large_cache` and invalidates cleanly on update.
+        let tags: Vec<String> = (0..70).map(|i| format!("n-{i:02}")).collect();
+        let cfg: BalancerConfig = serde_json::from_value(serde_json::json!({
+            "tag": "large",
+            "selector": ["n-"],
+            "strategy": {"type": "leastPing"}
+        }))
+        .unwrap();
+        let (_, large_bal) = Balancer::compile(cfg, tags.iter()).unwrap();
+        assert!(large_bal.large_cache.is_some());
+        let large_obs_cfg =
+            serde_json::from_value(serde_json::json!({"subjectSelector": ["n-"]})).unwrap();
+        let large_obs = Observatory::new(large_obs_cfg, &tags);
+        for (i, t) in tags.iter().enumerate() {
+            large_obs.set_status(t, Some(Duration::from_millis(100 + i as u64)));
+        }
+        large_obs.set_status("n-67", Some(Duration::from_millis(15)));
+        let large_wrapped = Observer::Observatory(large_obs);
+        assert_eq!(
+            large_bal.pick(Some(&large_wrapped), None).as_deref(),
+            Some("n-67")
+        );
+        // Cached hit.
+        assert_eq!(
+            large_bal.pick(Some(&large_wrapped), None).as_deref(),
+            Some("n-67")
+        );
+        // Update invalidates large cache.
+        let Observer::Observatory(ref lo) = large_wrapped else {
+            unreachable!()
+        };
+        lo.set_status("n-03", Some(Duration::from_millis(5)));
+        assert_eq!(
+            large_bal.pick(Some(&large_wrapped), None).as_deref(),
+            Some("n-03")
+        );
+
+        // 4. BurstObservatory cache expires automatically when samples expire.
+        let bcfg: BurstObservatoryConfig = serde_json::from_value(serde_json::json!({
+            "subjectSelector": ["x-"],
+            "pingConfig": {"sampling": 4, "interval": "10s"}
+        }))
+        .unwrap();
+        let mut burst = BurstObservatory::new(bcfg, &["x-1".into(), "x-2".into()]).unwrap();
+        burst.validity = Duration::from_millis(20);
+        burst.record("x-1".into(), Some(Duration::from_millis(10)));
+        let burst_obs = Observer::Burst(burst);
+        let ll_cfg: BalancerConfig = serde_json::from_value(serde_json::json!({
+            "tag": "ll-burst",
+            "selector": ["x-"],
+            "fallbackTag": "other",
+            "strategy": {"type": "leastLoad", "settings": {"expected": 1}}
+        }))
+        .unwrap();
+        let outbounds = ["x-1", "x-2", "other"].map(String::from);
+        let (_, ll_bal) = Balancer::compile(ll_cfg, outbounds.iter()).unwrap();
+        assert_eq!(ll_bal.pick(Some(&burst_obs), None).as_deref(), Some("x-1"));
+        assert_ne!(ll_bal.pick_cache.expires_at_ns.load(Relaxed), TS_NONE);
+        std::thread::sleep(Duration::from_millis(30));
+        // After sample validity expires, cache misses and falls back to `other`.
+        assert_eq!(
+            ll_bal.pick(Some(&burst_obs), None).as_deref(),
+            Some("other")
+        );
+
+        // 5. `nth_set_bit` correctness across sparse and full masks.
+        assert_eq!(nth_set_bit(0b1010_0100, 0), 2);
+        assert_eq!(nth_set_bit(0b1010_0100, 1), 5);
+        assert_eq!(nth_set_bit(0b1010_0100, 2), 7);
+        assert_eq!(nth_set_bit(1u64 << 63, 0), 63);
     }
 }

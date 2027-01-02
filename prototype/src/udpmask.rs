@@ -78,10 +78,344 @@ struct HopSettings {
 
 #[derive(Clone)]
 struct Obfs {
-    /// BLAKE2b-256 with the password already taken in.
+    /// BLAKE2b-256 with the password already taken in (fallback when `pw.len() + SALT > 128`).
     keyed: Blake2b<U32>,
+    /// Pre-populated single-block BLAKE2b-256 message template when `pw.len() + SALT <= 128`.
+    fast_block: Option<([u8; 128], usize)>,
     /// Gecko pads handshake fragments to a length in this range.
     gecko: Option<(usize, usize)>,
+}
+
+/// Single-block BLAKE2b-256 compression (`block` zero-padded to 128 bytes,
+/// `total_len <= 128`), avoiding cloning the 216-byte streaming `Blake2b<U32>`
+/// state on every UDP packet.
+#[inline]
+fn blake2b_256_one_block(block: &[u8; 128], total_len: usize) -> [u8; 32] {
+    const IV: [u64; 8] = [
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+    const SIGMA: [[usize; 16]; 12] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    ];
+
+    let mut m = [0u64; 16];
+    let (chunks, _) = block.as_chunks::<8>();
+    for (dst, src) in m.iter_mut().zip(chunks) {
+        *dst = u64::from_le_bytes(*src);
+    }
+
+    let h0 = IV[0] ^ 0x0101_0020; // fanout=1, depth=1, digest_len=32
+    let mut v = [
+        h0,
+        IV[1],
+        IV[2],
+        IV[3],
+        IV[4],
+        IV[5],
+        IV[6],
+        IV[7],
+        IV[0],
+        IV[1],
+        IV[2],
+        IV[3],
+        IV[4] ^ (total_len as u64),
+        IV[5],
+        !IV[6], // final block flag f0 = 0xFFFF_FFFF_FFFF_FFFF
+        IV[7],
+    ];
+
+    #[inline(always)]
+    fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(32);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(24);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(63);
+    }
+
+    for s in &SIGMA {
+        g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+
+    let mut out = [0u8; 32];
+    let h = [h0, IV[1], IV[2], IV[3]];
+    for i in 0..4 {
+        let word = h[i] ^ v[i] ^ v[i + 8];
+        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Fused copy + 32-byte repeating XOR (`dst[i] = src[i] ^ key[i & 31]`).
+/// `dst.len()` MUST equal `src.len()`.
+#[inline]
+fn xor_copy_into(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let len = src.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support; src/dst have identical length `len`.
+            unsafe {
+                xor_copy_avx2(src.as_ptr(), dst.as_mut_ptr(), len, key);
+            }
+            return;
+        }
+        // SAFETY: SSE2 is baseline on x86_64; src/dst have identical length `len`.
+        unsafe {
+            xor_copy_sse2(src.as_ptr(), dst.as_mut_ptr(), len, key);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; src/dst have identical length `len`.
+        unsafe {
+            xor_copy_neon(src.as_ptr(), dst.as_mut_ptr(), len, key);
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        xor_copy_swar(src, dst, key);
+    }
+}
+
+/// Fused left-shift + 32-byte repeating XOR inside `buf` (`dst_off <= src_off`):
+/// `buf[dst_off + i] = buf[src_off + i] ^ key[i & 31]` for `i in 0..len`.
+/// Loads each SIMD chunk into registers before storing so overlapping left-shifts
+/// (e.g. `dst_off = 0, src_off = 8`) never clobber unread source bytes.
+#[inline]
+fn xor_move_left(buf: &mut [u8], src_off: usize, dst_off: usize, len: usize, key: &[u8; 32]) {
+    debug_assert!(dst_off <= src_off);
+    debug_assert!(src_off + len <= buf.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2; `dst_off <= src_off` and `src_off + len <= buf.len()`.
+            unsafe {
+                let p = buf.as_mut_ptr();
+                xor_copy_avx2(p.add(src_off), p.add(dst_off), len, key);
+            }
+            return;
+        }
+        // SAFETY: SSE2 is baseline on x86_64; `dst_off <= src_off` and `src_off + len <= buf.len()`.
+        unsafe {
+            let p = buf.as_mut_ptr();
+            xor_copy_sse2(p.add(src_off), p.add(dst_off), len, key);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `dst_off <= src_off` and `src_off + len <= buf.len()`.
+        unsafe {
+            let p = buf.as_mut_ptr();
+            xor_copy_neon(p.add(src_off), p.add(dst_off), len, key);
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        xor_move_left_swar(buf, src_off, dst_off, len, key);
+    }
+}
+
+/// In-place 32-byte repeating XOR (`data[i] ^= key[i & 31]`).
+#[inline]
+fn xor_in_place(data: &mut [u8], key: &[u8; 32]) {
+    let len = data.len();
+    xor_move_left(data, 0, 0, len, key);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_copy_avx2(src: *const u8, dst: *mut u8, len: usize, key: &[u8; 32]) {
+    use std::arch::x86_64::*;
+    let k = unsafe { _mm256_loadu_si256(key.as_ptr() as *const __m256i) };
+    let mut i = 0usize;
+    while i + 128 <= len {
+        let v0 = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(src.add(i) as *const __m256i) },
+            k,
+        );
+        let v1 = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(src.add(i + 32) as *const __m256i) },
+            k,
+        );
+        let v2 = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(src.add(i + 64) as *const __m256i) },
+            k,
+        );
+        let v3 = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(src.add(i + 96) as *const __m256i) },
+            k,
+        );
+        unsafe {
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, v0);
+            _mm256_storeu_si256(dst.add(i + 32) as *mut __m256i, v1);
+            _mm256_storeu_si256(dst.add(i + 64) as *mut __m256i, v2);
+            _mm256_storeu_si256(dst.add(i + 96) as *mut __m256i, v3);
+        }
+        i += 128;
+    }
+    while i + 32 <= len {
+        let v = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(src.add(i) as *const __m256i) },
+            k,
+        );
+        unsafe { _mm256_storeu_si256(dst.add(i) as *mut __m256i, v) };
+        i += 32;
+    }
+    let rem = len - i;
+    for j in 0..rem {
+        unsafe {
+            *dst.add(i + j) = *src.add(i + j) ^ *key.get_unchecked(j);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn xor_copy_sse2(src: *const u8, dst: *mut u8, len: usize, key: &[u8; 32]) {
+    use std::arch::x86_64::*;
+    let k0 = unsafe { _mm_loadu_si128(key.as_ptr() as *const __m128i) };
+    let k1 = unsafe { _mm_loadu_si128(key.as_ptr().add(16) as *const __m128i) };
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let v0 = _mm_xor_si128(unsafe { _mm_loadu_si128(src.add(i) as *const __m128i) }, k0);
+        let v1 = _mm_xor_si128(
+            unsafe { _mm_loadu_si128(src.add(i + 16) as *const __m128i) },
+            k1,
+        );
+        unsafe {
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, v0);
+            _mm_storeu_si128(dst.add(i + 16) as *mut __m128i, v1);
+        }
+        i += 32;
+    }
+    let rem = len - i;
+    for j in 0..rem {
+        unsafe {
+            *dst.add(i + j) = *src.add(i + j) ^ *key.get_unchecked(j);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn xor_copy_neon(src: *const u8, dst: *mut u8, len: usize, key: &[u8; 32]) {
+    use std::arch::aarch64::*;
+    let k0 = unsafe { vld1q_u8(key.as_ptr()) };
+    let k1 = unsafe { vld1q_u8(key.as_ptr().add(16)) };
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let v0 = veorq_u8(unsafe { vld1q_u8(src.add(i)) }, k0);
+        let v1 = veorq_u8(unsafe { vld1q_u8(src.add(i + 16)) }, k1);
+        let v2 = veorq_u8(unsafe { vld1q_u8(src.add(i + 32)) }, k0);
+        let v3 = veorq_u8(unsafe { vld1q_u8(src.add(i + 48)) }, k1);
+        unsafe {
+            vst1q_u8(dst.add(i), v0);
+            vst1q_u8(dst.add(i + 16), v1);
+            vst1q_u8(dst.add(i + 32), v2);
+            vst1q_u8(dst.add(i + 48), v3);
+        }
+        i += 64;
+    }
+    while i + 32 <= len {
+        let v0 = veorq_u8(unsafe { vld1q_u8(src.add(i)) }, k0);
+        let v1 = veorq_u8(unsafe { vld1q_u8(src.add(i + 16)) }, k1);
+        unsafe {
+            vst1q_u8(dst.add(i), v0);
+            vst1q_u8(dst.add(i + 16), v1);
+        }
+        i += 32;
+    }
+    let rem = len - i;
+    for j in 0..rem {
+        unsafe {
+            *dst.add(i + j) = *src.add(i + j) ^ *key.get_unchecked(j);
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn xor_copy_swar(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
+    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
+    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
+    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
+    let (sc, sr) = src.as_chunks::<32>();
+    let (dc, dr) = dst.as_chunks_mut::<32>();
+    for (s, d) in sc.iter().zip(dc.iter_mut()) {
+        d[0..8]
+            .copy_from_slice(&(u64::from_ne_bytes(s[0..8].try_into().unwrap()) ^ k0).to_ne_bytes());
+        d[8..16].copy_from_slice(
+            &(u64::from_ne_bytes(s[8..16].try_into().unwrap()) ^ k1).to_ne_bytes(),
+        );
+        d[16..24].copy_from_slice(
+            &(u64::from_ne_bytes(s[16..24].try_into().unwrap()) ^ k2).to_ne_bytes(),
+        );
+        d[24..32].copy_from_slice(
+            &(u64::from_ne_bytes(s[24..32].try_into().unwrap()) ^ k3).to_ne_bytes(),
+        );
+    }
+    for ((d, &s), &k) in dr.iter_mut().zip(sr).zip(key) {
+        *d = s ^ k;
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn xor_move_left_swar(buf: &mut [u8], src_off: usize, dst_off: usize, len: usize, key: &[u8; 32]) {
+    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
+    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
+    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let s = src_off + i;
+        let d = dst_off + i;
+        let w0 = u64::from_ne_bytes(buf[s..s + 8].try_into().unwrap()) ^ k0;
+        let w1 = u64::from_ne_bytes(buf[s + 8..s + 16].try_into().unwrap()) ^ k1;
+        let w2 = u64::from_ne_bytes(buf[s + 16..s + 24].try_into().unwrap()) ^ k2;
+        let w3 = u64::from_ne_bytes(buf[s + 24..s + 32].try_into().unwrap()) ^ k3;
+        buf[d..d + 8].copy_from_slice(&w0.to_ne_bytes());
+        buf[d + 8..d + 16].copy_from_slice(&w1.to_ne_bytes());
+        buf[d + 16..d + 24].copy_from_slice(&w2.to_ne_bytes());
+        buf[d + 24..d + 32].copy_from_slice(&w3.to_ne_bytes());
+        i += 32;
+    }
+    for j in 0..(len - i) {
+        buf[dst_off + i + j] = buf[src_off + i + j] ^ key[j];
+    }
 }
 
 #[derive(Clone)]
@@ -98,6 +432,10 @@ pub struct UdpMask {
     obfs: Option<Obfs>,
     hop: Option<Hop>,
     layers: UdpLayers,
+    /// Precomputed deterministic per-datagram overhead (layers + optional
+    /// Salamander salt) when every layer has a fixed TX size and emits no
+    /// leading noise/handshake datagrams — enables single-syscall GSO batching.
+    fixed_overhead: Option<usize>,
 }
 
 /// "443,20000-50000", or a single number.
@@ -175,8 +513,17 @@ impl UdpMask {
                     } else {
                         None
                     };
+                    let pw = settings.password.as_bytes();
+                    let fast_block = if pw.len() + SALT <= 128 {
+                        let mut tpl = [0u8; 128];
+                        tpl[..pw.len()].copy_from_slice(pw);
+                        Some((tpl, pw.len()))
+                    } else {
+                        None
+                    };
                     out.obfs = Some(Obfs {
-                        keyed: Blake2b::new_with_prefix(settings.password.as_bytes()),
+                        keyed: Blake2b::new_with_prefix(pw),
+                        fast_block,
                         gecko,
                     });
                     after_salamander = true;
@@ -238,6 +585,10 @@ impl UdpMask {
             !out.gecko_with_layers(),
             "salamander packetSize (gecko) cannot be combined with other UDP finalmask layers"
         );
+        out.fixed_overhead = out
+            .layers
+            .fixed_overhead()
+            .map(|oh| oh + if out.obfs.is_some() { SALT } else { 0 });
         Ok(out)
     }
 
@@ -276,10 +627,18 @@ impl UdpMask {
             }
         }
         let hop_local = self.hop.as_ref().is_some_and(|h| h.local && peer.is_some());
-        let hop = self.hop.as_ref().zip(peer).map(|(hop, peer)| Hopping {
-            peer,
-            now: RwLock::new(hop.pick(peer)),
+        let hop = self.hop.as_ref().zip(peer).map(|(hop, peer)| {
+            let picked = hop.pick(peer);
+            Hopping {
+                peer,
+                now: if hop.remote {
+                    HopDest::Dynamic(RwLock::new(picked))
+                } else {
+                    HopDest::Fixed(picked)
+                },
+            }
         });
+        let can_open_in_slice = layers.can_open_in_slice();
         let masked = Arc::new(Masked {
             base_socket: inner.clone(),
             hop_local,
@@ -292,6 +651,8 @@ impl UdpMask {
             obfs: self.obfs.clone(),
             hop,
             layers,
+            fixed_overhead: self.fixed_overhead,
+            can_open_in_slice,
             message: AtomicU8::new(0),
             reassembly: Mutex::default(),
             has_pending: AtomicBool::new(false),
@@ -299,6 +660,7 @@ impl UdpMask {
         });
         if let Some(hop) = self.hop.clone()
             && masked.hop.is_some()
+            && (hop.local || hop.remote)
         {
             let weak = Arc::downgrade(&masked);
             tokio::spawn(async move {
@@ -366,41 +728,56 @@ impl Hop {
 }
 
 impl Obfs {
-    fn xor(&self, salt: &[u8], data: &mut [u8]) {
+    #[inline]
+    fn derive_key(&self, salt: &[u8; SALT]) -> [u8; 32] {
+        if let Some((mut block, pw_len)) = self.fast_block {
+            block[pw_len..pw_len + SALT].copy_from_slice(salt);
+            return blake2b_256_one_block(&block, pw_len + SALT);
+        }
         let mut hasher = self.keyed.clone();
         hasher.update(salt);
-        let key: [u8; 32] = hasher.finalize().into();
-        let mut chunks = data.chunks_exact_mut(32);
-        for chunk in &mut chunks {
-            for (byte, key) in chunk.iter_mut().zip(&key) {
-                *byte ^= key;
-            }
-        }
-        for (byte, key) in chunks.into_remainder().iter_mut().zip(&key) {
-            *byte ^= key;
-        }
+        hasher.finalize().into()
     }
 
-    /// Appends the salt and the obfuscated `packet`.
+    /// Appends the salt and the obfuscated `packet` in a single fused copy+XOR pass.
+    #[inline]
     fn seal(&self, packet: &[u8], out: &mut Vec<u8>) {
-        let start = out.len();
-        let mut salt = [0; SALT];
+        let mut salt = [0u8; SALT];
         let _ = crate::shadowsocks::fill_random(&mut salt);
-        out.extend_from_slice(&salt);
-        out.extend_from_slice(packet);
-        self.xor(&salt, &mut out[start + SALT..]);
+        let key = self.derive_key(&salt);
+        let start = out.len();
+        out.resize(start + SALT + packet.len(), 0);
+        out[start..start + SALT].copy_from_slice(&salt);
+        xor_copy_into(
+            packet,
+            &mut out[start + SALT..start + SALT + packet.len()],
+            &key,
+        );
     }
 
-    /// Recovers the packet in `buffer[at..at + length]` and moves it to `to`.
+    /// Writes a random salt into `buf[salt_pos..salt_pos + SALT]` and XORs
+    /// `buf[salt_pos + SALT..end]` in place (used for zero-copy layered GSO).
+    #[inline]
+    fn seal_in_place_at(&self, buf: &mut [u8], salt_pos: usize, end: usize) {
+        let mut salt = [0u8; SALT];
+        let _ = crate::shadowsocks::fill_random(&mut salt);
+        let key = self.derive_key(&salt);
+        buf[salt_pos..salt_pos + SALT].copy_from_slice(&salt);
+        xor_in_place(&mut buf[salt_pos + SALT..end], &key);
+    }
+
+    /// Recovers the packet in `buffer[at..at + length]` and writes it to `to`
+    /// (`to <= at`) in a single fused shift+XOR pass.
+    #[inline]
     fn open(&self, buffer: &mut [u8], at: usize, length: usize, to: usize) -> usize {
         if length <= SALT {
             return 0;
         }
-        let mut salt = [0; SALT];
-        salt.copy_from_slice(&buffer[at..at + SALT]);
-        buffer.copy_within(at + SALT..at + length, to);
-        self.xor(&salt, &mut buffer[to..to + length - SALT]);
-        length - SALT
+        let salt: [u8; SALT] = buffer[at..at + SALT].try_into().unwrap();
+        let key = self.derive_key(&salt);
+        let plain_len = length - SALT;
+        xor_move_left(buffer, at + SALT, to, plain_len, &key);
+        plain_len
     }
 }
 
@@ -645,10 +1022,27 @@ struct Sockets {
     previous: Option<Arc<dyn AsyncUdpSocket>>,
 }
 
+enum HopDest {
+    /// Static destination (`perConnRemote` / `intervalLocal`): zero lock per packet.
+    Fixed(SocketAddr),
+    /// Periodically rotated destination (`intervalRemote`).
+    Dynamic(RwLock<SocketAddr>),
+}
+
+impl HopDest {
+    #[inline]
+    fn get(&self) -> SocketAddr {
+        match self {
+            Self::Fixed(addr) => *addr,
+            Self::Dynamic(lock) => *lock.read().unwrap(),
+        }
+    }
+}
+
 struct Hopping {
     /// The address quinn knows the server by.
     peer: SocketAddr,
-    now: RwLock<SocketAddr>,
+    now: HopDest,
 }
 
 struct Masked {
@@ -665,6 +1059,11 @@ struct Masked {
     obfs: Option<Obfs>,
     hop: Option<Hopping>,
     layers: UdpLayers,
+    /// Precomputed deterministic per-datagram overhead (layers + optional
+    /// Salamander salt) enabling single-syscall GSO batching.
+    fixed_overhead: Option<usize>,
+    /// True iff `layers` can decode strictly in-place inside a raw slice.
+    can_open_in_slice: bool,
     message: AtomicU8,
     reassembly: Mutex<Reassembly>,
     /// Fast-path flag indicating `pending` may contain buffered packets.
@@ -691,8 +1090,10 @@ impl Masked {
             return Ok(());
         };
         if hop.remote {
-            let mut now = state.now.write().unwrap();
-            *now = hop.pick(*now);
+            if let HopDest::Dynamic(lock) = &state.now {
+                let mut now = lock.write().unwrap();
+                *now = hop.pick(*now);
+            }
         }
         if hop.local {
             let socket = quinn::TokioRuntime.wrap_udp_socket(reopen()?)?;
@@ -753,14 +1154,10 @@ impl Masked {
     /// Removes the obfuscation from what one receive put in `buffer`.
     fn unmask(&self, obfs: &Obfs, buffer: &mut [u8], meta: &mut RecvMeta) {
         let stride = meta.stride.max(1);
-        let segments = |len: usize| {
-            (0..len)
-                .step_by(stride)
-                .map(move |at| (at, stride.min(len - at)))
-        };
         if obfs.gecko.is_none() {
             let mut written = 0;
-            for (at, length) in segments(meta.len) {
+            for at in (0..meta.len).step_by(stride) {
+                let length = stride.min(meta.len - at);
                 written += obfs.open(buffer, at, length, written);
             }
             meta.len = written;
@@ -771,31 +1168,134 @@ impl Masked {
             meta.len = 0;
             return;
         }
-        // Frames and packets are told apart only once in the clear, and their
-        // lengths differ, so each packet is handed on by itself.
-        let mut ready = Vec::new();
-        for (at, length) in segments(meta.len) {
-            let size = obfs.open(buffer, at, length, at);
-            let packet = &buffer[at..at + size];
-            match packet.first() {
-                None => {}
-                Some(_) if !gecko::is_fragmented(packet) => ready.push(packet.to_vec()),
-                Some(_) => {
+        // Fast path: single datagram in `buffer` (99.99% of steady-state Gecko
+        // packets are short-header and non-fragmented): decode directly in place
+        // with zero heap allocation, zero mutex, and zero extra poll.
+        if meta.len <= stride {
+            let size = obfs.open(buffer, 0, meta.len, 0);
+            if size == 0 {
+                meta.len = 0;
+                return;
+            }
+            if !gecko::is_fragmented(&buffer[..size]) {
+                meta.len = size;
+                meta.stride = size.max(1);
+                return;
+            }
+            let whole = self
+                .reassembly
+                .lock()
+                .unwrap()
+                .push(meta.addr, &buffer[..size]);
+            match whole {
+                Some(pkt) if pkt.len() <= buffer.len() => {
+                    buffer[..pkt.len()].copy_from_slice(&pkt);
+                    meta.len = pkt.len();
+                    meta.stride = pkt.len().max(1);
+                }
+                Some(pkt) => {
+                    let mut m = *meta;
+                    m.len = pkt.len();
+                    m.stride = pkt.len().max(1);
+                    let mut pending = self.pending.lock().unwrap();
+                    pending.push_back((pkt, m));
+                    self.has_pending.store(true, Release);
+                    meta.len = 0;
+                }
+                None => {
+                    meta.len = 0;
+                }
+            }
+            return;
+        }
+
+        // Multi-segment GRO batch in Gecko mode: compact uniform non-fragmented
+        // short-header packets directly in place inside `buffer` (zero alloc /
+        // mutex / extra poll). Spill to `pending` only if a handshake fragment
+        // or non-uniform mid-batch length breaks the GRO stride invariant.
+        let mut written = 0usize;
+        let mut in_place_stride = 0usize;
+        let mut prev_was_short = false;
+        let mut spilled: Option<Vec<Vec<u8>>> = None;
+
+        for at in (0..meta.len).step_by(stride) {
+            let length = stride.min(meta.len - at);
+            let target = if spilled.is_none() { written } else { at };
+            let size = obfs.open(buffer, at, length, target);
+            if size == 0 {
+                continue;
+            }
+            if spilled.is_none() {
+                let is_frag = gecko::is_fragmented(&buffer[written..written + size]);
+                let uniform_ok = !is_frag
+                    && !prev_was_short
+                    && (in_place_stride == 0 || size <= in_place_stride);
+                if uniform_ok {
+                    if in_place_stride == 0 {
+                        in_place_stride = size;
+                    } else if size < in_place_stride {
+                        prev_was_short = true;
+                    }
+                    written += size;
+                    continue;
+                }
+                // Spill already-compacted packets into `ready`, then handle current.
+                let mut ready = Vec::new();
+                if written > 0 {
+                    let step = in_place_stride.max(1);
+                    for off in (0..written).step_by(step) {
+                        let seg_len = step.min(written - off);
+                        ready.push(buffer[off..off + seg_len].to_vec());
+                    }
+                }
+                if !is_frag {
+                    ready.push(buffer[written..written + size].to_vec());
+                } else {
+                    ready.extend(
+                        self.reassembly
+                            .lock()
+                            .unwrap()
+                            .push(meta.addr, &buffer[written..written + size]),
+                    );
+                }
+                spilled = Some(ready);
+            } else {
+                let ready = spilled.as_mut().unwrap();
+                let packet = &buffer[at..at + size];
+                if !gecko::is_fragmented(packet) {
+                    ready.push(packet.to_vec());
+                } else {
                     ready.extend(self.reassembly.lock().unwrap().push(meta.addr, packet));
                 }
             }
         }
-        if !ready.is_empty() {
-            let mut pending = self.pending.lock().unwrap();
-            for packet in ready {
-                let mut meta = *meta;
-                meta.len = packet.len();
-                meta.stride = packet.len();
-                pending.push_back((packet, meta));
+
+        match spilled {
+            None => {
+                meta.len = written;
+                meta.stride = in_place_stride.max(1);
             }
-            self.has_pending.store(true, Release);
+            Some(ready) => {
+                if ready.len() == 1 && ready[0].len() <= buffer.len() {
+                    let pkt = &ready[0];
+                    buffer[..pkt.len()].copy_from_slice(pkt);
+                    meta.len = pkt.len();
+                    meta.stride = pkt.len().max(1);
+                    return;
+                }
+                if !ready.is_empty() {
+                    let mut pending = self.pending.lock().unwrap();
+                    for packet in ready {
+                        let mut m = *meta;
+                        m.len = packet.len();
+                        m.stride = packet.len().max(1);
+                        pending.push_back((packet, m));
+                    }
+                    self.has_pending.store(true, Release);
+                }
+                meta.len = 0;
+            }
         }
-        meta.len = 0;
     }
 
     /// Sends what the layers answered (a `header-custom` handshake reply) to
@@ -805,7 +1305,7 @@ impl Masked {
             return;
         }
         let destination = match &self.hop {
-            Some(hop) => *hop.now.read().unwrap(),
+            Some(hop) => hop.now.get(),
             None => from,
         };
         let send_on = |socket: &dyn AsyncUdpSocket| {
@@ -827,14 +1327,171 @@ impl Masked {
         }
     }
 
+    /// Seals and dispatches any layer-generated replies (e.g. standalone
+    /// `header-custom` server replies), applying outer Salamander if present.
+    fn send_layer_replies(&self, peer: SocketAddr, replies: &mut Vec<Vec<u8>>) {
+        if replies.is_empty() {
+            return;
+        }
+        if let Some(obfs) = &self.obfs {
+            for reply in replies.iter_mut() {
+                let mut sealed = Vec::with_capacity(SALT + reply.len());
+                obfs.seal(reply, &mut sealed);
+                *reply = sealed;
+            }
+        }
+        self.send_replies(peer, replies);
+    }
+
     fn unmask_layers(&self, buffer: &mut [u8], meta: &mut RecvMeta) {
         thread_local! {
             static RECV_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
             static REPLIES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
         }
+        if !self.layers.permits(meta.addr.ip()) {
+            meta.len = 0;
+            return;
+        }
         let stride = meta.stride.max(1);
-        // Fast path: single datagram in `buffer` (non-GRO) avoids allocating
-        // `ready` and avoids touching `self.pending`.
+
+        // Zero-`RECV_BUF` in-place slice fast path when all layers support
+        // direct slice decoding (every layer except `sudoku` and `xdns`).
+        if self.can_open_in_slice {
+            REPLIES.with_borrow_mut(|replies| {
+                // Single datagram in `buffer` (non-GRO): decode strictly in place.
+                if meta.len <= stride {
+                    let work_len = if let Some(obfs) = &self.obfs {
+                        let opened = obfs.open(buffer, 0, meta.len, 0);
+                        if opened == 0 {
+                            meta.len = 0;
+                            return;
+                        }
+                        opened
+                    } else {
+                        meta.len
+                    };
+                    replies.clear();
+                    let Some(maybe_range) = self.layers.open_slice_in_place(
+                        meta.addr,
+                        &mut buffer[..work_len],
+                        replies,
+                    ) else {
+                        meta.len = 0;
+                        return;
+                    };
+                    self.send_layer_replies(meta.addr, replies);
+                    let Some(range) = maybe_range else {
+                        meta.len = 0;
+                        return;
+                    };
+                    let plain_len = range.len();
+                    if range.start > 0 {
+                        buffer.copy_within(range, 0);
+                    }
+                    meta.len = plain_len;
+                    meta.stride = plain_len.max(1);
+                    return;
+                }
+
+                // Multi-segment GRO batch: decode each segment in place inside
+                // `buffer` and compact equal-stride packets directly at `0..written`
+                // with zero heap alloc, zero mutex, and zero extra poll.
+                let mut written = 0usize;
+                let mut in_place_stride = 0usize;
+                let mut prev_was_short = false;
+                let mut spilled: Option<Vec<Vec<u8>>> = None;
+
+                for at in (0..meta.len).step_by(stride) {
+                    let length = stride.min(meta.len - at);
+                    let (seg_start, seg_len) = if let Some(obfs) = &self.obfs {
+                        let opened = obfs.open(buffer, at, length, at);
+                        if opened == 0 {
+                            continue;
+                        }
+                        (at, opened)
+                    } else {
+                        (at, length)
+                    };
+                    replies.clear();
+                    let Some(maybe_range) = self.layers.open_slice_in_place(
+                        meta.addr,
+                        &mut buffer[seg_start..seg_start + seg_len],
+                        replies,
+                    ) else {
+                        continue;
+                    };
+                    self.send_layer_replies(meta.addr, replies);
+                    let Some(rel_range) = maybe_range else {
+                        continue;
+                    };
+                    let abs_start = seg_start + rel_range.start;
+                    let abs_end = seg_start + rel_range.end;
+                    let plain_len = abs_end - abs_start;
+
+                    if spilled.is_none() {
+                        let uniform_ok = !prev_was_short
+                            && (in_place_stride == 0 || plain_len <= in_place_stride);
+                        if uniform_ok {
+                            if abs_start != written {
+                                buffer.copy_within(abs_start..abs_end, written);
+                            }
+                            if in_place_stride == 0 {
+                                in_place_stride = plain_len;
+                            } else if plain_len < in_place_stride {
+                                prev_was_short = true;
+                            }
+                            written += plain_len;
+                            continue;
+                        }
+                        let mut ready = Vec::new();
+                        if written > 0 {
+                            let step = in_place_stride.max(1);
+                            for off in (0..written).step_by(step) {
+                                let sl = step.min(written - off);
+                                ready.push(buffer[off..off + sl].to_vec());
+                            }
+                        }
+                        ready.push(buffer[abs_start..abs_end].to_vec());
+                        spilled = Some(ready);
+                    } else {
+                        spilled
+                            .as_mut()
+                            .unwrap()
+                            .push(buffer[abs_start..abs_end].to_vec());
+                    }
+                }
+
+                match spilled {
+                    None => {
+                        meta.len = written;
+                        meta.stride = in_place_stride.max(1);
+                    }
+                    Some(ready) => {
+                        if ready.len() == 1 && ready[0].len() <= buffer.len() {
+                            let plain = &ready[0];
+                            buffer[..plain.len()].copy_from_slice(plain);
+                            meta.len = plain.len();
+                            meta.stride = plain.len().max(1);
+                            return;
+                        }
+                        if !ready.is_empty() {
+                            let mut pending = self.pending.lock().unwrap();
+                            for packet in ready {
+                                let mut m = *meta;
+                                m.len = packet.len();
+                                m.stride = packet.len().max(1);
+                                pending.push_back((packet, m));
+                            }
+                            self.has_pending.store(true, Release);
+                        }
+                        meta.len = 0;
+                    }
+                }
+            });
+            return;
+        }
+
+        // General path for expanding/transforming layers (`sudoku` / `xdns`).
         if meta.len <= stride {
             RECV_BUF.with_borrow_mut(|out| {
                 REPLIES.with_borrow_mut(|replies| {
@@ -907,7 +1564,25 @@ impl Masked {
             meta.stride = plain.len().max(1);
             return;
         }
+        // Compact equal-stride decoded GRO segments directly into `buffer` if they fit.
         if !ready.is_empty() {
+            let first_len = ready[0].len();
+            let total_len: usize = ready.iter().map(Vec::len).sum();
+            let uniform = total_len <= buffer.len()
+                && ready[..ready.len() - 1]
+                    .iter()
+                    .all(|p| p.len() == first_len)
+                && ready.last().unwrap().len() <= first_len;
+            if uniform {
+                let mut off = 0usize;
+                for pkt in &ready {
+                    buffer[off..off + pkt.len()].copy_from_slice(pkt);
+                    off += pkt.len();
+                }
+                meta.len = off;
+                meta.stride = first_len.max(1);
+                return;
+            }
             let mut pending = self.pending.lock().unwrap();
             for packet in ready {
                 let mut m = *meta;
@@ -923,14 +1598,13 @@ impl Masked {
     fn try_send_on(&self, socket: &dyn AsyncUdpSocket, transmit: &Transmit<'_>) -> io::Result<()> {
         thread_local! {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-            static LAYER_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
             static NOISES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
         }
         // Layer state is keyed by the address quinn dialled (receive is
         // normalised to it), not by the hopped destination.
         let layer_peer = transmit.destination;
         let destination = match &self.hop {
-            Some(hop) => *hop.now.read().unwrap(),
+            Some(hop) => hop.now.get(),
             None => transmit.destination,
         };
         let transmit = Transmit {
@@ -946,56 +1620,92 @@ impl Masked {
             .max(1);
 
         if self.layered() {
-            return BUFFER.with_borrow_mut(|out| {
-                LAYER_BUF.with_borrow_mut(|layer_buf| {
+            // Fixed-overhead fast path: seal every GSO segment directly into
+            // `BUFFER` (with headroom for headers + optional Salamander salt,
+            // zero `copy_within`) and emit ONE single GSO `try_send`.
+            if let Some(total_oh) = self.fixed_overhead {
+                return BUFFER.with_borrow_mut(|out| {
                     NOISES.with_borrow_mut(|noises| {
+                        out.clear();
+                        let extra_prefix = if self.obfs.is_some() { SALT } else { 0 };
+                        let seg_count = transmit.contents.len().div_ceil(segment).max(1);
+                        out.reserve(transmit.contents.len() + seg_count * total_oh);
                         for packet in transmit.contents.chunks(segment) {
                             noises.clear();
-                            self.layers
-                                .seal_into(layer_peer, packet, noises, layer_buf)
+                            let seg_base = out.len();
+                            let sealed_range = self
+                                .layers
+                                .seal_append_with_prefix(
+                                    layer_peer,
+                                    packet,
+                                    extra_prefix,
+                                    noises,
+                                    out,
+                                )
                                 .map_err(|e| io::Error::other(e.to_string()))?;
                             if let Some(obfs) = &self.obfs {
-                                for n in noises.drain(..) {
-                                    out.clear();
-                                    obfs.seal(&n, out);
-                                    let _ = socket.try_send(&Transmit {
-                                        destination: transmit.destination,
-                                        ecn: transmit.ecn,
-                                        contents: out,
-                                        segment_size: None,
-                                        src_ip: transmit.src_ip,
-                                    });
-                                }
-                                out.clear();
-                                obfs.seal(layer_buf, out);
-                                socket.try_send(&Transmit {
-                                    destination: transmit.destination,
-                                    ecn: transmit.ecn,
-                                    contents: out,
-                                    segment_size: None,
-                                    src_ip: transmit.src_ip,
-                                })?;
-                            } else {
-                                for n in noises.drain(..) {
-                                    let _ = socket.try_send(&Transmit {
-                                        destination: transmit.destination,
-                                        ecn: transmit.ecn,
-                                        contents: &n,
-                                        segment_size: None,
-                                        src_ip: transmit.src_ip,
-                                    });
-                                }
-                                socket.try_send(&Transmit {
-                                    destination: transmit.destination,
-                                    ecn: transmit.ecn,
-                                    contents: layer_buf,
-                                    segment_size: None,
-                                    src_ip: transmit.src_ip,
-                                })?;
+                                obfs.seal_in_place_at(out, seg_base, sealed_range.end);
                             }
                         }
-                        Ok(())
+                        socket.try_send(&Transmit {
+                            contents: out,
+                            segment_size: transmit.segment_size.map(|size| size + total_oh),
+                            ..transmit
+                        })
                     })
+                });
+            }
+
+            return BUFFER.with_borrow_mut(|out| {
+                NOISES.with_borrow_mut(|noises| {
+                    let extra_prefix = if self.obfs.is_some() { SALT } else { 0 };
+                    for packet in transmit.contents.chunks(segment) {
+                        noises.clear();
+                        out.clear();
+                        let sealed_range = self
+                            .layers
+                            .seal_append_with_prefix(layer_peer, packet, extra_prefix, noises, out)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        if let Some(obfs) = &self.obfs {
+                            for n in noises.drain(..) {
+                                let mut sealed = Vec::with_capacity(SALT + n.len());
+                                obfs.seal(&n, &mut sealed);
+                                let _ = socket.try_send(&Transmit {
+                                    destination: transmit.destination,
+                                    ecn: transmit.ecn,
+                                    contents: &sealed,
+                                    segment_size: None,
+                                    src_ip: transmit.src_ip,
+                                });
+                            }
+                            obfs.seal_in_place_at(out, 0, sealed_range.end);
+                            socket.try_send(&Transmit {
+                                destination: transmit.destination,
+                                ecn: transmit.ecn,
+                                contents: &out[..sealed_range.end],
+                                segment_size: None,
+                                src_ip: transmit.src_ip,
+                            })?;
+                        } else {
+                            for n in noises.drain(..) {
+                                let _ = socket.try_send(&Transmit {
+                                    destination: transmit.destination,
+                                    ecn: transmit.ecn,
+                                    contents: &n,
+                                    segment_size: None,
+                                    src_ip: transmit.src_ip,
+                                });
+                            }
+                            socket.try_send(&Transmit {
+                                destination: transmit.destination,
+                                ecn: transmit.ecn,
+                                contents: &out[sealed_range.start..sealed_range.end],
+                                segment_size: None,
+                                src_ip: transmit.src_ip,
+                            })?;
+                        }
+                    }
+                    Ok(())
                 })
             });
         }
@@ -1741,6 +2451,170 @@ mod handshake_tests {
         )
         .unwrap();
         assert!(mixed.obfs.is_some() && !mixed.layers.is_empty());
+    }
+
+    #[test]
+    fn salamander_fast_blake2b_and_simd_xor_match_reference() {
+        let salt = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        for pw_len in [4usize, 8, 16, 32, 64, 119, 120, 121, 128, 160] {
+            let pw: String = (0..pw_len)
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect();
+            let mask = compile(
+                serde_json::json!([{"type": "salamander", "settings": {"password": pw}}]),
+                true,
+            )
+            .unwrap();
+            let obfs = mask.obfs.unwrap();
+            let got_key = obfs.derive_key(&salt);
+            let ref_key: [u8; 32] = Blake2b::<U32>::digest([pw.as_bytes(), &salt].concat()).into();
+            assert_eq!(got_key, ref_key, "blake2b mismatch at pw_len={pw_len}");
+        }
+
+        // Verify fused copy+XOR and overlapping left-shift+XOR across all tail lengths.
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(17) ^ 0x5c);
+        for len in (0..=160usize).chain([1200, 1472]) {
+            let src: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) ^ 0xa3) as u8)
+                .collect();
+            let expected: Vec<u8> = src
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ key[i & 31])
+                .collect();
+
+            let mut dst = vec![0u8; len];
+            xor_copy_into(&src, &mut dst, &key);
+            assert_eq!(dst, expected, "xor_copy_into mismatch at len={len}");
+
+            for shift in [0usize, 1, 8, 16, 31, 32, 40] {
+                let mut buf = vec![0xeeu8; shift + len];
+                buf[shift..].copy_from_slice(&src);
+                xor_move_left(&mut buf, shift, 0, len, &key);
+                assert_eq!(
+                    &buf[..len],
+                    expected.as_slice(),
+                    "xor_move_left mismatch at len={len} shift={shift}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gecko_and_layered_gro_compact_in_place_without_pending() {
+        // 1. Gecko short-header GRO batch compacts in place with zero `pending`.
+        let gecko_mask = compile(
+            serde_json::json!([{"type": "salamander", "settings": {"password": "secret-pw", "packetSize": "400-600"}}]),
+            false,
+        )
+        .unwrap();
+        let obfs = gecko_mask.obfs.as_ref().unwrap().clone();
+        let raw_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inner = quinn::TokioRuntime.wrap_udp_socket(raw_sock).unwrap();
+        let masked = Masked {
+            base_socket: inner.clone(),
+            hop_local: false,
+            sockets: RwLock::new(Sockets {
+                current: inner,
+                previous: None,
+            }),
+            generation: AtomicU64::new(0),
+            receiver: Mutex::new(None),
+            obfs: Some(obfs.clone()),
+            hop: None,
+            layers: UdpLayers::default(),
+            fixed_overhead: None,
+            can_open_in_slice: true,
+            message: AtomicU8::new(0),
+            reassembly: Mutex::default(),
+            has_pending: AtomicBool::new(false),
+            pending: Mutex::default(),
+        };
+        // Three short-header packets (first byte bit 7 == 0): two full + one shorter tail.
+        let p0 = [0x41u8; 100];
+        let p1 = [0x42u8; 100];
+        let p2 = [0x43u8; 45];
+        let mut wire = Vec::new();
+        obfs.seal(&p0, &mut wire);
+        obfs.seal(&p1, &mut wire);
+        obfs.seal(&p2, &mut wire);
+        let mut meta = RecvMeta {
+            addr: "127.0.0.1:5000".parse().unwrap(),
+            len: wire.len(),
+            stride: 100 + SALT,
+            ecn: None,
+            dst_ip: None,
+        };
+        masked.unmask(&obfs, &mut wire, &mut meta);
+        assert!(!masked.has_pending.load(Acquire));
+        assert_eq!(meta.len, 245);
+        assert_eq!(meta.stride, 100);
+        assert_eq!(&wire[..100], &p0);
+        assert_eq!(&wire[100..200], &p1);
+        assert_eq!(&wire[200..245], &p2);
+
+        // 2. Layered fixed-overhead GSO TX + GRO RX compacts in place with zero `pending`.
+        let cfg = serde_json::json!([
+            {"type": "mkcp-aes128gcm", "settings": {"password": "inner-kcp-password"}},
+            {"type": "header-dtls"},
+            {"type": "salamander", "settings": {"password": "outer-salamander-pw"}}
+        ]);
+        let client_mask = compile(cfg.clone(), true).unwrap();
+        let server_mask = compile(cfg, false).unwrap();
+        assert_eq!(client_mask.fixed_overhead, Some(28 + 13 + SALT));
+        let peer: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let mut batch = Vec::new();
+        let mut noises = Vec::new();
+        let oh = client_mask.fixed_overhead.unwrap();
+        for pkt in [&p0[..], &p1[..], &p2[..]] {
+            let base = batch.len();
+            let r = client_mask
+                .layers
+                .seal_append_with_prefix(peer, pkt, SALT, &mut noises, &mut batch)
+                .unwrap();
+            client_mask
+                .obfs
+                .as_ref()
+                .unwrap()
+                .seal_in_place_at(&mut batch, base, r.end);
+        }
+        assert_eq!(batch.len(), 100 + oh + 100 + oh + 45 + oh);
+
+        let raw_sock2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inner2 = quinn::TokioRuntime.wrap_udp_socket(raw_sock2).unwrap();
+        let server_masked = Masked {
+            base_socket: inner2.clone(),
+            hop_local: false,
+            sockets: RwLock::new(Sockets {
+                current: inner2,
+                previous: None,
+            }),
+            generation: AtomicU64::new(0),
+            receiver: Mutex::new(None),
+            obfs: server_mask.obfs.clone(),
+            hop: None,
+            layers: server_mask.layers.clone(),
+            fixed_overhead: server_mask.fixed_overhead,
+            can_open_in_slice: server_mask.layers.can_open_in_slice(),
+            message: AtomicU8::new(0),
+            reassembly: Mutex::default(),
+            has_pending: AtomicBool::new(false),
+            pending: Mutex::default(),
+        };
+        let mut meta2 = RecvMeta {
+            addr: peer,
+            len: batch.len(),
+            stride: 100 + oh,
+            ecn: None,
+            dst_ip: None,
+        };
+        server_masked.unmask_layers(&mut batch, &mut meta2);
+        assert!(!server_masked.has_pending.load(Acquire));
+        assert_eq!(meta2.len, 245);
+        assert_eq!(meta2.stride, 100);
+        assert_eq!(&batch[..100], &p0);
+        assert_eq!(&batch[100..200], &p1);
+        assert_eq!(&batch[200..245], &p2);
     }
 
     #[test]

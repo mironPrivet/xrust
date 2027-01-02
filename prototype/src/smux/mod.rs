@@ -33,7 +33,7 @@ use crate::backend::Backend;
 use crate::routing::Target;
 use crate::{half_close, mux, udp};
 use engine::{Session, Stream};
-pub(crate) use wire::{carrier_target, datagram, datagram_into, packet, sentinel};
+pub(crate) use wire::{carrier_target, datagram_into, packet, sentinel};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -94,6 +94,18 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for SplitIo<R, W> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.writer.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -402,5 +414,74 @@ where
             result
         },
         _ = udp::until_idle(&activity, Duration::from_secs(120)) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod split_io_tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    struct VectoredSink {
+        vectored: bool,
+        vectored_calls: usize,
+        out: Vec<u8>,
+    }
+
+    impl AsyncWrite for VectoredSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.out.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_calls += 1;
+            let mut written = 0;
+            for slice in bufs {
+                self.out.extend_from_slice(slice);
+                written += slice.len();
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn split_io_forwards_vectored_writes() {
+        let mut io = SplitIo {
+            reader: tokio::io::empty(),
+            writer: VectoredSink {
+                vectored: true,
+                vectored_calls: 0,
+                out: Vec::new(),
+            },
+        };
+        assert!(io.is_write_vectored());
+        let slices = [io::IoSlice::new(b"hello "), io::IoSlice::new(b"vectored")];
+        let n = poll_fn(|cx| Pin::new(&mut io).poll_write_vectored(cx, &slices))
+            .await
+            .unwrap();
+        assert_eq!(n, 14);
+        assert_eq!(io.writer.vectored_calls, 1);
+        assert_eq!(io.writer.out, b"hello vectored");
     }
 }

@@ -17,7 +17,7 @@ use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use serde::Deserialize;
-use smoltcp::iface::SocketSet;
+use smoltcp::iface::{SocketHandle, SocketSet};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -33,15 +33,19 @@ use crate::udp::{self, ContextInfo, Packet};
 use crate::{CONNECT_TIMEOUT, canonical_address};
 
 use self::noise::{
-    COOKIE_REPLY_LEN, HANDSHAKE_INIT_LEN, HANDSHAKE_RESP_LEN, HandshakeReplay, MSG_COOKIE_REPLY,
-    MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA, PeerCrypto,
-    parse_handshake_initiation, public_from_private,
+    AEAD_TAG_LEN, COOKIE_REPLY_LEN, HANDSHAKE_INIT_LEN, HANDSHAKE_RESP_LEN, HandshakeReplay,
+    MSG_COOKIE_REPLY, MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA, PeerCrypto,
+    TRANSPORT_HEADER_LEN, parse_handshake_initiation, public_from_private,
 };
+#[cfg(test)]
+use self::stack::new_tcp_socket;
 use self::stack::{
-    ChannelDevice, TCP_RX_SLAB_CAP, TcpBridge, WgTcpStream, build_interface, build_udp_packet_into,
-    new_tcp_socket, packet_dst_ip, packet_src_ip, parse_tcp_syn, parse_udp_packet_ref,
-    smol_instant, to_smol_endpoint,
+    ChannelDevice, DirtyBridgeQueue, TCP_RX_SLAB_CAP, TcpBridge, TcpSocketPool, WgTcpStream,
+    build_interface, build_udp_packet_into_at, has_ipv6_ext_header, packet_dst_ip, packet_src_ip,
+    parse_tcp_syn, parse_tcp_tuple, parse_udp_packet_ref, smol_instant, to_smol_endpoint,
 };
+
+const WG_TX_TAILROOM: usize = 16 + AEAD_TAG_LEN;
 
 const WG_UDP_SOCKET_BUF: usize = 8 << 20; // Best-effort 8 MiB SO_RCVBUF / SO_SNDBUF.
 
@@ -102,82 +106,170 @@ mod udp_batch {
 
     fn std_to_sockaddr(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
         unsafe {
-            std::ptr::write_bytes(
-                storage as *mut _ as *mut u8,
-                0,
-                std::mem::size_of::<libc::sockaddr_storage>(),
-            );
             match addr {
                 SocketAddr::V4(v4) => {
-                    let sin = &mut *(storage as *mut _ as *mut libc::sockaddr_in);
-                    sin.sin_family = libc::AF_INET as libc::sa_family_t;
-                    sin.sin_port = v4.port().to_be();
-                    sin.sin_addr = libc::in_addr {
-                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    let sin = libc::sockaddr_in {
+                        sin_family: libc::AF_INET as libc::sa_family_t,
+                        sin_port: v4.port().to_be(),
+                        sin_addr: libc::in_addr {
+                            s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                        },
+                        sin_zero: [0; 8],
                     };
+                    std::ptr::write(
+                        (storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>(),
+                        sin,
+                    );
                     std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
                 }
                 SocketAddr::V6(v6) => {
-                    let sin6 = &mut *(storage as *mut _ as *mut libc::sockaddr_in6);
-                    sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                    sin6.sin6_port = v6.port().to_be();
-                    sin6.sin6_flowinfo = v6.flowinfo();
-                    sin6.sin6_addr = libc::in6_addr {
-                        s6_addr: v6.ip().octets(),
+                    let sin6 = libc::sockaddr_in6 {
+                        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                        sin6_port: v6.port().to_be(),
+                        sin6_flowinfo: v6.flowinfo(),
+                        sin6_addr: libc::in6_addr {
+                            s6_addr: v6.ip().octets(),
+                        },
+                        sin6_scope_id: v6.scope_id(),
                     };
-                    sin6.sin6_scope_id = v6.scope_id();
+                    std::ptr::write(
+                        (storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>(),
+                        sin6,
+                    );
                     std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
                 }
             }
         }
     }
 
+    /// Heap-allocated buffer owned via raw pointer (instead of `Box<[T]>`) so
+    /// moving the batch struct or writing slots never retags/invalidates raw
+    /// pointers cached inside `mmsghdr`.
+    struct RawBuf<T> {
+        ptr: std::ptr::NonNull<T>,
+        len: usize,
+    }
+
+    unsafe impl<T: Send> Send for RawBuf<T> {}
+
+    impl<T> RawBuf<T> {
+        fn from_boxed_slice(boxed: Box<[T]>) -> Self {
+            let len = boxed.len();
+            let raw = Box::into_raw(boxed) as *mut T;
+            // SAFETY: `Box::into_raw` is always non-null.
+            let ptr = unsafe { std::ptr::NonNull::new_unchecked(raw) };
+            Self { ptr, len }
+        }
+
+        #[inline]
+        fn as_ptr(&self) -> *const T {
+            self.ptr.as_ptr()
+        }
+
+        #[inline]
+        fn as_mut_ptr(&mut self) -> *mut T {
+            self.ptr.as_ptr()
+        }
+    }
+
+    impl<T> Drop for RawBuf<T> {
+        fn drop(&mut self) {
+            let slice = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
+            // SAFETY: `slice` came from `Box::into_raw` with the same `len`.
+            unsafe {
+                drop(Box::from_raw(slice));
+            }
+        }
+    }
+
     pub(super) struct UdpRxBatch {
+        pub(super) slot_len: usize,
         pub(super) bufs: Vec<Vec<u8>>,
         pub(super) lens: [usize; WG_BATCH_SIZE],
         pub(super) addrs: [Option<SocketAddr>; WG_BATCH_SIZE],
-        sockaddrs: Vec<libc::sockaddr_storage>,
-        iovs: Vec<libc::iovec>,
-        msgs: Vec<libc::mmsghdr>,
+        // Drop order: `msgs` -> `iovs` -> `sockaddrs`.
+        msgs: Box<[libc::mmsghdr]>,
+        iovs: RawBuf<libc::iovec>,
+        sockaddrs: RawBuf<libc::sockaddr_storage>,
+        dirty_slots: usize,
     }
 
-    // SAFETY: `UdpRxBatch` uniquely owns all backing buffers; raw pointers in
-    // `iovs`/`msgs` are populated and dereferenced synchronously inside
-    // `&mut self` calls to `try_recv` and never used across `.await` points.
+    // SAFETY: `UdpRxBatch` uniquely owns all heap-pinned backing buffers
+    // (`bufs[i]`, `sockaddrs`, `iovs`, `msgs`); raw pointers inside `iovs`/`msgs`
+    // remain valid across moves of `UdpRxBatch` and are only dereferenced inside
+    // `&mut self` calls.
     unsafe impl Send for UdpRxBatch {}
 
     impl UdpRxBatch {
         pub(super) fn new(mtu: usize) -> Self {
             let slot_len = mtu.saturating_add(256).clamp(2048, 65_536);
+            let mut bufs: Vec<Vec<u8>> = (0..WG_BATCH_SIZE).map(|_| vec![0u8; slot_len]).collect();
+            let mut sockaddrs = RawBuf::from_boxed_slice(
+                vec![unsafe { std::mem::zeroed::<libc::sockaddr_storage>() }; WG_BATCH_SIZE]
+                    .into_boxed_slice(),
+            );
+            let mut iovs = RawBuf::from_boxed_slice(
+                vec![unsafe { std::mem::zeroed::<libc::iovec>() }; WG_BATCH_SIZE]
+                    .into_boxed_slice(),
+            );
+            let mut msgs: Box<[libc::mmsghdr]> =
+                vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE].into_boxed_slice();
+            let namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let sockaddrs_ptr = sockaddrs.as_mut_ptr();
+            let iovs_ptr = iovs.as_mut_ptr();
+            for i in 0..WG_BATCH_SIZE {
+                unsafe {
+                    let iov = iovs_ptr.add(i);
+                    iov.write(libc::iovec {
+                        iov_base: bufs[i].as_mut_ptr().cast(),
+                        iov_len: bufs[i].len(),
+                    });
+                    let mut hdr: libc::msghdr = std::mem::zeroed();
+                    hdr.msg_name = sockaddrs_ptr.add(i).cast();
+                    hdr.msg_namelen = namelen;
+                    hdr.msg_iov = iov;
+                    hdr.msg_iovlen = 1 as _;
+                    msgs[i] = libc::mmsghdr {
+                        msg_hdr: hdr,
+                        msg_len: 0,
+                    };
+                }
+            }
             Self {
-                bufs: (0..WG_BATCH_SIZE).map(|_| vec![0u8; slot_len]).collect(),
+                slot_len,
+                bufs,
                 lens: [0; WG_BATCH_SIZE],
                 addrs: [None; WG_BATCH_SIZE],
-                sockaddrs: vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE],
-                iovs: vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE],
-                msgs: vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE],
+                msgs,
+                iovs,
+                sockaddrs,
+                dirty_slots: 0,
             }
+        }
+
+        /// Swaps out slot `i`'s buffer for zero-copy handoff to `ChannelDevice`,
+        /// updating the pre-wired `iovec` pointer to the replacement buffer.
+        pub(super) fn take_buf(&mut self, i: usize, replacement: Vec<u8>) -> Vec<u8> {
+            let old = std::mem::replace(&mut self.bufs[i], replacement);
+            // SAFETY: `i < WG_BATCH_SIZE == self.iovs.len`.
+            unsafe {
+                let iov = &mut *self.iovs.as_mut_ptr().add(i);
+                iov.iov_base = self.bufs[i].as_mut_ptr().cast();
+                iov.iov_len = self.bufs[i].len();
+            }
+            old
         }
 
         pub(super) fn try_recv(&mut self, socket: &UdpSocket) -> io::Result<usize> {
             let fd = socket.as_raw_fd();
             let namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            for i in 0..WG_BATCH_SIZE {
-                self.iovs[i] = libc::iovec {
-                    iov_base: self.bufs[i].as_mut_ptr().cast(),
-                    iov_len: self.bufs[i].len(),
-                };
-                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-                hdr.msg_name = (&mut self.sockaddrs[i] as *mut libc::sockaddr_storage).cast();
-                hdr.msg_namelen = namelen;
-                hdr.msg_iov = &mut self.iovs[i];
-                hdr.msg_iovlen = 1 as _;
-                self.msgs[i] = libc::mmsghdr {
-                    msg_hdr: hdr,
-                    msg_len: 0,
-                };
+            for i in 0..self.dirty_slots {
+                self.msgs[i].msg_hdr.msg_namelen = namelen;
+                self.msgs[i].msg_hdr.msg_flags = 0;
+                self.msgs[i].msg_len = 0;
             }
-            let n = socket.try_io(tokio::io::Interest::READABLE, || {
+            self.dirty_slots = 0;
+            let res = socket.try_io(tokio::io::Interest::READABLE, || {
                 let rc = unsafe {
                     libc::recvmmsg(
                         fd,
@@ -192,11 +284,25 @@ mod udp_batch {
                 } else {
                     Ok(rc as usize)
                 }
-            })?;
+            });
+            let n = match res {
+                Ok(n) => n.min(WG_BATCH_SIZE),
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::WouldBlock {
+                        self.dirty_slots = WG_BATCH_SIZE;
+                    }
+                    return Err(err);
+                }
+            };
+            self.dirty_slots = n;
+            let sockaddrs_ptr = self.sockaddrs.as_ptr();
             for i in 0..n {
                 self.lens[i] = (self.msgs[i].msg_len as usize).min(self.bufs[i].len());
-                self.addrs[i] =
-                    sockaddr_to_std(&self.sockaddrs[i], self.msgs[i].msg_hdr.msg_namelen);
+                // SAFETY: `i < n <= WG_BATCH_SIZE`; kernel wrote `msg_namelen` bytes to slot `i`.
+                self.addrs[i] = sockaddr_to_std(
+                    unsafe { &*sockaddrs_ptr.add(i) },
+                    self.msgs[i].msg_hdr.msg_namelen,
+                );
             }
             Ok(n)
         }
@@ -204,30 +310,58 @@ mod udp_batch {
 
     pub(super) struct UdpTxBatch {
         bufs: Vec<Vec<u8>>,
+        lens: [usize; WG_BATCH_SIZE],
         targets: [SocketAddr; WG_BATCH_SIZE],
-        sockaddrs: Vec<libc::sockaddr_storage>,
-        iovs: Vec<libc::iovec>,
-        msgs: Vec<libc::mmsghdr>,
+        // Drop order: `msgs` -> `iovs` -> `sockaddrs`.
+        msgs: Box<[libc::mmsghdr]>,
+        iovs: RawBuf<libc::iovec>,
+        sockaddrs: RawBuf<libc::sockaddr_storage>,
         len: usize,
     }
 
-    // SAFETY: `UdpTxBatch` uniquely owns all backing buffers; raw pointers in
-    // `iovs`/`msgs` are populated and dereferenced synchronously inside `flush`
-    // before any `.await` fallback point.
+    // SAFETY: `UdpTxBatch` uniquely owns all heap-pinned backing buffers
+    // (`bufs[i]`, `sockaddrs`, `iovs`, `msgs`); raw pointers inside `iovs`/`msgs`
+    // remain valid across moves and across `socket.writable().await` inside `flush`.
     unsafe impl Send for UdpTxBatch {}
 
     impl UdpTxBatch {
         pub(super) fn new(mtu: usize) -> Self {
             let cap = mtu.saturating_add(64);
             let dummy = SocketAddr::from(([0, 0, 0, 0], 0));
+            let bufs: Vec<Vec<u8>> = (0..WG_BATCH_SIZE)
+                .map(|_| Vec::with_capacity(cap))
+                .collect();
+            let mut sockaddrs = RawBuf::from_boxed_slice(
+                vec![unsafe { std::mem::zeroed::<libc::sockaddr_storage>() }; WG_BATCH_SIZE]
+                    .into_boxed_slice(),
+            );
+            let mut iovs = RawBuf::from_boxed_slice(
+                vec![unsafe { std::mem::zeroed::<libc::iovec>() }; WG_BATCH_SIZE]
+                    .into_boxed_slice(),
+            );
+            let mut msgs: Box<[libc::mmsghdr]> =
+                vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE].into_boxed_slice();
+            let sockaddrs_ptr = sockaddrs.as_mut_ptr();
+            let iovs_ptr = iovs.as_mut_ptr();
+            for i in 0..WG_BATCH_SIZE {
+                unsafe {
+                    let mut hdr: libc::msghdr = std::mem::zeroed();
+                    hdr.msg_name = sockaddrs_ptr.add(i).cast();
+                    hdr.msg_iov = iovs_ptr.add(i);
+                    hdr.msg_iovlen = 1 as _;
+                    msgs[i] = libc::mmsghdr {
+                        msg_hdr: hdr,
+                        msg_len: 0,
+                    };
+                }
+            }
             Self {
-                bufs: (0..WG_BATCH_SIZE)
-                    .map(|_| Vec::with_capacity(cap))
-                    .collect(),
+                bufs,
+                lens: [0; WG_BATCH_SIZE],
                 targets: [dummy; WG_BATCH_SIZE],
-                sockaddrs: vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE],
-                iovs: vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE],
-                msgs: vec![unsafe { std::mem::zeroed() }; WG_BATCH_SIZE],
+                msgs,
+                iovs,
+                sockaddrs,
                 len: 0,
             }
         }
@@ -236,9 +370,23 @@ mod udp_batch {
             &mut self.bufs[self.len]
         }
 
-        pub(super) fn commit_slot(&mut self, target: SocketAddr) {
+        pub(super) fn commit_slot_len(&mut self, wire_len: usize, target: SocketAddr) {
+            self.lens[self.len] = wire_len;
             self.targets[self.len] = target;
             self.len += 1;
+        }
+
+        pub(super) fn push_swap(
+            &mut self,
+            buf: Vec<u8>,
+            wire_len: usize,
+            target: SocketAddr,
+        ) -> Vec<u8> {
+            let old = std::mem::replace(&mut self.bufs[self.len], buf);
+            self.lens[self.len] = wire_len;
+            self.targets[self.len] = target;
+            self.len += 1;
+            old
         }
 
         pub(super) fn is_full(&self) -> bool {
@@ -252,55 +400,59 @@ mod udp_batch {
             }
             self.len = 0;
             if total == 1 {
-                send_udp_fast(socket, &self.bufs[0], self.targets[0]).await;
+                send_udp_fast(socket, &self.bufs[0][..self.lens[0]], self.targets[0]).await;
                 return;
             }
             let fd = socket.as_raw_fd();
+            let sockaddrs_ptr = self.sockaddrs.as_mut_ptr();
+            let iovs_ptr = self.iovs.as_mut_ptr();
             for i in 0..total {
-                let namelen = std_to_sockaddr(self.targets[i], &mut self.sockaddrs[i]);
-                self.iovs[i] = libc::iovec {
-                    iov_base: self.bufs[i].as_ptr() as *mut libc::c_void,
-                    iov_len: self.bufs[i].len(),
-                };
-                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-                hdr.msg_name = (&mut self.sockaddrs[i] as *mut libc::sockaddr_storage).cast();
-                hdr.msg_namelen = namelen;
-                hdr.msg_iov = &mut self.iovs[i];
-                hdr.msg_iovlen = 1 as _;
-                self.msgs[i] = libc::mmsghdr {
-                    msg_hdr: hdr,
-                    msg_len: 0,
-                };
+                // SAFETY: `i < total <= WG_BATCH_SIZE`; slots are exclusively owned by `&mut self`.
+                let namelen =
+                    std_to_sockaddr(self.targets[i], unsafe { &mut *sockaddrs_ptr.add(i) });
+                unsafe {
+                    let iov = &mut *iovs_ptr.add(i);
+                    iov.iov_base = self.bufs[i].as_ptr() as *mut libc::c_void;
+                    iov.iov_len = self.lens[i];
+                }
+                self.msgs[i].msg_hdr.msg_namelen = namelen;
+                self.msgs[i].msg_len = 0;
             }
             let mut offset = 0usize;
             while offset < total {
                 let remaining = total - offset;
-                let rc = unsafe {
-                    libc::sendmmsg(
-                        fd,
-                        self.msgs[offset..].as_mut_ptr(),
-                        remaining as libc::c_uint,
-                        libc::MSG_DONTWAIT as _,
-                    )
-                };
-                if rc > 0 {
-                    offset += rc as usize;
-                    continue;
-                }
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    for i in offset..total {
-                        send_udp_fast(socket, &self.bufs[i], self.targets[i]).await;
+                let res = socket.try_io(tokio::io::Interest::WRITABLE, || {
+                    let rc = unsafe {
+                        libc::sendmmsg(
+                            fd,
+                            self.msgs[offset..].as_mut_ptr(),
+                            remaining as libc::c_uint,
+                            libc::MSG_DONTWAIT as _,
+                        )
+                    };
+                    if rc < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(rc as usize)
                     }
-                    break;
+                });
+                match res {
+                    Ok(sent) if sent > 0 => {
+                        offset += sent;
+                    }
+                    Ok(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if socket.writable().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // Skip only the single failing packet so remaining packets for
+                        // other healthy peers in the batch are not silently dropped.
+                        offset += 1;
+                    }
                 }
-                // Skip only the single failing packet so remaining packets for
-                // other healthy peers in the batch are not silently dropped.
-                offset += 1;
-                continue;
             }
         }
     }
@@ -312,6 +464,7 @@ mod udp_batch {
 
     pub(super) struct UdpTxBatch {
         buf: Vec<u8>,
+        len: usize,
         pending_target: Option<SocketAddr>,
     }
 
@@ -319,6 +472,7 @@ mod udp_batch {
         pub(super) fn new(mtu: usize) -> Self {
             Self {
                 buf: Vec::with_capacity(mtu.saturating_add(64)),
+                len: 0,
                 pending_target: None,
             }
         }
@@ -327,8 +481,21 @@ mod udp_batch {
             &mut self.buf
         }
 
-        pub(super) fn commit_slot(&mut self, target: SocketAddr) {
+        pub(super) fn commit_slot_len(&mut self, wire_len: usize, target: SocketAddr) {
+            self.len = wire_len;
             self.pending_target = Some(target);
+        }
+
+        pub(super) fn push_swap(
+            &mut self,
+            buf: Vec<u8>,
+            wire_len: usize,
+            target: SocketAddr,
+        ) -> Vec<u8> {
+            let old = std::mem::replace(&mut self.buf, buf);
+            self.len = wire_len;
+            self.pending_target = Some(target);
+            old
         }
 
         pub(super) fn is_full(&self) -> bool {
@@ -337,7 +504,8 @@ mod udp_batch {
 
         pub(super) async fn flush(&mut self, socket: &UdpSocket) {
             if let Some(target) = self.pending_target.take() {
-                send_udp_fast(socket, &self.buf, target).await;
+                send_udp_fast(socket, &self.buf[..self.len], target).await;
+                self.len = 0;
             }
         }
     }
@@ -1046,7 +1214,8 @@ async fn resolve_endpoint(router: &Router, endpoint: &str) -> Result<SocketAddr>
 struct OutboundPeer {
     crypto: PeerCrypto,
     endpoint: SocketAddr,
-    tx_queue: VecDeque<Vec<u8>>,
+    /// Queued `(buf_with_16b_headroom, ip_len)` packets awaiting handshake completion.
+    tx_queue: VecDeque<(Vec<u8>, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1061,15 +1230,23 @@ async fn run_outbound_actor(
     wake: Arc<Notify>,
 ) -> Result<()> {
     let epoch = Instant::now();
-    let mut device = ChannelDevice::new(config.mtu);
+    let mut device =
+        ChannelDevice::with_tx_padding(config.mtu, TRANSPORT_HEADER_LEN, WG_TX_TAILROOM);
     let mut iface = build_interface(
         &mut device,
         &config.addresses,
         false,
-        smol_instant(epoch, Instant::now()),
+        smol_instant(epoch, epoch),
     );
     let mut sockets = SocketSet::new(vec![]);
-    let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
+    let mut tcp_pool = TcpSocketPool::new();
+    let dirty_queue = Arc::new(DirtyBridgeQueue::new(wake.clone()));
+    let mut tcp_bridges: HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)> =
+        HashMap::new();
+    let mut tcp_tuples: HashMap<(SocketAddr, SocketAddr), SocketHandle> = HashMap::new();
+    let mut local_dirty: Vec<SocketHandle> = Vec::with_capacity(64);
+    let mut dirty_work: Vec<SocketHandle> = Vec::with_capacity(64);
+    let mut app_dirty_scratch: Vec<SocketHandle> = Vec::with_capacity(64);
     let mut udp_ports: HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>> = HashMap::new();
     let mut next_ephemeral: u16 = 40_000;
 
@@ -1098,9 +1275,10 @@ async fn run_outbound_actor(
     let mut rx_batch = udp_batch::UdpRxBatch::new(config.mtu);
     let mut tx_batch = udp_batch::UdpTxBatch::new(config.mtu);
     let mut seal_buf = Vec::with_capacity(config.mtu + 64);
-    let mut udp_pkt_buf = Vec::with_capacity(config.mtu + 64);
     let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
-    let mut next_keepalive_check = Instant::now() + Duration::from_secs(1);
+    let mut next_keepalive_check = epoch + Duration::from_secs(1);
+    let mut tcp_dirty = false;
+    let mut tcp_timer_due = false;
     let sleep = tokio::time::sleep(Duration::from_millis(250));
     tokio::pin!(sleep);
 
@@ -1117,75 +1295,108 @@ async fn run_outbound_actor(
     };
 
     loop {
-        let now = Instant::now();
+        let now_tokio = tokio::time::Instant::now();
+        let now = now_tokio.into_std();
         let smol_now = smol_instant(epoch, now);
 
-        // 1. Poll smoltcp and pump TCP bridges until quiescent (at most one
-        //    `iface.poll` per iteration, re-polling only on bridge progress or pending RX).
-        for iter in 0..8 {
-            let poll_res = iface.poll(smol_now, &mut device, &mut sockets);
-            if iter > 0
-                && poll_res != smoltcp::iface::PollResult::SocketStateChanged
-                && device.rx_queue.is_empty()
-            {
-                break;
+        if dirty_queue.has_pending() {
+            tcp_dirty = true;
+        }
+
+        // 1. Poll smoltcp and pump only dirty TCP bridges when TCP state is dirty.
+        if tcp_dirty {
+            if !device.rx_queue.is_empty() || tcp_timer_due {
+                iface.poll(smol_now, &mut device, &mut sockets);
+                tcp_timer_due = false;
             }
+            dirty_queue.drain_into(&mut app_dirty_scratch);
+            for h in app_dirty_scratch.drain(..) {
+                if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+                    bridge.clear_app_queued();
+                    if !bridge.local_queued {
+                        bridge.local_queued = true;
+                        local_dirty.push(h);
+                    }
+                }
+            }
+            std::mem::swap(&mut dirty_work, &mut local_dirty);
             let mut any_progressed = false;
-            let mut i = 0;
-            while i < tcp_bridges.len() {
-                let outcome = tcp_bridges[i].pump(&mut sockets, &mut tcp_rx_slab);
+            for h in dirty_work.drain(..) {
+                let outcome = match tcp_bridges.get_mut(&h) {
+                    Some((_, bridge)) => {
+                        bridge.local_queued = false;
+                        bridge.pump_at(&mut sockets, &mut tcp_rx_slab, now)
+                    }
+                    None => continue,
+                };
                 any_progressed |= outcome.progressed;
                 if outcome.closed {
-                    let b = tcp_bridges.swap_remove(i);
-                    sockets.remove(b.handle);
-                } else {
-                    i += 1;
+                    if let Some((rx_tuple, _)) = tcp_bridges.remove(&h) {
+                        if tcp_tuples.get(&rx_tuple) == Some(&h) {
+                            tcp_tuples.remove(&rx_tuple);
+                        }
+                    }
+                    tcp_pool.remove_and_recycle(&mut sockets, h);
                 }
             }
-            if !any_progressed && device.rx_queue.is_empty() {
-                break;
-            }
-            if iter == 7 {
+            if any_progressed || !device.rx_queue.is_empty() {
                 iface.poll(smol_now, &mut device, &mut sockets);
             }
-        }
 
-        // 2. Drain outbound IP packets from smoltcp -> encrypt via WireGuard -> UDP send.
-        while let Some(ip_pkt) = device.pop_tx() {
-            if let Some(dst_ip) = packet_dst_ip(&ip_pkt) {
-                if let Some(peer_idx) = allowed.lookup(dst_ip) {
-                    if let Some(recycled) = send_or_queue_to_peer(
-                        &mut peers[peer_idx],
-                        peer_idx,
-                        ip_pkt,
-                        &mut index_to_peer,
-                        &socket,
-                        now,
-                        &mut tx_batch,
-                    )
-                    .await
-                    {
-                        device.recycle(recycled);
+            // 2. Drain outbound IP packets from smoltcp -> encrypt in-place -> UDP send.
+            while let Some((pkt_buf, ip_len)) = device.pop_tx_with_len() {
+                let ip_slice = &pkt_buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len];
+                if let Some(dst_ip) = packet_dst_ip(ip_slice) {
+                    if let Some(peer_idx) = allowed.lookup(dst_ip) {
+                        if let Some(recycled) = send_or_queue_to_peer(
+                            &mut peers[peer_idx],
+                            peer_idx,
+                            pkt_buf,
+                            ip_len,
+                            &mut index_to_peer,
+                            &socket,
+                            now,
+                            &mut tx_batch,
+                        )
+                        .await
+                        {
+                            device.recycle(recycled);
+                        }
+                        continue;
                     }
-                    continue;
                 }
+                device.recycle(pkt_buf);
             }
-            device.recycle(ip_pkt);
+            tx_batch.flush(&socket).await;
+            tcp_dirty = !device.rx_queue.is_empty() || !local_dirty.is_empty();
         }
-        tx_batch.flush(&socket).await;
 
-        // 3. Periodic keepalive & rekey check.
-        let now = Instant::now();
+        // 3. Periodic keepalive, rekey, and timer-closed TCP bridge check.
         if now >= next_keepalive_check {
             next_keepalive_check = now + Duration::from_secs(1);
             // Drop handles of dead flows whose CloseUdp command was lost (full channel).
             udp_ports.retain(|_, tx| !tx.is_closed());
+            for (&h, (_, bridge)) in &mut tcp_bridges {
+                let state = sockets.get::<smoltcp::socket::tcp::Socket>(h).state();
+                if state == smoltcp::socket::tcp::State::Closed
+                    || bridge.app_closed
+                    || bridge.connect_tx.is_some()
+                {
+                    if !bridge.local_queued {
+                        bridge.local_queued = true;
+                        local_dirty.push(h);
+                    }
+                    tcp_dirty = true;
+                }
+            }
             for (peer_idx, peer) in peers.iter_mut().enumerate() {
                 peer.crypto.expire_sessions(now);
                 // Give up after REKEY_ATTEMPT_TIME: stale queued packets are discarded
                 // and a fresh attempt starts with the next outgoing packet.
                 if peer.crypto.attempt_expired(now) {
-                    peer.tx_queue.clear();
+                    while let Some((buf, _)) = peer.tx_queue.pop_front() {
+                        device.recycle(buf);
+                    }
                 }
                 if !peer.tx_queue.is_empty() && peer.crypto.needs_handshake(now) {
                     if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
@@ -1205,16 +1416,20 @@ async fn run_outbound_actor(
         }
 
         // 4. Compute next wakeup deadline.
-        let poll_wait = iface
-            .poll_delay(smol_instant(epoch, Instant::now()), &sockets)
-            .map(|d| Duration::from_micros(d.total_micros()))
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
-        let sleep_dur =
-            poll_wait.min(next_keepalive_check.saturating_duration_since(Instant::now()));
-        sleep
-            .as_mut()
-            .reset(tokio::time::Instant::now() + sleep_dur);
+        let has_tcp = !tcp_bridges.is_empty() || !device.rx_queue.is_empty();
+        let poll_wait = if tcp_dirty {
+            Duration::ZERO
+        } else if has_tcp {
+            iface
+                .poll_delay(smol_now, &sockets)
+                .map(|d| Duration::from_micros(d.total_micros()))
+                .unwrap_or(Duration::from_millis(250))
+                .min(Duration::from_millis(250))
+        } else {
+            Duration::from_millis(250)
+        };
+        let sleep_dur = poll_wait.min(next_keepalive_check.saturating_duration_since(now));
+        sleep.as_mut().reset(now_tokio + sleep_dur);
 
         #[cfg(target_os = "linux")]
         tokio::select! {
@@ -1223,16 +1438,20 @@ async fn run_outbound_actor(
                 let Some(cmd) = cmd else {
                     return Ok(());
                 };
-                handle_outbound_cmd(
+                let cmd_now = Instant::now();
+                if handle_outbound_cmd(
                     cmd,
                     &config,
                     &mut iface,
                     &mut sockets,
+                    &mut tcp_pool,
+                    &dirty_queue,
                     &mut tcp_bridges,
+                    &mut tcp_tuples,
+                    &mut local_dirty,
                     &mut udp_ports,
                     &mut next_ephemeral,
                     &alloc_port,
-                    &wake,
                     &allowed,
                     &mut peers,
                     &mut index_to_peer,
@@ -1241,20 +1460,26 @@ async fn run_outbound_actor(
                     &local_addr_slot,
                     &rebind_count,
                     &mut seal_buf,
-                    &mut udp_pkt_buf,
                     &mut tx_batch,
-                ).await;
+                    cmd_now,
+                ).await {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                }
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    handle_outbound_cmd(
+                    if handle_outbound_cmd(
                         cmd,
                         &config,
                         &mut iface,
                         &mut sockets,
+                        &mut tcp_pool,
+                        &dirty_queue,
                         &mut tcp_bridges,
+                        &mut tcp_tuples,
+                        &mut local_dirty,
                         &mut udp_ports,
                         &mut next_ephemeral,
                         &alloc_port,
-                        &wake,
                         &allowed,
                         &mut peers,
                         &mut index_to_peer,
@@ -1263,9 +1488,12 @@ async fn run_outbound_actor(
                         &local_addr_slot,
                         &rebind_count,
                         &mut seal_buf,
-                        &mut udp_pkt_buf,
                         &mut tx_batch,
-                    ).await;
+                        cmd_now,
+                    ).await {
+                        tcp_dirty = true;
+                        tcp_timer_due = true;
+                    }
                 }
                 tx_batch.flush(&socket).await;
             }
@@ -1279,18 +1507,30 @@ async fn run_outbound_actor(
                         for i in 0..count {
                             if let Some(from) = rx_batch.addrs[i] {
                                 let n = rx_batch.lens[i];
-                                handle_outbound_wire_packet(
+                                if let Some(ip_len) = handle_outbound_wire_packet(
                                     &mut rx_batch.bufs[i][..n],
                                     from,
                                     &mut peers,
                                     &mut index_to_peer,
                                     &allowed,
                                     &mut device,
+                                    &mut tcp_bridges,
+                                    &tcp_tuples,
+                                    &mut local_dirty,
                                     &mut udp_ports,
                                     &socket,
                                     rx_now,
                                     &mut tx_batch,
-                                ).await;
+                                ).await {
+                                    let replacement = device.take_rx_buf_initialized(rx_batch.slot_len);
+                                    let owned = rx_batch.take_buf(i, replacement);
+                                    device.push_rx_range(
+                                        owned,
+                                        TRANSPORT_HEADER_LEN,
+                                        TRANSPORT_HEADER_LEN + ip_len,
+                                    );
+                                    tcp_dirty = true;
+                                }
                             }
                         }
                         if count < udp_batch::WG_BATCH_SIZE {
@@ -1300,8 +1540,15 @@ async fn run_outbound_actor(
                     tx_batch.flush(&socket).await;
                 }
             }
-            _ = wake.notified() => {}
-            _ = &mut sleep => {}
+            _ = wake.notified() => {
+                tcp_dirty = true;
+            }
+            _ = &mut sleep => {
+                if has_tcp {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                }
+            }
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -1311,16 +1558,20 @@ async fn run_outbound_actor(
                 let Some(cmd) = cmd else {
                     return Ok(());
                 };
-                handle_outbound_cmd(
+                let cmd_now = Instant::now();
+                if handle_outbound_cmd(
                     cmd,
                     &config,
                     &mut iface,
                     &mut sockets,
+                    &mut tcp_pool,
+                    &dirty_queue,
                     &mut tcp_bridges,
+                    &mut tcp_tuples,
+                    &mut local_dirty,
                     &mut udp_ports,
                     &mut next_ephemeral,
                     &alloc_port,
-                    &wake,
                     &allowed,
                     &mut peers,
                     &mut index_to_peer,
@@ -1329,21 +1580,27 @@ async fn run_outbound_actor(
                     &local_addr_slot,
                     &rebind_count,
                     &mut seal_buf,
-                    &mut udp_pkt_buf,
                     &mut tx_batch,
-                ).await;
+                    cmd_now,
+                ).await {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                }
                 // Drain any other queued commands without waiting.
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    handle_outbound_cmd(
+                    if handle_outbound_cmd(
                         cmd,
                         &config,
                         &mut iface,
                         &mut sockets,
+                        &mut tcp_pool,
+                        &dirty_queue,
                         &mut tcp_bridges,
+                        &mut tcp_tuples,
+                        &mut local_dirty,
                         &mut udp_ports,
                         &mut next_ephemeral,
                         &alloc_port,
-                        &wake,
                         &allowed,
                         &mut peers,
                         &mut index_to_peer,
@@ -1352,43 +1609,70 @@ async fn run_outbound_actor(
                         &local_addr_slot,
                         &rebind_count,
                         &mut seal_buf,
-                        &mut udp_pkt_buf,
                         &mut tx_batch,
-                    ).await;
+                        cmd_now,
+                    ).await {
+                        tcp_dirty = true;
+                        tcp_timer_due = true;
+                    }
                 }
                 tx_batch.flush(&socket).await;
             }
             res = socket.recv_from(&mut recv_buf) => {
                 if let Ok((n, from)) = res {
                     let rx_now = Instant::now();
-                    handle_outbound_wire_packet(
+                    if let Some(ip_len) = handle_outbound_wire_packet(
                         &mut recv_buf[..n],
                         from,
                         &mut peers,
                         &mut index_to_peer,
                         &allowed,
                         &mut device,
+                        &mut tcp_bridges,
+                        &tcp_tuples,
+                        &mut local_dirty,
                         &mut udp_ports,
                         &socket,
                         rx_now,
                         &mut tx_batch,
-                    ).await;
+                    ).await {
+                        let replacement = device.take_rx_buf_initialized(recv_buf.len());
+                        let owned = std::mem::replace(&mut recv_buf, replacement);
+                        device.push_rx_range(
+                            owned,
+                            TRANSPORT_HEADER_LEN,
+                            TRANSPORT_HEADER_LEN + ip_len,
+                        );
+                        tcp_dirty = true;
+                    }
                     // Drain any additional immediately readable UDP packets.
                     for _ in 0..64 {
                         match socket.try_recv_from(&mut recv_buf) {
                             Ok((n, from)) => {
-                                handle_outbound_wire_packet(
+                                if let Some(ip_len) = handle_outbound_wire_packet(
                                     &mut recv_buf[..n],
                                     from,
                                     &mut peers,
                                     &mut index_to_peer,
                                     &allowed,
                                     &mut device,
+                                    &mut tcp_bridges,
+                                    &tcp_tuples,
+                                    &mut local_dirty,
                                     &mut udp_ports,
                                     &socket,
                                     rx_now,
                                     &mut tx_batch,
-                                ).await;
+                                ).await {
+                                    let replacement = device.take_rx_buf_initialized(recv_buf.len());
+                                    let owned = std::mem::replace(&mut recv_buf, replacement);
+                                    device.push_rx_range(
+                                        owned,
+                                        TRANSPORT_HEADER_LEN,
+                                        TRANSPORT_HEADER_LEN + ip_len,
+                                    );
+                                    tcp_dirty = true;
+                                }
                             }
                             Err(_) => break,
                         }
@@ -1396,23 +1680,34 @@ async fn run_outbound_actor(
                     tx_batch.flush(&socket).await;
                 }
             }
-            _ = wake.notified() => {}
-            _ = &mut sleep => {}
+            _ = wake.notified() => {
+                tcp_dirty = true;
+            }
+            _ = &mut sleep => {
+                if has_tcp {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                }
+            }
         }
     }
 }
 
+/// Returns `true` when `smoltcp` TCP state was mutated (e.g. new `DialTcp` SYN).
 #[allow(clippy::too_many_arguments)]
 async fn handle_outbound_cmd(
     cmd: OutboundCmd,
     config: &DeviceConfig,
     iface: &mut smoltcp::iface::Interface,
     sockets: &mut SocketSet<'static>,
-    tcp_bridges: &mut Vec<TcpBridge>,
+    tcp_pool: &mut TcpSocketPool,
+    dirty_queue: &Arc<DirtyBridgeQueue>,
+    tcp_bridges: &mut HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+    tcp_tuples: &mut HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+    local_dirty: &mut Vec<SocketHandle>,
     udp_ports: &mut HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     next_ephemeral: &mut u16,
     alloc_port: &impl Fn(&mut u16, &HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>>) -> Option<u16>,
-    wake: &Arc<Notify>,
     allowed: &AllowedIpsTable,
     peers: &mut [OutboundPeer],
     index_to_peer: &mut HashMap<u32, usize>,
@@ -1421,9 +1716,9 @@ async fn handle_outbound_cmd(
     local_addr_slot: &Arc<std::sync::Mutex<Option<SocketAddr>>>,
     rebind_count: &Arc<std::sync::atomic::AtomicU64>,
     seal_buf: &mut Vec<u8>,
-    udp_pkt_buf: &mut Vec<u8>,
     tx_batch: &mut udp_batch::UdpTxBatch,
-) {
+    now: Instant,
+) -> bool {
     match cmd {
         OutboundCmd::DialTcp { dst, reply } => {
             let local_ip = match dst.ip() {
@@ -1434,34 +1729,33 @@ async fn handle_outbound_cmd(
                 let _ = reply.send(Err(anyhow::anyhow!(
                     "WireGuard outbound has no local address matching target family {dst}"
                 )));
-                return;
+                return false;
             };
             let Some(local_port) = alloc_port(next_ephemeral, udp_ports) else {
                 let _ = reply.send(Err(anyhow::anyhow!(
                     "WireGuard outbound has no free local port"
                 )));
-                return;
+                return false;
             };
-            let mut tcp_sock = new_tcp_socket();
+            let local_ep = SocketAddr::new(local_ip, local_port);
+            let mut tcp_sock = tcp_pool.take();
             let cx = iface.context();
-            if let Err(err) = tcp_sock.connect(
-                cx,
-                to_smol_endpoint(dst),
-                to_smol_endpoint(SocketAddr::new(local_ip, local_port)),
-            ) {
+            if let Err(err) =
+                tcp_sock.connect(cx, to_smol_endpoint(dst), to_smol_endpoint(local_ep))
+            {
+                tcp_pool.recycle(tcp_sock);
                 let _ = reply.send(Err(anyhow::anyhow!("smoltcp connect failed: {err:?}")));
-                return;
+                return false;
             }
             let handle = sockets.add(tcp_sock);
-            let (stream, to_app, from_app, rx_stalled) = WgTcpStream::pair_bridged(wake.clone());
             let (conn_tx, conn_rx) = oneshot::channel();
-            tcp_bridges.push(TcpBridge::new_with_stall(
-                handle,
-                to_app,
-                from_app,
-                Some(conn_tx),
-                rx_stalled,
-            ));
+            let (stream, mut bridge) =
+                WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), Some(conn_tx));
+            bridge.local_queued = true;
+            local_dirty.push(handle);
+            let rx_tuple = (dst, local_ep);
+            tcp_tuples.insert(rx_tuple, handle);
+            tcp_bridges.insert(handle, (rx_tuple, bridge));
             // Spawn a tiny waiter so the actor never blocks waiting for the TCP handshake.
             tokio::spawn(async move {
                 let mut reply = reply;
@@ -1485,6 +1779,7 @@ async fn handle_outbound_cmd(
                     }
                 }
             });
+            true
         }
         OutboundCmd::OpenUdp { is_v6, reply } => {
             let has_addr = if is_v6 {
@@ -1496,17 +1791,18 @@ async fn handle_outbound_cmd(
                 let _ = reply.send(Err(anyhow::anyhow!(
                     "WireGuard outbound has no local address for UDP target family"
                 )));
-                return;
+                return false;
             }
             let Some(local_port) = alloc_port(next_ephemeral, udp_ports) else {
                 let _ = reply.send(Err(anyhow::anyhow!(
                     "WireGuard outbound has no free local port"
                 )));
-                return;
+                return false;
             };
             let (tx, rx) = mpsc::channel(64);
             udp_ports.insert(local_port, tx);
             let _ = reply.send(Ok((local_port, rx)));
+            false
         }
         OutboundCmd::SendUdp {
             local_port,
@@ -1519,31 +1815,40 @@ async fn handle_outbound_cmd(
             };
             if let Some(local_ip) = local_ip {
                 if let Some(peer_idx) = allowed.lookup(dst.ip()) {
-                    if build_udp_packet_into(
-                        SocketAddr::new(local_ip, local_port),
-                        dst,
-                        &payload,
-                        udp_pkt_buf,
-                    ) {
-                        let now = Instant::now();
-                        let peer = &mut peers[peer_idx];
-                        if peer.crypto.has_active_session_at(now) {
-                            let slot = tx_batch.next_slot();
-                            if peer
-                                .crypto
-                                .seal_transport_into(udp_pkt_buf, now, slot)
-                                .is_ok()
+                    let peer = &mut peers[peer_idx];
+                    if peer.crypto.has_active_session_at(now) {
+                        let slot = tx_batch.next_slot();
+                        if let Some(ip_len) = build_udp_packet_into_at(
+                            SocketAddr::new(local_ip, local_port),
+                            dst,
+                            &payload,
+                            slot,
+                            TRANSPORT_HEADER_LEN,
+                        ) {
+                            if let Ok(wire_len) =
+                                peer.crypto.seal_transport_in_place(slot, ip_len, now)
                             {
-                                tx_batch.commit_slot(peer.endpoint);
+                                tx_batch.commit_slot_len(wire_len, peer.endpoint);
                                 if tx_batch.is_full() {
                                     tx_batch.flush(socket).await;
                                 }
                             }
-                        } else {
+                        }
+                    } else {
+                        let mut buf =
+                            Vec::with_capacity(TRANSPORT_HEADER_LEN + config.mtu + WG_TX_TAILROOM);
+                        if let Some(ip_len) = build_udp_packet_into_at(
+                            SocketAddr::new(local_ip, local_port),
+                            dst,
+                            &payload,
+                            &mut buf,
+                            TRANSPORT_HEADER_LEN,
+                        ) {
                             let _ = send_or_queue_to_peer(
                                 peer,
                                 peer_idx,
-                                udp_pkt_buf.clone(),
+                                buf,
+                                ip_len,
                                 index_to_peer,
                                 socket,
                                 now,
@@ -1554,9 +1859,11 @@ async fn handle_outbound_cmd(
                     }
                 }
             }
+            false
         }
         OutboundCmd::CloseUdp { local_port } => {
             udp_ports.remove(&local_port);
+            false
         }
         OutboundCmd::Rebind => {
             tx_batch.flush(socket).await;
@@ -1574,10 +1881,13 @@ async fn handle_outbound_cmd(
                     );
                 }
             }
-            let now = Instant::now();
+            let rebind_now = Instant::now();
             for (peer_idx, peer) in peers.iter_mut().enumerate() {
-                if peer.crypto.has_active_session_at(now)
-                    && peer.crypto.seal_transport_into(&[], now, seal_buf).is_ok()
+                if peer.crypto.has_active_session_at(rebind_now)
+                    && peer
+                        .crypto
+                        .seal_transport_into(&[], rebind_now, seal_buf)
+                        .is_ok()
                 {
                     send_udp_fast(socket, seal_buf, peer.endpoint).await;
                 }
@@ -1587,47 +1897,58 @@ async fn handle_outbound_cmd(
                     send_udp_fast(socket, &init_pkt, peer.endpoint).await;
                 }
             }
+            false
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_or_queue_to_peer(
     peer: &mut OutboundPeer,
     peer_idx: usize,
-    ip_pkt: Vec<u8>,
+    mut pkt_buf: Vec<u8>,
+    ip_len: usize,
     index_to_peer: &mut HashMap<u32, usize>,
     socket: &UdpSocket,
     now: Instant,
     tx_batch: &mut udp_batch::UdpTxBatch,
 ) -> Option<Vec<u8>> {
     if peer.crypto.has_active_session_at(now) {
-        let slot = tx_batch.next_slot();
-        if peer.crypto.seal_transport_into(&ip_pkt, now, slot).is_ok() {
-            tx_batch.commit_slot(peer.endpoint);
+        if let Ok(wire_len) = peer
+            .crypto
+            .seal_transport_in_place(&mut pkt_buf, ip_len, now)
+        {
+            let old = tx_batch.push_swap(pkt_buf, wire_len, peer.endpoint);
             if tx_batch.is_full() {
                 tx_batch.flush(socket).await;
             }
+            return Some(old);
         }
-        return Some(ip_pkt);
+        return Some(pkt_buf);
     }
     if peer.crypto.attempt_expired(now) {
         // The previous attempt gave up: drop stale packets, start over for this one.
         peer.tx_queue.clear();
         peer.crypto.reset_attempt();
     }
-    if peer.tx_queue.len() >= MAX_QUEUED_PACKETS_PER_PEER {
-        peer.tx_queue.pop_front();
-    }
-    peer.tx_queue.push_back(ip_pkt);
+    let evicted = if peer.tx_queue.len() >= MAX_QUEUED_PACKETS_PER_PEER {
+        peer.tx_queue.pop_front().map(|(b, _)| b)
+    } else {
+        None
+    };
+    peer.tx_queue.push_back((pkt_buf, ip_len));
     if peer.crypto.needs_handshake(now) {
         if let Ok((init_pkt, idx)) = peer.crypto.initiate_handshake() {
             index_to_peer.insert(idx, peer_idx);
             send_udp_fast(socket, &init_pkt, peer.endpoint).await;
         }
     }
-    None
+    evicted
 }
 
+/// Processes a single incoming WireGuard UDP datagram for the outbound actor.
+/// Returns `Some(ip_len)` when the caller should hand off `raw`'s backing buffer
+/// zero-copy to `ChannelDevice` at `[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len]`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_outbound_wire_packet(
     raw: &mut [u8],
@@ -1636,19 +1957,22 @@ async fn handle_outbound_wire_packet(
     index_to_peer: &mut HashMap<u32, usize>,
     allowed: &AllowedIpsTable,
     device: &mut ChannelDevice,
+    tcp_bridges: &mut HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+    tcp_tuples: &HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+    local_dirty: &mut Vec<SocketHandle>,
     udp_ports: &mut HashMap<u16, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     socket: &UdpSocket,
     now: Instant,
     tx_batch: &mut udp_batch::UdpTxBatch,
-) {
+) -> Option<usize> {
     if raw.len() < 8 {
-        return;
+        return None;
     }
     match raw[0] {
         MSG_HANDSHAKE_RESP if raw.len() == HANDSHAKE_RESP_LEN => {
             let receiver_idx = u32::from_le_bytes(raw[8..12].try_into().unwrap());
             let Some(&peer_idx) = index_to_peer.get(&receiver_idx) else {
-                return;
+                return None;
             };
             let peer = &mut peers[peer_idx];
             if let Ok((_local_idx, keepalive)) = peer.crypto.consume_handshake_response(raw) {
@@ -1657,44 +1981,45 @@ async fn handle_outbound_wire_packet(
                 if peer.tx_queue.is_empty() {
                     send_udp_fast(socket, &keepalive, peer.endpoint).await;
                 } else {
-                    while let Some(pkt) = peer.tx_queue.pop_front() {
-                        let slot = tx_batch.next_slot();
-                        if peer.crypto.seal_transport_into(&pkt, now, slot).is_ok() {
-                            tx_batch.commit_slot(peer.endpoint);
+                    while let Some((mut pkt, ip_len)) = peer.tx_queue.pop_front() {
+                        if let Ok(wire_len) =
+                            peer.crypto.seal_transport_in_place(&mut pkt, ip_len, now)
+                        {
+                            let old = tx_batch.push_swap(pkt, wire_len, peer.endpoint);
+                            device.recycle(old);
                             if tx_batch.is_full() {
                                 tx_batch.flush(socket).await;
                             }
+                        } else {
+                            device.recycle(pkt);
                         }
-                        device.recycle(pkt);
                     }
                 }
             }
+            None
         }
         MSG_COOKIE_REPLY if raw.len() == COOKIE_REPLY_LEN => {
             let receiver_idx = u32::from_le_bytes(raw[4..8].try_into().unwrap());
             if let Some(&peer_idx) = index_to_peer.get(&receiver_idx) {
                 let _ = peers[peer_idx].crypto.consume_cookie_reply(raw);
             }
+            None
         }
         MSG_TRANSPORT_DATA => {
             let receiver_idx = u32::from_le_bytes(raw[4..8].try_into().unwrap());
             let Some(&peer_idx) = index_to_peer.get(&receiver_idx) else {
-                return;
+                return None;
             };
             let peer = &mut peers[peer_idx];
             let Ok(maybe_pkt) = peer.crypto.open_transport_in_place(raw, now) else {
-                return;
+                return None;
             };
             peer.endpoint = from;
-            let Some(ip_pkt) = maybe_pkt else {
-                return; // Keepalive
-            };
+            let ip_pkt = maybe_pkt?;
             // Cryptokey routing verification
-            let Some(src_ip) = packet_src_ip(ip_pkt) else {
-                return;
-            };
+            let src_ip = packet_src_ip(ip_pkt)?;
             if !allowed.allowed_for_peer(peer_idx, src_ip) {
-                return;
+                return None;
             }
             // Route UDP replies directly to our UDP port table; everything else goes to smoltcp.
             if let Some((src, dst, payload)) = parse_udp_packet_ref(ip_pkt) {
@@ -1702,12 +2027,29 @@ async fn handle_outbound_wire_packet(
                     if let Ok(permit) = tx.try_reserve() {
                         permit.send((src, payload.to_vec()));
                     }
-                    return;
+                    return None;
                 }
             }
-            device.push_rx_slice(ip_pkt);
+            if let Some(tuple) = parse_tcp_tuple(ip_pkt) {
+                if let Some(&h) = tcp_tuples.get(&tuple) {
+                    if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+                        if !bridge.local_queued {
+                            bridge.local_queued = true;
+                            local_dirty.push(h);
+                        }
+                    }
+                }
+            } else if has_ipv6_ext_header(ip_pkt) {
+                for (&h, (_, bridge)) in tcp_bridges.iter_mut() {
+                    if !bridge.local_queued {
+                        bridge.local_queued = true;
+                        local_dirty.push(h);
+                    }
+                }
+            }
+            Some(ip_pkt.len())
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -1942,15 +2284,22 @@ async fn run_inbound_actor(
 ) -> Result<()> {
     let listener_addr = canonical_address(socket.local_addr()?);
     let epoch = Instant::now();
-    let mut device = ChannelDevice::new(inbound.config.mtu);
+    let mut device =
+        ChannelDevice::with_tx_padding(inbound.config.mtu, TRANSPORT_HEADER_LEN, WG_TX_TAILROOM);
     let mut iface = build_interface(
         &mut device,
         &inbound.config.addresses,
         true, // Accept TCP connections to ANY destination IP!
-        smol_instant(epoch, Instant::now()),
+        smol_instant(epoch, epoch),
     );
     let mut sockets = SocketSet::new(vec![]);
-    let mut tcp_bridges: Vec<TcpBridge> = Vec::new();
+    let mut tcp_pool = TcpSocketPool::new();
+    let wake = Arc::new(Notify::new());
+    let dirty_queue = Arc::new(DirtyBridgeQueue::new(wake.clone()));
+    let mut tcp_bridges: HashMap<SocketHandle, TcpBridge> = HashMap::new();
+    let mut local_dirty: Vec<SocketHandle> = Vec::with_capacity(64);
+    let mut dirty_work: Vec<SocketHandle> = Vec::with_capacity(64);
+    let mut app_dirty_scratch: Vec<SocketHandle> = Vec::with_capacity(64);
     let mut flows = TcpFlows::default();
 
     let allowed = inbound.config.build_allowed_ips();
@@ -1976,7 +2325,6 @@ async fn run_inbound_actor(
         });
     }
 
-    let wake = Arc::new(Notify::new());
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<InboundUdpReply>(256);
     let mut udp_sessions: HashMap<(usize, SocketAddr), InboundUdpSession> = HashMap::new();
     let mut per_peer_udp: Vec<usize> = vec![0; peers.len()];
@@ -1988,83 +2336,117 @@ async fn run_inbound_actor(
     let mut rx_batch = udp_batch::UdpRxBatch::new(inbound.config.mtu);
     let mut tx_batch = udp_batch::UdpTxBatch::new(inbound.config.mtu);
     let mut seal_buf = Vec::with_capacity(inbound.config.mtu + 64);
-    let mut udp_pkt_buf = Vec::with_capacity(inbound.config.mtu + 64);
     let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
-    let mut next_maintenance = Instant::now() + Duration::from_secs(1);
+    let mut next_maintenance = epoch + Duration::from_secs(1);
+    let mut tcp_dirty = false;
+    let mut tcp_timer_due = false;
     let sleep = tokio::time::sleep(Duration::from_millis(250));
     tokio::pin!(sleep);
 
     loop {
-        let now = Instant::now();
+        let now_tokio = tokio::time::Instant::now();
+        let now = now_tokio.into_std();
         let smol_now = smol_instant(epoch, now);
 
-        // 1. Poll smoltcp and pump all TCP bridges until quiescent (at most one
-        //    `iface.poll` per iteration, re-polling only on bridge progress or pending RX).
-        for iter in 0..8 {
-            let poll_res = iface.poll(smol_now, &mut device, &mut sockets);
-            if iter > 0
-                && poll_res != smoltcp::iface::PollResult::SocketStateChanged
-                && device.rx_queue.is_empty()
-            {
-                break;
-            }
-            let mut any_progressed = false;
-            let mut i = 0;
-            while i < tcp_bridges.len() {
-                let outcome = tcp_bridges[i].pump(&mut sockets, &mut tcp_rx_slab);
-                any_progressed |= outcome.progressed;
-                if outcome.closed {
-                    let b = tcp_bridges.swap_remove(i);
-                    flows.remove(b.handle);
-                    sockets.remove(b.handle);
-                } else {
-                    i += 1;
-                }
-            }
-            if !any_progressed && device.rx_queue.is_empty() {
-                break;
-            }
-            if iter == 7 {
-                iface.poll(smol_now, &mut device, &mut sockets);
-            }
+        if dirty_queue.has_pending() {
+            tcp_dirty = true;
         }
 
-        // 1b. Start upstream dials for flows whose in-tunnel handshake completed, abort stale ones.
-        spawn_established_flows(
-            &mut flows,
-            &mut pending_keys,
-            &mut sockets,
-            listener_addr,
-            &inbound,
-            &backend,
-            &traffic,
-            &peers,
-        );
+        // 1. Poll smoltcp and pump only dirty TCP bridges when TCP state is dirty.
+        if tcp_dirty {
+            if !device.rx_queue.is_empty() || tcp_timer_due {
+                iface.poll(smol_now, &mut device, &mut sockets);
+                tcp_timer_due = false;
+            }
+            dirty_queue.drain_into(&mut app_dirty_scratch);
+            for h in app_dirty_scratch.drain(..) {
+                if let Some(bridge) = tcp_bridges.get_mut(&h) {
+                    bridge.clear_app_queued();
+                    if !bridge.local_queued {
+                        bridge.local_queued = true;
+                        local_dirty.push(h);
+                    }
+                }
+            }
+            std::mem::swap(&mut dirty_work, &mut local_dirty);
+            let mut any_progressed = false;
+            for h in dirty_work.drain(..) {
+                let outcome = match tcp_bridges.get_mut(&h) {
+                    Some(bridge) => {
+                        bridge.local_queued = false;
+                        bridge.pump_at(&mut sockets, &mut tcp_rx_slab, now)
+                    }
+                    None => continue,
+                };
+                any_progressed |= outcome.progressed;
+                if outcome.closed {
+                    tcp_bridges.remove(&h);
+                    flows.remove(h);
+                    tcp_pool.remove_and_recycle(&mut sockets, h);
+                }
+            }
 
-        // 2. Drain outbound IP packets from smoltcp -> encrypt -> send to peer.
-        while let Some(ip_pkt) = device.pop_tx() {
-            if let Some(dst_ip) = packet_dst_ip(&ip_pkt) {
-                if let Some(peer_idx) = allowed.lookup(dst_ip) {
-                    let peer = &mut peers[peer_idx];
-                    if let Some(ep) = peer.endpoint {
-                        let slot = tx_batch.next_slot();
-                        if peer.crypto.seal_transport_into(&ip_pkt, now, slot).is_ok() {
-                            tx_batch.commit_slot(ep);
-                            if tx_batch.is_full() {
-                                tx_batch.flush(&socket).await;
+            // 1b. Start upstream dials for flows whose in-tunnel handshake completed, abort stale ones.
+            let aborted_stale = spawn_established_flows(
+                &mut flows,
+                &mut pending_keys,
+                &mut sockets,
+                &mut tcp_bridges,
+                &mut local_dirty,
+                listener_addr,
+                &inbound,
+                &backend,
+                &traffic,
+                &peers,
+                now,
+            );
+            if any_progressed || aborted_stale || !device.rx_queue.is_empty() {
+                iface.poll(smol_now, &mut device, &mut sockets);
+            }
+
+            // 2. Drain outbound IP packets from smoltcp -> encrypt in-place -> send to peer.
+            while let Some((mut pkt_buf, ip_len)) = device.pop_tx_with_len() {
+                let ip_slice = &pkt_buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len];
+                if let Some(dst_ip) = packet_dst_ip(ip_slice) {
+                    if let Some(peer_idx) = allowed.lookup(dst_ip) {
+                        let peer = &mut peers[peer_idx];
+                        if let Some(ep) = peer.endpoint {
+                            if let Ok(wire_len) =
+                                peer.crypto
+                                    .seal_transport_in_place(&mut pkt_buf, ip_len, now)
+                            {
+                                let old = tx_batch.push_swap(pkt_buf, wire_len, ep);
+                                device.recycle(old);
+                                if tx_batch.is_full() {
+                                    tx_batch.flush(&socket).await;
+                                }
+                                continue;
                             }
                         }
                     }
                 }
+                device.recycle(pkt_buf);
             }
-            device.recycle(ip_pkt);
+            tx_batch.flush(&socket).await;
+            tcp_dirty = !device.rx_queue.is_empty() || !local_dirty.is_empty();
         }
-        tx_batch.flush(&socket).await;
 
-        // 3. Periodic maintenance (keepalives + idle UDP session cleanup).
-        let now = Instant::now();
+        // 3. Periodic maintenance (keepalives, idle UDP session cleanup, timer-closed TCP reap).
         if now >= next_maintenance {
             next_maintenance = now + Duration::from_secs(1);
+            for (&h, bridge) in &mut tcp_bridges {
+                let state = sockets.get::<smoltcp::socket::tcp::Socket>(h).state();
+                if state == smoltcp::socket::tcp::State::Closed || bridge.app_closed {
+                    if !bridge.local_queued {
+                        bridge.local_queued = true;
+                        local_dirty.push(h);
+                    }
+                    tcp_dirty = true;
+                }
+            }
+            if !flows.pending.is_empty() {
+                tcp_dirty = true;
+            }
             for peer in &mut peers {
                 peer.crypto.expire_sessions(now);
                 if let Some(ep) = peer.endpoint {
@@ -2084,15 +2466,21 @@ async fn run_inbound_actor(
             });
         }
 
-        let poll_wait = iface
-            .poll_delay(smol_instant(epoch, Instant::now()), &sockets)
-            .map(|d| Duration::from_micros(d.total_micros()))
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
-        let sleep_dur = poll_wait.min(next_maintenance.saturating_duration_since(Instant::now()));
-        sleep
-            .as_mut()
-            .reset(tokio::time::Instant::now() + sleep_dur);
+        let has_tcp =
+            !tcp_bridges.is_empty() || !flows.pending.is_empty() || !device.rx_queue.is_empty();
+        let poll_wait = if tcp_dirty {
+            Duration::ZERO
+        } else if has_tcp {
+            iface
+                .poll_delay(smol_now, &sockets)
+                .map(|d| Duration::from_micros(d.total_micros()))
+                .unwrap_or(Duration::from_millis(250))
+                .min(Duration::from_millis(250))
+        } else {
+            Duration::from_millis(250)
+        };
+        let sleep_dur = poll_wait.min(next_maintenance.saturating_duration_since(now));
+        sleep.as_mut().reset(now_tokio + sleep_dur);
 
         #[cfg(target_os = "linux")]
         tokio::select! {
@@ -2104,9 +2492,9 @@ async fn run_inbound_actor(
             }
             Some(reply) = udp_reply_rx.recv() => {
                 let tx_now = Instant::now();
-                send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut udp_pkt_buf, &mut tx_batch).await;
+                send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut tx_batch).await;
                 while let Ok(reply) = udp_reply_rx.try_recv() {
-                    send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut udp_pkt_buf, &mut tx_batch).await;
+                    send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut tx_batch).await;
                 }
                 tx_batch.flush(&socket).await;
             }
@@ -2120,7 +2508,7 @@ async fn run_inbound_actor(
                         for i in 0..count {
                             if let Some(from) = rx_batch.addrs[i] {
                                 let n = rx_batch.lens[i];
-                                handle_inbound_wire_packet(
+                                if let Some((ip_len, syn_inserted)) = handle_inbound_wire_packet(
                                     &mut rx_batch.bufs[i][..n],
                                     from,
                                     listener_addr,
@@ -2131,20 +2519,34 @@ async fn run_inbound_actor(
                                     &pub_to_peer,
                                     &mut index_to_peer,
                                     &allowed,
-                                    &mut device,
-                                    &mut iface,
                                     &mut sockets,
+                                    &mut tcp_pool,
+                                    &dirty_queue,
                                     &mut tcp_bridges,
+                                    &mut local_dirty,
                                     &mut flows,
-                                    &wake,
                                     &mut udp_sessions,
                                     &mut per_peer_udp,
                                     &udp_reply_tx,
                                     &socket,
-                                    epoch,
                                     rx_now,
                                     &handshake,
-                                ).await;
+                                ).await {
+                                    let replacement = device.take_rx_buf_initialized(rx_batch.slot_len);
+                                    let owned = rx_batch.take_buf(i, replacement);
+                                    device.push_rx_range(
+                                        owned,
+                                        TRANSPORT_HEADER_LEN,
+                                        TRANSPORT_HEADER_LEN + ip_len,
+                                    );
+                                    tcp_dirty = true;
+                                    if syn_inserted {
+                                        // Poll immediately only when a new SYN listening socket was
+                                        // inserted so it transitions to SynReceived before any
+                                        // concurrent SYN to the same dst arrives.
+                                        iface.poll(smol_instant(epoch, rx_now), &mut device, &mut sockets);
+                                    }
+                                }
                             }
                         }
                         if count < udp_batch::WG_BATCH_SIZE {
@@ -2153,8 +2555,15 @@ async fn run_inbound_actor(
                     }
                 }
             }
-            _ = wake.notified() => {}
-            _ = &mut sleep => {}
+            _ = wake.notified() => {
+                tcp_dirty = true;
+            }
+            _ = &mut sleep => {
+                if has_tcp {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                }
+            }
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -2167,9 +2576,9 @@ async fn run_inbound_actor(
             }
             Some(reply) = udp_reply_rx.recv() => {
                 let tx_now = Instant::now();
-                send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut udp_pkt_buf, &mut tx_batch).await;
+                send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut tx_batch).await;
                 while let Ok(reply) = udp_reply_rx.try_recv() {
-                    send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut udp_pkt_buf, &mut tx_batch).await;
+                    send_inbound_udp_reply(reply, &mut peers, &socket, tx_now, &mut tx_batch).await;
                 }
                 tx_batch.flush(&socket).await;
             }
@@ -2183,7 +2592,7 @@ async fn run_inbound_actor(
                         None => socket.try_recv_from(&mut recv_buf),
                     };
                     let Ok((n, from)) = r else { break };
-                    handle_inbound_wire_packet(
+                    if let Some((ip_len, syn_inserted)) = handle_inbound_wire_packet(
                         &mut recv_buf[..n],
                         from,
                         listener_addr,
@@ -2194,24 +2603,42 @@ async fn run_inbound_actor(
                         &pub_to_peer,
                         &mut index_to_peer,
                         &allowed,
-                        &mut device,
-                        &mut iface,
                         &mut sockets,
+                        &mut tcp_pool,
+                        &dirty_queue,
                         &mut tcp_bridges,
+                        &mut local_dirty,
                         &mut flows,
-                        &wake,
                         &mut udp_sessions,
                         &mut per_peer_udp,
                         &udp_reply_tx,
                         &socket,
-                        epoch,
                         rx_now,
                         &handshake,
-                    ).await;
+                    ).await {
+                        let replacement = device.take_rx_buf_initialized(recv_buf.len());
+                        let owned = std::mem::replace(&mut recv_buf, replacement);
+                        device.push_rx_range(
+                            owned,
+                            TRANSPORT_HEADER_LEN,
+                            TRANSPORT_HEADER_LEN + ip_len,
+                        );
+                        tcp_dirty = true;
+                        if syn_inserted {
+                            iface.poll(smol_instant(epoch, rx_now), &mut device, &mut sockets);
+                        }
+                    }
                 }
             }
-            _ = wake.notified() => {}
-            _ = &mut sleep => {}
+            _ = wake.notified() => {
+                tcp_dirty = true;
+            }
+            _ = &mut sleep => {
+                if has_tcp {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                }
+            }
         }
     }
 }
@@ -2221,7 +2648,6 @@ async fn send_inbound_udp_reply(
     peers: &mut [InboundPeer],
     socket: &UdpSocket,
     now: Instant,
-    udp_pkt_buf: &mut Vec<u8>,
     tx_batch: &mut udp_batch::UdpTxBatch,
 ) {
     let Some(peer) = peers.get_mut(reply.peer_idx) else {
@@ -2230,14 +2656,16 @@ async fn send_inbound_udp_reply(
     let Some(ep) = peer.endpoint else {
         return;
     };
-    if build_udp_packet_into(reply.src, reply.dst, &reply.data, udp_pkt_buf) {
-        let slot = tx_batch.next_slot();
-        if peer
-            .crypto
-            .seal_transport_into(udp_pkt_buf, now, slot)
-            .is_ok()
-        {
-            tx_batch.commit_slot(ep);
+    let slot = tx_batch.next_slot();
+    if let Some(ip_len) = build_udp_packet_into_at(
+        reply.src,
+        reply.dst,
+        &reply.data,
+        slot,
+        TRANSPORT_HEADER_LEN,
+    ) {
+        if let Ok(wire_len) = peer.crypto.seal_transport_in_place(slot, ip_len, now) {
+            tx_batch.commit_slot_len(wire_len, ep);
             if tx_batch.is_full() {
                 tx_batch.flush(socket).await;
             }
@@ -2245,6 +2673,9 @@ async fn send_inbound_udp_reply(
     }
 }
 
+/// Processes one incoming WireGuard UDP datagram for the inbound actor.
+/// Returns `Some((ip_len, syn_inserted))` when the caller should hand off `raw`'s
+/// backing buffer zero-copy to `ChannelDevice` at `[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len]`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_inbound_wire_packet(
     raw: &mut [u8],
@@ -2257,39 +2688,38 @@ async fn handle_inbound_wire_packet(
     pub_to_peer: &HashMap<[u8; 32], usize>,
     index_to_peer: &mut HashMap<u32, usize>,
     allowed: &AllowedIpsTable,
-    device: &mut ChannelDevice,
-    iface: &mut smoltcp::iface::Interface,
     sockets: &mut SocketSet<'static>,
-    tcp_bridges: &mut Vec<TcpBridge>,
+    tcp_pool: &mut TcpSocketPool,
+    dirty_queue: &Arc<DirtyBridgeQueue>,
+    tcp_bridges: &mut HashMap<SocketHandle, TcpBridge>,
+    local_dirty: &mut Vec<SocketHandle>,
     flows: &mut TcpFlows,
-    wake: &Arc<Notify>,
     udp_sessions: &mut HashMap<(usize, SocketAddr), InboundUdpSession>,
     per_peer_udp: &mut [usize],
     udp_reply_tx: &mpsc::Sender<InboundUdpReply>,
     socket: &UdpSocket,
-    epoch: Instant,
     now: Instant,
     handshake: &InboundHandshakeState,
-) {
+) -> Option<(usize, bool)> {
     if raw.len() < 8 {
-        return;
+        return None;
     }
     match raw[0] {
         MSG_HANDSHAKE_INIT if raw.len() == HANDSHAKE_INIT_LEN => {
             // Unauthenticated packets reach an X25519 here: bound the rate
             // across every port of this inbound, not once per actor.
             if !handshake.allow_limiter(now) {
-                return;
+                return None;
             }
             let Ok(parsed) = parse_handshake_initiation(
                 &inbound.config.secret_key,
                 &inbound.config.public_key,
                 raw,
             ) else {
-                return;
+                return None;
             };
             let Some(&peer_idx) = pub_to_peer.get(&parsed.peer_pub) else {
-                return;
+                return None;
             };
             let peer = &mut peers[peer_idx];
             if let Ok((resp, local_idx)) = peer.crypto.accept_initiation(parsed) {
@@ -2297,25 +2727,22 @@ async fn handle_inbound_wire_packet(
                 index_to_peer.insert(local_idx, peer_idx);
                 send_udp_fast(socket, &resp, from).await;
             }
+            None
         }
         MSG_TRANSPORT_DATA => {
             let receiver_idx = u32::from_le_bytes(raw[4..8].try_into().unwrap());
             let Some(&peer_idx) = index_to_peer.get(&receiver_idx) else {
-                return;
+                return None;
             };
             let peer = &mut peers[peer_idx];
             let Ok(maybe_pkt) = peer.crypto.open_transport_in_place(raw, now) else {
-                return;
+                return None;
             };
             peer.endpoint = Some(from);
-            let Some(ip_pkt) = maybe_pkt else {
-                return; // Keepalive
-            };
-            let Some(src_ip) = packet_src_ip(ip_pkt) else {
-                return;
-            };
+            let ip_pkt = maybe_pkt?;
+            let src_ip = packet_src_ip(ip_pkt)?;
             if !allowed.allowed_for_peer(peer_idx, src_ip) {
-                return;
+                return None;
             }
 
             // 1. UDP packet: dispatch into xrust's native UDP relay.
@@ -2331,7 +2758,7 @@ async fn handle_inbound_wire_packet(
                     && (udp_sessions.len() >= MAX_UDP_TOTAL
                         || per_peer_udp[peer_idx] >= MAX_UDP_PER_PEER)
                 {
-                    return;
+                    return None;
                 }
                 let session = udp_sessions.entry(key).or_insert_with(|| {
                     per_peer_udp[peer_idx] += 1;
@@ -2374,26 +2801,33 @@ async fn handle_inbound_wire_packet(
                         data: Bytes::copy_from_slice(payload),
                     });
                 }
-                return;
+                return None;
             }
 
             // 2. TCP SYN: create a listening smoltcp socket on `dst` and feed the SYN.
             let mut syn_inserted = false;
             if let Some((src, dst)) = parse_tcp_syn(ip_pkt) {
-                if !flows.tuples.contains_key(&(src, dst)) {
+                if let Some(&h) = flows.tuples.get(&(src, dst)) {
+                    if let Some(bridge) = tcp_bridges.get_mut(&h) {
+                        if !bridge.local_queued {
+                            bridge.local_queued = true;
+                            local_dirty.push(h);
+                        }
+                    }
+                } else {
                     if !flows.can_admit(peer_idx) {
                         // Per-peer / global flow limit reached: drop the SYN.
-                        return;
+                        return None;
                     }
-                    let mut tcp_sock = new_tcp_socket();
+                    let mut tcp_sock = tcp_pool.take();
                     if tcp_sock.listen(to_smol_endpoint(dst)).is_ok() {
                         let handle = sockets.add(tcp_sock);
                         flows.insert((src, dst), handle, peer_idx);
-                        let (stream, to_app, from_app, rx_stalled) =
-                            WgTcpStream::pair_bridged(wake.clone());
-                        tcp_bridges.push(TcpBridge::new_with_stall(
-                            handle, to_app, from_app, None, rx_stalled,
-                        ));
+                        let (stream, mut bridge) =
+                            WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+                        bridge.local_queued = true;
+                        local_dirty.push(handle);
+                        tcp_bridges.insert(handle, bridge);
                         // The upstream dial starts only after the in-tunnel handshake
                         // completed (see `spawn_established_flows`).
                         flows.pending.insert(
@@ -2405,39 +2839,56 @@ async fn handle_inbound_wire_packet(
                             },
                         );
                         syn_inserted = true;
+                    } else {
+                        tcp_pool.recycle(tcp_sock);
+                    }
+                }
+            } else if let Some(tuple) = parse_tcp_tuple(ip_pkt) {
+                if let Some(&h) = flows.tuples.get(&tuple) {
+                    if let Some(bridge) = tcp_bridges.get_mut(&h) {
+                        if !bridge.local_queued {
+                            bridge.local_queued = true;
+                            local_dirty.push(h);
+                        }
+                    }
+                }
+            } else if has_ipv6_ext_header(ip_pkt) {
+                for (&h, bridge) in tcp_bridges.iter_mut() {
+                    if !bridge.local_queued {
+                        bridge.local_queued = true;
+                        local_dirty.push(h);
                     }
                 }
             }
 
-            device.push_rx_slice(ip_pkt);
-            if syn_inserted {
-                // Poll immediately only when a new SYN listening socket was inserted so it
-                // transitions to SynReceived before any concurrent SYN to the same dst arrives;
-                // established TCP packets are batched for the top-of-loop `iface.poll`.
-                iface.poll(smol_instant(epoch, now), device, sockets);
-            }
+            Some((ip_pkt.len(), syn_inserted))
         }
-        _ => {}
+        _ => None,
     }
 }
 
 /// Starts the upstream dial for every parked flow whose TCP handshake finished, and aborts
 /// flows that never left `Listen`/`SynReceived` within `PENDING_SYN_TIMEOUT`.
+/// Returns `true` if any stale socket was aborted.
 #[allow(clippy::too_many_arguments)]
 fn spawn_established_flows(
     flows: &mut TcpFlows,
     keys: &mut Vec<(SocketAddr, SocketAddr)>,
     sockets: &mut SocketSet<'static>,
+    tcp_bridges: &mut HashMap<SocketHandle, TcpBridge>,
+    local_dirty: &mut Vec<SocketHandle>,
     listener_addr: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: &Arc<Traffic>,
     peers: &[InboundPeer],
-) {
+    now: Instant,
+) -> bool {
     use smoltcp::socket::tcp::{Socket, State};
     if flows.pending.is_empty() {
-        return;
+        return false;
     }
+    let mut aborted = false;
     keys.clear();
     keys.extend(flows.pending.keys().copied());
     for &key in keys.iter() {
@@ -2494,14 +2945,22 @@ fn spawn_established_flows(
                 if flows
                     .pending
                     .get(&key)
-                    .is_some_and(|f| f.since.elapsed() > PENDING_SYN_TIMEOUT)
+                    .is_some_and(|f| now.saturating_duration_since(f.since) > PENDING_SYN_TIMEOUT)
                 {
                     sock.abort();
                     flows.pending.remove(&key);
+                    if let Some(bridge) = tcp_bridges.get_mut(&handle) {
+                        if !bridge.local_queued {
+                            bridge.local_queued = true;
+                            local_dirty.push(handle);
+                        }
+                    }
+                    aborted = true;
                 }
             }
         }
     }
+    aborted
 }
 
 #[allow(clippy::too_many_arguments)]

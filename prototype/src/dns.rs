@@ -25,16 +25,64 @@ use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 
 const CACHE_LIMIT: usize = 4096;
 const CACHE_SHARDS: usize = 16;
+const L1_CACHE_SLOTS: usize = 16;
+const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+impl<T: Default> Default for CachePadded<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct L1Entry {
+    cache_id: u64,
+    generation: u64,
+    key_hash: u64,
+    key: Arc<str>,
+    ips: Arc<[IpAddr]>,
+    expires: Instant,
+}
+
+thread_local! {
+    static ANSWER_L1_TLS: std::cell::RefCell<[Option<L1Entry>; L1_CACHE_SLOTS]> = const {
+        std::cell::RefCell::new([const { None }; L1_CACHE_SLOTS])
+    };
+}
 
 #[inline]
-fn fast_shard_index(name: &str) -> usize {
+fn fast_name_hash(name: &str) -> u64 {
     // FNV-1a 64-bit hash: avoids running SipHash twice per cache/singleflight access.
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in name.as_bytes() {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    ((hash ^ (hash >> 32)) as usize) & (CACHE_SHARDS - 1)
+    hash ^ (hash >> 32)
+}
+
+#[inline]
+fn fast_shard_index(name: &str) -> usize {
+    (fast_name_hash(name) as usize) & (CACHE_SHARDS - 1)
 }
 
 struct ShardEntry {
@@ -51,12 +99,16 @@ struct AnswerShard {
 
 /// A bounded, sharded map from (lowercase) names to shared answers with expiry.
 ///
-/// A hit takes one shard read lock, allocates nothing and clones an `Arc`.
+/// A hot hit serves directly from a 16-slot generation-guarded thread-local L1
+/// cache without touching any shard lock; an L1 miss takes one cache-line-padded
+/// shard read lock, allocates nothing and clones an `Arc`.
 /// A full shard first drops entries past `expires + grace` and then the entry
 /// closest to expiry in O(log N) via a per-shard min-heap, so the bound holds
 /// whatever names clients ask for.
 pub(crate) struct AnswerCache {
-    shards: Box<[std::sync::RwLock<AnswerShard>; CACHE_SHARDS]>,
+    id: u64,
+    generation: AtomicU64,
+    shards: Box<[CachePadded<std::sync::RwLock<AnswerShard>>; CACHE_SHARDS]>,
     per_shard: usize,
     /// How long an expired answer is still worth keeping; `None` keeps it until
     /// evicted for room (serve-stale without a limit).
@@ -72,6 +124,8 @@ pub(crate) struct Cached {
 impl AnswerCache {
     pub(crate) fn new(limit: usize, grace: Option<Duration>) -> Self {
         Self {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
             shards: Box::new(std::array::from_fn(|_| Default::default())),
             per_shard: limit.div_ceil(CACHE_SHARDS).max(1),
             grace,
@@ -84,12 +138,64 @@ impl AnswerCache {
 
     /// The answer stored for `name`, expired or not.
     pub(crate) fn get(&self, name: &str) -> Option<Cached> {
-        self.shard(name)
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .map
-            .get(name)
-            .map(|entry| entry.cached.clone())
+        let key_hash = fast_name_hash(name);
+        let slot_idx =
+            ((key_hash ^ self.id.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize) & L1_CACHE_MASK;
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some(hit) = ANSWER_L1_TLS
+            .try_with(|cell| {
+                let slots = cell.borrow();
+                if let Some(entry) = &slots[slot_idx]
+                    && entry.cache_id == self.id
+                    && entry.generation == generation
+                    && entry.key_hash == key_hash
+                    && entry.key.as_ref() == name
+                    && Instant::now() < entry.expires
+                {
+                    return Some(Cached {
+                        ips: Arc::clone(&entry.ips),
+                        expires: entry.expires,
+                    });
+                }
+                None
+            })
+            .ok()
+            .flatten()
+        {
+            return Some(hit);
+        }
+
+        let shard_idx = (key_hash as usize) & (CACHE_SHARDS - 1);
+        let (found, shard_gen) = {
+            let guard = self.shards[shard_idx]
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let found = guard
+                .map
+                .get_key_value(name)
+                .map(|(k, entry)| (Arc::clone(k), entry.cached.clone()));
+            let shard_gen = self.generation.load(Ordering::Acquire);
+            (found, shard_gen)
+        };
+        let (key, cached) = found?;
+        if Instant::now() < cached.expires {
+            let old = ANSWER_L1_TLS
+                .try_with(|cell| {
+                    let mut slots = cell.borrow_mut();
+                    slots[slot_idx].replace(L1Entry {
+                        cache_id: self.id,
+                        generation: shard_gen,
+                        key_hash,
+                        key,
+                        ips: Arc::clone(&cached.ips),
+                        expires: cached.expires,
+                    })
+                })
+                .ok()
+                .flatten();
+            drop(old);
+        }
+        Some(cached)
     }
 
     pub(crate) fn insert(&self, name: &str, ips: Arc<[IpAddr]>, ttl: Duration) {
@@ -101,6 +207,7 @@ impl AnswerCache {
             heap,
             next_seq,
         } = &mut *shard;
+        let mut invalidated = false;
 
         if map.len() >= self.per_shard && !map.contains_key(name) {
             if let Some(grace) = self.grace {
@@ -116,6 +223,7 @@ impl AnswerCache {
                     {
                         let Reverse((_, _, key)) = heap.pop().unwrap();
                         map.remove(&key);
+                        invalidated = true;
                     } else {
                         break;
                     }
@@ -125,6 +233,7 @@ impl AnswerCache {
                 while let Some(Reverse((_, seq, key))) = heap.pop() {
                     if map.get(&key).is_some_and(|entry| entry.seq == seq) {
                         map.remove(&key);
+                        invalidated = true;
                         break;
                     }
                 }
@@ -141,6 +250,7 @@ impl AnswerCache {
                     slot.cached = cached;
                     slot.seq = seq;
                 }
+                invalidated = true;
                 k
             }
             None => {
@@ -149,6 +259,9 @@ impl AnswerCache {
                 k
             }
         };
+        if invalidated {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
         heap.push(Reverse((expires, seq, key)));
 
         if heap.len() > self.per_shard.saturating_mul(2) {
@@ -162,9 +275,13 @@ impl AnswerCache {
     pub(crate) fn clear(&self) {
         for shard in self.shards.iter() {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
-            guard.map.clear();
-            guard.heap.clear();
+            if !guard.map.is_empty() {
+                guard.map.clear();
+                guard.heap.clear();
+                self.generation.fetch_add(1, Ordering::Release);
+            }
         }
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -236,7 +353,7 @@ impl Drop for SystemInflightGuard<'_> {
 /// A short-lived cache in front of the system resolver; see [`SYSTEM_POSITIVE_TTL`].
 pub(crate) struct SystemCache {
     cache: AnswerCache,
-    inflight: Box<[SystemSingleflightShard; CACHE_SHARDS]>,
+    inflight: Box<[CachePadded<SystemSingleflightShard>; CACHE_SHARDS]>,
 }
 
 impl Default for SystemCache {
@@ -309,7 +426,7 @@ impl SystemCache {
                 ensure!(!answer.ips.is_empty(), "failed to resolve {name} (cached)");
                 return Ok(answer.ips);
             }
-            let shard = &self.inflight[fast_shard_index(key_str)];
+            let shard: &SystemSingleflightShard = &self.inflight[fast_shard_index(key_str)];
             let role = {
                 let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rx) = map.get(key_str) {
@@ -614,7 +731,7 @@ impl UdpUpstream {
 
     fn put_pooled(
         &self,
-        options: crate::address::Options,
+        options: &crate::address::Options,
         socket: tokio::net::UdpSocket,
         uses: u32,
     ) {
@@ -627,7 +744,7 @@ impl UdpUpstream {
             now.duration_since(*used) < POOL_IDLE_TTL && *u < UDP_SOCKET_MAX_USES
         });
         if pool.len() < UDP_POOL_MAX_IDLE {
-            pool.push((options, socket, now, uses));
+            pool.push((options.clone(), socket, now, uses));
         }
     }
 
@@ -658,12 +775,12 @@ impl TcpUpstream {
         Some(stream)
     }
 
-    fn put_pooled(&self, options: crate::address::Options, stream: tokio::net::TcpStream) {
+    fn put_pooled(&self, options: &crate::address::Options, stream: tokio::net::TcpStream) {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
         if pool.len() < POOL_MAX_IDLE {
-            pool.push((options, stream, now));
+            pool.push((options.clone(), stream, now));
         }
     }
 
@@ -1366,7 +1483,7 @@ pub struct Resolver {
     pub tag: String,
     /// Indexed by `ipv4_only`.
     cache: Option<[AnswerCache; 2]>,
-    inflight: Box<[SingleflightShard; CACHE_SHARDS]>,
+    inflight: Box<[CachePadded<SingleflightShard>; CACHE_SHARDS]>,
     serve_stale: bool,
     serve_expired_ttl: Duration,
     enable_parallel_query: bool,
@@ -1491,20 +1608,24 @@ fn dedup_ips(ips: &mut Vec<IpAddr>) {
     ips.truncate(write);
 }
 
-fn resolve_query_name<'a>(cell: &'a std::sync::OnceLock<Name>, name: &str) -> Result<&'a Name> {
-    if let Some(q) = cell.get() {
-        return Ok(q);
-    }
-    let built = if name.len() < 255 {
+fn build_hickory_name(name: &str) -> Result<Name> {
+    if name.len() < 255 {
         let mut buf = [0u8; 255];
         buf[..name.len()].copy_from_slice(name.as_bytes());
         buf[name.len()] = b'.';
         let fqdn =
             std::str::from_utf8(&buf[..name.len() + 1]).expect("valid UTF-8 name with ASCII dot");
-        Name::from_ascii(fqdn)?
+        Ok(Name::from_ascii(fqdn)?)
     } else {
-        Name::from_ascii(format!("{name}."))?
-    };
+        Ok(Name::from_ascii(format!("{name}."))?)
+    }
+}
+
+fn resolve_query_name<'a>(cell: &'a std::sync::OnceLock<Name>, name: &str) -> Result<&'a Name> {
+    if let Some(q) = cell.get() {
+        return Ok(q);
+    }
+    let built = build_hickory_name(name)?;
     Ok(cell.get_or_init(|| built))
 }
 
@@ -1936,7 +2057,7 @@ impl Resolver {
             .await;
         }
 
-        let shard = &self.inflight[fast_shard_index(name)];
+        let shard: &SingleflightShard = &self.inflight[fast_shard_index(name)];
         let mut checked_fakedns = !(fake && self.has_fakedns_server);
         loop {
             let role = {
@@ -2191,15 +2312,24 @@ impl Resolver {
                 (ips, 0)
             }
             address => {
-                let transport = match address {
+                let opts_holder = match address {
                     ServerAddress::Udp(upstream) => match allow_udp(upstream.address) {
-                        Some(options) => QueryTransport::Udp(upstream, options),
+                        Some(options) => Some(options),
                         None => return Ok(None),
                     },
                     ServerAddress::Tcp(upstream) => match allow_tcp(upstream.address) {
-                        Some(options) => QueryTransport::Tcp(upstream, options),
+                        Some(options) => Some(options),
                         None => return Ok(None),
                     },
+                    _ => None,
+                };
+                let transport = match address {
+                    ServerAddress::Udp(upstream) => {
+                        QueryTransport::Udp(upstream, opts_holder.as_ref().unwrap())
+                    }
+                    ServerAddress::Tcp(upstream) => {
+                        QueryTransport::Tcp(upstream, opts_holder.as_ref().unwrap())
+                    }
                     ServerAddress::Tls(upstream) => QueryTransport::Tls(
                         upstream,
                         self.tls
@@ -2226,10 +2356,10 @@ impl Resolver {
                     ),
                     _ => return Ok(None),
                 };
-                let query_name = resolve_query_name(query, name)?;
                 let (ips, ttl, complete) = resolve_records(
                     transport,
-                    query_name,
+                    name,
+                    query,
                     QueryOptions {
                         v4: sv4,
                         v6: sv6,
@@ -2277,6 +2407,9 @@ impl Resolver {
             cache.clear();
         }
         BOOTSTRAP_DNS_CACHE.clear();
+        if let Some(cache) = DNS_PACKET_SYSTEM_CACHE.get() {
+            cache.clear();
+        }
         FORWARD_UDP_POOL.clear();
         for server in &self.servers {
             match &server.address {
@@ -2338,6 +2471,9 @@ impl Resolver {
             cache.clear();
         }
         BOOTSTRAP_DNS_CACHE.clear();
+        if let Some(cache) = DNS_PACKET_SYSTEM_CACHE.get() {
+            cache.clear();
+        }
         FORWARD_UDP_POOL.clear();
         for server in &self.servers {
             match &server.address {
@@ -2534,10 +2670,10 @@ impl<'a> std::ops::Deref for ServerOrder<'a> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum QueryTransport<'a> {
-    Udp(&'a UdpUpstream, crate::address::Options),
-    Tcp(&'a TcpUpstream, crate::address::Options),
+    Udp(&'a UdpUpstream, &'a crate::address::Options),
+    Tcp(&'a TcpUpstream, &'a crate::address::Options),
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
     Quic(&'a QuicUpstream, &'a quinn::ClientConfig),
@@ -2552,34 +2688,461 @@ struct QueryOptions {
     client_subnet: Option<ClientSubnet>,
 }
 
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_CNAME: u16 = 5;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_CLASS_IN: u16 = 1;
+const DNS_MAX_NAME_WIRE: usize = 255;
+const DNS_FAST_QUERY_BUF_LEN: usize = 12 + DNS_MAX_NAME_WIRE + 4;
+
+fn encode_fast_query_wire(
+    id: u16,
+    domain: &str,
+    qtype: u16,
+) -> Option<([u8; DNS_FAST_QUERY_BUF_LEN], usize)> {
+    if qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA {
+        return None;
+    }
+    let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+    if trimmed.is_empty() || trimmed.len() > DNS_MAX_NAME_WIRE - 2 {
+        return None;
+    }
+    let mut buf = [0u8; DNS_FAST_QUERY_BUF_LEN];
+    buf[0..2].copy_from_slice(&id.to_be_bytes());
+    buf[2] = 0x01; // QR=0, OPCODE=0, AA=0, TC=0, RD=1
+    buf[3] = 0x00; // RA=0, Z=0, RCODE=0
+    buf[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+
+    let mut pos = 12usize;
+    for label in trimmed.as_bytes().split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if !label
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        if pos + 1 + label.len() >= 12 + DNS_MAX_NAME_WIRE {
+            return None;
+        }
+        buf[pos] = label.len() as u8;
+        pos += 1;
+        buf[pos..pos + label.len()].copy_from_slice(label);
+        pos += label.len();
+    }
+    buf[pos] = 0;
+    pos += 1;
+    buf[pos..pos + 2].copy_from_slice(&qtype.to_be_bytes());
+    buf[pos + 2..pos + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    pos += 4;
+    Some((buf, pos))
+}
+
+fn decode_dns_name_wire(
+    packet: &[u8],
+    start: usize,
+    out: &mut [u8; DNS_MAX_NAME_WIRE],
+) -> Option<(usize, usize)> {
+    const MAX_JUMPS: usize = 64;
+    let mut pos = start;
+    let mut out_len = 0usize;
+    let mut next_offset: Option<usize> = None;
+    let mut jumps = 0usize;
+
+    loop {
+        let b = *packet.get(pos)?;
+        match b & 0xC0 {
+            0x00 => {
+                let label_len = usize::from(b);
+                pos += 1;
+                if label_len == 0 {
+                    if out_len >= DNS_MAX_NAME_WIRE {
+                        return None;
+                    }
+                    out[out_len] = 0;
+                    out_len += 1;
+                    return Some((out_len, next_offset.unwrap_or(pos)));
+                }
+                let label = packet.get(pos..pos + label_len)?;
+                if out_len + 1 + label_len >= DNS_MAX_NAME_WIRE {
+                    return None;
+                }
+                out[out_len] = b;
+                out_len += 1;
+                for &ch in label {
+                    out[out_len] = ch.to_ascii_lowercase();
+                    out_len += 1;
+                }
+                pos += label_len;
+            }
+            0xC0 => {
+                let b2 = *packet.get(pos + 1)?;
+                let target = usize::from(u16::from_be_bytes([b & 0x3F, b2]));
+                if target >= packet.len() || target == pos {
+                    return None;
+                }
+                if next_offset.is_none() {
+                    next_offset = Some(pos + 2);
+                }
+                jumps += 1;
+                if jumps > MAX_JUMPS {
+                    return None;
+                }
+                pos = target;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn wire_name_to_string(wire: &[u8]) -> Option<String> {
+    if wire.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(wire.len().saturating_sub(2));
+    let mut pos = 0usize;
+    loop {
+        let len = usize::from(*wire.get(pos)?);
+        pos += 1;
+        if len == 0 {
+            return (pos == wire.len() && !out.is_empty()).then_some(out);
+        }
+        if len > 63 {
+            return None;
+        }
+        let label = wire.get(pos..pos + len)?;
+        let label_str = std::str::from_utf8(label).ok()?;
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(label_str);
+        pos += len;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FastReply {
+    Answer {
+        ips: Vec<IpAddr>,
+        ttl: u32,
+        next_cname: Option<String>,
+    },
+    ErrorRcode(u8),
+    Truncated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FastParseStatus {
+    Parsed(FastReply),
+    Mismatch,
+    Fallback,
+}
+
+fn parse_fast_reply(
+    bytes: &[u8],
+    expected_id: u16,
+    expected_qname_lower: &[u8],
+    expected_qtype: u16,
+) -> FastParseStatus {
+    if bytes.len() < 12
+        || u16::from_be_bytes([bytes[0], bytes[1]]) != expected_id
+        || (bytes[2] & 0xf8) != 0x80
+    {
+        return FastParseStatus::Mismatch;
+    }
+    let truncated = (bytes[2] & 0x02) != 0;
+    let rcode = bytes[3] & 0x0f;
+    let qdcount = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let ancount = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let nscount = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let arcount = u16::from_be_bytes([bytes[10], bytes[11]]);
+
+    if qdcount != 1 {
+        return FastParseStatus::Mismatch;
+    }
+
+    let mut name_buf = [0u8; DNS_MAX_NAME_WIRE];
+    let Some((qname_len, after_qname)) = decode_dns_name_wire(bytes, 12, &mut name_buf) else {
+        return FastParseStatus::Fallback;
+    };
+    if after_qname + 4 > bytes.len() {
+        return FastParseStatus::Fallback;
+    }
+    let qtype = u16::from_be_bytes([bytes[after_qname], bytes[after_qname + 1]]);
+    let qclass = u16::from_be_bytes([bytes[after_qname + 2], bytes[after_qname + 3]]);
+    if &name_buf[..qname_len] != expected_qname_lower
+        || qtype != expected_qtype
+        || qclass != DNS_CLASS_IN
+    {
+        return FastParseStatus::Mismatch;
+    }
+    if truncated {
+        return FastParseStatus::Parsed(FastReply::Truncated);
+    }
+
+    let answers_start = after_qname + 4;
+    let total_rrs = usize::from(ancount)
+        .saturating_add(usize::from(nscount))
+        .saturating_add(usize::from(arcount));
+    if total_rrs.saturating_mul(11) > bytes.len().saturating_sub(answers_start) {
+        return FastParseStatus::Fallback;
+    }
+    if rcode != 0 {
+        if total_rrs == 0 && answers_start != bytes.len() {
+            return FastParseStatus::Fallback;
+        }
+        return FastParseStatus::Parsed(FastReply::ErrorRcode(rcode));
+    }
+    if ancount == 0 {
+        if nscount == 0 && arcount == 0 && answers_start != bytes.len() {
+            return FastParseStatus::Fallback;
+        }
+        return FastParseStatus::Parsed(FastReply::Answer {
+            ips: Vec::new(),
+            ttl: 0,
+            next_cname: None,
+        });
+    }
+
+    if expected_qname_lower.len() > DNS_MAX_NAME_WIRE {
+        return FastParseStatus::Fallback;
+    }
+    let mut current_buf = [0u8; DNS_MAX_NAME_WIRE];
+    current_buf[..expected_qname_lower.len()].copy_from_slice(expected_qname_lower);
+    let mut current_len = expected_qname_lower.len();
+
+    let mut target_buf = [0u8; DNS_MAX_NAME_WIRE];
+    let mut alias_buf = [0u8; DNS_MAX_NAME_WIRE];
+    let mut ttl = u32::MAX;
+    let mut found_alias = false;
+
+    for hop in 0..8 {
+        let mut pos = answers_start;
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let mut alias_len = 0usize;
+
+        for _ in 0..ancount {
+            let name_matches = if hop == 0
+                && pos + 2 <= bytes.len()
+                && bytes[pos] == 0xC0
+                && bytes[pos + 1] == 0x0C
+            {
+                pos += 2;
+                true
+            } else {
+                let Some((rr_name_len, after_name)) =
+                    decode_dns_name_wire(bytes, pos, &mut name_buf)
+                else {
+                    return FastParseStatus::Fallback;
+                };
+                pos = after_name;
+                name_buf[..rr_name_len] == current_buf[..current_len]
+            };
+
+            if pos + 10 > bytes.len() {
+                return FastParseStatus::Fallback;
+            }
+            let rtype = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+            let rclass = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]);
+            let rr_ttl = u32::from_be_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            let rdlen = usize::from(u16::from_be_bytes([bytes[pos + 8], bytes[pos + 9]]));
+            pos += 10;
+            let rdata_end = match pos.checked_add(rdlen) {
+                Some(end) if end <= bytes.len() => end,
+                _ => return FastParseStatus::Fallback,
+            };
+            if rclass != DNS_CLASS_IN {
+                return FastParseStatus::Fallback;
+            }
+
+            match (expected_qtype, rtype) {
+                (DNS_TYPE_A, DNS_TYPE_A) => {
+                    if rdlen != 4 {
+                        return FastParseStatus::Fallback;
+                    }
+                    if name_matches {
+                        ips.push(IpAddr::V4(Ipv4Addr::new(
+                            bytes[pos],
+                            bytes[pos + 1],
+                            bytes[pos + 2],
+                            bytes[pos + 3],
+                        )));
+                        ttl = ttl.min(rr_ttl);
+                    }
+                }
+                (DNS_TYPE_AAAA, DNS_TYPE_AAAA) => {
+                    if rdlen != 16 {
+                        return FastParseStatus::Fallback;
+                    }
+                    if name_matches {
+                        let octets: [u8; 16] = bytes[pos..rdata_end].try_into().unwrap();
+                        ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                        ttl = ttl.min(rr_ttl);
+                    }
+                }
+                (_, DNS_TYPE_CNAME) => {
+                    let Some((tlen, tafter)) = decode_dns_name_wire(bytes, pos, &mut target_buf)
+                    else {
+                        return FastParseStatus::Fallback;
+                    };
+                    if tafter != rdata_end {
+                        return FastParseStatus::Fallback;
+                    }
+                    if name_matches {
+                        alias_buf[..tlen].copy_from_slice(&target_buf[..tlen]);
+                        alias_len = tlen;
+                        ttl = ttl.min(rr_ttl);
+                    }
+                }
+                _ => {}
+            }
+            pos = rdata_end;
+        }
+
+        if hop == 0 && nscount == 0 && arcount == 0 && pos != bytes.len() {
+            return FastParseStatus::Fallback;
+        }
+        if !ips.is_empty() {
+            return FastParseStatus::Parsed(FastReply::Answer {
+                ips,
+                ttl,
+                next_cname: None,
+            });
+        }
+        if alias_len == 0 {
+            break;
+        }
+        current_buf[..alias_len].copy_from_slice(&alias_buf[..alias_len]);
+        current_len = alias_len;
+        found_alias = true;
+    }
+
+    if !found_alias {
+        return FastParseStatus::Parsed(FastReply::Answer {
+            ips: Vec::new(),
+            ttl: 0,
+            next_cname: None,
+        });
+    }
+    let Some(next_cname) = wire_name_to_string(&current_buf[..current_len]) else {
+        return FastParseStatus::Fallback;
+    };
+    FastParseStatus::Parsed(FastReply::Answer {
+        ips: Vec::new(),
+        ttl,
+        next_cname: Some(next_cname),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum WireQuery<'a> {
+    Fast {
+        qname_wire: &'a [u8],
+        domain: &'a str,
+        qtype: u16,
+    },
+    Slow(&'a Query),
+}
+
+enum ExchangeReply {
+    Fast(FastReply),
+    Slow(Message),
+}
+
+impl ExchangeReply {
+    #[inline]
+    fn is_truncated(&self) -> bool {
+        match self {
+            Self::Fast(FastReply::Truncated) => true,
+            Self::Fast(_) => false,
+            Self::Slow(msg) => msg.metadata.truncation,
+        }
+    }
+
+    #[inline]
+    fn is_ok_noerror(&self) -> bool {
+        match self {
+            Self::Fast(FastReply::Answer { .. }) => true,
+            Self::Fast(_) => false,
+            Self::Slow(msg) => {
+                !msg.metadata.truncation && msg.metadata.response_code == ResponseCode::NoError
+            }
+        }
+    }
+}
+
+fn checked_wire_reply(bytes: &[u8], id: u16, query: WireQuery<'_>) -> Result<ExchangeReply> {
+    match query {
+        WireQuery::Fast {
+            qname_wire,
+            domain,
+            qtype,
+        } => match parse_fast_reply(bytes, id, qname_wire, qtype) {
+            FastParseStatus::Parsed(reply) => Ok(ExchangeReply::Fast(reply)),
+            FastParseStatus::Mismatch => bail!("DNS reply does not match the query"),
+            FastParseStatus::Fallback => {
+                let qname = build_hickory_name(domain)?;
+                let kind = if qtype == DNS_TYPE_A {
+                    RecordType::A
+                } else {
+                    RecordType::AAAA
+                };
+                let slow_query = Query::query(qname, kind);
+                Ok(ExchangeReply::Slow(checked_reply(bytes, id, &slow_query)?))
+            }
+        },
+        WireQuery::Slow(slow_query) => {
+            Ok(ExchangeReply::Slow(checked_reply(bytes, id, slow_query)?))
+        }
+    }
+}
+
+fn generate_query_id(transport: QueryTransport<'_>) -> Result<u16> {
+    if matches!(transport, QueryTransport::Quic(..)) {
+        // RFC 9250 §4.2.1: queries sent over DoQ MUST set the DNS Message ID to 0.
+        Ok(0)
+    } else {
+        let mut random = [0u8; 2];
+        aws_lc_rs::rand::fill(&mut random)
+            .map_err(|_| anyhow::anyhow!("DNS query ID generation failed"))?;
+        Ok(u16::from_ne_bytes(random))
+    }
+}
+
 async fn resolve_records(
     transport: QueryTransport<'_>,
-    query: &Name,
+    name: &str,
+    query: &std::sync::OnceLock<Name>,
     options: QueryOptions,
     allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
     allow_tcp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> (Vec<IpAddr>, u32, bool) {
-    let find = |enabled, kind| {
-        let transport = transport.clone();
-        async move {
-            if enabled {
-                timeout(
-                    options.timeout,
-                    resolve(
-                        transport,
-                        query,
-                        kind,
-                        options.client_subnet,
-                        allow_udp,
-                        allow_tcp,
-                    ),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-            } else {
-                None
-            }
+    let find = |enabled, kind| async move {
+        if enabled {
+            timeout(
+                options.timeout,
+                resolve(
+                    transport,
+                    name,
+                    query,
+                    kind,
+                    options.client_subnet,
+                    allow_udp,
+                    allow_tcp,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
         }
     };
     let (a, aaaa) = tokio::join!(
@@ -2600,51 +3163,151 @@ async fn resolve_records(
 
 async fn resolve(
     transport: QueryTransport<'_>,
-    query_name: &Name,
+    domain: &str,
+    query_cell: &std::sync::OnceLock<Name>,
     kind: RecordType,
     client_subnet: Option<ClientSubnet>,
     allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
     allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<(Vec<IpAddr>, u32)> {
     let mut ttl = u32::MAX;
-    let mut cname: Option<Name> = None;
+    let mut cname_str: Option<String> = None;
+    let mut cname_hickory: Option<Name> = None;
+    let qtype_u16 = match kind {
+        RecordType::A => Some(DNS_TYPE_A),
+        RecordType::AAAA => Some(DNS_TYPE_AAAA),
+        _ => None,
+    };
+
     for _ in 0..8 {
-        let current = cname.as_ref().unwrap_or(query_name);
-        let answer = exchange(
-            transport.clone(),
-            Query::query(current.clone(), kind),
-            client_subnet,
-            &allow_udp,
-            &allow_tcp,
-        )
-        .await?;
-        let mut found_alias = false;
-        for _ in 0..8 {
-            let current = cname.as_ref().unwrap_or(query_name);
-            let mut ips = Vec::new();
-            let mut alias = None;
-            for record in answer
-                .answers
-                .iter()
-                .filter(|record| &record.name == current)
+        let current_str = cname_str.as_deref().unwrap_or(domain);
+        let fast_encoded = if client_subnet.is_none() && cname_hickory.is_none() {
+            qtype_u16.and_then(|qt| encode_fast_query_wire(0, current_str, qt))
+        } else {
+            None
+        };
+
+        let reply = if let Some((mut wire_buf, wire_len)) = fast_encoded {
+            let id = generate_query_id(transport)?;
+            wire_buf[0..2].copy_from_slice(&id.to_be_bytes());
+            let qname_len = wire_len - 16;
+            let mut qname_lower = [0u8; DNS_MAX_NAME_WIRE];
+            for (dst, &src) in qname_lower[..qname_len]
+                .iter_mut()
+                .zip(&wire_buf[12..12 + qname_len])
             {
-                match (kind, &record.data) {
-                    (RecordType::A, RData::A(ip)) => ips.push(IpAddr::V4(ip.0)),
-                    (RecordType::AAAA, RData::AAAA(ip)) => ips.push(IpAddr::V6(ip.0)),
-                    (_, RData::CNAME(target)) => alias = Some(&target.0),
-                    _ => continue,
+                *dst = src.to_ascii_lowercase();
+            }
+            let qt = qtype_u16.unwrap();
+            exchange_wire(
+                transport,
+                id,
+                &wire_buf[..wire_len],
+                WireQuery::Fast {
+                    qname_wire: &qname_lower[..qname_len],
+                    domain: current_str,
+                    qtype: qt,
+                },
+                &allow_udp,
+                &allow_tcp,
+            )
+            .await?
+        } else {
+            let current_name = match &cname_hickory {
+                Some(n) => n.clone(),
+                None => match &cname_str {
+                    Some(s) => build_hickory_name(s)?,
+                    None => resolve_query_name(query_cell, domain)?.clone(),
+                },
+            };
+            let id = generate_query_id(transport)?;
+            let query = Query::query(current_name, kind);
+            let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+            message.metadata.recursion_desired = true;
+            message.add_query(query);
+            if let Some(subnet) = client_subnet {
+                let mut edns = Edns::new();
+                edns.set_max_payload(1232);
+                edns.options_mut().insert(EdnsOption::Subnet(subnet));
+                message.set_edns(edns);
+            }
+            let raw_query = message.to_vec()?;
+            let query = message.queries.swap_remove(0);
+            drop(message);
+            exchange_wire(
+                transport,
+                id,
+                &raw_query,
+                WireQuery::Slow(&query),
+                &allow_udp,
+                &allow_tcp,
+            )
+            .await?
+        };
+
+        match reply {
+            ExchangeReply::Fast(FastReply::Answer {
+                ips,
+                ttl: answer_ttl,
+                next_cname,
+            }) => {
+                if !ips.is_empty() {
+                    return Ok((ips, ttl.min(answer_ttl)));
                 }
-                ttl = ttl.min(record.ttl);
+                if let Some(target) = next_cname {
+                    ttl = ttl.min(answer_ttl);
+                    cname_str = Some(target);
+                    continue;
+                }
+                return Ok((Vec::new(), 0));
             }
-            if !ips.is_empty() {
-                return Ok((ips, ttl));
+            ExchangeReply::Fast(_) => {
+                bail!("DNS upstream did not return a successful answer");
             }
-            let Some(target) = alias else { break };
-            cname = Some(target.clone());
-            found_alias = true;
-        }
-        if !found_alias {
-            return Ok((Vec::new(), 0));
+            ExchangeReply::Slow(answer) => {
+                let mut found_alias = false;
+                let mut cur_name_opt = cname_hickory.take();
+                if cur_name_opt.is_none()
+                    && let Some(s) = cname_str.take()
+                {
+                    cur_name_opt = Some(build_hickory_name(&s)?);
+                }
+                let fallback_base = if cur_name_opt.is_none() {
+                    Some(resolve_query_name(query_cell, domain)?)
+                } else {
+                    None
+                };
+                for _ in 0..8 {
+                    let current = cur_name_opt
+                        .as_ref()
+                        .unwrap_or_else(|| fallback_base.unwrap());
+                    let mut ips = Vec::new();
+                    let mut alias = None;
+                    for record in answer
+                        .answers
+                        .iter()
+                        .filter(|record| &record.name == current)
+                    {
+                        match (kind, &record.data) {
+                            (RecordType::A, RData::A(ip)) => ips.push(IpAddr::V4(ip.0)),
+                            (RecordType::AAAA, RData::AAAA(ip)) => ips.push(IpAddr::V6(ip.0)),
+                            (_, RData::CNAME(target)) => alias = Some(&target.0),
+                            _ => continue,
+                        }
+                        ttl = ttl.min(record.ttl);
+                    }
+                    if !ips.is_empty() {
+                        return Ok((ips, ttl));
+                    }
+                    let Some(target) = alias else { break };
+                    cur_name_opt = Some(target.clone());
+                    found_alias = true;
+                }
+                if !found_alias {
+                    return Ok((Vec::new(), 0));
+                }
+                cname_hickory = cur_name_opt;
+            }
         }
     }
     bail!("DNS CNAME chain is too long")
@@ -2768,8 +3431,8 @@ async fn exchange_doq_0rtt(
     conn: &quinn::Connection,
     zero_rtt_accepted: quinn::ZeroRttAccepted,
     bytes: &[u8],
-    query: &Query,
-) -> Result<Message> {
+    query: WireQuery<'_>,
+) -> Result<ExchangeReply> {
     let _ = upstream;
     match doq_stream_exchange(conn, bytes).await {
         Ok(answer) => {
@@ -2781,7 +3444,7 @@ async fn exchange_doq_0rtt(
                 upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
             }
             let _ = accepted;
-            checked_reply(&answer, 0, query)
+            checked_wire_reply(&answer, 0, query)
         }
         Err(first_err) => {
             let accepted = zero_rtt_accepted.await;
@@ -2800,7 +3463,7 @@ async fn exchange_doq_0rtt(
             let answer = doq_stream_exchange(conn, bytes)
                 .await
                 .context("DoQ 1-RTT retry after 0-RTT rejection failed")?;
-            checked_reply(&answer, 0, query)
+            checked_wire_reply(&answer, 0, query)
         }
     }
 }
@@ -2846,9 +3509,9 @@ async fn doq_exchange(
     upstream: &QuicUpstream,
     config: &quinn::ClientConfig,
     bytes: &[u8],
-    query: &Query,
+    query: WireQuery<'_>,
     allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
-) -> Result<Message> {
+) -> Result<ExchangeReply> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
     let (candidate, stale) = {
         let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2879,7 +3542,7 @@ async fn doq_exchange(
 
     if let Some((tried_id, conn)) = &pooled {
         if let Ok(answer) = doq_stream_exchange(conn, bytes).await
-            && let Ok(reply) = checked_reply(&answer, 0, query)
+            && let Ok(reply) = checked_wire_reply(&answer, 0, query)
         {
             return Ok(reply);
         }
@@ -2923,7 +3586,7 @@ async fn doq_exchange(
     if let Some(conn) = existing {
         drop(_dial_guard);
         let answer = doq_stream_exchange(&conn, bytes).await?;
-        return checked_reply(&answer, 0, query);
+        return checked_wire_reply(&answer, 0, query);
     }
 
     // Bootstrap with cached system DNS (or direct IP parse) so resolving DoQ never recurses.
@@ -2965,7 +3628,7 @@ async fn doq_exchange(
             Some(z) => exchange_doq_0rtt(upstream, &conn, z, bytes, query).await,
             None => doq_stream_exchange(&conn, bytes)
                 .await
-                .and_then(|answer| checked_reply(&answer, 0, query)),
+                .and_then(|answer| checked_wire_reply(&answer, 0, query)),
         };
         if result.is_err() {
             evict_quic_conn(upstream, conn_id);
@@ -3029,7 +3692,7 @@ async fn doq_exchange(
     }
     let result = doq_stream_exchange(&conn, bytes)
         .await
-        .and_then(|answer| checked_reply(&answer, 0, query));
+        .and_then(|answer| checked_wire_reply(&answer, 0, query));
     if result.is_err() {
         evict_quic_conn(upstream, conn_id);
     }
@@ -3121,9 +3784,9 @@ async fn doh3_exchange(
     config: &quinn::ClientConfig,
     id: u16,
     bytes: bytes::Bytes,
-    query: &Query,
+    query: WireQuery<'_>,
     allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
-) -> Result<Message> {
+) -> Result<ExchangeReply> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
     let (candidate, stale) = {
         let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3154,7 +3817,7 @@ async fn doh3_exchange(
 
     if let Some((tried_id, mut sender)) = pooled.clone() {
         if let Ok(answer) = send_doh3_request(&mut sender, &upstream.uri, bytes.clone()).await
-            && let Ok(reply) = checked_reply(&answer, id, query)
+            && let Ok(reply) = checked_wire_reply(&answer, id, query)
         {
             return Ok(reply);
         }
@@ -3196,7 +3859,7 @@ async fn doh3_exchange(
     if let Some(mut sender) = existing {
         drop(_dial_guard);
         let answer = send_doh3_request(&mut sender, &upstream.uri, bytes).await?;
-        return checked_reply(&answer, id, query);
+        return checked_wire_reply(&answer, id, query);
     }
 
     let addresses: Vec<SocketAddr> = bootstrap_resolve(&upstream.host, upstream.port)
@@ -3267,7 +3930,7 @@ async fn doh3_exchange(
     drop(_dial_guard);
     let result = send_doh3_request(&mut sender, &upstream.uri, bytes)
         .await
-        .and_then(|answer| checked_reply(&answer, id, query));
+        .and_then(|answer| checked_wire_reply(&answer, id, query));
     if result.is_err() {
         evict_h3_conn(upstream, conn_id);
     }
@@ -3275,67 +3938,48 @@ async fn doh3_exchange(
     result
 }
 
-async fn exchange(
+async fn exchange_wire(
     transport: QueryTransport<'_>,
-    query: Query,
-    client_subnet: Option<ClientSubnet>,
+    id: u16,
+    bytes: &[u8],
+    query: WireQuery<'_>,
     allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
     allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
-) -> Result<Message> {
-    let id = if matches!(transport, QueryTransport::Quic(..)) {
-        // RFC 9250 §4.2.1: queries sent over DoQ MUST set the DNS Message ID to 0.
-        0
-    } else {
-        let mut random = [0u8; 2];
-        aws_lc_rs::rand::fill(&mut random)
-            .map_err(|_| anyhow::anyhow!("DNS query ID generation failed"))?;
-        u16::from_ne_bytes(random)
-    };
-    let mut message = Message::new(id, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    message.add_query(query);
-    if let Some(subnet) = client_subnet {
-        let mut edns = Edns::new();
-        edns.set_max_payload(1232);
-        edns.options_mut().insert(EdnsOption::Subnet(subnet));
-        message.set_edns(edns);
-    }
-    let bytes = bytes::Bytes::from(message.to_vec()?);
-    let query = message.queries.swap_remove(0);
-    drop(message);
+) -> Result<ExchangeReply> {
     let reply = match transport {
         QueryTransport::Udp(upstream, options) => {
             udp_exchange_with_pool(
                 Some(upstream),
                 upstream.address,
-                &options,
-                &bytes,
+                options,
+                bytes,
                 id,
-                &query,
+                query,
                 allow_tcp,
             )
             .await?
         }
         QueryTransport::Tcp(upstream, options) => {
-            if let Some(mut stream) = upstream.take_pooled(&options)
-                && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
-                && let Ok(reply) = checked_reply(&raw, id, &query)
+            if let Some(mut stream) = upstream.take_pooled(options)
+                && let Ok(raw) = tcp_exchange(&mut stream, bytes).await
+                && let Ok(reply) = checked_wire_reply(&raw, id, query)
             {
                 upstream.put_pooled(options, stream);
                 reply
             } else {
                 let mut socket = crate::nodelay(
-                    crate::address::connect_tcp_with(upstream.address, &options).await?,
+                    crate::address::connect_tcp_with(upstream.address, options).await?,
                 )?;
-                let reply = checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?;
+                let reply =
+                    checked_wire_reply(&tcp_exchange(&mut socket, bytes).await?, id, query)?;
                 upstream.put_pooled(options, socket);
                 reply
             }
         }
         QueryTransport::Tls(upstream, tls) => {
             if let Some((peer, options, mut stream)) = upstream.take_pooled(&allow_tcp)
-                && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
-                && let Ok(reply) = checked_reply(&raw, id, &query)
+                && let Ok(raw) = tcp_exchange(&mut stream, bytes).await
+                && let Ok(reply) = checked_wire_reply(&raw, id, query)
             {
                 upstream.put_pooled(peer, options, stream);
                 reply
@@ -3361,12 +4005,14 @@ async fn exchange(
                     TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
                         .await
                         .context("DoT TLS handshake failed")?;
-                let reply = checked_reply(&tcp_exchange(&mut stream, &bytes).await?, id, &query)?;
+                let reply =
+                    checked_wire_reply(&tcp_exchange(&mut stream, bytes).await?, id, query)?;
                 upstream.put_pooled(peer, options, stream);
                 reply
             }
         }
         QueryTransport::Https(upstream, tls) => {
+            let bytes = bytes::Bytes::copy_from_slice(bytes);
             let current_gen = upstream.generation.load(Ordering::Relaxed);
             let candidate = {
                 let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3404,7 +4050,7 @@ async fn exchange(
                 let mut evict = H2EvictGuard::new(upstream, *tried_id);
                 let result = send_doh_request(sender.clone(), &upstream.uri, bytes.clone())
                     .await
-                    .and_then(|answer| checked_reply(&answer, id, &query));
+                    .and_then(|answer| checked_wire_reply(&answer, id, query));
                 match result {
                     Ok(reply) => {
                         evict.disarm();
@@ -3508,21 +4154,22 @@ async fn exchange(
                 drop(_dial_guard);
                 let mut evict = H2EvictGuard::new(upstream, conn_id);
                 let answer = send_doh_request(sender, &upstream.uri, bytes).await?;
-                let reply = checked_reply(&answer, id, &query)?;
+                let reply = checked_wire_reply(&answer, id, query)?;
                 evict.disarm();
                 drop(local_driver);
                 reply
             }
         }
         QueryTransport::Quic(upstream, config) => {
-            doq_exchange(upstream, config, &bytes, &query, &allow_udp).await?
+            doq_exchange(upstream, config, bytes, query, &allow_udp).await?
         }
         QueryTransport::H3(upstream, config) => {
-            doh3_exchange(upstream, config, id, bytes, &query, &allow_udp).await?
+            let bytes = bytes::Bytes::copy_from_slice(bytes);
+            doh3_exchange(upstream, config, id, bytes, query, &allow_udp).await?
         }
     };
     ensure!(
-        !reply.metadata.truncation && reply.metadata.response_code == ResponseCode::NoError,
+        reply.is_ok_noerror(),
         "DNS upstream did not return a successful answer"
     );
     Ok(reply)
@@ -3550,6 +4197,69 @@ fn is_local_name(name: &str) -> bool {
 /// Short-lived cache for bootstrapping DoT/DoH/DoQ/DoH3 upstream hostnames.
 static BOOTSTRAP_DNS_CACHE: std::sync::LazyLock<SystemCache> =
     std::sync::LazyLock::new(SystemCache::default);
+
+/// Short-lived system DNS cache for `handle_dns_packet` when no `Resolver` is attached.
+static DNS_PACKET_SYSTEM_CACHE: std::sync::OnceLock<SystemCache> = std::sync::OnceLock::new();
+
+fn dns_packet_system_cache() -> &'static SystemCache {
+    DNS_PACKET_SYSTEM_CACHE.get_or_init(SystemCache::default)
+}
+
+const UDP_SCRATCH_CAP: usize = 4096;
+const UDP_SCRATCH_POOL_MAX: usize = 4;
+
+thread_local! {
+    static UDP_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+struct PooledUdpBuf {
+    buf: Vec<u8>,
+}
+
+impl PooledUdpBuf {
+    fn take() -> Self {
+        let mut buf = UDP_SCRATCH_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0u8; UDP_SCRATCH_CAP]);
+        if buf.len() != UDP_SCRATCH_CAP {
+            buf.resize(UDP_SCRATCH_CAP, 0);
+        }
+        Self { buf }
+    }
+}
+
+impl std::ops::Deref for PooledUdpBuf {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for PooledUdpBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledUdpBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() >= UDP_SCRATCH_CAP && buf.capacity() <= UDP_SCRATCH_CAP * 2 {
+            let _ = UDP_SCRATCH_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < UDP_SCRATCH_POOL_MAX {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
 
 async fn bootstrap_resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -3594,7 +4304,20 @@ async fn udp_exchange(
     query: &Query,
     allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
-    udp_exchange_with_pool(None, address, options, bytes, id, query, allow_tcp).await
+    match udp_exchange_with_pool(
+        None,
+        address,
+        options,
+        bytes,
+        id,
+        WireQuery::Slow(query),
+        allow_tcp,
+    )
+    .await?
+    {
+        ExchangeReply::Slow(msg) => Ok(msg),
+        ExchangeReply::Fast(_) => unreachable!("WireQuery::Slow always returns Slow"),
+    }
 }
 
 async fn udp_exchange_with_pool(
@@ -3603,9 +4326,9 @@ async fn udp_exchange_with_pool(
     options: &crate::address::Options,
     bytes: &[u8],
     id: u16,
-    query: &Query,
+    query: WireQuery<'_>,
     allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
-) -> Result<Message> {
+) -> Result<ExchangeReply> {
     let (mut socket, mut uses) = match upstream.and_then(|u| u.take_pooled(options)) {
         Some(pooled) => pooled,
         None => (bind_connected_udp(address, options).await?, 0),
@@ -3619,20 +4342,21 @@ async fn udp_exchange_with_pool(
             return Err(err.into());
         }
     }
-    let mut buffer = vec![0u8; 4096];
+    let mut buffer = PooledUdpBuf::take();
     // The socket is connected, but datagrams with a wrong id/question (spoof attempts
     // or late replies) are ignored; the caller's timeout bounds the wait.
     let reply = loop {
         let size = socket.recv(&mut buffer).await?;
-        if let Ok(reply) = checked_reply(&buffer[..size], id, query) {
+        if let Ok(reply) = checked_wire_reply(&buffer[..size], id, query) {
             break reply;
         }
     };
-    if !reply.metadata.truncation {
+    drop(buffer);
+    if !reply.is_truncated() {
         if let Some(upstream) = upstream {
             let next_uses = uses.saturating_add(1);
             if next_uses < UDP_SOCKET_MAX_USES {
-                upstream.put_pooled(options.clone(), socket, next_uses);
+                upstream.put_pooled(options, socket, next_uses);
             }
         }
         return Ok(reply);
@@ -3641,7 +4365,7 @@ async fn udp_exchange_with_pool(
     let tcp_options = allow_tcp(address).context("DNS TCP fallback is blocked by routing")?;
     let mut stream =
         crate::nodelay(crate::address::connect_tcp_with(address, &tcp_options).await?)?;
-    checked_reply(&tcp_exchange(&mut stream, bytes).await?, id, query)
+    checked_wire_reply(&tcp_exchange(&mut stream, bytes).await?, id, query)
 }
 
 async fn tcp_exchange(
@@ -3800,7 +4524,7 @@ async fn forward_dns_udp(addr: SocketAddr, raw: &[u8], expected_id: u16) -> Resu
             return Err(err.into());
         }
     }
-    let mut buf = vec![0u8; 4096];
+    let mut buf = PooledUdpBuf::take();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let n = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -3813,8 +4537,7 @@ async fn forward_dns_udp(addr: SocketAddr, raw: &[u8], expected_id: u16) -> Resu
         }
     };
     FORWARD_UDP_POOL.put(addr, sock, uses.saturating_add(1));
-    buf.truncate(n);
-    Ok(buf)
+    Ok(buf[..n].to_vec())
 }
 
 struct FastQuery {
@@ -3974,9 +4697,9 @@ pub async fn handle_dns_packet(
                 }
             }
         } else {
-            system_lookup(domain, 53, Duration::from_secs(4))
+            dns_packet_system_cache()
+                .resolve(domain, SYSTEM_LOOKUP_TIMEOUT)
                 .await
-                .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
                 .unwrap_or_else(|_| Arc::from([]))
         };
         let rr_size = if fq.qtype == 1 { 16 } else { 28 };
@@ -4085,9 +4808,9 @@ pub async fn handle_dns_packet(
             }
         }
     } else {
-        system_lookup(domain, 53, Duration::from_secs(4))
+        dns_packet_system_cache()
+            .resolve(domain, SYSTEM_LOOKUP_TIMEOUT)
             .await
-            .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
             .unwrap_or_else(|_| Arc::from([]))
     };
     let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
@@ -4439,6 +5162,424 @@ mod tests {
         assert_eq!(lookup("example.com").await?, [IpAddr::V4(fallback_ip)]);
         fallback.await??;
         matched.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn answer_cache_l1_tls_isolates_instances_and_invalidates_on_update_evict_clear() {
+        assert_eq!(std::mem::align_of::<CachePadded<u8>>(), 128);
+        assert_eq!(
+            std::mem::align_of::<CachePadded<std::sync::RwLock<AnswerShard>>>(),
+            128
+        );
+        assert_eq!(std::mem::align_of::<CachePadded<SingleflightShard>>(), 128);
+
+        let c1 = AnswerCache::new(CACHE_SHARDS * 2, Some(Duration::ZERO));
+        let c2 = AnswerCache::new(CACHE_SHARDS * 2, Some(Duration::ZERO));
+        c1.insert("same.test", ips(&["192.0.2.1"]), Duration::from_secs(60));
+        c2.insert("same.test", ips(&["192.0.2.2"]), Duration::from_secs(60));
+
+        // Repeated lookups hit TLS and never cross-contaminate across cache instances.
+        for _ in 0..4 {
+            assert_eq!(&*c1.get("same.test").unwrap().ips, &*ips(&["192.0.2.1"]));
+            assert_eq!(&*c2.get("same.test").unwrap().ips, &*ips(&["192.0.2.2"]));
+        }
+
+        // Overwrite must bump generation and invalidate warm TLS entries immediately.
+        c1.insert("same.test", ips(&["192.0.2.3"]), Duration::from_secs(60));
+        assert_eq!(&*c1.get("same.test").unwrap().ips, &*ips(&["192.0.2.3"]));
+        assert_eq!(&*c2.get("same.test").unwrap().ips, &*ips(&["192.0.2.2"]));
+
+        // Clear must invalidate `c1` TLS entries while leaving `c2` intact.
+        c1.clear();
+        assert!(c1.get("same.test").is_none());
+        assert_eq!(&*c2.get("same.test").unwrap().ips, &*ips(&["192.0.2.2"]));
+
+        // Eviction in a 1-entry-per-shard cache must invalidate a warm TLS hit.
+        let tiny = AnswerCache::new(CACHE_SHARDS, Some(Duration::ZERO));
+        let mut names = (0..).map(|n| format!("ev{n}.test"));
+        let k1 = names.next().unwrap();
+        tiny.insert(&k1, ips(&["198.51.100.1"]), Duration::from_secs(60));
+        assert_eq!(&*tiny.get(&k1).unwrap().ips, &*ips(&["198.51.100.1"]));
+        let target_shard = fast_shard_index(&k1);
+        let k2 = names.find(|n| fast_shard_index(n) == target_shard).unwrap();
+        tiny.insert(&k2, ips(&["198.51.100.2"]), Duration::from_secs(120));
+        assert!(tiny.get(&k1).is_none());
+        assert_eq!(&*tiny.get(&k2).unwrap().ips, &*ips(&["198.51.100.2"]));
+
+        // Expired entries remain observable via shard fallback for serve-stale (`grace = None`).
+        let stale = AnswerCache::new(CACHE_SHARDS * 2, None);
+        stale.insert("stale.test", ips(&["203.0.113.1"]), Duration::ZERO);
+        assert_eq!(
+            &*stale.get("stale.test").unwrap().ips,
+            &*ips(&["203.0.113.1"])
+        );
+    }
+
+    #[test]
+    fn fast_wire_encoder_matches_hickory_proto() -> Result<()> {
+        let cases = [
+            (0x1234u16, "example.com", DNS_TYPE_A, RecordType::A),
+            (
+                0x0000u16,
+                "ipv6.example.org",
+                DNS_TYPE_AAAA,
+                RecordType::AAAA,
+            ),
+            (0xabcd, "sub.domain-1.test_2.org", DNS_TYPE_A, RecordType::A),
+            (0x4242, "localhost", DNS_TYPE_A, RecordType::A),
+            (0x7777, "Example.COM", DNS_TYPE_AAAA, RecordType::AAAA),
+            (0x9999, "trailing.dot.test.", DNS_TYPE_A, RecordType::A),
+        ];
+        for (id, domain, qtype_u16, rtype) in cases {
+            let (buf, len) = encode_fast_query_wire(id, domain, qtype_u16)
+                .unwrap_or_else(|| panic!("expected fast encode for {domain}"));
+            let fqdn = if domain.ends_with('.') {
+                domain.to_string()
+            } else {
+                format!("{domain}.")
+            };
+            let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+            msg.metadata.recursion_desired = true;
+            msg.add_query(Query::query(Name::from_ascii(&fqdn)?, rtype));
+            assert_eq!(&buf[..len], msg.to_vec()?.as_slice(), "domain={domain}");
+        }
+
+        // Invalid names / non-A/AAAA types cleanly decline fast encoding.
+        assert!(encode_fast_query_wire(1, "", DNS_TYPE_A).is_none());
+        assert!(encode_fast_query_wire(1, ".", DNS_TYPE_A).is_none());
+        assert!(encode_fast_query_wire(1, "a..b.test", DNS_TYPE_A).is_none());
+        assert!(encode_fast_query_wire(1, ".leading.test", DNS_TYPE_A).is_none());
+        assert!(
+            encode_fast_query_wire(1, &format!("{}.test", "a".repeat(64)), DNS_TYPE_A).is_none()
+        );
+        assert!(encode_fast_query_wire(1, "example.com", DNS_TYPE_CNAME).is_none());
+        assert!(encode_fast_query_wire(1, "example.com", 65).is_none());
+        assert!(encode_fast_query_wire(1, "bad space.test", DNS_TYPE_A).is_none());
+        assert!(encode_fast_query_wire(1, "esc\\032ape.test", DNS_TYPE_A).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_wire_parser_matches_hickory_proto_across_cases() -> Result<()> {
+        use hickory_proto::rr::rdata::{AAAA, CNAME};
+
+        let make_qname_lower = |domain: &str, qtype: u16| -> Vec<u8> {
+            let (buf, len) =
+                encode_fast_query_wire(0, &domain.to_ascii_lowercase(), qtype).unwrap();
+            buf[12..len - 4].to_vec()
+        };
+
+        // 1. Multiple A records with distinct TTLs.
+        {
+            let id = 0x1111;
+            let qname = Name::from_ascii("a.example.com.")?;
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.metadata.recursion_desired = true;
+            msg.metadata.recursion_available = true;
+            msg.add_query(Query::query(qname.clone(), RecordType::A));
+            msg.add_answer(Record::from_rdata(
+                qname.clone(),
+                120,
+                RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+            ));
+            msg.add_answer(Record::from_rdata(
+                qname,
+                45,
+                RData::A(A(Ipv4Addr::new(93, 184, 216, 35))),
+            ));
+            let raw = msg.to_vec()?;
+            let expected_msg = Message::from_vec(&raw)?;
+            assert_eq!(expected_msg.answers.len(), 2);
+            let qwire = make_qname_lower("a.example.com", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Parsed(FastReply::Answer {
+                    ips: vec![
+                        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)),
+                    ],
+                    ttl: 45,
+                    next_cname: None,
+                })
+            );
+        }
+
+        // 2. AAAA records.
+        {
+            let id = 0x2222;
+            let qname = Name::from_ascii("v6.example.com.")?;
+            let ip6: Ipv6Addr = "2001:db8::1".parse()?;
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.add_query(Query::query(qname.clone(), RecordType::AAAA));
+            msg.add_answer(Record::from_rdata(qname, 300, RData::AAAA(AAAA(ip6))));
+            let raw = msg.to_vec()?;
+            let qwire = make_qname_lower("v6.example.com", DNS_TYPE_AAAA);
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_AAAA),
+                FastParseStatus::Parsed(FastReply::Answer {
+                    ips: vec![IpAddr::V6(ip6)],
+                    ttl: 300,
+                    next_cname: None,
+                })
+            );
+        }
+
+        // 3. Out-of-order multi-hop CNAME + A chain with min TTL across CNAME and A.
+        {
+            let id = 0x3333;
+            let qname = Name::from_ascii("www.example.com.")?;
+            let hop1 = Name::from_ascii("edge.cdn.example.")?;
+            let hop2 = Name::from_ascii("origin.cdn.example.")?;
+            let ip = Ipv4Addr::new(203, 0, 113, 9);
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.add_query(Query::query(qname.clone(), RecordType::A));
+            // Intentionally put final A before CNAMEs to verify out-of-order resolution.
+            msg.add_answer(Record::from_rdata(hop2.clone(), 90, RData::A(A(ip))));
+            msg.add_answer(Record::from_rdata(
+                hop1.clone(),
+                25,
+                RData::CNAME(CNAME(hop2)),
+            ));
+            msg.add_answer(Record::from_rdata(qname, 60, RData::CNAME(CNAME(hop1))));
+            let raw = msg.to_vec()?;
+            let qwire = make_qname_lower("www.example.com", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Parsed(FastReply::Answer {
+                    ips: vec![IpAddr::V4(ip)],
+                    ttl: 25,
+                    next_cname: None,
+                })
+            );
+        }
+
+        // 4. Unresolved CNAME-only answer returns `next_cname` and preserves min TTL.
+        {
+            let id = 0x3334;
+            let qname = Name::from_ascii("alias.example.com.")?;
+            let target = Name::from_ascii("Target.Other.Test.")?;
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.add_query(Query::query(qname.clone(), RecordType::A));
+            msg.add_answer(Record::from_rdata(qname, 37, RData::CNAME(CNAME(target))));
+            let raw = msg.to_vec()?;
+            let qwire = make_qname_lower("alias.example.com", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Parsed(FastReply::Answer {
+                    ips: Vec::new(),
+                    ttl: 37,
+                    next_cname: Some("target.other.test".into()),
+                })
+            );
+        }
+
+        // 5. Hand-crafted RFC 1035 compression pointers (CNAME target + A owner pointer).
+        {
+            let id = 0x4444u16;
+            let mut pkt = Vec::new();
+            // Header: ID, QR=1 RD=1 RA=1, QD=1, AN=2, NS=0, AR=0
+            pkt.extend_from_slice(&id.to_be_bytes());
+            pkt.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]);
+            // Offset 12: Question `app.example.com.` (A, IN)
+            // `app` at offset 12 (len 4), `example.com.` starts at offset 16 (0x10).
+            pkt.extend_from_slice(b"\x03app\x07example\x03com\x00");
+            pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            // Answer 1: owner = ptr(12) `app.example.com.`, CNAME, TTL=50,
+            // target = `cdn` + ptr(16) -> `cdn.example.com.` (starts at rdata offset)
+            pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01]);
+            pkt.extend_from_slice(&50u32.to_be_bytes());
+            pkt.extend_from_slice(&6u16.to_be_bytes()); // RDLEN = 4 (`\x03cdn`) + 2 (`0xC0 0x10`)
+            let cname_target_offset = pkt.len() as u16;
+            pkt.extend_from_slice(b"\x03cdn\xC0\x10");
+            // Answer 2: owner = ptr(cname_target_offset), A, TTL=80, IP=198.51.100.77
+            pkt.extend_from_slice(&(0xC000u16 | cname_target_offset).to_be_bytes());
+            pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            pkt.extend_from_slice(&80u32.to_be_bytes());
+            pkt.extend_from_slice(&4u16.to_be_bytes());
+            pkt.extend_from_slice(&[198, 51, 100, 77]);
+
+            let hickory = Message::from_vec(&pkt)?;
+            assert_eq!(hickory.answers.len(), 2);
+            let qwire = make_qname_lower("app.example.com", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&pkt, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Parsed(FastReply::Answer {
+                    ips: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))],
+                    ttl: 50,
+                    next_cname: None,
+                })
+            );
+        }
+
+        // 6. NXDOMAIN, SERVFAIL, NODATA, and Truncated (TC=1).
+        for (rcode_enum, expected) in [
+            (ResponseCode::NXDomain, FastReply::ErrorRcode(3)),
+            (ResponseCode::ServFail, FastReply::ErrorRcode(2)),
+            (
+                ResponseCode::NoError,
+                FastReply::Answer {
+                    ips: Vec::new(),
+                    ttl: 0,
+                    next_cname: None,
+                },
+            ),
+        ] {
+            let id = 0x5555;
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.metadata.response_code = rcode_enum;
+            msg.add_query(Query::query(
+                Name::from_ascii("status.example.")?,
+                RecordType::A,
+            ));
+            let raw = msg.to_vec()?;
+            let qwire = make_qname_lower("status.example", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Parsed(expected)
+            );
+        }
+
+        {
+            let id = 0x6666;
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.metadata.truncation = true;
+            msg.add_query(Query::query(
+                Name::from_ascii("big.example.")?,
+                RecordType::A,
+            ));
+            let raw = msg.to_vec()?;
+            let qwire = make_qname_lower("big.example", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Parsed(FastReply::Truncated)
+            );
+        }
+
+        // 7. Mismatch cases (wrong ID, QR=0, wrong QNAME, wrong QTYPE).
+        {
+            let id = 0x7777;
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            msg.add_query(Query::query(
+                Name::from_ascii("right.example.")?,
+                RecordType::A,
+            ));
+            let raw = msg.to_vec()?;
+            let qwire = make_qname_lower("right.example", DNS_TYPE_A);
+            let wrong_qwire = make_qname_lower("other.example", DNS_TYPE_A);
+            assert_eq!(
+                parse_fast_reply(&raw, id + 1, &qwire, DNS_TYPE_A),
+                FastParseStatus::Mismatch
+            );
+            assert_eq!(
+                parse_fast_reply(&raw, id, &wrong_qwire, DNS_TYPE_A),
+                FastParseStatus::Mismatch
+            );
+            assert_eq!(
+                parse_fast_reply(&raw, id, &qwire, DNS_TYPE_AAAA),
+                FastParseStatus::Mismatch
+            );
+            // QR=0 (query packet instead of response).
+            let mut qr0 = raw.clone();
+            qr0[2] &= 0x7f;
+            assert_eq!(
+                parse_fast_reply(&qr0, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Mismatch
+            );
+            // Short packet (<12 bytes).
+            assert_eq!(
+                parse_fast_reply(&raw[..8], id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Mismatch
+            );
+        }
+
+        // 8. Malformed packets (compression pointer cycles, truncated RDATA, bad RDLEN, bogus ANCOUNT).
+        {
+            let id = 0x8888u16;
+            let qwire = make_qname_lower("mal.example", DNS_TYPE_A);
+
+            // Self-referential pointer in Question at offset 12.
+            let mut q_loop = vec![0x88, 0x88, 0x81, 0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+            q_loop.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+            assert_eq!(
+                parse_fast_reply(&q_loop, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Fallback
+            );
+            assert!(Message::from_vec(&q_loop).is_err());
+
+            // Valid question + 2-node pointer cycle in Answer section.
+            let mut base = vec![0x88, 0x88, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+            base.extend_from_slice(&qwire);
+            base.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            let ans_off = base.len() as u16;
+            let mut a_cycle = base.clone();
+            a_cycle.extend_from_slice(&(0xC000u16 | (ans_off + 2)).to_be_bytes());
+            a_cycle.extend_from_slice(&(0xC000u16 | ans_off).to_be_bytes());
+            a_cycle.extend_from_slice(&[0u8; 16]);
+            assert_eq!(
+                parse_fast_reply(&a_cycle, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Fallback
+            );
+            assert!(Message::from_vec(&a_cycle).is_err());
+
+            // Truncated A RDATA (claims rdlen=4, only 2 bytes follow).
+            let mut trunc_rr = base.clone();
+            trunc_rr.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4]);
+            trunc_rr.extend_from_slice(&[1, 2]);
+            assert_eq!(
+                parse_fast_reply(&trunc_rr, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Fallback
+            );
+            assert!(Message::from_vec(&trunc_rr).is_err());
+
+            // Bad A RDLEN (= 2 instead of 4).
+            let mut bad_rdlen = base.clone();
+            bad_rdlen.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 2]);
+            bad_rdlen.extend_from_slice(&[1, 2]);
+            assert_eq!(
+                parse_fast_reply(&bad_rdlen, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Fallback
+            );
+
+            // Inflated ANCOUNT (= 50 in a tiny packet).
+            let mut bogus_count = base;
+            bogus_count[7] = 50;
+            assert_eq!(
+                parse_fast_reply(&bogus_count, id, &qwire, DNS_TYPE_A),
+                FastParseStatus::Fallback
+            );
+            assert!(Message::from_vec(&bogus_count).is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn udp_scratch_pool_reuses_buffer_across_drops() {
+        let first = PooledUdpBuf::take();
+        assert_eq!(first.len(), UDP_SCRATCH_CAP);
+        let first_ptr = first.as_ptr() as usize;
+        drop(first);
+
+        let second = PooledUdpBuf::take();
+        assert_eq!(second.len(), UDP_SCRATCH_CAP);
+        assert_eq!(second.as_ptr() as usize, first_ptr);
+    }
+
+    #[tokio::test]
+    async fn handle_dns_packet_fallback_uses_system_cache() -> Result<()> {
+        let (buf, len) = encode_fast_query_wire(0x4321, "localhost", DNS_TYPE_A).unwrap();
+        let outbound = crate::egress::DnsOutbound::default();
+        let raw_resp = handle_dns_packet(&buf[..len], &outbound, None)
+            .await?
+            .expect("expected DNS response for localhost");
+        let parsed = Message::from_vec(&raw_resp)?;
+        assert_eq!(parsed.metadata.id, 0x4321);
+        assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            dns_packet_system_cache().get("localhost").is_some(),
+            "fallback lookup must populate DNS_PACKET_SYSTEM_CACHE"
+        );
         Ok(())
     }
 }

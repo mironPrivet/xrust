@@ -3,11 +3,10 @@
 //! Works completely in userspace without root or `CAP_NET_ADMIN`.
 
 use std::collections::VecDeque;
-use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -19,10 +18,12 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::PollSender;
 
 pub const TCP_SOCKET_BUF: usize = 256 * 1024;
 pub const TCP_CHANNEL_CAP: usize = 64;
 pub const TCP_RX_SLAB_CAP: usize = 128 * 1024;
+pub const TCP_SOCKET_POOL_CAP: usize = 64;
 const TCP_RX_CHUNK_MAX: usize = 32 * 1024;
 /// How long a dropped stream may keep draining unsent data before the socket is reset.
 const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -67,19 +68,30 @@ pub fn to_smol_endpoint(addr: SocketAddr) -> IpEndpoint {
 /// Channel-backed L3 (`Medium::Ip`) device for `smoltcp`.
 pub struct ChannelDevice {
     mtu: usize,
-    pub rx_queue: VecDeque<(Vec<u8>, usize)>,
-    pub tx_queue: VecDeque<Vec<u8>>,
+    tx_headroom: usize,
+    tx_tailroom: usize,
+    pub rx_queue: VecDeque<(Vec<u8>, usize, usize)>,
+    pub tx_queue: VecDeque<(Vec<u8>, usize)>,
     rx_free: Vec<Vec<u8>>,
     tx_free: Vec<Vec<u8>>,
 }
 
-const CHANNEL_POOL_CAP: usize = 64;
+const CHANNEL_POOL_CAP: usize = 128;
 const CHANNEL_POOL_MAX_BUF: usize = 65_536;
 
 impl ChannelDevice {
     pub fn new(mtu: usize) -> Self {
+        Self::with_tx_padding(mtu, 0, 0)
+    }
+
+    /// Creates a `ChannelDevice` whose TX buffers reserve `tx_headroom` bytes before
+    /// the L3 IP packet and `tx_tailroom` bytes of spare capacity after it, enabling
+    /// in-place WireGuard transport encapsulation without copies.
+    pub fn with_tx_padding(mtu: usize, tx_headroom: usize, tx_tailroom: usize) -> Self {
         Self {
             mtu: mtu.max(576),
+            tx_headroom,
+            tx_tailroom,
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
             rx_free: Vec::with_capacity(CHANNEL_POOL_CAP),
@@ -88,15 +100,24 @@ impl ChannelDevice {
     }
 
     pub fn push_rx(&mut self, pkt: Vec<u8>) {
-        self.rx_queue.push_back((pkt, 0));
+        let end = pkt.len();
+        self.rx_queue.push_back((pkt, 0, end));
     }
 
     /// Pushes an RX packet buffer whose L3 IP header begins at `offset` bytes
     /// (avoiding O(N) `drain(..offset)` shifts for framed devices like macOS/iOS `utun`).
     pub fn push_rx_with_offset(&mut self, pkt: Vec<u8>, offset: usize) {
-        self.rx_queue.push_back((pkt, offset));
+        let end = pkt.len();
+        self.rx_queue.push_back((pkt, offset, end));
     }
 
+    /// Pushes an RX packet buffer whose L3 IP packet spans `start..end` without
+    /// truncating `pkt`, preserving its initialized length for zero-fill recycling.
+    pub fn push_rx_range(&mut self, pkt: Vec<u8>, start: usize, end: usize) {
+        self.rx_queue.push_back((pkt, start, end));
+    }
+
+    #[allow(dead_code)]
     pub fn push_rx_slice(&mut self, pkt: &[u8]) {
         let mut buf = self
             .rx_free
@@ -104,7 +125,8 @@ impl ChannelDevice {
             .unwrap_or_else(|| Vec::with_capacity(pkt.len()));
         buf.clear();
         buf.extend_from_slice(pkt);
-        self.rx_queue.push_back((buf, 0));
+        let end = buf.len();
+        self.rx_queue.push_back((buf, 0, end));
     }
 
     /// Pops a previously consumed RX buffer from the RX recycling pool, if available.
@@ -112,15 +134,36 @@ impl ChannelDevice {
         self.rx_free.pop()
     }
 
+    /// Pops a recycled RX buffer of exact initialized length `len`, allocating or
+    /// resizing only when the pool is cold or a buffer had a different length.
+    pub fn take_rx_buf_initialized(&mut self, len: usize) -> Vec<u8> {
+        if let Some(mut buf) = self.rx_free.pop() {
+            if buf.len() != len {
+                buf.resize(len, 0);
+            }
+            buf
+        } else {
+            vec![0u8; len]
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn pop_tx(&mut self) -> Option<Vec<u8>> {
+        let (mut buf, ip_len) = self.tx_queue.pop_front()?;
+        buf.truncate(self.tx_headroom + ip_len);
+        Some(buf)
+    }
+
+    /// Pops a TX buffer together with the L3 IP packet length (`&buf[tx_headroom..tx_headroom + ip_len]`)
+    /// without truncating `buf`, preserving its initialized high-water length for reuse.
+    pub fn pop_tx_with_len(&mut self) -> Option<(Vec<u8>, usize)> {
         self.tx_queue.pop_front()
     }
 
     /// Returns a TX buffer to the TX recycling pool so `ChannelTxToken::consume`
-    /// can reuse its allocation.
-    pub fn recycle(&mut self, mut buf: Vec<u8>) {
+    /// can reuse its initialized allocation without zero-filling.
+    pub fn recycle(&mut self, buf: Vec<u8>) {
         if self.tx_free.len() < CHANNEL_POOL_CAP && buf.capacity() <= CHANNEL_POOL_MAX_BUF {
-            buf.clear();
             self.tx_free.push(buf);
         }
     }
@@ -128,15 +171,15 @@ impl ChannelDevice {
 
 pub struct ChannelRxToken<'a> {
     buf: Option<Vec<u8>>,
-    offset: usize,
+    start: usize,
+    end: usize,
     rx_free: &'a mut Vec<Vec<u8>>,
 }
 
 impl<'a> ChannelRxToken<'a> {
     fn recycle_buf(&mut self) {
-        if let Some(mut buf) = self.buf.take() {
+        if let Some(buf) = self.buf.take() {
             if self.rx_free.len() < CHANNEL_POOL_CAP && buf.capacity() <= CHANNEL_POOL_MAX_BUF {
-                buf.clear();
                 self.rx_free.push(buf);
             }
         }
@@ -154,11 +197,13 @@ impl<'a> RxToken for ChannelRxToken<'a> {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let offset = self.offset;
+        let start = self.start;
+        let end = self.end;
         let result = {
             let slice = self.buf.as_deref().unwrap_or(&[]);
-            let start = offset.min(slice.len());
-            f(&slice[start..])
+            let end = end.min(slice.len());
+            let start = start.min(end);
+            f(&slice[start..end])
         };
         self.recycle_buf();
         result
@@ -166,8 +211,10 @@ impl<'a> RxToken for ChannelRxToken<'a> {
 }
 
 pub struct ChannelTxToken<'a> {
-    tx_queue: &'a mut VecDeque<Vec<u8>>,
+    tx_queue: &'a mut VecDeque<(Vec<u8>, usize)>,
     tx_free: &'a mut Vec<Vec<u8>>,
+    tx_headroom: usize,
+    tx_tailroom: usize,
 }
 
 impl<'a> TxToken for ChannelTxToken<'a> {
@@ -175,11 +222,21 @@ impl<'a> TxToken for ChannelTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = self.tx_free.pop().unwrap_or_default();
-        buf.clear();
-        buf.resize(len, 0);
-        let result = f(&mut buf);
-        self.tx_queue.push_back(buf);
+        let headroom = self.tx_headroom;
+        let end = headroom + len;
+        let needed_cap = end + self.tx_tailroom;
+        let mut buf = self
+            .tx_free
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(needed_cap));
+        if buf.capacity() < needed_cap {
+            buf.reserve(needed_cap - buf.len());
+        }
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        let result = f(&mut buf[headroom..end]);
+        self.tx_queue.push_back((buf, len));
         result
     }
 }
@@ -192,16 +249,19 @@ impl Device for ChannelDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let (pkt, offset) = self.rx_queue.pop_front()?;
+        let (pkt, start, end) = self.rx_queue.pop_front()?;
         Some((
             ChannelRxToken {
                 buf: Some(pkt),
-                offset,
+                start,
+                end,
                 rx_free: &mut self.rx_free,
             },
             ChannelTxToken {
                 tx_queue: &mut self.tx_queue,
                 tx_free: &mut self.tx_free,
+                tx_headroom: self.tx_headroom,
+                tx_tailroom: self.tx_tailroom,
             },
         ))
     }
@@ -210,6 +270,8 @@ impl Device for ChannelDevice {
         Some(ChannelTxToken {
             tx_queue: &mut self.tx_queue,
             tx_free: &mut self.tx_free,
+            tx_headroom: self.tx_headroom,
+            tx_tailroom: self.tx_tailroom,
         })
     }
 
@@ -267,19 +329,86 @@ pub enum WriteOp {
     Close,
 }
 
-type PermitFuture = Pin<
-    Box<dyn Future<Output = Result<mpsc::OwnedPermit<WriteOp>, mpsc::error::SendError<()>>> + Send>,
->;
+/// Shared per-actor queue of `SocketHandle`s woken by Tokio stream tasks
+/// (`WgTcpReadHalf`, `WgTcpWriteHalf`, `CloseGuard`), allowing O(dirty) bridge pumping
+/// instead of scanning all active TCP bridges on every wake.
+pub struct DirtyBridgeQueue {
+    wake: Arc<Notify>,
+    queue: Mutex<Vec<SocketHandle>>,
+    has_pending: AtomicBool,
+}
+
+impl DirtyBridgeQueue {
+    pub fn new(wake: Arc<Notify>) -> Self {
+        Self {
+            wake,
+            queue: Mutex::new(Vec::with_capacity(64)),
+            has_pending: AtomicBool::new(false),
+        }
+    }
+
+    /// Fast lock-free check whether any Tokio stream task has enqueued a dirty bridge handle.
+    pub fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// Drains all dirty handles enqueued by stream tasks into `out`.
+    pub fn drain_into(&self, out: &mut Vec<SocketHandle>) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        out.append(&mut q);
+        self.has_pending.store(false, Ordering::Release);
+    }
+
+    fn push(&self, handle: SocketHandle) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(handle);
+            self.has_pending.store(true, Ordering::Release);
+        }
+        self.wake.notify_one();
+    }
+}
+
+#[derive(Clone)]
+enum BridgeWake {
+    NotifyOnly(Arc<Notify>),
+    Dirty {
+        handle: SocketHandle,
+        queued: Arc<AtomicBool>,
+        dirty: Arc<DirtyBridgeQueue>,
+    },
+}
+
+impl BridgeWake {
+    #[inline]
+    fn notify(&self) {
+        match self {
+            Self::NotifyOnly(wake) => wake.notify_one(),
+            Self::Dirty {
+                handle,
+                queued,
+                dirty,
+            } => {
+                if !queued.swap(true, Ordering::SeqCst) {
+                    dirty.push(*handle);
+                }
+            }
+        }
+    }
+}
 
 struct CloseGuard {
     tx: mpsc::Sender<WriteOp>,
-    wake: Arc<Notify>,
+    wake: BridgeWake,
 }
 
 impl Drop for CloseGuard {
     fn drop(&mut self) {
         let _ = self.tx.try_send(WriteOp::Close);
-        self.wake.notify_one();
+        self.wake.notify();
     }
 }
 
@@ -287,7 +416,7 @@ impl Drop for CloseGuard {
 pub struct WgTcpReadHalf {
     rx: mpsc::Receiver<Bytes>,
     read_buf: Bytes,
-    wake: Arc<Notify>,
+    wake: BridgeWake,
     rx_stalled: Arc<AtomicBool>,
     _close: Arc<CloseGuard>,
 }
@@ -295,46 +424,20 @@ pub struct WgTcpReadHalf {
 /// Owned write half of a [`WgTcpStream`] (lock-free, no `BiLock`).
 pub struct WgTcpWriteHalf {
     tx: mpsc::Sender<WriteOp>,
-    pending_permit: Option<PermitFuture>,
-    wake: Arc<Notify>,
+    poll_sender: Option<PollSender<WriteOp>>,
+    acquiring: bool,
+    write_slab: BytesMut,
+    wake: BridgeWake,
     shutdown_sent: bool,
     close: Arc<CloseGuard>,
 }
 
-impl WgTcpWriteHalf {
-    fn poll_reserve_owned(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<mpsc::OwnedPermit<WriteOp>>> {
-        if let Some(fut) = self.pending_permit.as_mut() {
-            return match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(permit)) => {
-                    self.pending_permit = None;
-                    Poll::Ready(Ok(permit))
-                }
-                Poll::Ready(Err(_)) => {
-                    self.pending_permit = None;
-                    Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "WireGuard TCP stream closed",
-                    )))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-        let mut fut: PermitFuture = Box::pin(self.tx.clone().reserve_owned());
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(permit)) => Poll::Ready(Ok(permit)),
-            Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "WireGuard TCP stream closed",
-            ))),
-            Poll::Pending => {
-                self.pending_permit = Some(fut);
-                Poll::Pending
-            }
-        }
+fn copy_into_slab(slab: &mut BytesMut, data: &[u8]) -> Bytes {
+    if slab.capacity() < data.len() {
+        slab.reserve(TCP_RX_SLAB_CAP.max(data.len()));
     }
+    slab.extend_from_slice(data);
+    slab.split().freeze()
 }
 
 impl Drop for WgTcpWriteHalf {
@@ -344,7 +447,7 @@ impl Drop for WgTcpWriteHalf {
         // Once the last half drops, `CloseGuard::drop` sends `WriteOp::Close`.
         if !self.shutdown_sent && Arc::strong_count(&self.close) > 1 {
             let _ = self.tx.try_send(WriteOp::Shutdown);
-            self.wake.notify_one();
+            self.wake.notify();
         }
     }
 }
@@ -371,7 +474,7 @@ impl AsyncRead for WgTcpReadHalf {
                 if self.rx_stalled.load(Ordering::SeqCst)
                     && self.rx_stalled.swap(false, Ordering::AcqRel)
                 {
-                    self.wake.notify_one();
+                    self.wake.notify();
                 }
                 Poll::Ready(Ok(()))
             }
@@ -383,22 +486,24 @@ impl AsyncRead for WgTcpReadHalf {
 
 impl AsyncWrite for WgTcpWriteHalf {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let this = self.get_mut();
         // Cap chunk size so a single write does not monopolize the channel.
         let n = buf.len().min(32 * 1024);
-        // Fast path: reserve channel capacity BEFORE allocating/copying `Bytes`
-        // so backpressure never allocates and drops 32 KiB chunks or boxes a future.
-        if self.pending_permit.is_none() {
-            match self.tx.try_reserve() {
+        // Fast path: reserve channel capacity BEFORE copying into `write_slab`
+        // so backpressure never allocates chunks or initializes `PollSender`.
+        if !this.acquiring {
+            match this.tx.try_reserve() {
                 Ok(permit) => {
-                    permit.send(WriteOp::Data(Bytes::copy_from_slice(&buf[..n])));
-                    self.wake.notify_one();
+                    let chunk = copy_into_slab(&mut this.write_slab, &buf[..n]);
+                    permit.send(WriteOp::Data(chunk));
+                    this.wake.notify();
                     return Poll::Ready(Ok(n));
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => {
@@ -407,22 +512,41 @@ impl AsyncWrite for WgTcpWriteHalf {
                         "WireGuard TCP stream closed",
                     )));
                 }
-                Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    this.acquiring = true;
+                }
             }
         }
-        match self.poll_reserve_owned(cx) {
-            Poll::Ready(Ok(permit)) => {
-                permit.send(WriteOp::Data(Bytes::copy_from_slice(&buf[..n])));
-                self.wake.notify_one();
+        let tx = &this.tx;
+        let ps = this
+            .poll_sender
+            .get_or_insert_with(|| PollSender::new(tx.clone()));
+        match ps.poll_reserve(cx) {
+            Poll::Ready(Ok(())) => {
+                this.acquiring = false;
+                let chunk = copy_into_slab(&mut this.write_slab, &buf[..n]);
+                if ps.send_item(WriteOp::Data(chunk)).is_err() {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "WireGuard TCP stream closed",
+                    )));
+                }
+                this.wake.notify();
                 Poll::Ready(Ok(n))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Err(_)) => {
+                this.acquiring = false;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "WireGuard TCP stream closed",
+                )))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.wake.notify_one();
+        self.wake.notify();
         Poll::Ready(Ok(()))
     }
 
@@ -431,11 +555,11 @@ impl AsyncWrite for WgTcpWriteHalf {
         if this.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
-        if this.pending_permit.is_none() {
+        if !this.acquiring {
             match this.tx.try_reserve() {
                 Ok(permit) => {
                     permit.send(WriteOp::Shutdown);
-                    this.wake.notify_one();
+                    this.wake.notify();
                     this.shutdown_sent = true;
                     return Poll::Ready(Ok(()));
                 }
@@ -443,17 +567,25 @@ impl AsyncWrite for WgTcpWriteHalf {
                     this.shutdown_sent = true;
                     return Poll::Ready(Ok(()));
                 }
-                Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    this.acquiring = true;
+                }
             }
         }
-        match this.poll_reserve_owned(cx) {
-            Poll::Ready(Ok(permit)) => {
-                permit.send(WriteOp::Shutdown);
-                this.wake.notify_one();
+        let tx = &this.tx;
+        let ps = this
+            .poll_sender
+            .get_or_insert_with(|| PollSender::new(tx.clone()));
+        match ps.poll_reserve(cx) {
+            Poll::Ready(Ok(())) => {
+                this.acquiring = false;
+                let _ = ps.send_item(WriteOp::Shutdown);
+                this.wake.notify();
                 this.shutdown_sent = true;
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(_)) => {
+                this.acquiring = false;
                 this.shutdown_sent = true;
                 Poll::Ready(Ok(()))
             }
@@ -483,6 +615,46 @@ impl WgTcpStream {
         mpsc::Receiver<WriteOp>,
         Arc<AtomicBool>,
     ) {
+        Self::pair_inner(BridgeWake::NotifyOnly(wake))
+    }
+
+    /// Creates a [`WgTcpStream`] paired with a [`TcpBridge`] wired to `dirty` for O(dirty) waking.
+    pub fn pair_for_bridge(
+        handle: SocketHandle,
+        dirty: Arc<DirtyBridgeQueue>,
+        connect_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+    ) -> (Self, TcpBridge) {
+        let app_queued = Arc::new(AtomicBool::new(false));
+        let wake = BridgeWake::Dirty {
+            handle,
+            queued: app_queued.clone(),
+            dirty,
+        };
+        let (stream, to_app, from_app, rx_stalled) = Self::pair_inner(wake);
+        let bridge = TcpBridge {
+            handle,
+            to_app: Some(to_app),
+            from_app,
+            pending_write: Bytes::new(),
+            app_shutdown: false,
+            app_closed: false,
+            connect_tx,
+            rx_stalled,
+            close_deadline: None,
+            app_queued: Some(app_queued),
+            local_queued: false,
+        };
+        (stream, bridge)
+    }
+
+    fn pair_inner(
+        wake: BridgeWake,
+    ) -> (
+        Self,
+        mpsc::Sender<Bytes>,
+        mpsc::Receiver<WriteOp>,
+        Arc<AtomicBool>,
+    ) {
         let (to_app_tx, to_app_rx) = mpsc::channel(TCP_CHANNEL_CAP);
         let (from_app_tx, from_app_rx) = mpsc::channel(TCP_CHANNEL_CAP);
         let rx_stalled = Arc::new(AtomicBool::new(false));
@@ -499,7 +671,9 @@ impl WgTcpStream {
         };
         let write = WgTcpWriteHalf {
             tx: from_app_tx,
-            pending_permit: None,
+            poll_sender: None,
+            acquiring: false,
+            write_slab: BytesMut::new(),
             wake,
             shutdown_sent: false,
             close,
@@ -562,6 +736,8 @@ pub struct TcpBridge {
     pub connect_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
     rx_stalled: Arc<AtomicBool>,
     close_deadline: Option<Instant>,
+    app_queued: Option<Arc<AtomicBool>>,
+    pub local_queued: bool,
 }
 
 impl TcpBridge {
@@ -598,12 +774,34 @@ impl TcpBridge {
             connect_tx,
             rx_stalled,
             close_deadline: None,
+            app_queued: None,
+            local_queued: false,
+        }
+    }
+
+    /// Clears the cross-thread queued flag BEFORE pumping so concurrent app writes
+    /// either become visible to the upcoming `pump_at()` or re-enqueue this handle.
+    #[inline]
+    pub fn clear_app_queued(&self) {
+        if let Some(q) = &self.app_queued {
+            q.store(false, Ordering::SeqCst);
         }
     }
 
     /// Pumps data between `WgTcpStream` channels and the `smoltcp` TCP socket,
     /// carving RX chunks from the actor's reusable `rx_slab`.
+    #[allow(dead_code)]
     pub fn pump(&mut self, sockets: &mut SocketSet<'_>, rx_slab: &mut BytesMut) -> PumpOutcome {
+        self.pump_at(sockets, rx_slab, Instant::now())
+    }
+
+    /// Same as [`Self::pump`], reusing a caller-supplied batch `now` timestamp.
+    pub fn pump_at(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        rx_slab: &mut BytesMut,
+        now: Instant,
+    ) -> PumpOutcome {
         let sock = sockets.get_mut::<tcp::Socket>(self.handle);
         let state = sock.state();
         let mut progressed = false;
@@ -664,7 +862,6 @@ impl TcpBridge {
         }
 
         if self.app_closed {
-            let now = Instant::now();
             let deadline = *self.close_deadline.get_or_insert(now + CLOSE_DRAIN_TIMEOUT);
             // Flush what the app already handed over before it closed.
             while !self.pending_write.is_empty() && sock.can_send() {
@@ -785,16 +982,77 @@ impl TcpBridge {
     }
 }
 
+fn configure_tcp_socket(sock: &mut tcp::Socket<'static>) {
+    sock.set_nagle_enabled(false);
+    sock.set_ack_delay(None);
+    sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+    sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+}
+
 /// Creates a new `smoltcp` TCP socket with our standard buffer sizes and idle timeouts.
 pub fn new_tcp_socket() -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF]);
     let mut sock = tcp::Socket::new(rx, tx);
-    sock.set_nagle_enabled(false);
-    sock.set_ack_delay(None);
-    sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
-    sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+    configure_tcp_socket(&mut sock);
     sock
+}
+
+/// Per-actor pool of closed `smoltcp` TCP sockets (each retaining its 2 × 256 KiB ring buffers)
+/// to avoid per-connection 512 KiB `mmap`/`munmap` + TLB shootdowns in WireGuard and TUN.
+pub struct TcpSocketPool {
+    free: Vec<tcp::Socket<'static>>,
+}
+
+impl Default for TcpSocketPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TcpSocketPool {
+    pub fn new() -> Self {
+        Self {
+            free: Vec::with_capacity(TCP_SOCKET_POOL_CAP),
+        }
+    }
+
+    /// Pops a closed, freshly configured `smoltcp` TCP socket ready for `listen()` or `connect()`,
+    /// allocating a new one only when the pool is empty.
+    pub fn take(&mut self) -> tcp::Socket<'static> {
+        if let Some(mut sock) = self.free.pop() {
+            configure_tcp_socket(&mut sock);
+            sock
+        } else {
+            new_tcp_socket()
+        }
+    }
+
+    /// Returns a TCP socket to the pool after ensuring it is in `TcpState::Closed`.
+    /// Note: `smoltcp::socket::tcp::Socket::{listen, connect}` unconditionally call internal
+    /// `Socket::reset()`, clearing `rx_buffer`, `tx_buffer`, `assembler`, `rtte`, `timer`,
+    /// `tuple`, `listen_endpoint`, and sequence numbers before reuse.
+    pub fn recycle(&mut self, mut sock: tcp::Socket<'static>) {
+        if self.free.len() >= TCP_SOCKET_POOL_CAP {
+            return;
+        }
+        if sock.state() != TcpState::Closed {
+            sock.abort();
+        }
+        self.free.push(sock);
+    }
+
+    /// Removes `handle` from `sockets` and returns the underlying TCP socket to this pool.
+    pub fn remove_and_recycle(&mut self, sockets: &mut SocketSet<'static>, handle: SocketHandle) {
+        if let smoltcp::socket::Socket::Tcp(sock) = sockets.remove(handle) {
+            self.recycle(sock);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.free.len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -863,6 +1121,27 @@ fn is_ipv4_fragment(pkt: &[u8]) -> bool {
     pkt.len() >= 8 && pkt[0] >> 4 == 4 && (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0
 }
 
+/// Fast IPv4/IPv6 TCP 4-tuple `(src, dst)` extractor for O(dirty) bridge dispatch.
+/// Returns `None` for non-TCP packets or fragmented IPv4 packets.
+pub fn parse_tcp_tuple(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+    let ip = parse_ip_packet(pkt)?;
+    if ip.proto != 6 || ip.payload.len() < 20 || is_ipv4_fragment(pkt) {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([ip.payload[0], ip.payload[1]]);
+    let dst_port = u16::from_be_bytes([ip.payload[2], ip.payload[3]]);
+    Some((
+        SocketAddr::new(ip.src, src_port),
+        SocketAddr::new(ip.dst, dst_port),
+    ))
+}
+
+/// True when `pkt` is an IPv6 packet whose Next Header is an extension header
+/// (Hop-by-Hop, Routing, Fragment, or Destination Options) that could precede TCP.
+pub fn has_ipv6_ext_header(pkt: &[u8]) -> bool {
+    pkt.len() >= 40 && (pkt[0] >> 4) == 6 && matches!(pkt[6], 0 | 43 | 44 | 60)
+}
+
 /// If `pkt` is an IPv4/IPv6 TCP SYN packet (SYN=1, ACK=0) with a valid header and
 /// checksum, returns `Some((src, dst))`. Corrupt SYNs would otherwise leave a stuck
 /// listening socket behind (smoltcp drops them on checksum failure).
@@ -913,16 +1192,58 @@ pub fn parse_udp_packet(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, Vec<u8>)>
     Some((src, dst, payload.to_vec()))
 }
 
+#[inline(always)]
+fn adc64(a: u64, b: u64) -> u64 {
+    let (sum, carry) = a.overflowing_add(b);
+    sum.wrapping_add(u64::from(carry))
+}
+
+/// RFC 1071 1's-complement partial sum using 4x `u64` carry-folding lanes (32 B/iter)
+/// in native byte order (endian-invariant per RFC 1071 §2(B)), folded once to a big-endian
+/// 16-bit partial sum in `0..=0xffff`.
 fn checksum_sum(data: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    let mut s2 = 0u64;
+    let mut s3 = 0u64;
+
+    let mut chunks32 = data.chunks_exact(32);
+    for c in &mut chunks32 {
+        let w0 = u64::from_ne_bytes(c[0..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(c[8..16].try_into().unwrap());
+        let w2 = u64::from_ne_bytes(c[16..24].try_into().unwrap());
+        let w3 = u64::from_ne_bytes(c[24..32].try_into().unwrap());
+        s0 = adc64(s0, w0);
+        s1 = adc64(s1, w1);
+        s2 = adc64(s2, w2);
+        s3 = adc64(s3, w3);
     }
-    if let Some(&b) = chunks.remainder().first() {
-        sum += u32::from(b) << 8;
+    let mut sum = adc64(adc64(s0, s1), adc64(s2, s3));
+
+    let mut chunks8 = chunks32.remainder().chunks_exact(8);
+    for c in &mut chunks8 {
+        let w = u64::from_ne_bytes(c.try_into().unwrap());
+        sum = adc64(sum, w);
     }
-    sum
+
+    let mut chunks2 = chunks8.remainder().chunks_exact(2);
+    for c in &mut chunks2 {
+        let w = u64::from(u16::from_ne_bytes([c[0], c[1]]));
+        sum = adc64(sum, w);
+    }
+
+    if let Some(&b) = chunks2.remainder().first() {
+        let w = u64::from(u16::from_ne_bytes([b, 0]));
+        sum = adc64(sum, w);
+    }
+
+    let lo = sum as u32;
+    let hi = (sum >> 32) as u32;
+    let (s32, c32) = lo.overflowing_add(hi);
+    let s32 = s32.wrapping_add(u32::from(c32));
+    let mut s16 = (s32 & 0xffff) + (s32 >> 16);
+    s16 = (s16 & 0xffff) + (s16 >> 16);
+    u32::from(u16::from_be(s16 as u16))
 }
 
 fn finish_checksum(mut sum: u32) -> u16 {
@@ -932,27 +1253,26 @@ fn finish_checksum(mut sum: u32) -> u16 {
     !(sum as u16)
 }
 
-/// Builds a complete IPv4+UDP or IPv6+UDP packet with valid checksums into `out`,
-/// reusing its allocation. Returns `true` on success.
-pub fn build_udp_packet_into(
+/// Builds a complete IPv4+UDP or IPv6+UDP packet with valid checksums into `out`
+/// starting at byte offset `headroom`, returning `Some(ip_len)` on success.
+/// Leaves `out[..headroom]` untouched and ensures `out.len() >= headroom + ip_len`
+/// without truncating `out`.
+pub fn build_udp_packet_into_at(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
     out: &mut Vec<u8>,
-) -> bool {
-    let Some(udp_len) = 8usize.checked_add(payload.len()) else {
-        return false;
-    };
+    headroom: usize,
+) -> Option<usize> {
+    let udp_len = 8usize.checked_add(payload.len())?;
     if udp_len > u16::MAX as usize {
-        return false;
+        return None;
     }
     match (src.ip(), dst.ip()) {
         (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) => {
-            let Some(total_len) = 20usize.checked_add(udp_len) else {
-                return false;
-            };
+            let total_len = 20usize.checked_add(udp_len)?;
             if total_len > u16::MAX as usize {
-                return false;
+                return None;
             }
             let mut hdr = [0u8; 28];
             // IPv4 header
@@ -971,28 +1291,28 @@ pub fn build_udp_packet_into(
             hdr[22..24].copy_from_slice(&dst.port().to_be_bytes());
             hdr[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
 
-            out.clear();
-            out.reserve(total_len);
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(payload);
+            let end = headroom + total_len;
+            if out.len() < end {
+                out.resize(end, 0);
+            }
+            out[headroom..headroom + 28].copy_from_slice(&hdr);
+            out[headroom + 28..end].copy_from_slice(payload);
 
             // UDP checksum with IPv4 pseudo-header
             let mut sum = checksum_sum(&src_v4.octets());
             sum += checksum_sum(&dst_v4.octets());
             sum += 17u32;
             sum += udp_len as u32;
-            sum += checksum_sum(&out[20..]);
+            sum += checksum_sum(&out[headroom + 20..end]);
             let mut udp_cksum = finish_checksum(sum);
             if udp_cksum == 0 {
                 udp_cksum = 0xffff;
             }
-            out[26..28].copy_from_slice(&udp_cksum.to_be_bytes());
-            true
+            out[headroom + 26..headroom + 28].copy_from_slice(&udp_cksum.to_be_bytes());
+            Some(total_len)
         }
         (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
-            let Some(total_len) = 40usize.checked_add(udp_len) else {
-                return false;
-            };
+            let total_len = 40usize.checked_add(udp_len)?;
             let mut hdr = [0u8; 48];
             // IPv6 header
             hdr[0] = 0x60;
@@ -1007,25 +1327,43 @@ pub fn build_udp_packet_into(
             hdr[42..44].copy_from_slice(&dst.port().to_be_bytes());
             hdr[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
 
-            out.clear();
-            out.reserve(total_len);
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(payload);
+            let end = headroom + total_len;
+            if out.len() < end {
+                out.resize(end, 0);
+            }
+            out[headroom..headroom + 48].copy_from_slice(&hdr);
+            out[headroom + 48..end].copy_from_slice(payload);
 
             // UDP checksum with IPv6 pseudo-header
             let mut sum = checksum_sum(&src_v6.octets());
             sum += checksum_sum(&dst_v6.octets());
             sum += udp_len as u32;
             sum += 17u32;
-            sum += checksum_sum(&out[40..]);
+            sum += checksum_sum(&out[headroom + 40..end]);
             let mut udp_cksum = finish_checksum(sum);
             if udp_cksum == 0 {
                 udp_cksum = 0xffff;
             }
-            out[46..48].copy_from_slice(&udp_cksum.to_be_bytes());
-            true
+            out[headroom + 46..headroom + 48].copy_from_slice(&udp_cksum.to_be_bytes());
+            Some(total_len)
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+/// Builds a complete IPv4+UDP or IPv6+UDP packet with valid checksums into `out`,
+/// reusing its allocation. Returns `true` on success.
+pub fn build_udp_packet_into(
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    if let Some(len) = build_udp_packet_into_at(src, dst, payload, out, 0) {
+        out.truncate(len);
+        true
+    } else {
+        false
     }
 }
 
@@ -1228,5 +1566,278 @@ mod tests {
         }
         assert_eq!(received, payload);
         assert!(rx_slab.is_empty());
+    }
+
+    #[test]
+    fn checksum_sum_unrolled_matches_scalar_reference() {
+        fn scalar_checksum_sum(data: &[u8]) -> u32 {
+            let mut sum = 0u32;
+            let mut chunks = data.chunks_exact(2);
+            for c in &mut chunks {
+                sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+            }
+            if let Some(&b) = chunks.remainder().first() {
+                sum += u32::from(b) << 8;
+            }
+            sum
+        }
+
+        // Deterministic xorshift64 pseudo-random buffer large enough for all alignments 0..8
+        // and lengths 0..=256.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut prng_buf = vec![0u8; 256 + 16];
+        for b in &mut prng_buf {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = state as u8;
+        }
+
+        // Test every length 0..=256 across all 8 byte alignments (0..8).
+        for align in 0..8 {
+            for len in 0..=256 {
+                let slice = &prng_buf[align..align + len];
+                let got = finish_checksum(checksum_sum(slice));
+                let expected = finish_checksum(scalar_checksum_sum(slice));
+                assert_eq!(got, expected, "prng mismatch at align={align}, len={len}");
+            }
+        }
+
+        // All-0xFF overflow stress cases across lengths 0..=256, all alignments, and large sizes.
+        let ff_buf = vec![0xffu8; 65_535 + 8];
+        for align in 0..8 {
+            for len in 0..=256 {
+                let slice = &ff_buf[align..align + len];
+                let got = finish_checksum(checksum_sum(slice));
+                let expected = finish_checksum(scalar_checksum_sum(slice));
+                assert_eq!(
+                    got, expected,
+                    "all-0xFF mismatch at align={align}, len={len}"
+                );
+            }
+        }
+        for len in [511usize, 512, 1420, 1500, 4095, 4096, 65_534, 65_535] {
+            let slice = &ff_buf[..len];
+            assert_eq!(
+                finish_checksum(checksum_sum(slice)),
+                finish_checksum(scalar_checksum_sum(slice)),
+                "large all-0xFF mismatch at len={len}"
+            );
+        }
+
+        // All-0x00 and alternating 0xFF/0x00 patterns across lengths 0..=256.
+        let zero_buf = vec![0u8; 256 + 8];
+        let alt_a: Vec<u8> = (0..264)
+            .map(|i| if i % 2 == 0 { 0xff } else { 0x00 })
+            .collect();
+        let alt_b: Vec<u8> = (0..264)
+            .map(|i| if i % 2 == 0 { 0x00 } else { 0xff })
+            .collect();
+        for buf in [&zero_buf, &alt_a, &alt_b] {
+            for align in 0..8 {
+                for len in 0..=256 {
+                    let slice = &buf[align..align + len];
+                    assert_eq!(
+                        finish_checksum(checksum_sum(slice)),
+                        finish_checksum(scalar_checksum_sum(slice)),
+                        "pattern mismatch at align={align}, len={len}"
+                    );
+                }
+            }
+        }
+
+        // Multi-part pseudo-header + payload composition (like UDP checksum calculation).
+        let pseudo_src = [10u8, 0, 0, 2];
+        let pseudo_dst = [198u8, 51, 100, 1];
+        for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256] {
+            let payload = &prng_buf[3..3 + len];
+            let got = finish_checksum(
+                checksum_sum(&pseudo_src)
+                    + checksum_sum(&pseudo_dst)
+                    + 17u32
+                    + len as u32
+                    + checksum_sum(payload),
+            );
+            let expected = finish_checksum(
+                scalar_checksum_sum(&pseudo_src)
+                    + scalar_checksum_sum(&pseudo_dst)
+                    + 17u32
+                    + len as u32
+                    + scalar_checksum_sum(payload),
+            );
+            assert_eq!(got, expected, "multi-part mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn tcp_socket_pool_reuses_closed_sockets_cleanly() {
+        let mut pool = TcpSocketPool::new();
+        assert_eq!(pool.len(), 0);
+
+        let epoch = Instant::now();
+        let mut dev_a = ChannelDevice::new(1500);
+        let mut dev_b = ChannelDevice::new(1500);
+        let ip_a: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut iface_a = build_interface(&mut dev_a, &[ip_a], false, smol_instant(epoch, epoch));
+        let mut iface_b = build_interface(&mut dev_b, &[ip_b], false, smol_instant(epoch, epoch));
+        let mut sockets_a = SocketSet::new(Vec::new());
+        let mut sockets_b = SocketSet::new(Vec::new());
+
+        // Cycle 1: establish connection, send data, abort, recycle both sockets into pool.
+        let mut srv = pool.take();
+        srv.listen(to_smol_endpoint(SocketAddr::new(ip_b, 9000)))
+            .unwrap();
+        let srv_h = sockets_b.add(srv);
+
+        let mut cli = pool.take();
+        cli.connect(
+            iface_a.context(),
+            to_smol_endpoint(SocketAddr::new(ip_b, 9000)),
+            to_smol_endpoint(SocketAddr::new(ip_a, 41000)),
+        )
+        .unwrap();
+        let cli_h = sockets_a.add(cli);
+
+        for step in 0..20 {
+            let now = smol_instant(epoch, epoch + std::time::Duration::from_millis(step));
+            iface_a.poll(now, &mut dev_a, &mut sockets_a);
+            while let Some(p) = dev_a.pop_tx() {
+                dev_b.push_rx(p);
+            }
+            iface_b.poll(now, &mut dev_b, &mut sockets_b);
+            while let Some(p) = dev_b.pop_tx() {
+                dev_a.push_rx(p);
+            }
+        }
+        sockets_a
+            .get_mut::<tcp::Socket>(cli_h)
+            .send_slice(b"first-connection-bytes")
+            .unwrap();
+        for step in 20..30 {
+            let now = smol_instant(epoch, epoch + std::time::Duration::from_millis(step));
+            iface_a.poll(now, &mut dev_a, &mut sockets_a);
+            while let Some(p) = dev_a.pop_tx() {
+                dev_b.push_rx(p);
+            }
+            iface_b.poll(now, &mut dev_b, &mut sockets_b);
+            while let Some(p) = dev_b.pop_tx() {
+                dev_a.push_rx(p);
+            }
+        }
+        assert!(sockets_b.get::<tcp::Socket>(srv_h).recv_queue() > 0);
+
+        pool.remove_and_recycle(&mut sockets_a, cli_h);
+        pool.remove_and_recycle(&mut sockets_b, srv_h);
+        assert_eq!(pool.len(), 2);
+
+        // Cycle 2: pop recycled sockets, verify options + clean state + fresh data transfer.
+        let mut srv2 = pool.take();
+        let mut cli2 = pool.take();
+        assert_eq!(pool.len(), 0);
+        assert_eq!(srv2.state(), TcpState::Closed);
+        assert_eq!(cli2.state(), TcpState::Closed);
+        assert!(!srv2.nagle_enabled());
+        assert_eq!(srv2.ack_delay(), None);
+        assert_eq!(srv2.timeout(), Some(smoltcp::time::Duration::from_secs(60)));
+        assert_eq!(
+            srv2.keep_alive(),
+            Some(smoltcp::time::Duration::from_secs(30))
+        );
+
+        srv2.listen(to_smol_endpoint(SocketAddr::new(ip_b, 9001)))
+            .unwrap();
+        assert_eq!(srv2.recv_queue(), 0);
+        assert_eq!(srv2.send_queue(), 0);
+        let srv2_h = sockets_b.add(srv2);
+
+        cli2.connect(
+            iface_a.context(),
+            to_smol_endpoint(SocketAddr::new(ip_b, 9001)),
+            to_smol_endpoint(SocketAddr::new(ip_a, 41001)),
+        )
+        .unwrap();
+        assert_eq!(cli2.recv_queue(), 0);
+        assert_eq!(cli2.send_queue(), 0);
+        let cli2_h = sockets_a.add(cli2);
+
+        let mut received = Vec::new();
+        let mut sent = false;
+        for step in 30..80 {
+            let now = smol_instant(epoch, epoch + std::time::Duration::from_millis(step));
+            iface_a.poll(now, &mut dev_a, &mut sockets_a);
+            while let Some(p) = dev_a.pop_tx() {
+                dev_b.push_rx(p);
+            }
+            iface_b.poll(now, &mut dev_b, &mut sockets_b);
+            while let Some(p) = dev_b.pop_tx() {
+                dev_a.push_rx(p);
+            }
+            let c = sockets_a.get_mut::<tcp::Socket>(cli2_h);
+            if !sent && c.may_send() {
+                c.send_slice(b"second-clean-payload").unwrap();
+                sent = true;
+            }
+            let s = sockets_b.get_mut::<tcp::Socket>(srv2_h);
+            if s.can_recv() {
+                let _ = s.recv(|d| {
+                    received.extend_from_slice(d);
+                    (d.len(), ())
+                });
+            }
+        }
+        assert_eq!(received.as_slice(), b"second-clean-payload");
+    }
+
+    #[test]
+    fn channel_device_tx_padding_and_rx_range() {
+        let mut dev = ChannelDevice::with_tx_padding(1420, 16, 32);
+        let mut wire = vec![0xaa; 64];
+        wire[16..24].copy_from_slice(b"ip-frame");
+        dev.push_rx_range(wire, 16, 24);
+
+        let (rx, tx) = dev.receive(SmolInstant::from_millis(0)).unwrap();
+        rx.consume(|slice| assert_eq!(slice, b"ip-frame"));
+        tx.consume(6, |buf| buf.copy_from_slice(b"txdata"));
+
+        // RX buffer kept its 64-byte initialized length on recycle.
+        let reused_rx = dev.take_rx_buf_initialized(64);
+        assert_eq!(reused_rx.len(), 64);
+
+        // TX buffer holds IP payload at offset 16..22 and has >= 16 + 6 + 32 capacity.
+        let (tx_buf, ip_len) = dev.pop_tx_with_len().unwrap();
+        assert_eq!(ip_len, 6);
+        assert_eq!(&tx_buf[16..22], b"txdata");
+        assert!(tx_buf.capacity() >= 16 + 6 + 32);
+        dev.recycle(tx_buf);
+        assert_eq!(dev.tx_free.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dirty_bridge_queue_deduplicates_and_drains_handles() {
+        let wake = Arc::new(Notify::new());
+        let dirty = Arc::new(DirtyBridgeQueue::new(wake.clone()));
+        let mut sockets = SocketSet::new(Vec::new());
+        let h1 = sockets.add(new_tcp_socket());
+        let h2 = sockets.add(new_tcp_socket());
+
+        let (mut s1, b1) = WgTcpStream::pair_for_bridge(h1, dirty.clone(), None);
+        let (_s2, _b2) = WgTcpStream::pair_for_bridge(h2, dirty.clone(), None);
+
+        // Multiple writes on s1 enqueue h1 only once until cleared.
+        s1.write_all(b"aaa").await.unwrap();
+        s1.write_all(b"bbb").await.unwrap();
+        assert!(dirty.has_pending());
+        let mut out = Vec::new();
+        dirty.drain_into(&mut out);
+        assert_eq!(out, vec![h1]);
+        assert!(!dirty.has_pending());
+
+        // After clearing app_queued, a new write enqueues h1 again.
+        b1.clear_app_queued();
+        s1.write_all(b"ccc").await.unwrap();
+        out.clear();
+        dirty.drain_into(&mut out);
+        assert_eq!(out, vec![h1]);
     }
 }

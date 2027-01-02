@@ -1,17 +1,20 @@
+use std::future::Future;
 use std::mem::MaybeUninit;
 use std::net::IpAddr;
+use std::sync::OnceLock;
+use std::task::Poll;
 use std::time::Duration;
 
 use rustls::quic::{DirectionalKeys, Side, Suite, Version};
-use rustls::server::RealityClientHelloProbe;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::time::{Instant, timeout_at};
 
 /// Bytes read per attempt while sniffing a TCP stream, and the initial buffer.
 const SNIFF_CHUNK: usize = 4096;
 /// The most a TCP sniff reads before it gives up on the protocol.
 const SNIFF_LIMIT: usize = 16 * 1024;
+/// Maximum time spent waiting for pending bytes while sniffing a TCP stream.
+const SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
 
 const OVERRIDE_HTTP: u8 = 1 << 0;
 const OVERRIDE_TLS: u8 = 1 << 1;
@@ -143,7 +146,9 @@ impl Sniffing {
     ) -> std::io::Result<(Vec<u8>, Detected)> {
         let mut prefix = Vec::new();
         if self.enabled && !self.metadata_only {
-            let deadline = Instant::now() + Duration::from_millis(200);
+            // Lazily armed on the first `Poll::Pending` so already-buffered sockets
+            // pay zero `Instant::now()` / timer-wheel registration overhead.
+            let mut sleep = std::pin::pin!(None::<tokio::time::Sleep>);
             // Reads land in `prefix` spare capacity via `read_buf` (no 4 KB zero-fill);
             // one allocation fits a usual first flight (a ClientHello with a PQ share is ~1.5-2 KB).
             prefix.reserve_exact(SNIFF_CHUNK);
@@ -154,15 +159,22 @@ impl Sniffing {
                     prefix.reserve_exact(SNIFF_CHUNK.min(remaining));
                 }
                 let cap_rem = (prefix.capacity() - filled).min(remaining);
-                let read = timeout_at(
-                    deadline,
-                    (&mut *reader).take(cap_rem as u64).read_buf(&mut prefix),
-                )
-                .await;
-                let count = match read {
-                    Ok(Ok(count)) => count,
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => 0,
+                let count = {
+                    let mut limited = (&mut *reader).take(cap_rem as u64);
+                    let mut read_fut = std::pin::pin!(limited.read_buf(&mut prefix));
+                    std::future::poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+                        Poll::Ready(res) => Poll::Ready(res),
+                        Poll::Pending => {
+                            if sleep.is_none() {
+                                sleep.as_mut().set(Some(tokio::time::sleep(SNIFF_TIMEOUT)));
+                            }
+                            match sleep.as_mut().as_pin_mut().unwrap().poll(cx) {
+                                Poll::Ready(()) => Poll::Ready(Ok(0)),
+                                Poll::Pending => Poll::Pending,
+                            }
+                        }
+                    })
+                    .await?
                 };
                 if count == 0 {
                     break;
@@ -233,42 +245,217 @@ impl Sniffing {
 const BT_HANDSHAKE_PREFIX: &[u8] = b"\x13BitTorrent protocol";
 const SSH_PREFIXES: &[&[u8]] = &[b"SSH-2.0-", b"SSH-1.99-"];
 
+enum ClientHelloSni<'a> {
+    Complete(Option<&'a str>),
+    Incomplete,
+    Invalid,
+}
+
+/// Zero-allocation RFC 8446 / TLS 1.2+ ClientHello SNI scanner operating directly
+/// on a TLS Handshake message slice (starting with msg_type `0x01` + 24-bit length).
+fn scan_client_hello_sni(handshake: &[u8]) -> ClientHelloSni<'_> {
+    if handshake.len() < 4 {
+        return ClientHelloSni::Incomplete;
+    }
+    if handshake[0] != 0x01 {
+        return ClientHelloSni::Invalid;
+    }
+    let hs_len =
+        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
+    if hs_len < 34 || hs_len > SNIFF_LIMIT {
+        return ClientHelloSni::Invalid;
+    }
+    let total_len = hs_len + 4;
+    if handshake.len() < total_len {
+        return ClientHelloSni::Incomplete;
+    }
+    let body = &handshake[4..total_len];
+    // legacy_version (2 bytes) + random (32 bytes)
+    if body[0] != 3 || !(1..=4).contains(&body[1]) {
+        return ClientHelloSni::Invalid;
+    }
+    let mut pos = 34usize;
+    // legacy_session_id
+    let Some(&sid_len) = body.get(pos) else {
+        return ClientHelloSni::Invalid;
+    };
+    pos += 1 + usize::from(sid_len);
+    if pos + 2 > body.len() {
+        return ClientHelloSni::Invalid;
+    }
+    // cipher_suites
+    let cs_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
+    pos += 2 + cs_len;
+    let Some(&comp_len) = body.get(pos) else {
+        return ClientHelloSni::Invalid;
+    };
+    // legacy_compression_methods
+    pos += 1 + usize::from(comp_len);
+    if pos > body.len() {
+        return ClientHelloSni::Invalid;
+    }
+    if pos == body.len() {
+        return ClientHelloSni::Complete(None);
+    }
+    // extensions
+    if pos + 2 > body.len() {
+        return ClientHelloSni::Invalid;
+    }
+    let ext_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
+    pos += 2;
+    if pos + ext_len > body.len() {
+        return ClientHelloSni::Invalid;
+    }
+    let exts = &body[pos..pos + ext_len];
+    let mut epos = 0usize;
+    while epos < exts.len() {
+        if epos + 4 > exts.len() {
+            return ClientHelloSni::Invalid;
+        }
+        let ext_type = u16::from_be_bytes([exts[epos], exts[epos + 1]]);
+        let elen = usize::from(u16::from_be_bytes([exts[epos + 2], exts[epos + 3]]));
+        epos += 4;
+        if epos + elen > exts.len() {
+            return ClientHelloSni::Invalid;
+        }
+        if ext_type == 0x0000 {
+            let ext = &exts[epos..epos + elen];
+            if ext.len() < 2 {
+                return ClientHelloSni::Invalid;
+            }
+            let list_len = usize::from(u16::from_be_bytes([ext[0], ext[1]]));
+            if 2 + list_len > ext.len() {
+                return ClientHelloSni::Invalid;
+            }
+            let names = &ext[2..2 + list_len];
+            let mut npos = 0usize;
+            while npos < names.len() {
+                if npos + 3 > names.len() {
+                    return ClientHelloSni::Invalid;
+                }
+                let name_type = names[npos];
+                let name_len = usize::from(u16::from_be_bytes([names[npos + 1], names[npos + 2]]));
+                npos += 3;
+                if npos + name_len > names.len() {
+                    return ClientHelloSni::Invalid;
+                }
+                if name_type == 0 {
+                    return match std::str::from_utf8(&names[npos..npos + name_len]) {
+                        Ok(sni) => ClientHelloSni::Complete(Some(sni)),
+                        Err(_) => ClientHelloSni::Invalid,
+                    };
+                }
+                npos += name_len;
+            }
+            return ClientHelloSni::Complete(None);
+        }
+        epos += elen;
+    }
+    ClientHelloSni::Complete(None)
+}
+
+/// Scans a TLS record stream for a ClientHello SNI. Single-record ClientHellos
+/// (the common case) are scanned in-place with zero heap allocations; fragmented
+/// multi-record ClientHellos reassemble only the handshake bytes needed.
+fn scan_tls_records_sni(bytes: &[u8]) -> Option<Detected> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    if bytes[1] != 3 {
+        return Some(Detected::default());
+    }
+    if bytes.len() >= 3 && !(1..=4).contains(&bytes[2]) {
+        return Some(Detected::default());
+    }
+    if bytes.len() < 5 {
+        return None;
+    }
+    let first_rec_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
+    if first_rec_len == 0 || first_rec_len > 16384 {
+        return Some(Detected::default());
+    }
+    if first_rec_len >= 6 {
+        if bytes.len() < 11 {
+            return None;
+        }
+        if bytes[5] != 0x01 || bytes[9] != 3 || !(1..=4).contains(&bytes[10]) {
+            return Some(Detected::default());
+        }
+        if 5 + first_rec_len > bytes.len() {
+            return None;
+        }
+        let hs_len = ((bytes[6] as usize) << 16) | ((bytes[7] as usize) << 8) | (bytes[8] as usize);
+        let total_hs = hs_len + 4;
+        if total_hs <= first_rec_len {
+            return match scan_client_hello_sni(&bytes[5..5 + first_rec_len]) {
+                ClientHelloSni::Complete(sni) => Some(Detected {
+                    protocol: "tls",
+                    domain: sni.and_then(normalize),
+                }),
+                ClientHelloSni::Incomplete => None,
+                ClientHelloSni::Invalid => Some(Detected::default()),
+            };
+        }
+    }
+
+    // Rare path: ClientHello is fragmented across multiple TLS Handshake records.
+    let mut off = 0usize;
+    let mut handshake = Vec::new();
+    let mut expected_len: Option<usize> = None;
+    while off < bytes.len() {
+        if bytes.len() - off < 5 {
+            return None;
+        }
+        let hdr = &bytes[off..off + 5];
+        if hdr[0] != 22 || hdr[1] != 3 || !(1..=4).contains(&hdr[2]) {
+            return Some(Detected::default());
+        }
+        let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+        if rec_len == 0 || rec_len > 16384 {
+            return Some(Detected::default());
+        }
+        if bytes.len() - off - 5 < rec_len {
+            return None;
+        }
+        off += 5;
+        let payload = &bytes[off..off + rec_len];
+        off += rec_len;
+        if handshake.len() + payload.len() > SNIFF_LIMIT + 4 {
+            return Some(Detected::default());
+        }
+        handshake.extend_from_slice(payload);
+        if expected_len.is_none() && handshake.len() >= 4 {
+            if handshake[0] != 0x01 {
+                return Some(Detected::default());
+            }
+            let hs_len = ((handshake[1] as usize) << 16)
+                | ((handshake[2] as usize) << 8)
+                | (handshake[3] as usize);
+            if hs_len < 34 || hs_len > SNIFF_LIMIT {
+                return Some(Detected::default());
+            }
+            expected_len = Some(hs_len + 4);
+        }
+        if let Some(exp) = expected_len
+            && handshake.len() >= exp
+        {
+            return match scan_client_hello_sni(&handshake[..exp]) {
+                ClientHelloSni::Complete(sni) => Some(Detected {
+                    protocol: "tls",
+                    domain: sni.and_then(normalize),
+                }),
+                ClientHelloSni::Incomplete => None,
+                ClientHelloSni::Invalid => Some(Detected::default()),
+            };
+        }
+    }
+    None
+}
+
 fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
     let &first = bytes.first()?;
     match first {
-        22 => {
-            if bytes.len() < 2 {
-                return None;
-            }
-            if bytes[1] != 3 {
-                return Some(Detected::default());
-            }
-            if bytes.len() >= 3 && !(1..=4).contains(&bytes[2]) {
-                return Some(Detected::default());
-            }
-            if bytes.len() < 11 {
-                return None;
-            }
-            let header_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
-            if header_len > 16384
-                || bytes[5] != 0x01
-                || bytes[9] != 3
-                || !(1..=4).contains(&bytes[10])
-            {
-                return Some(Detected::default());
-            }
-            if 5 + header_len > bytes.len() {
-                return None;
-            }
-            match RealityClientHelloProbe::from_tls_records(bytes) {
-                Ok(Some(hello)) => Some(Detected {
-                    protocol: "tls",
-                    domain: hello.server_name().and_then(normalize),
-                }),
-                Ok(None) => None,
-                Err(_) => Some(Detected::default()),
-            }
-        }
+        22 => scan_tls_records_sni(bytes),
         0x13 => {
             if bytes.starts_with(BT_HANDSHAKE_PREFIX) {
                 Some(Detected {
@@ -327,23 +514,26 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                 b"PRI ",
             ];
             if METHODS.iter().any(|method| bytes.starts_with(method)) {
-                let last_nl = bytes.iter().rposition(|&b| b == b'\n')?;
-                // Scan headers bytewise so a latin-1 header or binary body never allocates
-                // or makes the sniffer wait out its whole deadline.
-                let mut lines = bytes[..last_nl].split(|&b| b == b'\n');
-                let first_line_bytes = lines.next().unwrap_or_default();
+                // Scan headers forward from byte 0, stopping immediately at the first
+                // complete `Host:` header line or empty header terminator line (`\r\n`/`\n`).
+                let first_nl = bytes.iter().position(|&b| b == b'\n')?;
+                let first_line_bytes = bytes[..first_nl]
+                    .strip_suffix(b"\r")
+                    .unwrap_or(&bytes[..first_nl]);
+                let mut pos = first_nl + 1;
                 let mut saw_end = false;
                 let mut domain = None;
-                for raw in lines {
+                while let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') {
+                    let raw = &bytes[pos..pos + rel_nl];
+                    pos += rel_nl + 1;
                     let line = raw.strip_suffix(b"\r").unwrap_or(raw);
                     if line.is_empty() {
                         saw_end = true;
                         break;
                     }
-                    if let Some(colon) = line.iter().position(|&b| b == b':')
-                        && line[..colon].eq_ignore_ascii_case(b"host")
+                    if line.len() >= 5 && line[4] == b':' && line[..4].eq_ignore_ascii_case(b"host")
                     {
-                        let trimmed = trim_ascii_bytes(&line[colon + 1..]);
+                        let trimmed = trim_ascii_bytes(&line[5..]);
                         let host_bytes = match trimmed.iter().position(|&b| b == b':') {
                             Some(i) => &trimmed[..i],
                             None => trimmed,
@@ -357,9 +547,6 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                 if domain.is_none() && !saw_end {
                     return None;
                 }
-                let first_line_bytes = first_line_bytes
-                    .strip_suffix(b"\r")
-                    .unwrap_or(first_line_bytes);
                 let protocol = if std::str::from_utf8(first_line_bytes)
                     .is_ok_and(is_http_bittorrent_tracker)
                 {
@@ -827,10 +1014,17 @@ fn varint(input: &mut &[u8]) -> Option<usize> {
     usize::try_from(number).ok()
 }
 
-const TLS_RECORD_HEADER_LEN: usize = 5;
 const QUIC_MAX_CRYPTO: usize = 16 * 1024;
 const QUIC_BITSET_WORDS: usize = QUIC_MAX_CRYPTO / 64;
 const QUIC_STACK_PLAIN_LEN: usize = 1600;
+
+#[inline]
+fn quic_initial_suite() -> Option<Suite> {
+    static SUITE: OnceLock<Option<Suite>> = OnceLock::new();
+    *SUITE.get_or_init(|| {
+        Suite::try_from(rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256).ok()
+    })
+}
 
 /// Fast 5-byte QUIC v1 / v2 Initial long-header check to reject non-QUIC UDP
 /// packets before constructing `QuicProbe` or touching stack decryption buffers.
@@ -854,7 +1048,7 @@ pub struct QuicProbe {
     id: [u8; 20],
     id_len: u8,
     cached_keys: Option<(Version, DirectionalKeys)>,
-    /// Stores 5 leading TLS record header bytes followed by reassembled CRYPTO bytes.
+    /// Stores reassembled raw CRYPTO handshake bytes starting at offset 0.
     crypto: Vec<u8>,
     present: Option<Box<[u64; QUIC_BITSET_WORDS]>>,
     max_end: usize,
@@ -909,38 +1103,6 @@ fn contiguous_present(bits: &[u64; QUIC_BITSET_WORDS], max_end: usize) -> usize 
     max_end
 }
 
-#[inline]
-fn probe_tls_record_slice(crypto_bytes: &[u8]) -> Option<String> {
-    if crypto_bytes.is_empty() || crypto_bytes.len() > QUIC_STACK_PLAIN_LEN - TLS_RECORD_HEADER_LEN
-    {
-        return None;
-    }
-    let total_len = TLS_RECORD_HEADER_LEN + crypto_bytes.len();
-    let mut record = MaybeUninit::<[u8; QUIC_STACK_PLAIN_LEN]>::uninit();
-    let ptr = record.as_mut_ptr().cast::<u8>();
-    let len_bytes = (crypto_bytes.len() as u16).to_be_bytes();
-    // SAFETY: `total_len <= QUIC_STACK_PLAIN_LEN`, `ptr` points to `QUIC_STACK_PLAIN_LEN`
-    // writable bytes in `record`, `crypto_bytes` cannot alias `record`, and every byte
-    // in `0..total_len` is initialized before creating the shared slice.
-    let slice = unsafe {
-        ptr.write(22);
-        ptr.add(1).write(3);
-        ptr.add(2).write(3);
-        ptr.add(3).write(len_bytes[0]);
-        ptr.add(4).write(len_bytes[1]);
-        std::ptr::copy_nonoverlapping(
-            crypto_bytes.as_ptr(),
-            ptr.add(TLS_RECORD_HEADER_LEN),
-            crypto_bytes.len(),
-        );
-        assume_init_prefix(&record, total_len)
-    };
-    RealityClientHelloProbe::from_tls_records(slice)
-        .ok()
-        .flatten()
-        .and_then(|hello| hello.server_name().and_then(normalize))
-}
-
 impl QuicProbe {
     pub fn push(&mut self, datagram: &[u8]) -> Option<Detected> {
         if !is_quic_initial_header(datagram) {
@@ -981,16 +1143,10 @@ impl QuicProbe {
             .as_deref()
             .map_or(0, |bits| contiguous_present(bits, self.max_end));
         let domain = if contiguous > 0 {
-            self.crypto[0] = 22;
-            self.crypto[1] = 3;
-            self.crypto[2] = 3;
-            self.crypto[3..5].copy_from_slice(&(contiguous as u16).to_be_bytes());
-            RealityClientHelloProbe::from_tls_records(
-                &self.crypto[..TLS_RECORD_HEADER_LEN + contiguous],
-            )
-            .ok()
-            .flatten()
-            .and_then(|hello| hello.server_name().and_then(normalize))
+            match scan_client_hello_sni(&self.crypto[..contiguous]) {
+                ClientHelloSni::Complete(sni) => sni.and_then(normalize),
+                ClientHelloSni::Incomplete | ClientHelloSni::Invalid => None,
+            }
         } else {
             None
         };
@@ -1037,8 +1193,7 @@ impl QuicProbe {
         let keys: &DirectionalKeys = if can_reuse {
             &self.cached_keys.as_ref().unwrap().1
         } else {
-            let suite =
-                Suite::try_from(rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256).ok()?;
+            let suite = quic_initial_suite()?;
             fresh_keys.insert(suite.keys(dcid, Side::Server, version).remote)
         };
         let mut number = [0u8; 4];
@@ -1137,11 +1292,10 @@ impl QuicProbe {
                         .checked_add(length)
                         .filter(|end| *end <= QUIC_MAX_CRYPTO)?;
                     let part = take(&mut plaintext, length)?;
-                    let needed = TLS_RECORD_HEADER_LEN + end;
-                    if self.crypto.len() < needed {
-                        self.crypto.resize(needed, 0);
+                    if self.crypto.len() < end {
+                        self.crypto.resize(end, 0);
                     }
-                    self.crypto[TLS_RECORD_HEADER_LEN + offset..needed].copy_from_slice(part);
+                    self.crypto[offset..end].copy_from_slice(part);
                     let present = self.present.get_or_insert_with(|| {
                         vec![0u64; QUIC_BITSET_WORDS]
                             .into_boxed_slice()
@@ -1186,9 +1340,9 @@ fn try_single_packet_sni(mut plaintext: &[u8]) -> Option<String> {
                 let length = varint(&mut plaintext)?;
                 let part = take(&mut plaintext, length)?;
                 if offset == 0
-                    && let Some(domain) = probe_tls_record_slice(part)
+                    && let ClientHelloSni::Complete(Some(sni)) = scan_client_hello_sni(part)
                 {
-                    return Some(domain);
+                    return normalize(sni);
                 }
                 return None;
             }
@@ -1201,6 +1355,7 @@ fn try_single_packet_sni(mut plaintext: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::server::RealityClientHelloProbe;
     fn sniffing(value: serde_json::Value) -> Sniffing {
         serde_json::from_value(value).unwrap()
     }
@@ -2291,5 +2446,47 @@ Host: localhost\nfirst_name=John";
             assert!(det.domain.is_none());
             assert!(pending.is_none());
         }
+    }
+
+    #[test]
+    fn tls_sni_scanner_handles_fragmented_records_and_no_sni() {
+        let config = Arc::new(
+            rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+                .unwrap(),
+        );
+        let mut wire = Vec::new();
+        let _conn = config
+            .connect("frag.example.org".try_into().unwrap())
+            .build(&mut wire)
+            .unwrap();
+        let hello = RealityClientHelloProbe::from_tls_records(&wire)
+            .unwrap()
+            .unwrap();
+        let hs = hello.handshake();
+
+        // Split across 3 TLS records, starting with a tiny 3-byte first record (< 6 bytes).
+        let mut frag = Vec::new();
+        for chunk in [&hs[..3], &hs[3..40], &hs[40..]] {
+            frag.extend_from_slice(&[22, 3, 1]);
+            frag.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            frag.extend_from_slice(chunk);
+        }
+        assert!(tcp_protocol(&frag[..8]).is_none());
+        assert!(tcp_protocol(&frag[..50]).is_none());
+        let det = tcp_protocol(&frag).unwrap();
+        assert_eq!(det.protocol, "tls");
+        assert_eq!(det.domain.as_deref(), Some("frag.example.org"));
+
+        // Minimal TLS 1.2 ClientHello with no extensions -> protocol "tls", domain None.
+        let mut no_ext = vec![22, 3, 1, 0, 45, 1, 0, 0, 41, 3, 3];
+        no_ext.extend_from_slice(&[0u8; 32]); // random
+        no_ext.push(0); // session_id len
+        no_ext.extend_from_slice(&[0, 2, 0x00, 0x2f]); // cipher_suites
+        no_ext.extend_from_slice(&[1, 0]); // compression_methods
+        let det_no_ext = tcp_protocol(&no_ext).unwrap();
+        assert_eq!(det_no_ext.protocol, "tls");
+        assert_eq!(det_no_ext.domain, None);
     }
 }

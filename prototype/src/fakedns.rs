@@ -49,6 +49,42 @@ const TOUCH_RING_LEN: usize = 256;
 const TOUCH_RING_MASK: usize = TOUCH_RING_LEN - 1;
 const MAX_INLINE_CIDRS: usize = 4;
 
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+static NEXT_FAKEDNS_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TlsPoolCache {
+    id: u64,
+    generation: u64,
+    pools: Option<Arc<Vec<Arc<Pool>>>>,
+}
+
+thread_local! {
+    static FAKEDNS_POOLS_TLS: std::cell::RefCell<TlsPoolCache> = const {
+        std::cell::RefCell::new(TlsPoolCache {
+            id: 0,
+            generation: 0,
+            pools: None,
+        })
+    };
+}
+
 struct PoolInner {
     /// Slot table indexed by `(ip - base)`; a slot's IP is stable for its lifetime.
     slots: Vec<Option<Arc<str>>>,
@@ -115,7 +151,7 @@ struct Pool {
     /// Lock-free bounded touch ring written under `inner.read()` and drained under `inner.write()`.
     touch_ring: Box<[AtomicUsize; TOUCH_RING_LEN]>,
     touch_idx: AtomicUsize,
-    inner: RwLock<PoolInner>,
+    inner: CachePadded<RwLock<PoolInner>>,
 }
 
 impl Pool {
@@ -160,7 +196,7 @@ impl Pool {
             is_v4,
             touch_ring,
             touch_idx: AtomicUsize::new(0),
-            inner: RwLock::new(PoolInner {
+            inner: CachePadded(RwLock::new(PoolInner {
                 slots: Vec::new(),
                 links: Vec::new(),
                 head: NO_SLOT,
@@ -168,7 +204,7 @@ impl Pool {
                 by_domain: HashMap::new(),
                 cursor: 0,
                 drained_touch: 0,
-            }),
+            })),
         })
     }
 
@@ -339,7 +375,9 @@ fn normalize_key<'a>(domain: &'a str, stack: &'a mut MaybeUninit<[u8; 256]>) -> 
 }
 
 pub struct FakeDns {
-    /// Seqlock generation counter guarding lock-free CIDR bounds (even = stable, odd = updating).
+    id: u64,
+    /// Seqlock generation counter guarding lock-free CIDR bounds and TLS pool snapshots
+    /// (even = stable, odd = updating).
     bounds_gen: AtomicU64,
     /// Number of IPv4 CIDRs in `v4_cidrs` (`0` = empty, `1..=4` = exact, `usize::MAX` = >4 fallback).
     v4_count: AtomicUsize,
@@ -350,7 +388,7 @@ pub struct FakeDns {
     /// `(hi_net, hi_mask, lo_net, lo_mask)` for up to 4 IPv6 pools.
     v6_cidrs: [(AtomicU64, AtomicU64, AtomicU64, AtomicU64); MAX_INLINE_CIDRS],
     // A query must use one generation of the table, even when it spans several pools.
-    pools: RwLock<Vec<Arc<Pool>>>,
+    pools: CachePadded<RwLock<Arc<Vec<Arc<Pool>>>>>,
 }
 
 impl FakeDns {
@@ -370,11 +408,14 @@ impl FakeDns {
         } else {
             configs
         };
-        let pools = configs
-            .into_iter()
-            .map(|c| Pool::new(c).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
+        let pools = Arc::new(
+            configs
+                .into_iter()
+                .map(|c| Pool::new(c).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?,
+        );
         let fdns = Self {
+            id: NEXT_FAKEDNS_ID.fetch_add(1, Ordering::Relaxed),
             bounds_gen: AtomicU64::new(0),
             v4_count: AtomicUsize::new(0),
             v4_cidrs: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -387,7 +428,7 @@ impl FakeDns {
                     AtomicU64::new(0),
                 )
             }),
-            pools: RwLock::new(pools),
+            pools: CachePadded(RwLock::new(pools)),
         };
         {
             let guard = fdns.pools.read().unwrap();
@@ -451,12 +492,12 @@ impl FakeDns {
             }
             self.bounds_gen.fetch_add(1, Ordering::Release);
             std::sync::atomic::fence(Ordering::SeqCst);
-            current.clear();
+            *current = Arc::new(Vec::new());
             self.store_bounds(&current);
             self.bounds_gen.fetch_add(1, Ordering::Release);
             return;
         };
-        let next = replacement.pools.into_inner().unwrap();
+        let next = replacement.pools.0.into_inner().unwrap();
         let params = |pool: &Arc<Pool>| (pool.net.trunc(), pool.capacity);
         if current.iter().map(params).eq(next.iter().map(params)) {
             return;
@@ -469,6 +510,54 @@ impl FakeDns {
         *current = next;
         self.store_bounds(&current);
         self.bounds_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn with_pools<R>(&self, f: impl FnOnce(&[Arc<Pool>]) -> R) -> R {
+        let generation = self.bounds_gen.load(Ordering::Acquire);
+        if generation & 1 == 0 {
+            let mut f = Some(f);
+            let fast = FAKEDNS_POOLS_TLS
+                .try_with(|cell| {
+                    let cache = cell.borrow();
+                    if cache.id == self.id
+                        && cache.generation == generation
+                        && let Some(pools) = cache.pools.as_deref()
+                    {
+                        return Some((f.take().unwrap())(pools.as_slice()));
+                    }
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some(result) = fast {
+                return result;
+            }
+            return self.with_pools_slow(f.take().unwrap());
+        }
+        self.with_pools_slow(f)
+    }
+
+    #[cold]
+    fn with_pools_slow<R>(&self, f: impl FnOnce(&[Arc<Pool>]) -> R) -> R {
+        let (snapshot, generation) = {
+            let guard = self.pools.read().unwrap();
+            let generation = self.bounds_gen.load(Ordering::Acquire);
+            (Arc::clone(&*guard), generation)
+        };
+        if generation & 1 == 0 {
+            let old = FAKEDNS_POOLS_TLS
+                .try_with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.id = self.id;
+                    cache.generation = generation;
+                    cache.pools.replace(Arc::clone(&snapshot))
+                })
+                .ok()
+                .flatten();
+            drop(old);
+        }
+        f(snapshot.as_slice())
     }
 
     /// Lock-free exact CIDR check (for up to 4 IPv4 and 4 IPv6 pools) whether `ip`
@@ -543,14 +632,15 @@ impl FakeDns {
         }
         let mut stack = MaybeUninit::<[u8; 256]>::uninit();
         let key = normalize_key(domain, &mut stack);
-        let pools = self.pools.read().unwrap();
-        let mut out = Vec::with_capacity(pools.len());
-        for pool in pools.iter() {
-            if (pool.is_v4 && want_v4) || (!pool.is_v4 && want_v6) {
-                out.push(pool.allocate(&key));
+        self.with_pools(|pools| {
+            let mut out = Vec::with_capacity(pools.len());
+            for pool in pools {
+                if (pool.is_v4 && want_v4) || (!pool.is_v4 && want_v6) {
+                    out.push(pool.allocate(&key));
+                }
             }
-        }
-        out
+            out
+        })
     }
 
     /// Reverse-maps a fake IP back to its original domain name without allocating a `String`.
@@ -558,11 +648,7 @@ impl FakeDns {
         if !self.may_contain(ip) {
             return None;
         }
-        self.pools
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|pool| pool.lookup_arc(ip))
+        self.with_pools(|pools| pools.iter().find_map(|pool| pool.lookup_arc(ip)))
     }
 
     /// Reverse-maps a fake IP back to its original domain name.
@@ -775,5 +861,36 @@ mod tests {
         assert_eq!(ip_d, ip_c);
         assert_eq!(fdns.lookup_arc(ip_a).as_deref(), Some("a.example"));
         assert_eq!(fdns.lookup_arc(ip_d).as_deref(), Some("d.example"));
+    }
+
+    #[test]
+    fn fakedns_cache_padded_alignment_and_tls_pool_cache_isolation() {
+        assert_eq!(std::mem::align_of::<CachePadded<u8>>(), 128);
+        assert_eq!(std::mem::align_of::<CachePadded<RwLock<PoolInner>>>(), 128);
+
+        let a = pool("198.18.0.0/24", 4).unwrap();
+        let b = pool("198.19.0.0/24", 4).unwrap();
+
+        let ip_a = a.resolve("shared.example", true, false)[0];
+        let ip_b = b.resolve("shared.example", true, false)[0];
+        assert_ne!(ip_a, ip_b);
+        assert_eq!(a.lookup_arc(ip_a).as_deref(), Some("shared.example"));
+        assert_eq!(b.lookup_arc(ip_b).as_deref(), Some("shared.example"));
+        assert_eq!(a.lookup_arc(ip_b), None);
+        assert_eq!(b.lookup_arc(ip_a), None);
+
+        // Reloading `a` to a disjoint subnet must invalidate the TLS snapshot immediately.
+        a.reload(Some(pool("198.20.0.0/24", 4).unwrap()));
+        assert_eq!(a.lookup_arc(ip_a), None);
+        let ip_a2 = a.resolve("shared.example", true, false)[0];
+        assert_eq!(ip_a2, IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1)));
+        assert_eq!(a.lookup_arc(ip_a2).as_deref(), Some("shared.example"));
+
+        // Clearing `a` via `reload(None)` must invalidate the TLS snapshot immediately.
+        a.reload(None);
+        assert!(a.resolve("shared.example", true, false).is_empty());
+        assert_eq!(a.lookup_arc(ip_a2), None);
+        // `b` remains unaffected.
+        assert_eq!(b.lookup_arc(ip_b).as_deref(), Some("shared.example"));
     }
 }

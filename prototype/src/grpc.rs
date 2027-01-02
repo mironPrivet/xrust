@@ -33,6 +33,10 @@ const MULTI_HUNK_DATA: usize = 4 * MULTI_CHUNK;
 /// h2 queues this much of a stream's DATA beyond what has been written. At 16 KiB a
 /// tunnel waited for the connection task after every message.
 pub(crate) const SEND_BUFFER: usize = 128 * 1024;
+/// Ping-pong slab reservation for `GrpcWrite::outgoing` (`>= 2 * MULTI_HUNK_DATA`
+/// + framing), allowing `BytesMut::reserve` to reclaim the slab in-place once the
+/// previous chunk has been flushed by `h2`.
+const OUTGOING_SLAB: usize = 128 * 1024;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 const DEFAULT_HEALTH_CHECK_TIMEOUT_SECS: u64 = 20;
@@ -579,17 +583,48 @@ impl GrpcRead {
     }
 }
 
+#[inline]
+fn ensure_outgoing_slab(outgoing: &mut BytesMut, needed: usize) {
+    if outgoing.capacity() < needed {
+        outgoing.reserve(OUTGOING_SLAB.max(needed));
+    }
+}
+
+/// Fast path for 1..=3 byte protobuf length varints (covers all valid message
+/// payloads up to `MAX_MESSAGE = 1 MiB < 2^21`). Returns `(value, bytes_consumed)`.
+#[inline(always)]
+fn decode_varint_3(s: &[u8; 3]) -> Option<(usize, usize)> {
+    let b0 = s[0];
+    if b0 < 0x80 {
+        return Some((usize::from(b0), 1));
+    }
+    let b1 = s[1];
+    if b1 < 0x80 {
+        return Some((usize::from(b0 & 0x7f) | (usize::from(b1) << 7), 2));
+    }
+    let b2 = s[2];
+    if b2 < 0x80 {
+        return Some((
+            usize::from(b0 & 0x7f) | (usize::from(b1 & 0x7f) << 7) | (usize::from(b2) << 14),
+            3,
+        ));
+    }
+    None
+}
+
 impl GrpcWrite {
     fn poll_acquire_capacity(
         &mut self,
         cx: &mut Context<'_>,
         probe_len: usize,
     ) -> Poll<io::Result<usize>> {
-        if self.send.capacity() < probe_len {
+        let mut cap = self.send.capacity();
+        if cap < probe_len {
             self.send.reserve_capacity(probe_len);
+            cap = self.send.capacity();
         }
-        if self.send.capacity() != 0 {
-            return Poll::Ready(Ok(self.send.capacity()));
+        if cap != 0 {
+            return Poll::Ready(Ok(cap));
         }
         match self.send.poll_capacity(cx) {
             Poll::Ready(Some(Ok(n))) => Poll::Ready(Ok(n)),
@@ -624,11 +659,13 @@ impl GrpcWrite {
 
     fn poll_flush_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.pending_write.is_empty() {
-            self.send.reserve_capacity(self.pending_write.len());
-            let cap = if self.send.capacity() != 0 {
-                self.send.capacity()
-            } else {
-                match self.send.poll_capacity(cx) {
+            let mut cap = self.send.capacity();
+            if cap < self.pending_write.len() {
+                self.send.reserve_capacity(self.pending_write.len());
+                cap = self.send.capacity();
+            }
+            if cap == 0 {
+                cap = match self.send.poll_capacity(cx) {
                     Poll::Ready(Some(Ok(n))) => n,
                     Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
                     Poll::Ready(None) => {
@@ -640,8 +677,8 @@ impl GrpcWrite {
                         }
                         return Poll::Pending;
                     }
-                }
-            };
+                };
+            }
             if cap != 0 {
                 let chunk = self
                     .pending_write
@@ -709,6 +746,51 @@ impl AsyncRead for GrpcRead {
                 while !pending_read.is_empty() {
                     match decode {
                         DecodeState::FrameHead { buf, pos } => {
+                            // Contiguous fast path: decode the 5-byte gRPC prefix +
+                            // field-1 tag (0x0a) + 1..=3 byte length varint directly
+                            // without per-byte state-machine transitions.
+                            if *pos == 0 && pending_read.len() >= 9 {
+                                let s: &[u8; 9] = pending_read[..9].try_into().unwrap();
+                                if s[0] == 0 && s[5] == 0x0a {
+                                    let msg_len =
+                                        u32::from_be_bytes([s[1], s[2], s[3], s[4]]) as usize;
+                                    if (2..=MAX_MESSAGE).contains(&msg_len)
+                                        && let Some((payload_len, varint_len)) =
+                                            decode_varint_3(&[s[6], s[7], s[8]])
+                                        && let Some(msg_left) = msg_len.checked_sub(1 + varint_len)
+                                        && payload_len > 0
+                                        && payload_len <= msg_left
+                                    {
+                                        let consumed = 6 + varint_len;
+                                        pending_read.advance(consumed);
+                                        total_consumed += consumed;
+                                        let take = dst
+                                            .remaining()
+                                            .min(payload_len)
+                                            .min(pending_read.len());
+                                        if take > 0 {
+                                            dst.put_slice(&pending_read[..take]);
+                                            pending_read.advance(take);
+                                            total_consumed += take;
+                                        }
+                                        let left = payload_len - take;
+                                        let msg_left = msg_left - take;
+                                        if left > 0 {
+                                            *decode = DecodeState::Payload { left, msg_left };
+                                        } else if msg_left > 0 {
+                                            *decode = DecodeState::FieldTag {
+                                                msg_left,
+                                                varint: 0,
+                                                shift: 0,
+                                            };
+                                        }
+                                        if dst.remaining() == 0 {
+                                            return Ok(true);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
                             let need = 5 - *pos;
                             let take = need.min(pending_read.len());
                             buf[*pos..*pos + take].copy_from_slice(&pending_read[..take]);
@@ -755,6 +837,49 @@ impl AsyncRead for GrpcRead {
                                     pos: 0,
                                 };
                                 continue;
+                            }
+                            // Contiguous fast path for subsequent repeated field-1
+                            // entries inside a `MultiHunk` frame.
+                            if *shift == 0 && *msg_left >= 2 && pending_read.len() >= 4 {
+                                let s: &[u8; 4] = pending_read[..4].try_into().unwrap();
+                                if s[0] == 0x0a
+                                    && let Some((payload_len, varint_len)) =
+                                        decode_varint_3(&[s[1], s[2], s[3]])
+                                    && let Some(new_msg_left) =
+                                        (*msg_left).checked_sub(1 + varint_len)
+                                    && payload_len > 0
+                                    && payload_len <= new_msg_left
+                                {
+                                    let consumed = 1 + varint_len;
+                                    pending_read.advance(consumed);
+                                    total_consumed += consumed;
+                                    let take =
+                                        dst.remaining().min(payload_len).min(pending_read.len());
+                                    if take > 0 {
+                                        dst.put_slice(&pending_read[..take]);
+                                        pending_read.advance(take);
+                                        total_consumed += take;
+                                    }
+                                    let left = payload_len - take;
+                                    let rem_msg = new_msg_left - take;
+                                    if left > 0 {
+                                        *decode = DecodeState::Payload {
+                                            left,
+                                            msg_left: rem_msg,
+                                        };
+                                    } else if rem_msg == 0 {
+                                        *decode = DecodeState::FrameHead {
+                                            buf: [0; 5],
+                                            pos: 0,
+                                        };
+                                    } else {
+                                        *msg_left = rem_msg;
+                                    }
+                                    if dst.remaining() == 0 {
+                                        return Ok(true);
+                                    }
+                                    continue;
+                                }
                             }
                             let b = pending_read[0];
                             pending_read.advance(1);
@@ -992,6 +1117,7 @@ impl AsyncWrite for GrpcWrite {
                 chunks[count] = chunk;
                 count += 1;
             }
+            ensure_outgoing_slab(&mut self.outgoing, 5 + payload_len + count * 3);
             put_multi_hunk(&mut self.outgoing, &chunks[..count]);
             self.send_outgoing(cap)?;
             return Poll::Ready(Ok(payload_len));
@@ -1006,7 +1132,7 @@ impl AsyncWrite for GrpcWrite {
             max_payload
         };
         self.outgoing.clear();
-        self.outgoing.reserve(9 + payload_len);
+        ensure_outgoing_slab(&mut self.outgoing, 9 + payload_len);
         put_hunk(&mut self.outgoing, &src[..payload_len]);
         self.send_outgoing(cap)?;
         Poll::Ready(Ok(payload_len))
@@ -1038,6 +1164,7 @@ impl AsyncWrite for GrpcWrite {
                 max_payload
             };
             self.outgoing.clear();
+            ensure_outgoing_slab(&mut self.outgoing, 9 + payload_len);
             put_hunk_vectored(&mut self.outgoing, bufs, payload_len);
             self.send_outgoing(cap)?;
             return Poll::Ready(Ok(payload_len));
@@ -1103,6 +1230,7 @@ impl AsyncWrite for GrpcWrite {
             }
         }
         self.outgoing.clear();
+        ensure_outgoing_slab(&mut self.outgoing, frame_bytes);
         put_multi_hunk(&mut self.outgoing, &chunks[..count]);
         self.send_outgoing(cap)?;
         Poll::Ready(Ok(payload_written))
@@ -1312,6 +1440,47 @@ mod frame_tests {
             put_hunk_vectored(&mut actual, &slices, take);
             assert_eq!(actual.as_ref(), expected.as_ref(), "take={take}");
         }
+    }
+
+    #[test]
+    fn outgoing_slab_reuses_allocation_across_ping_pong_writes() {
+        let mut outgoing = BytesMut::new();
+        ensure_outgoing_slab(&mut outgoing, HUNK_DATA + 9);
+        assert!(outgoing.capacity() >= OUTGOING_SLAB);
+        let base_ptr = outgoing.as_ptr() as usize;
+
+        put_hunk(&mut outgoing, &[1u8; HUNK_DATA]);
+        let chunk0 = outgoing.split().freeze();
+        // Second half fits without reallocating even while chunk0 is live.
+        let cap_before = outgoing.capacity();
+        assert!(cap_before >= HUNK_DATA + 9);
+        ensure_outgoing_slab(&mut outgoing, HUNK_DATA + 9);
+        assert_eq!(outgoing.capacity(), cap_before);
+        put_hunk(&mut outgoing, &[2u8; HUNK_DATA]);
+        let chunk1 = outgoing.split().freeze();
+
+        // Once both frozen chunks are dropped, reclaiming rewinds to `base_ptr`.
+        drop(chunk0);
+        drop(chunk1);
+        ensure_outgoing_slab(&mut outgoing, OUTGOING_SLAB);
+        assert_eq!(outgoing.as_ptr() as usize, base_ptr);
+    }
+
+    #[test]
+    fn decode_varint_3_handles_1_2_and_3_byte_lengths() {
+        for &val in &[0usize, 1, 127, 128, 16_383, 16_384, HUNK_DATA, MAX_MESSAGE] {
+            let mut buf = [0u8; 4];
+            let mut slice = &mut buf[..];
+            prost::encode_length_delimiter(val, &mut slice).unwrap();
+            let expected_len = prost::length_delimiter_len(val);
+            assert_eq!(
+                decode_varint_3(&[buf[0], buf[1], buf[2]]),
+                Some((val, expected_len)),
+                "val={val}"
+            );
+        }
+        // 4-byte varint returns None so caller falls back to general state machine.
+        assert_eq!(decode_varint_3(&[0x80, 0x80, 0x80]), None);
     }
 }
 
@@ -2302,5 +2471,154 @@ mod tests {
         }
         driver.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn contiguous_fast_path_matches_split_decode_and_handles_edge_cases() {
+        async fn decode_wire(wire: &[u8], chunk_size: usize) -> io::Result<Vec<u8>> {
+            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+            let wire = wire.to_vec();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let client = tokio::spawn(async move {
+                let (sender, conn) = h2::client::Builder::new()
+                    .max_send_buffer_size(1 << 20)
+                    .handshake::<_, Bytes>(client_io)
+                    .await
+                    .unwrap();
+                let driver = tokio::spawn(conn);
+                let req = Request::post("http://h/s/TunMulti")
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .unwrap();
+                let (_resp, mut send) = sender
+                    .ready()
+                    .await
+                    .unwrap()
+                    .send_request(req, false)
+                    .unwrap();
+                for piece in wire.chunks(chunk_size) {
+                    let mut rest = Bytes::copy_from_slice(piece);
+                    while !rest.is_empty() {
+                        send.reserve_capacity(rest.len());
+                        while send.capacity() == 0 {
+                            let _ = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
+                        }
+                        let n = send.capacity().min(rest.len());
+                        if send.send_data(rest.split_to(n), false).is_err() {
+                            driver.abort();
+                            return;
+                        }
+                    }
+                }
+                let _ = send.send_data(Bytes::new(), true);
+                let _ = done_rx.await;
+                driver.abort();
+            });
+
+            let mut conn = server_builder().handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let send = respond.send_response(Response::new(()), false).unwrap();
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut stream = Stream::server(
+                req.into_body(),
+                send,
+                Arc::new(bdp::Received::default()),
+                true,
+            );
+            let mut out = Vec::new();
+            let res = stream.read_to_end(&mut out).await;
+            drop(done_tx);
+            driver.abort();
+            let _ = client.await;
+            res.map(|_| out)
+        }
+
+        // Build a mixed stream covering:
+        // - 1-byte varint (< 128), 2-byte varint (128..16383), 3-byte varint (HUNK_DATA)
+        // - empty gRPC frame (len 0)
+        // - empty field-1 entry inside MultiHunk
+        // - unknown varint field (field 2, wire type 0) + unknown bytes field (field 3, wire type 2) before field 1
+        // - MultiHunk with 3 non-empty chunks
+        let build_sample = |big_len: usize| -> (BytesMut, Vec<u8>) {
+            let mut wire = BytesMut::new();
+            let mut expected = Vec::new();
+
+            // 1-byte varint hunk
+            put_hunk(&mut wire, b"short!");
+            expected.extend_from_slice(b"short!");
+
+            // Empty gRPC frame (msg_len = 0)
+            wire.extend_from_slice(&[0, 0, 0, 0, 0]);
+
+            // 2-byte varint hunk (300 bytes)
+            let med = vec![0x33u8; 300];
+            put_hunk(&mut wire, &med);
+            expected.extend_from_slice(&med);
+
+            // Optional 3-byte varint hunk (HUNK_DATA bytes)
+            if big_len > 0 {
+                let big = vec![0x7au8; big_len];
+                put_hunk(&mut wire, &big);
+                expected.extend_from_slice(&big);
+            }
+
+            // MultiHunk with empty entry + 3 non-empty entries
+            let multi = MultiHunk {
+                data: vec![
+                    Bytes::from_static(b"part-one"),
+                    Bytes::new(),
+                    Bytes::from(vec![0xabu8; 250]),
+                    Bytes::from_static(b"part-three"),
+                ],
+            };
+            wire.extend_from_slice(&[0]);
+            wire.extend_from_slice(&(multi.encoded_len() as u32).to_be_bytes());
+            multi.encode(&mut wire).unwrap();
+            expected.extend_from_slice(b"part-one");
+            expected.extend_from_slice(&vec![0xabu8; 250]);
+            expected.extend_from_slice(b"part-three");
+
+            // Unknown fields (field 2 varint = 150, field 3 bytes = b"skip") before field 1 = b"after-unknown"
+            let unknown_msg: Vec<u8> = [
+                &[0x10, 0x96, 0x01][..],                   // field 2, wire 0, varint 150
+                &[0x1a, 0x04, b's', b'k', b'i', b'p'][..], // field 3, wire 2, len 4
+                &[0x0a, 13][..],                           // field 1, wire 2, len 13
+                b"after-unknown",
+            ]
+            .concat();
+            wire.extend_from_slice(&[0]);
+            wire.extend_from_slice(&(unknown_msg.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&unknown_msg);
+            expected.extend_from_slice(b"after-unknown");
+
+            (wire, expected)
+        };
+
+        // Full HUNK_DATA sample: contiguous chunk vs header-splitting boundaries
+        let (wire, expected) = build_sample(HUNK_DATA);
+        for chunk_size in [wire.len(), 64 * 1024, 9, 7, 3] {
+            let decoded = decode_wire(&wire, chunk_size).await.unwrap();
+            assert_eq!(decoded, expected, "mismatch for chunk_size={chunk_size}");
+        }
+
+        // Byte-by-byte trickle equivalence against contiguous decode
+        let (compact_wire, compact_expected) = build_sample(0);
+        assert_eq!(
+            decode_wire(&compact_wire, compact_wire.len())
+                .await
+                .unwrap(),
+            compact_expected
+        );
+        assert_eq!(
+            decode_wire(&compact_wire, 1).await.unwrap(),
+            compact_expected
+        );
+
+        // Compressed gRPC frame must still be rejected as InvalidData even when >= 9 bytes.
+        let compressed = [1u8, 0, 0, 0, 4, 0x0a, 2, b'h', b'i'];
+        let err = decode_wire(&compressed, compressed.len())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

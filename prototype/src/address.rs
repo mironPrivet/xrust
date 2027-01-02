@@ -558,10 +558,23 @@ pub async fn connect(
     options: &Options,
 ) -> Result<TcpStream> {
     let Some(happy) = happy.filter(|happy| happy.races() && addresses.len() > 1) else {
+        match addresses {
+            [] => bail!("no address to dial"),
+            [address] => {
+                return dial_within(DIAL_TIMEOUT, *address, options)
+                    .await
+                    .map_err(Into::into);
+            }
+            _ => {}
+        }
         let mut failure = None;
         let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
         for (index, &address) in addresses.iter().enumerate() {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let left = if index == 0 {
+                DIAL_TIMEOUT
+            } else {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
             let share = attempt_budget(left, addresses.len() - index);
             match dial_within(share, address, options).await {
                 Ok(stream) => return Ok(stream),
