@@ -189,7 +189,12 @@ class AutoUpdateTests(unittest.TestCase):
         self.data = self.x / 'data'
         self.state = self.data / 'state'
         self.state.mkdir(parents=True)
-        self.env = dict(PATH=f'{self.root}:/usr/bin:/bin', XRUST_DIR=str(self.data), XRUST_ONCE='1')
+        extra_path = []
+        sha = shutil.which('sha256sum')
+        if sha:
+            extra_path.append(str(Path(sha).parent))
+        path_parts = [str(self.root)] + extra_path + ['/usr/bin', '/bin']
+        self.env = dict(PATH=':'.join(path_parts), XRUST_DIR=str(self.data), XRUST_ONCE='1')
 
     def stub(self, name, body):
         path = self.root / name
@@ -277,6 +282,90 @@ class AutoUpdateTests(unittest.TestCase):
                 proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(proc.returncode == 0, result == 'detached', proc.stderr)
                 self.assertEqual(self.x.exists(), result != 'detached')
+
+    def test_default_repo_and_migration_from_mironprivet(self):
+        updater_src = (self.scripts / 'xrust-updater.sh').read_text(encoding='utf-8')
+        installer_src = (self.scripts / 'installer.in.sh').read_text(encoding='utf-8')
+        self.assertIn('REPO=${XRUST_REPO:-xrustnet/xrust}', updater_src)
+        self.assertIn('REPO=xrustnet/xrust', installer_src)
+        # Runtime migration in xrust-updater.sh
+        self.stub('curl', 'echo "$*" >> "$XRUST_DIR/curl.args"; exit 1')
+        self.stub('wget', 'echo "$*" >> "$XRUST_DIR/wget.args"; exit 1')
+        env = dict(self.env, XRUST_REPO='mironPrivet/xrust')
+        proc = subprocess.run(['sh', self.scripts / 'xrust-updater.sh'], env=env,
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('миграция устаревшего репозитория mironPrivet/xrust -> xrustnet/xrust', proc.stdout)
+        args_file = self.data / 'curl.args' if (self.data / 'curl.args').exists() else self.data / 'wget.args'
+        self.assertIn('https://api.github.com/repos/xrustnet/xrust/releases/latest', args_file.read_text())
+
+    def test_no_auto_update_and_toggle_modes(self):
+        (self.root / 'compose.yml').write_text('services:\n  remnanode:\n    image: remnawave/node:3.4.6\n')
+        self.stub('docker', '''case "$*" in
+            'compose version'|'info'|'image inspect '*) exit 0 ;;
+            'ps -a '*) exit 0 ;;
+            'run --rm --network none --entrypoint sh '*"readlink"*) echo /usr/local/bin/xray ;;
+            'run --rm --network none --entrypoint sh '*"uname -m"*) echo x86_64 ;;
+            'run --rm --network none --entrypoint sh '*) exit 0 ;;
+            'compose '*'config --format json')
+                echo '{"services":{"remnanode":{"image":"remnawave/node:3.4.6"}}}' ;;
+            *) exit 0 ;;
+        esac''')
+        # Dry-run with --no-auto-update should generate one-shot updater override
+        proc = subprocess.run(
+            ['sh', self.scripts / 'install.sh', '--dir', str(self.root), '--dry-run', '--yes',
+             '--no-auto-update', '--repo', 'mironPrivet/xrust'],
+            env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('xrustnet/xrust', proc.stdout)
+        self.assertIn('"XRUST_ONCE": "1"', proc.stdout)
+        self.assertIn('restart: "no"', proc.stdout)
+        self.assertIn('condition: service_completed_successfully', proc.stdout)
+        self.assertNotIn('healthcheck:', proc.stdout)
+        self.assertIn('автообновл.:  отключено', proc.stdout)
+
+        # Dry-run with --enable-auto-update should generate polling updater override
+        proc2 = subprocess.run(
+            ['sh', self.scripts / 'install.sh', '--dir', str(self.root), '--dry-run', '--yes',
+             '--enable-auto-update'],
+            env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn('restart: always', proc2.stdout)
+        self.assertIn('condition: service_healthy', proc2.stdout)
+        self.assertIn('healthcheck:', proc2.stdout)
+        self.assertNotIn('"XRUST_ONCE"', proc2.stdout)
+        self.assertIn('автообновл.:  включено', proc2.stdout)
+
+        # --status reports auto-update state and repo
+        (self.x / 'policy.conf').write_text(
+            f'PROJECT_DIR={self.root}\nSERVICE=remnanode\nREPO_CONF=mironPrivet/xrust\nAUTO_UPDATE_CONF=0\nMODE=manual\n')
+        st = subprocess.run(
+            ['sh', self.scripts / 'install.sh', '--status', '--dir', str(self.root)],
+            env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn('Репозиторий: xrustnet/xrust', st.stdout)
+        self.assertIn('Автообновление: отключено', st.stdout)
+
+    def test_hardening_input_validation(self):
+        cases = [
+            (['--repo', 'bad repo;id'], '--repo'),
+            (['--repo', '../evil/repo'], '--repo'),
+            (['--repo', 'onlyowner'], '--repo'),
+            (['--check-every', 'abc'], '--check-every'),
+            (['--check-every', '10'], '--check-every'),
+            (['--check-every', '9999999'], '--check-every'),
+            (['--pin-tag', '../v1'], '--pin-tag'),
+            (['--restart', '25:99'], '--restart'),
+            (['--dir', '/tmp/a;rm'], '--dir'),
+            (['--compose', 'a.yml;id'], '--compose'),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                proc = subprocess.run(
+                    ['sh', self.scripts / 'install.sh', '--dry-run', '--yes'] + flags,
+                    env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(proc.returncode, 0, f'expected failure for {flags}')
+                self.assertIn(expected, proc.stderr)
 
 
 @unittest.skipUnless(os.environ.get('XRUST_TEST_CANDIDATE'), 'requires an explicit local candidate')
