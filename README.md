@@ -13,6 +13,7 @@
   - [Мультисертификатный TLS и выбор по SNI](#мультисертификатный-tls-и-выбор-по-sni)
   - [Усиление TLS и REALITY](#усиление-tls-и-reality)
   - [Требование постквантового ML-KEM-768 (`realitySettings.requireMlkem`)](#требование-постквантового-ml-kem-768-realitysettingsrequiremlkem)
+  - [Active Probing Defense (`probeDefense`)](#active-probing-defense-probedefense)
   - [Совместимость с Xray-core v26.12.22 и v26.12.31](#совместимость-с-xray-core-v261222-и-v261231)
   - [Встроенный Torrent Blocker (`tblocker`, `local` и `global`)](#встроенный-torrent-blocker-tblocker-local-и-global)
   - [Ограничение скорости (`speedLimit`, `local` и `global` через Redis)](#ограничение-скорости-speedlimit-local-и-global-через-redis)
@@ -192,6 +193,38 @@
   }
 }
 ```
+
+### Active Probing Defense (`probeDefense`)
+
+Встроенная защита от активного зондирования и брутфорса — 64-шардовый bounded-memory sliding-window трекер, который отслеживает повторные ошибки по IP-адресу (`reality_short_id`, `reality_replay`, `vless_unknown_uuid`, `scanner`) и временно банит атакующий IP на уровне приёма соединений (TCP и QUIC).
+
+Секция `probeDefense` (или `probe_defense`) в корне конфига **опциональна** и **включена по умолчанию** с безопасными параметрами. При необходимости её можно переопределить или отключить:
+
+```json
+{
+  "probeDefense": {
+    "enabled": true,
+    "maxFailures": 10,
+    "windowSecs": 60,
+    "banSecs": 300,
+    "tarpitMs": 0,
+    "maxEntries": 65536,
+    "webhookUrl": "http://127.0.0.1:9000/probe-alert"
+  }
+}
+```
+
+| Поле | По умолчанию | Описание |
+| --- | --- | --- |
+| `enabled` | `true` | Включить или выключить защиту. |
+| `maxFailures` | `10` | Количество ошибок с одного IP в пределах `windowSecs`, после которого IP банится. |
+| `windowSecs` | `60` | Длительность скользящего окна подсчёта ошибок (в секундах). |
+| `banSecs` | `300` | Длительность временного бана IP (в секундах). |
+| `tarpitMs` | `0` | Опциональная задержка (в мс) перед закрытием/fallback при повторных пробах. |
+| `maxEntries` | `65536` | Верхний лимит отслеживаемых IP в памяти (защита от OOM при спуфинге). |
+| `webhookUrl` | `null` | Опциональный HTTP POST webhook (`{"event":"probe_defense_ban",...}`) при бане IP. |
+
+Метрики Prometheus: `xrust_probe_defense_events_total{category=...}`, `xrust_probe_defense_bans_total{category=...}`, `xrust_probe_defense_active_bans`.
 
 ### Совместимость с Xray-core v26.12.22 и v26.12.31
 
