@@ -181,7 +181,9 @@ pub(crate) struct RuleConfig {
     #[serde(default)]
     pub(crate) enabled: Option<bool>,
     #[serde(default)]
-    attrs: Option<serde_json::Value>,
+    pub(crate) attrs: Option<serde_json::Value>,
+    #[serde(default, rename = "localOS")]
+    pub(crate) local_os: StringList,
     #[serde(default)]
     _remarks: String,
     #[serde(default)]
@@ -984,21 +986,82 @@ impl PortMatcher {
     }
 }
 
-const FIELD_DOMAIN: u16 = 1 << 0;
-const FIELD_IP: u16 = 1 << 1;
-const FIELD_SOURCE: u16 = 1 << 2;
-const FIELD_SOURCE_PORT: u16 = 1 << 3;
-const FIELD_LOCAL: u16 = 1 << 4;
-const FIELD_LOCAL_PORT: u16 = 1 << 5;
-const FIELD_PORT: u16 = 1 << 6;
-const FIELD_ROUTE: u16 = 1 << 7;
-const FIELD_NETWORK: u16 = 1 << 8;
-const FIELD_INBOUND: u16 = 1 << 9;
-const FIELD_USER: u16 = 1 << 10;
-const FIELD_PROTOCOL: u16 = 1 << 11;
-const FIELD_USER_LEVEL: u16 = 1 << 12;
-const FIELD_RULE_SET: u16 = 1 << 13;
-const FIELD_PROCESS: u16 = 1 << 14;
+const FIELD_DOMAIN: u32 = 1 << 0;
+const FIELD_IP: u32 = 1 << 1;
+const FIELD_SOURCE: u32 = 1 << 2;
+const FIELD_SOURCE_PORT: u32 = 1 << 3;
+const FIELD_LOCAL: u32 = 1 << 4;
+const FIELD_LOCAL_PORT: u32 = 1 << 5;
+const FIELD_PORT: u32 = 1 << 6;
+const FIELD_ROUTE: u32 = 1 << 7;
+const FIELD_NETWORK: u32 = 1 << 8;
+const FIELD_INBOUND: u32 = 1 << 9;
+const FIELD_USER: u32 = 1 << 10;
+const FIELD_PROTOCOL: u32 = 1 << 11;
+const FIELD_USER_LEVEL: u32 = 1 << 12;
+const FIELD_RULE_SET: u32 = 1 << 13;
+const FIELD_PROCESS: u32 = 1 << 14;
+const FIELD_LOCAL_OS: u32 = 1 << 15;
+const FIELD_ATTRS: u32 = 1 << 16;
+
+fn normalize_os_name(os: &str) -> &str {
+    if os.eq_ignore_ascii_case("macos") {
+        "darwin"
+    } else {
+        os
+    }
+}
+
+fn matches_current_os(os: &str) -> bool {
+    normalize_os_name(os.trim()).eq_ignore_ascii_case(normalize_os_name(std::env::consts::OS))
+}
+
+#[derive(Default)]
+struct AttrsMatcher {
+    entries: Box<[(Box<str>, regex::Regex)]>,
+}
+
+impl AttrsMatcher {
+    fn compile(value: Option<serde_json::Value>) -> Result<Self> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        match value {
+            serde_json::Value::Null => Ok(Self::default()),
+            serde_json::Value::Object(map) => {
+                let mut entries = Vec::with_capacity(map.len());
+                for (key, val) in map {
+                    let pattern = val.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("routing rule attrs value for '{key}' must be a string")
+                    })?;
+                    let re = regex::Regex::new(pattern)
+                        .with_context(|| format!("invalid regex in routing rule attrs '{key}'"))?;
+                    entries.push((key.to_ascii_lowercase().into_boxed_str(), re));
+                }
+                Ok(Self {
+                    entries: entries.into_boxed_slice(),
+                })
+            }
+            _ => bail!("routing rule attrs must be an object"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn matches(&self, attrs: &HashMap<String, String>) -> bool {
+        self.entries.iter().all(|(key, re)| {
+            let val = attrs.get(key.as_ref()).or_else(|| {
+                attrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            });
+            val.is_some_and(|v| re.is_match(v))
+        })
+    }
+}
 
 const NET_TCP: u8 = 1 << 0;
 const NET_UDP: u8 = 1 << 1;
@@ -1019,8 +1082,9 @@ fn network_bit(network: &str) -> u8 {
 
 struct Rule {
     rule_tag: String,
-    present_mask: u16,
+    present_mask: u32,
     network_mask: u8,
+    local_os_matched: bool,
     in_domain_index: bool,
     in_ip_index: bool,
     ports: PortMatcher,
@@ -1037,6 +1101,7 @@ struct Rule {
     domains: Domains,
     rule_sets: Box<[Arc<crate::srs::RuleSetEntry>]>,
     process: crate::process_match::ProcessMatcher,
+    attrs: AttrsMatcher,
     webhook: Option<Webhook>,
     action: Option<RuleAction>,
     ban_scope: BanScope,
@@ -1071,16 +1136,13 @@ impl Rule {
             matches!(config.kind.as_str(), "" | "field"),
             "unsupported routing rule type"
         );
-        // `attrs` (HTTP header / :method matching) is not implemented: fail closed
-        // instead of silently widening the rule.
-        ensure!(
-            config.attrs.as_ref().is_none_or(|v| match v {
-                serde_json::Value::Null => true,
-                serde_json::Value::Object(map) => map.is_empty(),
-                _ => false,
-            }),
-            "routing rule attrs is not supported"
-        );
+        let attrs = AttrsMatcher::compile(config.attrs)?;
+        let raw_local_os: Vec<String> = Vec::from(config.local_os)
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let has_local_os = !raw_local_os.is_empty();
+        let local_os_matched = raw_local_os.iter().any(|os| matches_current_os(os));
         let sources = IpGroups::compile(config.source.into(), geodata)?;
         let locals = IpGroups::compile(config.local_ip.into(), geodata)?;
         let ports = PortMatcher::compile(config.port)?;
@@ -1147,7 +1209,7 @@ impl Rule {
             _ => bail!("routing rule names no outbound"),
         };
 
-        let mut present_mask = 0u16;
+        let mut present_mask = 0u32;
         if !sources.is_empty() {
             present_mask |= FIELD_SOURCE;
         }
@@ -1186,6 +1248,12 @@ impl Rule {
         }
         if !process.is_empty() {
             present_mask |= FIELD_PROCESS;
+        }
+        if has_local_os {
+            present_mask |= FIELD_LOCAL_OS;
+        }
+        if !attrs.is_empty() {
+            present_mask |= FIELD_ATTRS;
         }
 
         let raw_domains: Vec<String> = config.domain.into();
@@ -1244,6 +1312,7 @@ impl Rule {
                 rule_tag: config.rule_tag,
                 present_mask,
                 network_mask,
+                local_os_matched,
                 in_domain_index: absorb_domain,
                 in_ip_index: fully_ip_indexed,
                 ports,
@@ -1260,6 +1329,7 @@ impl Rule {
                 domains,
                 rule_sets,
                 process,
+                attrs,
                 webhook,
                 action,
                 ban_scope,
@@ -1331,6 +1401,14 @@ impl Rule {
         {
             return false;
         }
+        if (mask & FIELD_LOCAL_OS != 0) && !self.local_os_matched {
+            return false;
+        }
+        if (mask & FIELD_ATTRS != 0)
+            && !query.attrs.is_some_and(|attrs| self.attrs.matches(attrs))
+        {
+            return false;
+        }
         true
     }
 }
@@ -1350,6 +1428,7 @@ struct Query<'a> {
     user: &'a str,
     protocol: &'a str,
     pub process: Option<crate::process_match::ProcessInfo>,
+    pub attrs: Option<&'a HashMap<String, String>>,
 }
 
 enum OnDemandStep {
@@ -2340,6 +2419,7 @@ impl Router {
                 user: "",
                 protocol: "",
                 process: None,
+                attrs: None,
             };
             let rule = policy
                 .match_direct(&query, Some(address.ip()))
@@ -2413,6 +2493,7 @@ impl Router {
             user_level: 0,
             protocol: protocol.unwrap_or(""),
             process: None,
+            attrs: None,
         };
         self.with_policy(|_, policy| {
             let matched = policy.match_direct(&query, ip);
@@ -2711,6 +2792,7 @@ impl Router {
                     route: event.vless_route,
                     user_level: event.user_level,
                     process: None,
+                    attrs: (!event.attributes.is_empty()).then_some(&event.attributes),
                 };
                 let matched_idx = policy.match_direct(&query, initial_ip);
                 let matched_rule = matched_idx.map(|i| policy.rules[i].as_ref());
@@ -3052,6 +3134,7 @@ impl Router {
                     user: flow.email,
                     protocol: detected.protocol,
                     process: None,
+                    attrs: None,
                 };
                 self.with_policy(|gen_before, policy| -> Result<RouteStep> {
                     let open = self.allow.is_some() || policy.local.contains(flow.inbound);
@@ -3177,6 +3260,7 @@ impl Router {
                         user: flow.email,
                         protocol: detected.protocol,
                         process: None,
+                        attrs: None,
                     };
                     self.with_policy(|cur_gen, policy| -> Result<RouteStep> {
                         let open = self.allow.is_some() || policy.local.contains(flow.inbound);
@@ -3543,7 +3627,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_attrs_fail_closed_and_empty_entries_are_ignored() {
+    fn rule_attrs_and_local_os_matching_and_validation() {
         let outbounds = || {
             vec![
                 serde_json::from_value(json!({
@@ -3551,18 +3635,92 @@ mod tests {
                     "settings": {"address": "127.0.0.1", "port": 1}
                 }))
                 .unwrap(),
+                serde_json::from_value(json!({
+                    "tag": "MATCHED", "protocol": "socks",
+                    "settings": {"address": "127.0.0.1", "port": 2}
+                }))
+                .unwrap(),
             ]
         };
-        let routing: RoutingConfig = serde_json::from_value(json!({
-            "rules": [{"type": "field", "attrs": {":method": "GET"}, "outboundTag": "DEFAULT"}]
+
+        // Invalid non-object or non-string attrs are rejected
+        let bad_attrs: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{"type": "field", "attrs": {":method": 123}, "outboundTag": "DEFAULT"}]
         }))
         .unwrap();
-        assert!(Router::new(routing, outbounds(), None, None).is_err());
+        assert!(Router::new(bad_attrs, outbounds(), None, None).is_err());
+
+        // Empty protocol entries are still ignored
         let routing: RoutingConfig = serde_json::from_value(json!({
             "rules": [{"type": "field", "protocol": ["http", ""], "outboundTag": "DEFAULT"}]
         }))
         .unwrap();
         assert!(Router::new(routing, outbounds(), None, None).is_ok());
+
+        // attrs rule matches when HTTP attrs are present, does not match when absent
+        let attrs_routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{
+                "type": "field",
+                "attrs": {
+                    ":method": "^GET$",
+                    ":path": "^/api/v[0-9]+",
+                    "User-Agent": "curl/"
+                },
+                "outboundTag": "MATCHED"
+            }]
+        }))
+        .unwrap();
+        let router = Router::new(attrs_routing, outbounds(), None, None).unwrap();
+        let policy = router.policy.read().unwrap();
+        fn base_query<'a>(attrs: Option<&'a HashMap<String, String>>) -> Query<'a> {
+            Query {
+                domain_lower: None,
+                dst_port: 80,
+                source: None,
+                source_port: 0,
+                local: None,
+                local_port: 0,
+                route: 0,
+                user_level: 0,
+                network_bit: NET_TCP,
+                inbound: "in",
+                user: "",
+                protocol: "http",
+                process: None,
+                attrs,
+            }
+        }
+        assert_eq!(policy.match_direct(&base_query(None), None), None);
+        let mut hdrs = HashMap::new();
+        hdrs.insert(":method".to_owned(), "GET".to_owned());
+        hdrs.insert(":path".to_owned(), "/api/v2/users".to_owned());
+        hdrs.insert("user-agent".to_owned(), "curl/8.5.0".to_owned());
+        assert_eq!(policy.match_direct(&base_query(Some(&hdrs)), None), Some(0));
+        hdrs.insert(":method".to_owned(), "POST".to_owned());
+        assert_eq!(policy.match_direct(&base_query(Some(&hdrs)), None), None);
+
+        // localOS matches current OS (and "macos" alias on darwin) and rejects other OSes
+        let current_os = std::env::consts::OS;
+        let matching_entry = if current_os == "darwin" {
+            "MacOS"
+        } else {
+            current_os
+        };
+        let non_matching_entry = if current_os == "windows" {
+            "linux"
+        } else {
+            "windows"
+        };
+        let os_routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [
+                {"type": "field", "localOS": [non_matching_entry], "outboundTag": "DEFAULT"},
+                {"type": "field", "localOS": [matching_entry], "outboundTag": "MATCHED"}
+            ]
+        }))
+        .unwrap();
+        let os_router = Router::new(os_routing, outbounds(), None, None).unwrap();
+        let os_policy = os_router.policy.read().unwrap();
+        assert_eq!(os_policy.match_direct(&base_query(None), None), Some(1));
     }
 
     #[test]
@@ -4614,6 +4772,7 @@ mod tests {
                 user: "alice@example.com",
                 protocol: "tls",
                 process: None,
+                attrs: None,
             }
         }
 
@@ -4728,6 +4887,7 @@ mod tests {
             user: "",
             protocol: "",
             process: None,
+            attrs: None,
         };
 
         // Pass 1 sees trie_hit = Some(2) and NeedsDns at rule 0.
@@ -4800,6 +4960,7 @@ mod tests {
             user: "",
             protocol: "",
             process: None,
+            attrs: None,
         };
 
         // String range "1,3-5"
@@ -4934,6 +5095,7 @@ mod tests {
                 user: "",
                 protocol: "",
                 process: proc_info,
+                attrs: None,
             }
         }
 

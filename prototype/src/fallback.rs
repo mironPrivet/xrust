@@ -215,7 +215,7 @@ mod tests {
             {
                 RealityTarget::Domain(target) => target.port,
                 RealityTarget::Address(address) => address.port(),
-                RealityTarget::Unix(_) => 0,
+                RealityTarget::Unix(_) | RealityTarget::AbstractUnix(_) => 0,
             };
         assert_eq!(port("a.test", "", "garbage"), 1);
         assert_eq!(port("a.test", "h2", ""), 2);

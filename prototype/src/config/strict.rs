@@ -380,6 +380,7 @@ const RULE_CONFIG: Schema = &[
     ("domainMatcher", Leaf),
     ("enabled", Leaf),
     ("attrs", Leaf),
+    ("localOS", Leaf),
     ("remarks", Leaf),
     ("action", Leaf),
     ("ipBanDuration", Leaf),

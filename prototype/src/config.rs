@@ -1960,6 +1960,7 @@ pub enum RealityTarget {
     Address(SocketAddr),
     Domain(Target),
     Unix(PathBuf),
+    AbstractUnix(String),
 }
 
 impl RealityTarget {
@@ -1973,7 +1974,7 @@ impl RealityTarget {
                         && address.port() == listener.port()
                         && (address.ip().is_loopback() || address.ip().is_unspecified()))
             }
-            Self::Domain(_) | Self::Unix(_) => false,
+            Self::Domain(_) | Self::Unix(_) | Self::AbstractUnix(_) => false,
         }
     }
 }
@@ -2005,6 +2006,12 @@ impl RealityTarget {
     pub fn parse(value: &str) -> Result<RealityTarget> {
         if value.starts_with('/') && !value.as_bytes().contains(&0) {
             return Ok(RealityTarget::Unix(PathBuf::from(value)));
+        }
+        if let Some(name) = value.strip_prefix('@') {
+            if !name.is_empty() && !name.as_bytes().contains(&0) {
+                return Ok(RealityTarget::AbstractUnix(name.to_owned()));
+            }
+            bail!("invalid target address");
         }
         if let Ok(port) = value.parse::<u16>() {
             if port != 0 {
@@ -2067,6 +2074,14 @@ mod reality_target_tests {
         assert!(
             matches!(target, RealityTarget::Unix(path) if path == PathBuf::from("/dev/shm/nginx.sock"))
         );
+    }
+
+    #[test]
+    fn accepts_and_validates_abstract_unix_socket_target() {
+        let Holder(target) = serde_json::from_str::<Holder>(r#""@nginx.sock""#).unwrap();
+        assert!(matches!(target, RealityTarget::AbstractUnix(name) if name == "nginx.sock"));
+        assert!(RealityTarget::parse("@").is_err());
+        assert!(RealityTarget::parse("@bad\0name").is_err());
     }
 
     #[test]
@@ -4326,7 +4341,7 @@ pub fn validate_reality_settings_json(json: &str) -> Result<serde_json::Value> {
         .collect();
     let target_type = match &reality.target {
         RealityTarget::Address(_) | RealityTarget::Domain(_) => "tcp",
-        RealityTarget::Unix(_) => "unix",
+        RealityTarget::Unix(_) | RealityTarget::AbstractUnix(_) => "unix",
     };
     Ok(serde_json::json!({
         "ok": true,
