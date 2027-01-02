@@ -22,6 +22,8 @@ pub const SOL_TLS: i32 = 282;
 pub const TLS_TX: i32 = 1;
 /// Install RX crypto keys (`<linux/tls.h>`).
 pub const TLS_RX: i32 = 2;
+/// Enable zero-copy sendfile/splice on kTLS TX sockets (`<linux/tls.h>`, Linux >= 5.19).
+pub const TLS_TX_ZEROCOPY_RO: i32 = 3;
 /// Linux `TCP_ULP` socket option (`<netinet/tcp.h>`).
 pub const TCP_ULP: i32 = 31;
 
@@ -363,6 +365,14 @@ fn cipher_support_bit(
 /// consuming `rustls::Connection` for an unsupported kernel cipher.
 static UNSUPPORTED_CIPHER_MASK: AtomicU8 = AtomicU8::new(0);
 
+/// Returns the cached bitmask of `(TLS1.2/TLS1.3) x (AES128/AES256/ChaCha20)`
+/// combinations that the running kernel rejected during the one-time loopback
+/// bidirectional (`TLS_TX` + `TLS_RX`) probe.
+fn probed_unsupported_cipher_mask() -> u8 {
+    static PROBED_UNSUPPORTED_MASK: OnceLock<u8> = OnceLock::new();
+    *PROBED_UNSUPPORTED_MASK.get_or_init(imp::probe_unsupported_cipher_mask)
+}
+
 pub(crate) fn is_cipher_usable_on_kernel(
     version: rustls::enums::ProtocolVersion,
     cipher_suite: rustls::SupportedCipherSuite,
@@ -370,7 +380,9 @@ pub(crate) fn is_cipher_usable_on_kernel(
     let Some(bit) = cipher_support_bit(version, cipher_suite) else {
         return false;
     };
-    (UNSUPPORTED_CIPHER_MASK.load(Ordering::Relaxed) & bit) == 0
+    let unsupported =
+        probed_unsupported_cipher_mask() | UNSUPPORTED_CIPHER_MASK.load(Ordering::Relaxed);
+    (unsupported & bit) == 0
 }
 
 pub(crate) fn latch_cipher_unsupported(
@@ -550,8 +562,9 @@ mod imp {
     use tokio::net::TcpStream;
 
     use super::{
-        KtlsCryptoInfo, KtlsProbeResult, KtlsState, SOL_TLS, TCP_ULP, TLS_RX, TLS_TX,
-        Tls12CryptoInfoAesGcm128, Tls12CryptoInfoAesGcm256, Tls12CryptoInfoChacha20Poly1305,
+        KtlsCryptoInfo, KtlsProbeResult, KtlsState, SOL_TLS, TCP_ULP, TLS_1_2_VERSION,
+        TLS_1_3_VERSION, TLS_RX, TLS_TX, TLS_TX_ZEROCOPY_RO, Tls12CryptoInfoAesGcm128,
+        Tls12CryptoInfoAesGcm256, Tls12CryptoInfoChacha20Poly1305,
     };
 
     const ULP_SYSCTL_PATH: &str = "/proc/sys/net/ipv4/tcp_available_ulp";
@@ -610,12 +623,106 @@ mod imp {
                 libc::ENOENT
                     | libc::ENOPROTOOPT
                     | libc::EOPNOTSUPP
+                    | libc::EPROTONOSUPPORT
                     | libc::EINVAL
                     | libc::EPERM
                     | libc::EACCES
                     | libc::ENOTCONN
             )
         )
+    }
+
+    fn probe_pair_bidirectional(
+        listener: &std::net::TcpListener,
+        addr: std::net::SocketAddr,
+        info: &KtlsCryptoInfo,
+    ) -> Option<bool> {
+        let client = std::net::TcpStream::connect(addr).ok()?;
+        let (_server, _) = listener.accept().ok()?;
+        let fd = client.as_raw_fd();
+        if let Err(err) = attach_tls_ulp(fd) {
+            return Some(!is_ktls_unsupported_err(&err));
+        }
+        if let Err(err) = set_tls_crypto(fd, TLS_TX, info) {
+            return Some(!is_ktls_unsupported_err(&err));
+        }
+        if let Err(err) = set_tls_crypto(fd, TLS_RX, info) {
+            return Some(!is_ktls_unsupported_err(&err));
+        }
+        Some(true)
+    }
+
+    pub fn probe_unsupported_cipher_mask() -> u8 {
+        if !super::kernel_supported() {
+            return 0b0011_1111;
+        }
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0")
+            .or_else(|_| std::net::TcpListener::bind("[::1]:0"))
+        else {
+            return 0;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return 0;
+        };
+
+        let probes: [(u8, KtlsCryptoInfo); 6] = [
+            (
+                1 << 0,
+                KtlsCryptoInfo::aes_gcm_128(
+                    TLS_1_2_VERSION,
+                    [0x11; 16],
+                    [0x22; 8],
+                    [0x33; 4],
+                    [0; 8],
+                ),
+            ),
+            (
+                1 << 1,
+                KtlsCryptoInfo::aes_gcm_256(
+                    TLS_1_2_VERSION,
+                    [0x11; 32],
+                    [0x22; 8],
+                    [0x33; 4],
+                    [0; 8],
+                ),
+            ),
+            (
+                1 << 2,
+                KtlsCryptoInfo::chacha20_poly1305(TLS_1_2_VERSION, [0x11; 32], [0x22; 12], [0; 8]),
+            ),
+            (
+                1 << 3,
+                KtlsCryptoInfo::aes_gcm_128(
+                    TLS_1_3_VERSION,
+                    [0x11; 16],
+                    [0x22; 8],
+                    [0x33; 4],
+                    [0; 8],
+                ),
+            ),
+            (
+                1 << 4,
+                KtlsCryptoInfo::aes_gcm_256(
+                    TLS_1_3_VERSION,
+                    [0x11; 32],
+                    [0x22; 8],
+                    [0x33; 4],
+                    [0; 8],
+                ),
+            ),
+            (
+                1 << 5,
+                KtlsCryptoInfo::chacha20_poly1305(TLS_1_3_VERSION, [0x11; 32], [0x22; 12], [0; 8]),
+            ),
+        ];
+
+        let mut unsupported = 0u8;
+        for (bit, info) in &probes {
+            if probe_pair_bidirectional(&listener, addr, info) == Some(false) {
+                unsupported |= *bit;
+            }
+        }
+        unsupported
     }
 
     pub fn probe_kernel_support() -> KtlsProbeResult {
@@ -656,7 +763,20 @@ mod imp {
         let mut tx_ok = false;
         if let Some(tx_info) = tx {
             match set_tls_crypto(fd, TLS_TX, tx_info) {
-                Ok(()) => tx_ok = true,
+                Ok(()) => {
+                    tx_ok = true;
+                    // Best-effort zero-copy TX (Linux >= 5.19); ignore errors on older kernels.
+                    let enable: libc::c_int = 1;
+                    let _ = unsafe {
+                        libc::setsockopt(
+                            fd,
+                            SOL_TLS,
+                            TLS_TX_ZEROCOPY_RO,
+                            (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                            mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        )
+                    };
+                }
                 Err(err) if is_ktls_unsupported_err(&err) => return Ok(KtlsState::Inactive),
                 Err(err) => return Err(err),
             }
@@ -704,6 +824,10 @@ mod imp {
             supported: false,
             ulp_listed: false,
         }
+    }
+
+    pub fn probe_unsupported_cipher_mask() -> u8 {
+        0
     }
 
     pub fn configure_ktls(
@@ -980,6 +1104,93 @@ mod tests {
                 rustls::enums::ProtocolVersion::TLSv1_2,
                 supported,
             ));
+        }
+    }
+
+    #[test]
+    fn tls_tx_zerocopy_ro_and_cipher_usability_bitmask() {
+        use rustls::crypto::CipherSuite;
+
+        assert_eq!(TLS_TX_ZEROCOPY_RO, 3);
+
+        let find_tls12 = |target: CipherSuite| {
+            rustls_aws_lc_rs::DEFAULT_TLS12_CIPHER_SUITES
+                .iter()
+                .copied()
+                .map(rustls::SupportedCipherSuite::Tls12)
+                .find(|s| s.suite() == target)
+                .expect("TLS 1.2 cipher suite present")
+        };
+        let find_tls13 = |target: CipherSuite| {
+            rustls_aws_lc_rs::DEFAULT_TLS13_CIPHER_SUITES
+                .iter()
+                .copied()
+                .map(rustls::SupportedCipherSuite::Tls13)
+                .find(|s| s.suite() == target)
+                .expect("TLS 1.3 cipher suite present")
+        };
+
+        let tls12_aes128 = find_tls12(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+        let tls12_aes256 = find_tls12(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384);
+        let tls12_chacha = find_tls12(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+        let tls13_aes128 = find_tls13(CipherSuite::TLS13_AES_128_GCM_SHA256);
+        let tls13_aes256 = find_tls13(CipherSuite::TLS13_AES_256_GCM_SHA384);
+        let tls13_chacha = find_tls13(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_2, tls12_aes128),
+            Some(1 << 0)
+        );
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_2, tls12_aes256),
+            Some(1 << 1)
+        );
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_2, tls12_chacha),
+            Some(1 << 2)
+        );
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_3, tls13_aes128),
+            Some(1 << 3)
+        );
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_3, tls13_aes256),
+            Some(1 << 4)
+        );
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_3, tls13_chacha),
+            Some(1 << 5)
+        );
+        assert_eq!(
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_1, tls13_aes128),
+            None
+        );
+        assert!(!is_cipher_usable_on_kernel(
+            rustls::enums::ProtocolVersion::TLSv1_1,
+            tls13_aes128
+        ));
+
+        let probed = probed_unsupported_cipher_mask();
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(probed, 0);
+        assert_eq!(probed & !0b0011_1111, 0);
+
+        let bit =
+            cipher_support_bit(rustls::enums::ProtocolVersion::TLSv1_2, tls12_chacha).unwrap();
+        if (probed & bit) == 0 {
+            let prev = UNSUPPORTED_CIPHER_MASK.load(Ordering::Relaxed);
+            assert!(is_cipher_usable_on_kernel(
+                rustls::enums::ProtocolVersion::TLSv1_2,
+                tls12_chacha
+            ));
+            latch_cipher_unsupported(rustls::enums::ProtocolVersion::TLSv1_2, tls12_chacha);
+            assert!(!is_cipher_usable_on_kernel(
+                rustls::enums::ProtocolVersion::TLSv1_2,
+                tls12_chacha
+            ));
+            if (prev & bit) == 0 {
+                UNSUPPORTED_CIPHER_MASK.fetch_and(!bit, Ordering::Relaxed);
+            }
         }
     }
 }

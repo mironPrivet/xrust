@@ -16,9 +16,6 @@ use http::{Method, Request, Uri};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, OnceCell, watch};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::{HOST, USER_AGENT};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::{bdp, grpc, ws, xhttp_config, xhttp_link};
 
@@ -521,40 +518,27 @@ pub async fn websocket<S>(
     path: &str,
     host: &str,
     headers: &[(String, String)],
-    secure: bool,
-) -> Result<ws::Ws<S>>
+    _secure: bool,
+) -> Result<ws::ClientWs<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let scheme = if secure { "wss" } else { "ws" };
-    // The URI only has to parse; the Host header below carries the real name.
-    let mut request = format!("{scheme}://localhost{path}").into_client_request()?;
-    request.headers_mut().insert(HOST, host.parse()?);
-    request.headers_mut().insert(USER_AGENT, BROWSER.parse()?);
     let mut heartbeat = 0u32;
+    let mut wire_headers = Vec::with_capacity(headers.len());
     for (name, value) in headers {
         if name == WS_HEARTBEAT_HEADER {
             heartbeat = value.parse().unwrap_or(0);
             continue;
         }
-        let header_name = http::header::HeaderName::from_bytes(name.as_bytes())?;
-        let header_val = http::header::HeaderValue::from_str(value)?;
-        request.headers_mut().insert(header_name, header_val);
+        wire_headers.push((name.as_str(), value.as_str()));
     }
-    let config = WebSocketConfig::default()
-        .read_buffer_size(64 * 1024)
-        .write_buffer_size(16 * 1024)
-        .max_write_buffer_size(256 * 1024)
-        .max_message_size(Some(2 * 1024 * 1024))
-        .max_frame_size(Some(2 * 1024 * 1024));
     // Xray's dialer gives the handshake 8 seconds.
-    let (stream, _) = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(8),
-        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
+        ws::connect(io, path, host, &wire_headers, BROWSER, heartbeat),
     )
     .await
-    .context("WebSocket handshake timed out")??;
-    Ok(ws::Ws::new(stream).with_heartbeat(heartbeat))
+    .context("WebSocket handshake timed out")?
 }
 
 /// Runs the HTTP/2 handshake of an XHTTP connection and drives it. Pings every

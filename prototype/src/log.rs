@@ -132,9 +132,9 @@ pub struct LogConfig {
     pub inbounds: Vec<InboundLogConfig>,
 }
 
-const LOG_CHANNEL_CAPACITY: usize = 8192;
+const LOG_CHANNEL_CAPACITY: usize = 1024;
 const LOG_BATCH_LIMIT: usize = 256;
-const LOG_BUF_CAPACITY: usize = 32 * 1024;
+const LOG_BUF_CAPACITY: usize = 8 * 1024;
 
 static LOG_SENDER: OnceLock<mpsc::SyncSender<LogCommand>> = OnceLock::new();
 static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
