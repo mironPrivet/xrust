@@ -315,6 +315,16 @@ const IO_URING_CONFIG: Schema = &[
     ("registered_buffers", Leaf),
 ];
 
+const PROBE_DEFENSE_CONFIG: Schema = &[
+    ("enabled", Leaf),
+    ("maxFailures", Leaf),
+    ("windowSecs", Leaf),
+    ("banSecs", Leaf),
+    ("tarpitMs", Leaf),
+    ("maxEntries", Leaf),
+    ("webhookUrl", Leaf),
+];
+
 const PROFILE: Schema = &[
     ("language", Leaf),
     ("version", Obj(VERSION_CONFIG)),
@@ -336,6 +346,8 @@ const PROFILE: Schema = &[
     ("auto_redirect", Obj(AUTO_REDIRECT_CONFIG)),
     ("ioUring", Obj(IO_URING_CONFIG)),
     ("io_uring", Obj(IO_URING_CONFIG)),
+    ("probeDefense", Obj(PROBE_DEFENSE_CONFIG)),
+    ("probe_defense", Obj(PROBE_DEFENSE_CONFIG)),
 ];
 
 const WEBHOOK_CONFIG: Schema = &[("url", Leaf), ("deduplication", Leaf), ("headers", Leaf)];

@@ -367,6 +367,31 @@ impl MetricsRegistry {
             self.reality_error.0.load(Ordering::Relaxed)
         );
 
+        let probe_snap = crate::probe_defense::global().metrics_snapshot();
+        out.push_str("# HELP xrust_probe_defense_events_total Total active probing / auth failure events recorded.\n");
+        out.push_str("# TYPE xrust_probe_defense_events_total counter\n");
+        for cat in crate::probe_defense::ProbeCategory::ALL {
+            let _ = writeln!(
+                out,
+                "xrust_probe_defense_events_total{{category=\"{}\"}} {}",
+                cat.as_str(),
+                probe_snap.events[cat as usize]
+            );
+        }
+        out.push_str("# HELP xrust_probe_defense_bans_total Total peer IP bans triggered by probe defense.\n");
+        out.push_str("# TYPE xrust_probe_defense_bans_total counter\n");
+        for cat in crate::probe_defense::ProbeCategory::ALL {
+            let _ = writeln!(
+                out,
+                "xrust_probe_defense_bans_total{{category=\"{}\"}} {}",
+                cat.as_str(),
+                probe_snap.bans[cat as usize]
+            );
+        }
+        out.push_str("# HELP xrust_probe_defense_active_bans Current number of active probe defense IP bans.\n");
+        out.push_str("# TYPE xrust_probe_defense_active_bans gauge\n");
+        let _ = writeln!(out, "xrust_probe_defense_active_bans {}", probe_snap.active_bans);
+
         out.push_str("# HELP xrust_process_resident_memory_bytes Resident memory size in bytes.\n");
         out.push_str("# TYPE xrust_process_resident_memory_bytes gauge\n");
         let _ = writeln!(

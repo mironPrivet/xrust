@@ -58,6 +58,7 @@ pub mod naive;
 mod net_monitor;
 #[cfg(test)]
 mod panel_compat_tests;
+pub mod probe_defense;
 pub mod process_match;
 pub mod proxy_groups;
 mod proxy_protocol;
@@ -703,6 +704,7 @@ pub async fn run_cli() -> Result<()> {
     }
     log::started();
     io_uring_copy::configure_global(config.io_uring.clone());
+    probe_defense::configure_global(config.probe_defense.clone());
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1416,7 +1418,10 @@ pub(crate) async fn serve_http3(
                 incoming
             }
         };
-        if tblocker::registry().is_ip_banned(canonical_address(incoming.remote_address()).ip()) {
+        let remote_ip = canonical_address(incoming.remote_address()).ip();
+        if tblocker::registry().is_ip_banned(remote_ip)
+            || probe_defense::global().is_banned(remote_ip)
+        {
             incoming.refuse();
             continue;
         }
@@ -2358,7 +2363,7 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let hello = async {
         timeout(
             CONNECT_TIMEOUT,
-            client_hello(&mut socket, &mut preface, verifier),
+            client_hello(&mut socket, &mut preface, verifier, site.peer.ip()),
         )
         .await
         .unwrap_or(Ok(None))
@@ -3063,13 +3068,26 @@ async fn vless_session_inner(
     };
     let user = match prefetched_user {
         Some((uid, u)) if uid == id => u,
-        _ => inbound
-            .users
-            .read()
-            .unwrap()
-            .get(&state::user_key(id))
-            .cloned()
-            .context("invalid VLESS UUID")?,
+        _ => {
+            let found = inbound
+                .users
+                .read()
+                .unwrap()
+                .get(&state::user_key(id))
+                .cloned();
+            match found {
+                Some(u) => u,
+                None => {
+                    let outcome = probe_defense::global()
+                        .record_failure(peer.ip(), probe_defense::ProbeCategory::VlessUnknownUuid);
+                    let tarpit = outcome.tarpit();
+                    if !tarpit.is_zero() {
+                        tokio::time::sleep(tarpit).await;
+                    }
+                    bail!("invalid VLESS UUID");
+                }
+            }
+        }
     };
     // Subscribe to revocation now: `revoked()` only snapshots the generation on its
     // first poll, so a kick between lookup and the final select would be missed.
@@ -3466,11 +3484,38 @@ async fn client_hello<Io: AsyncRead + Unpin>(
     socket: &mut Io,
     bytes: &mut Vec<u8>,
     verifier: &VerifyServerName,
+    peer_ip: std::net::IpAddr,
 ) -> Result<Option<RealityClientHelloProbe>> {
     let Some(hello) = read_client_hello_probe(socket, bytes).await? else {
+        let outcome =
+            probe_defense::global().record_failure(peer_ip, probe_defense::ProbeCategory::Scanner);
+        let tarpit = outcome.tarpit();
+        if !tarpit.is_zero() {
+            tokio::time::sleep(tarpit).await;
+        }
         return Ok(None);
     };
-    Ok(matches!(verifier.accepts(&hello), Ok(true)).then_some(hello))
+    match verifier.classify(&hello) {
+        Ok(config::RealityProbeVerdict::Accepted) => Ok(Some(hello)),
+        Ok(config::RealityProbeVerdict::Replay) => {
+            let outcome = probe_defense::global()
+                .record_failure(peer_ip, probe_defense::ProbeCategory::RealityReplay);
+            let tarpit = outcome.tarpit();
+            if !tarpit.is_zero() {
+                tokio::time::sleep(tarpit).await;
+            }
+            Ok(None)
+        }
+        Ok(config::RealityProbeVerdict::Rejected) | Err(_) => {
+            let outcome = probe_defense::global()
+                .record_failure(peer_ip, probe_defense::ProbeCategory::RealityShortId);
+            let tarpit = outcome.tarpit();
+            if !tarpit.is_zero() {
+                tokio::time::sleep(tarpit).await;
+            }
+            Ok(None)
+        }
+    }
 }
 
 async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Output> {

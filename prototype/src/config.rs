@@ -337,6 +337,7 @@ pub struct Config {
     pub clash_api: Option<crate::api_clash::ClashApiConfig>,
     pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
     pub io_uring: crate::io_uring_copy::IoUringConfig,
+    pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
     pub metrics_listen: Option<SocketAddr>,
     pub cert_reloader: Arc<crate::cert_reload::CertReloader>,
     pub backend: Arc<Backend>,
@@ -633,6 +634,8 @@ const PROFILE_FIELDS: &[&str] = &[
     "auto_redirect",
     "ioUring",
     "io_uring",
+    "probeDefense",
+    "probe_defense",
 ];
 
 #[derive(Deserialize)]
@@ -672,6 +675,8 @@ struct Profile {
     pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
     #[serde(default, rename = "ioUring", alias = "io_uring")]
     pub io_uring: crate::io_uring_copy::IoUringConfig,
+    #[serde(default, rename = "probeDefense", alias = "probe_defense")]
+    pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
 }
 
 #[derive(Deserialize)]
@@ -2310,16 +2315,31 @@ impl VerifyServerName {
             .any(|allowed| allowed.eq_ignore_ascii_case(name))
     }
 
-    pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {
+    pub fn classify(&self, probe: &RealityClientHelloProbe) -> Result<RealityProbeVerdict> {
         if self.require_mlkem && !client_hello_has_mlkem768_share(probe.handshake()) {
-            return Ok(false);
+            return Ok(RealityProbeVerdict::Rejected);
         }
         if !self.matches(probe.server_name()) || !self.reality.verify_client_hello_probe(probe)? {
-            return Ok(false);
+            return Ok(RealityProbeVerdict::Rejected);
         }
         let token = *blake3::hash(probe.handshake()).as_bytes();
-        Ok(self.replay_cache.check_and_insert(token))
+        if self.replay_cache.check_and_insert(token) {
+            Ok(RealityProbeVerdict::Accepted)
+        } else {
+            Ok(RealityProbeVerdict::Replay)
+        }
     }
+
+    pub fn accepts(&self, probe: &RealityClientHelloProbe) -> Result<bool> {
+        Ok(self.classify(probe)? == RealityProbeVerdict::Accepted)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealityProbeVerdict {
+    Accepted,
+    Rejected,
+    Replay,
 }
 
 impl ClientHelloVerifier for VerifyServerName {
@@ -3797,6 +3817,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         config.clash_api = clash_api;
         config.auto_redirect = profile.auto_redirect;
         config.io_uring = profile.io_uring;
+        config.probe_defense = profile.probe_defense;
         config.anytls = anytls;
         config.tuic = tuic;
         config.shadowtls = shadowtls;
@@ -4732,6 +4753,7 @@ fn assemble(
         clash_api: None,
         auto_redirect: None,
         io_uring: crate::io_uring_copy::IoUringConfig::default(),
+        probe_defense: crate::probe_defense::ProbeDefenseConfig::default(),
         metrics_listen,
         cert_reloader,
         backend: Arc::new(backend),
