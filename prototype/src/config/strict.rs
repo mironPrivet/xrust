@@ -1430,7 +1430,6 @@ impl Lint {
                     &format!("{sp}.tlsSettings"),
                     &["cipherSuites", "curvePreferences", "masterKeyLog"],
                 );
-                self.ignored(&s["sockopt"], &format!("{sp}.sockopt"), &["customSockopt"]);
                 self.ignored(settings, &path, &["testseed"]);
                 if settings["clients"].is_array() {
                     self.ignored(settings, &path, &["users"]);

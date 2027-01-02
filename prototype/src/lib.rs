@@ -702,6 +702,7 @@ pub async fn run_cli() -> Result<()> {
         return Ok(());
     }
     log::started();
+    io_uring_copy::configure_global(config.io_uring.clone());
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

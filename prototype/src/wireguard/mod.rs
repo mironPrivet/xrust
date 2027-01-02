@@ -2197,6 +2197,10 @@ fn bind_inbound_udp(
     let _ = sock.set_recv_buffer_size(WG_UDP_SOCKET_BUF);
     let _ = sock.set_send_buffer_size(WG_UDP_SOCKET_BUF);
     crate::address::apply_udp_socket_options(&sock, options)?;
+    let _ = crate::udp_offload::configure_udp_socket(
+        &sock,
+        &crate::udp_offload::UdpOffloadConfig::gso_only(),
+    );
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     Ok(UdpSocket::from_std(sock.into())?)

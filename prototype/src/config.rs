@@ -1735,120 +1735,127 @@ impl SocketOptions {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-
-            fn matches_current_os(system: &str) -> bool {
-                let sys = system.trim();
-                if sys.is_empty() {
-                    return true;
-                }
-                if cfg!(target_os = "macos") && sys.eq_ignore_ascii_case("darwin") {
-                    return true;
-                }
-                sys.eq_ignore_ascii_case(std::env::consts::OS)
-            }
-
-            fn parse_sockopt_int(raw: &str) -> Option<i32> {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("SOL_SOCKET") {
-                    return Some(libc::SOL_SOCKET);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_IP") {
-                    return Some(libc::IPPROTO_IP);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_IPV6") {
-                    return Some(libc::IPPROTO_IPV6);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_TCP") {
-                    return Some(libc::IPPROTO_TCP);
-                }
-                if trimmed.eq_ignore_ascii_case("IPPROTO_UDP") {
-                    return Some(libc::IPPROTO_UDP);
-                }
-                if trimmed.eq_ignore_ascii_case("SO_REUSEADDR") {
-                    return Some(libc::SO_REUSEADDR);
-                }
-                if trimmed.eq_ignore_ascii_case("SO_KEEPALIVE") {
-                    return Some(libc::SO_KEEPALIVE);
-                }
-                if trimmed.eq_ignore_ascii_case("TCP_NODELAY") {
-                    return Some(libc::TCP_NODELAY);
-                }
-                if let Some(hex) = trimmed
-                    .strip_prefix("0x")
-                    .or_else(|| trimmed.strip_prefix("0X"))
-                {
-                    return i32::from_str_radix(hex, 16).ok();
-                }
-                trimmed.parse::<i32>().ok()
-            }
-
-            let fd = socket.as_raw_fd();
-            for entry in &self.custom_sockopt {
-                if !matches_current_os(&entry.system) {
-                    continue;
-                }
-                let level = parse_sockopt_int(&entry.level).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid customSockopt level {:?}", entry.level),
-                    )
-                })?;
-                let opt = parse_sockopt_int(&entry.opt).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid customSockopt opt {:?}", entry.opt),
-                    )
-                })?;
-                let rc = match entry.kind.trim().to_ascii_lowercase().as_str() {
-                    "" | "int" => {
-                        let val = parse_sockopt_int(&entry.value).ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("invalid customSockopt int value {:?}", entry.value),
-                            )
-                        })?;
-                        // SAFETY: `val` is a valid `i32` for the duration of `setsockopt`.
-                        unsafe {
-                            libc::setsockopt(
-                                fd,
-                                level,
-                                opt,
-                                (&val as *const i32).cast(),
-                                std::mem::size_of::<i32>() as libc::socklen_t,
-                            )
-                        }
-                    }
-                    "str" => {
-                        let bytes = entry.value.as_bytes();
-                        // SAFETY: `bytes` points to valid memory of length `bytes.len()`.
-                        unsafe {
-                            libc::setsockopt(
-                                fd,
-                                level,
-                                opt,
-                                bytes.as_ptr().cast(),
-                                bytes.len() as libc::socklen_t,
-                            )
-                        }
-                    }
-                    other => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unsupported customSockopt type {other:?}"),
-                        ));
-                    }
-                };
-                if rc != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
+            Self::apply_custom_sockopt_fd(&self.custom_sockopt, socket.as_raw_fd())
         }
         #[cfg(not(unix))]
         {
             let _ = socket;
             Ok(())
         }
+    }
+
+    /// Applies `customSockopt` entries matching the current OS to a raw Unix socket FD.
+    #[cfg(unix)]
+    pub fn apply_custom_sockopt_fd(
+        entries: &[CustomSockoptConfig],
+        fd: std::os::fd::RawFd,
+    ) -> std::io::Result<()> {
+        fn matches_current_os(system: &str) -> bool {
+            let sys = system.trim();
+            if sys.is_empty() {
+                return true;
+            }
+            if cfg!(target_os = "macos") && sys.eq_ignore_ascii_case("darwin") {
+                return true;
+            }
+            sys.eq_ignore_ascii_case(std::env::consts::OS)
+        }
+
+        fn parse_sockopt_int(raw: &str) -> Option<i32> {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("SOL_SOCKET") {
+                return Some(libc::SOL_SOCKET);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_IP") {
+                return Some(libc::IPPROTO_IP);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_IPV6") {
+                return Some(libc::IPPROTO_IPV6);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_TCP") {
+                return Some(libc::IPPROTO_TCP);
+            }
+            if trimmed.eq_ignore_ascii_case("IPPROTO_UDP") {
+                return Some(libc::IPPROTO_UDP);
+            }
+            if trimmed.eq_ignore_ascii_case("SO_REUSEADDR") {
+                return Some(libc::SO_REUSEADDR);
+            }
+            if trimmed.eq_ignore_ascii_case("SO_KEEPALIVE") {
+                return Some(libc::SO_KEEPALIVE);
+            }
+            if trimmed.eq_ignore_ascii_case("TCP_NODELAY") {
+                return Some(libc::TCP_NODELAY);
+            }
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                return i32::from_str_radix(hex, 16).ok();
+            }
+            trimmed.parse::<i32>().ok()
+        }
+
+        for entry in entries {
+            if !matches_current_os(&entry.system) {
+                continue;
+            }
+            let level = parse_sockopt_int(&entry.level).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid customSockopt level {:?}", entry.level),
+                )
+            })?;
+            let opt = parse_sockopt_int(&entry.opt).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid customSockopt opt {:?}", entry.opt),
+                )
+            })?;
+            let rc = match entry.kind.trim().to_ascii_lowercase().as_str() {
+                "" | "int" => {
+                    let val = parse_sockopt_int(&entry.value).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid customSockopt int value {:?}", entry.value),
+                        )
+                    })?;
+                    // SAFETY: `val` is a valid `i32` for the duration of `setsockopt`.
+                    unsafe {
+                        libc::setsockopt(
+                            fd,
+                            level,
+                            opt,
+                            (&val as *const i32).cast(),
+                            std::mem::size_of::<i32>() as libc::socklen_t,
+                        )
+                    }
+                }
+                "str" => {
+                    let bytes = entry.value.as_bytes();
+                    // SAFETY: `bytes` points to valid memory of length `bytes.len()`.
+                    unsafe {
+                        libc::setsockopt(
+                            fd,
+                            level,
+                            opt,
+                            bytes.as_ptr().cast(),
+                            bytes.len() as libc::socklen_t,
+                        )
+                    }
+                }
+                other => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unsupported customSockopt type {other:?}"),
+                    ));
+                }
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }
 
