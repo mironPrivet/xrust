@@ -1197,13 +1197,23 @@ pub fn server_builder() -> h2::server::Builder {
 }
 
 /// A connection whose first bytes were read to tell the protocol.
-pub struct Prefixed<S> {
+pub struct Prefixed {
     prefix: Bytes,
-    inner: S,
+    inner: Box<dyn crate::backend::Tunnel>,
 }
 
-impl<S> Prefixed<S> {
-    pub fn new(prefix: impl Into<Bytes>, inner: S) -> Self {
+impl Prefixed {
+    pub fn new<S>(prefix: impl Into<Bytes>, inner: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_boxed(prefix, Box::new(inner))
+    }
+
+    pub(crate) fn from_boxed(
+        prefix: impl Into<Bytes>,
+        inner: Box<dyn crate::backend::Tunnel>,
+    ) -> Self {
         Self {
             prefix: prefix.into(),
             inner,
@@ -1211,7 +1221,7 @@ impl<S> Prefixed<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+impl AsyncRead for Prefixed {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1227,7 +1237,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+impl AsyncWrite for Prefixed {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1255,14 +1265,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 
 /// Serves one connection. `trusted` names the headers that make
 /// X-Forwarded-For believable, and each tunnel is told the client it names.
-pub async fn serve<S, F, R>(
-    mut stream: S,
+pub async fn serve<F, R>(
+    mut stream: Box<dyn crate::backend::Tunnel>,
     settings: &Arc<Settings>,
     trusted: &[String],
     handle: F,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
     F: Fn(Stream, Option<IpAddr>) -> R + Clone + Send + Sync + 'static,
     R: Future<Output = Result<()>> + Send + 'static,
 {
@@ -1281,25 +1290,21 @@ where
         return Ok(());
     }
     let h2 = prefix.starts_with(PREFACE);
-    let stream = Prefixed {
-        prefix: prefix.into(),
-        inner: stream,
-    };
+    let stream = Prefixed::from_boxed(prefix, stream);
     if h2 {
-        serve_h2(stream, settings, trusted, handle).await
+        serve_h2(Box::new(stream), settings, trusted, handle).await
     } else {
         serve_h1(stream, settings, trusted, handle).await
     }
 }
 
-async fn serve_h2<S, F, R>(
-    stream: S,
+async fn serve_h2<F, R>(
+    stream: Box<dyn crate::backend::Tunnel>,
     settings: &Arc<Settings>,
     trusted: &[String],
     handle: F,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
     F: Fn(Stream, Option<IpAddr>) -> R + Clone + Send + Sync + 'static,
     R: Future<Output = Result<()>> + Send + 'static,
 {
@@ -1493,14 +1498,13 @@ impl Body for Reply {
     }
 }
 
-async fn serve_h1<S, F, R>(
-    stream: S,
+async fn serve_h1<F, R>(
+    stream: Prefixed,
     settings: &Arc<Settings>,
     trusted: &[String],
     handle: F,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
     F: Fn(Stream, Option<IpAddr>) -> R + Clone + Send + Sync + 'static,
     R: Future<Output = Result<()>> + Send + 'static,
 {

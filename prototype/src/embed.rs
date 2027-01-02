@@ -51,6 +51,7 @@ pub fn on_network_changed() -> usize {
 /// from Android JNI, iOS Swift/Obj-C, or C hosts.
 ///
 /// Returns the number of active XRUST instances notified (0 if none running).
+#[cfg(feature = "embed-ffi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn xrust_on_network_changed() -> i32 {
     // A panic must not unwind into the host: report no instance notified.
@@ -63,6 +64,7 @@ pub extern "C" fn xrust_on_network_changed() -> i32 {
 ///
 /// # Safety
 /// `json_ptr` must be a valid NUL-terminated UTF-8 C string.
+#[cfg(feature = "embed-ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> *mut Instance {
     if json_ptr.is_null() {
@@ -92,6 +94,7 @@ pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> 
 /// # Safety
 /// `json_ptr` must be a valid NUL-terminated UTF-8 C string, and `tun_fd` must
 /// be an open, valid TUN file descriptor whose ownership is transferred to XRUST.
+#[cfg(feature = "embed-ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xrust_start_with_tun_fd(
     json_ptr: *const std::ffi::c_char,
@@ -122,6 +125,7 @@ pub unsafe extern "C" fn xrust_start_with_tun_fd(
 /// # Safety
 /// `handle` must be a valid pointer returned by `xrust_start_json` or `xrust_start_with_tun_fd`,
 /// and `json_ptr` must be a valid NUL-terminated UTF-8 C string.
+#[cfg(feature = "embed-ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xrust_reload_json(
     handle: *mut Instance,
@@ -151,6 +155,7 @@ pub unsafe extern "C" fn xrust_reload_json(
 ///
 /// # Safety
 /// `handle` may be null or a valid pointer returned by `xrust_start_*`.
+#[cfg(feature = "embed-ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xrust_is_running(handle: *const Instance) -> i32 {
     if handle.is_null() {
@@ -166,6 +171,7 @@ pub unsafe extern "C" fn xrust_is_running(handle: *const Instance) -> i32 {
 ///
 /// # Safety
 /// `handle` must be null or a valid pointer returned by `xrust_start_*` and not yet freed.
+#[cfg(feature = "embed-ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xrust_stop(handle: *mut Instance) {
     if !handle.is_null() {

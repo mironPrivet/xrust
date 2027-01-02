@@ -179,10 +179,18 @@ pub async fn accept<S>(
     socket: S,
     settings: &Settings,
     trusted_forwarding_headers: &[String],
-) -> Result<(ServerWs<S>, Option<IpAddr>)>
+) -> Result<(ServerWs, Option<IpAddr>)>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    accept_boxed(Box::new(socket), settings, trusted_forwarding_headers).await
+}
+
+pub(crate) async fn accept_boxed(
+    socket: Box<dyn crate::backend::Tunnel>,
+    settings: &Settings,
+    trusted_forwarding_headers: &[String],
+) -> Result<(ServerWs, Option<IpAddr>)> {
     let mut pending = Bytes::new();
     let mut forwarded_ip = None;
     let path = settings.path.split('?').next().unwrap_or("/");
@@ -237,7 +245,7 @@ where
         Some(config),
     )
     .await?;
-    let ws = ServerWs::new(stream.into_inner(), pending, settings.heartbeat_period);
+    let ws = ServerWs::from_boxed(stream.into_inner(), pending, settings.heartbeat_period);
     Ok((ws, forwarded_ip))
 }
 
@@ -813,8 +821,8 @@ fn data_header(header: &mut [u8; 10], size: usize) -> usize {
 }
 
 /// Server side of a WebSocket connection after the handshake, as a byte stream.
-pub struct ServerWs<S> {
-    inner: S,
+pub struct ServerWs {
+    inner: Box<dyn crate::backend::Tunnel>,
     /// Early data from `Sec-WebSocket-Protocol`.
     pending: Bytes,
     /// Pooled read buffer, empty while the socket has nothing to read.
@@ -853,10 +861,21 @@ pub struct ServerWs<S> {
     heartbeat: Option<tokio::time::Interval>,
 }
 
-impl<S> ServerWs<S> {
+impl ServerWs {
     /// `pending` is early data; `heartbeat_period` seconds between Pings (0 = none).
     /// With a heartbeat it must be called inside a Tokio runtime.
-    pub fn new(inner: S, pending: Bytes, heartbeat_period: u32) -> Self {
+    pub fn new<S>(inner: S, pending: Bytes, heartbeat_period: u32) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_boxed(Box::new(inner), pending, heartbeat_period)
+    }
+
+    pub(crate) fn from_boxed(
+        inner: Box<dyn crate::backend::Tunnel>,
+        pending: Bytes,
+        heartbeat_period: u32,
+    ) -> Self {
         let heartbeat = (heartbeat_period > 0).then(|| {
             let period = std::time::Duration::from_secs(u64::from(heartbeat_period));
             let mut interval =
@@ -1084,14 +1103,14 @@ impl<S> ServerWs<S> {
     }
 }
 
-impl<S> Drop for ServerWs<S> {
+impl Drop for ServerWs {
     fn drop(&mut self) {
         release_read_buffer(&mut self.rbuf);
         release_write_buffer(&mut self.spill);
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
+impl ServerWs {
     /// Writes spilled bytes and, at a frame boundary, queued control frames.
     /// Ready(Ok) when nothing written by us is left (control frames may still
     /// wait while a data frame is incomplete).
@@ -1367,8 +1386,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
     }
 }
 
-fn write_some<S: AsyncWrite + Unpin>(
-    inner: &mut S,
+fn write_some<W: AsyncWrite + Unpin>(
+    inner: &mut W,
     cx: &mut Context<'_>,
     bytes: &[u8],
 ) -> Poll<io::Result<usize>> {
@@ -1386,7 +1405,7 @@ fn reset_error() -> io::Error {
     )
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ServerWs<S> {
+impl AsyncRead for ServerWs {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1430,7 +1449,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ServerWs<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
+impl ServerWs {
     fn poll_write_frame(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
@@ -1660,7 +1679,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerWs<S> {
+impl AsyncWrite for ServerWs {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -3301,7 +3320,13 @@ mod server_tests {
             let mut expected = vec![0x8A, 4];
             expected.extend_from_slice(b"ping");
             expected.extend_from_slice(&[0x88, 2, 0x03, 0xe8]);
-            assert_eq!(ws.inner.output, expected);
+            assert_eq!(
+                (&*ws.inner as &dyn std::any::Any)
+                    .downcast_ref::<ScriptIo>()
+                    .unwrap()
+                    .output,
+                expected
+            );
         }
     }
 
@@ -3406,7 +3431,10 @@ mod server_tests {
             let mut ws = ServerWs::new(ScriptIo::new(input, 9), Bytes::new(), 0);
             assert_eq!(ws.read(&mut [0; 8]).await.unwrap(), 0);
             ws.shutdown().await.unwrap();
-            let output = &ws.inner.output;
+            let output = &(&*ws.inner as &dyn std::any::Any)
+                .downcast_ref::<ScriptIo>()
+                .unwrap()
+                .output;
             assert_eq!(&output[..1], &[0x88]);
             assert_eq!(
                 u16::from_be_bytes([output[2], output[3]]),
@@ -3447,7 +3475,12 @@ mod server_tests {
             }
             ws.flush().await.unwrap();
             ws.shutdown().await.unwrap();
-            let wire = std::mem::take(&mut ws.inner.output);
+            let wire = std::mem::take(
+                &mut (&mut *ws.inner as &mut dyn std::any::Any)
+                    .downcast_mut::<ScriptIo>()
+                    .unwrap()
+                    .output,
+            );
             let mut client =
                 WebSocketStream::from_raw_socket(ScriptIo::new(wire, round), Role::Client, None)
                     .await;
@@ -3827,7 +3860,12 @@ mod server_tests {
             ws.flush().await.unwrap();
             ws.shutdown().await.unwrap();
 
-            let wire = std::mem::take(&mut ws.inner.output);
+            let wire = std::mem::take(
+                &mut (&mut *ws.inner as &mut dyn std::any::Any)
+                    .downcast_mut::<ScriptIo>()
+                    .unwrap()
+                    .output,
+            );
             let mut client =
                 WebSocketStream::from_raw_socket(ScriptIo::new(wire, 7), Role::Client, None).await;
             let mut got = Vec::new();
